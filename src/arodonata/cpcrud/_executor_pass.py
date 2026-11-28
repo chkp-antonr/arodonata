@@ -35,6 +35,7 @@ from arodonata.cpcrud._executor_helpers import (
     _extract_published_session_uid,
     _is_domain_head_stale,
     _make_action_result_and_event,
+    _record_batch_uniform_outcome,
     _record_runtime_failure,
     _select_staged_eviction_key,
     check_current_domain_head,
@@ -300,6 +301,129 @@ async def _finalize_domain_session(
     )
 
 
+async def _execute_batch_action(
+    *,
+    api: ApiPort,
+    mgmt_name: str,
+    dom_name: str,
+    ws: WriteSession,
+    act: PlannedAction,
+    runtime_failed_names: set[str],
+    runtime_failed_ids: set[str],
+    results_by_id: dict[str, ActionResult],
+    events: list[CPCRUDEvent],
+) -> bool:
+    """Execute one `PlannedAction` inside an active `WriteSession`; return `True` if a write succeeded."""
+    if not act.is_write_action:
+        is_ok = act.outcome in (Outcome.UNCHANGED, Outcome.REUSE, Outcome.SKIPPED)
+        if not is_ok:
+            _record_runtime_failure(act, runtime_failed_names, runtime_failed_ids)
+        res_item, ev = _make_action_result_and_event(
+            act,
+            outcome=act.outcome,
+            success=is_ok,
+            message=act.message,
+            error=act.error,
+        )
+        results_by_id[act.action_id] = res_item
+        events.append(ev)
+        return False
+
+    broken_deps = [d for d in act.depends_on if d in runtime_failed_ids or d in runtime_failed_names]
+    if (
+        act.operation in ("set", "delete")
+        and (act.target_uid or "").startswith("planned:")
+        and act.name in runtime_failed_names
+    ):
+        broken_deps.append(act.name)
+    if act.object_type in ("group", "service-group"):
+        grp_refs = _extract_group_references(act.desired_spec)
+        broken_deps.extend(sorted(r for r in grp_refs if r in runtime_failed_names))
+    elif act.object_type.endswith("-rule"):
+        rule_refs = _extract_rule_references(act.desired_spec)
+        broken_deps.extend(sorted(r for r in rule_refs if r in runtime_failed_names))
+
+    if broken_deps:
+        dep_err = f"Skipped due to failed dependency at runtime: {', '.join(dict.fromkeys(broken_deps))}"
+        _record_runtime_failure(act, runtime_failed_names, runtime_failed_ids)
+        res_item, ev = _make_action_result_and_event(
+            act,
+            outcome=Outcome.SKIPPED_DEPENDENCY,
+            success=False,
+            message=dep_err,
+            error=dep_err,
+        )
+        results_by_id[act.action_id] = res_item
+        events.append(ev)
+        return False
+
+    cmd = resolve_allowlisted_command(act)
+    events.append(
+        CPCRUDActionEvent(
+            phase="action_started",
+            mgmt_name=mgmt_name,
+            domain=dom_name or None,
+            action_id=act.action_id,
+            operation=act.operation,
+            object_type=act.object_type,
+            object_name=act.name,
+            outcome=act.outcome.value,
+            message=f"Executing {cmd} for {act.name!r}.",
+        )
+    )
+    try:
+        call_res = await api.api_call(
+            mgmt_name,
+            cmd,
+            dict(act.payload),
+            domain=dom_name or None,
+            sid=ws.sid,
+            server_ip=ws.server_ip,
+        )
+    except ServerIdentityError:
+        raise
+    except Exception as exc:
+        safe_err = redact_sid(str(exc), known_sids=[ws.sid])
+        _record_runtime_failure(act, runtime_failed_names, runtime_failed_ids)
+        res_item, ev = _make_action_result_and_event(
+            act, outcome=Outcome.ERROR, success=False, command=cmd, message=safe_err, error=safe_err
+        )
+        results_by_id[act.action_id] = res_item
+        events.append(ev)
+        return False
+
+    if not call_res.success:
+        raw_err = call_res.error_message or call_res.error_code or f"HTTP {call_res.status_code}"
+        safe_err = redact_sid(raw_err, known_sids=[ws.sid])
+        _record_runtime_failure(act, runtime_failed_names, runtime_failed_ids)
+        res_item, ev = _make_action_result_and_event(
+            act, outcome=Outcome.ERROR, success=False, command=cmd, message=safe_err, error=safe_err
+        )
+        results_by_id[act.action_id] = res_item
+        events.append(ev)
+        return False
+
+    update_overlay_from_command(ws.overlay, cmd, act.payload, call_res)
+    resp_dict = call_res.data if isinstance(call_res.data, dict) else {}
+    raw_ret_uid = str(resp_dict.get("uid") or "").strip()
+    fallback_uid = str(act.target_uid or "").strip()
+    returned_uid = (
+        raw_ret_uid or (fallback_uid if fallback_uid and not fallback_uid.startswith("planned:") else "") or None
+    )
+    res_item, ev = _make_action_result_and_event(
+        act,
+        outcome=act.outcome,
+        success=True,
+        command=cmd,
+        target_uid=returned_uid,
+        response_data=resp_dict,
+        message=act.message,
+    )
+    results_by_id[act.action_id] = res_item
+    events.append(ev)
+    return True
+
+
 async def _execute_domain_batch(
     *,
     api: ApiPort,
@@ -340,30 +464,18 @@ async def _execute_domain_batch(
                 f"Plan is stale for {dom_label}: expected session head {expected_uid!r}, "
                 f"got {curr_uid!r} ({head_err or 'domain published after planning'})."
             )
-            for act in dom_actions:
-                res_item, ev = _make_action_result_and_event(
-                    act,
-                    outcome=Outcome.PLAN_STALE,
-                    success=False,
-                    message=stale_msg,
-                    error=stale_msg,
-                )
-                results_by_id[act.action_id] = res_item
-                events.append(ev)
+            _record_batch_uniform_outcome(
+                dom_actions,
+                results_by_id,
+                events,
+                outcome=Outcome.PLAN_STALE,
+                message=stale_msg,
+                error=stale_msg,
+            )
             return
 
     if not any(a.is_write_action for a in dom_actions):
-        for act in dom_actions:
-            is_ok = act.outcome in (Outcome.UNCHANGED, Outcome.REUSE, Outcome.SKIPPED)
-            res_item, ev = _make_action_result_and_event(
-                act,
-                outcome=act.outcome,
-                success=is_ok,
-                message=act.message,
-                error=act.error,
-            )
-            results_by_id[act.action_id] = res_item
-            events.append(ev)
+        _record_batch_uniform_outcome(dom_actions, results_by_id, events)
         return
 
     try:
@@ -379,16 +491,14 @@ async def _execute_domain_batch(
     except Exception as exc:
         safe_err = redact_sid(str(exc))
         sess_err_msg = f"Failed to open dedicated write session on {dom_label}: {safe_err}"
-        for act in dom_actions:
-            res_item, ev = _make_action_result_and_event(
-                act,
-                outcome=Outcome.ERROR,
-                success=False,
-                message=sess_err_msg,
-                error=sess_err_msg,
-            )
-            results_by_id[act.action_id] = res_item
-            events.append(ev)
+        _record_batch_uniform_outcome(
+            dom_actions,
+            results_by_id,
+            events,
+            outcome=Outcome.ERROR,
+            message=sess_err_msg,
+            error=sess_err_msg,
+        )
         return
 
     dom_key = normalize_domain_key(dom_name or None)
@@ -427,126 +537,18 @@ async def _execute_domain_batch(
             registration_ok = True
         with write_session_context(ws):
             for act in dom_actions:
-                if not act.is_write_action:
-                    is_ok = act.outcome in (Outcome.UNCHANGED, Outcome.REUSE, Outcome.SKIPPED)
-                    if not is_ok:
-                        _record_runtime_failure(act, runtime_failed_names, runtime_failed_ids)
-                    res_item, ev = _make_action_result_and_event(
-                        act,
-                        outcome=act.outcome,
-                        success=is_ok,
-                        message=act.message,
-                        error=act.error,
-                    )
-                    results_by_id[act.action_id] = res_item
-                    events.append(ev)
-                    continue
-
-                broken_deps = [d for d in act.depends_on if d in runtime_failed_ids or d in runtime_failed_names]
-                if (
-                    act.operation in ("set", "delete")
-                    and (act.target_uid or "").startswith("planned:")
-                    and act.name in runtime_failed_names
+                if await _execute_batch_action(
+                    api=api,
+                    mgmt_name=mgmt_name,
+                    dom_name=dom_name,
+                    ws=ws,
+                    act=act,
+                    runtime_failed_names=runtime_failed_names,
+                    runtime_failed_ids=runtime_failed_ids,
+                    results_by_id=results_by_id,
+                    events=events,
                 ):
-                    broken_deps.append(act.name)
-                if act.object_type in ("group", "service-group"):
-                    grp_refs = _extract_group_references(act.desired_spec)
-                    broken_deps.extend(sorted(r for r in grp_refs if r in runtime_failed_names))
-                elif act.object_type.endswith("-rule"):
-                    rule_refs = _extract_rule_references(act.desired_spec)
-                    broken_deps.extend(sorted(r for r in rule_refs if r in runtime_failed_names))
-
-                if broken_deps:
-                    dep_err = f"Skipped due to failed dependency at runtime: {', '.join(dict.fromkeys(broken_deps))}"
-                    _record_runtime_failure(act, runtime_failed_names, runtime_failed_ids)
-                    res_item, ev = _make_action_result_and_event(
-                        act,
-                        outcome=Outcome.SKIPPED_DEPENDENCY,
-                        success=False,
-                        message=dep_err,
-                        error=dep_err,
-                    )
-                    results_by_id[act.action_id] = res_item
-                    events.append(ev)
-                    continue
-
-                cmd = resolve_allowlisted_command(act)
-                events.append(
-                    CPCRUDActionEvent(
-                        phase="action_started",
-                        mgmt_name=mgmt_name,
-                        domain=dom_name or None,
-                        action_id=act.action_id,
-                        operation=act.operation,
-                        object_type=act.object_type,
-                        object_name=act.name,
-                        outcome=act.outcome.value,
-                        message=f"Executing {cmd} for {act.name!r}.",
-                    )
-                )
-                try:
-                    call_res = await api.api_call(
-                        mgmt_name,
-                        cmd,
-                        dict(act.payload),
-                        domain=dom_name or None,
-                        sid=ws.sid,
-                        server_ip=ws.server_ip,
-                    )
-                except ServerIdentityError:
-                    raise
-                except Exception as exc:
-                    safe_err = redact_sid(str(exc), known_sids=[ws.sid])
-                    _record_runtime_failure(act, runtime_failed_names, runtime_failed_ids)
-                    res_item, ev = _make_action_result_and_event(
-                        act,
-                        outcome=Outcome.ERROR,
-                        success=False,
-                        command=cmd,
-                        message=safe_err,
-                        error=safe_err,
-                    )
-                    results_by_id[act.action_id] = res_item
-                    events.append(ev)
-                    continue
-
-                if not call_res.success:
-                    raw_err = call_res.error_message or call_res.error_code or f"HTTP {call_res.status_code}"
-                    safe_err = redact_sid(raw_err, known_sids=[ws.sid])
-                    _record_runtime_failure(act, runtime_failed_names, runtime_failed_ids)
-                    res_item, ev = _make_action_result_and_event(
-                        act,
-                        outcome=Outcome.ERROR,
-                        success=False,
-                        command=cmd,
-                        message=safe_err,
-                        error=safe_err,
-                    )
-                    results_by_id[act.action_id] = res_item
-                    events.append(ev)
-                    continue
-
-                update_overlay_from_command(ws.overlay, cmd, act.payload, call_res)
-                any_write_succeeded = True
-                resp_dict = call_res.data if isinstance(call_res.data, dict) else {}
-                raw_ret_uid = str(resp_dict.get("uid") or "").strip()
-                fallback_uid = str(act.target_uid or "").strip()
-                returned_uid = (
-                    raw_ret_uid
-                    or (fallback_uid if fallback_uid and not fallback_uid.startswith("planned:") else "")
-                    or None
-                )
-                res_item, ev = _make_action_result_and_event(
-                    act,
-                    outcome=act.outcome,
-                    success=True,
-                    command=cmd,
-                    target_uid=returned_uid,
-                    response_data=resp_dict,
-                    message=act.message,
-                )
-                results_by_id[act.action_id] = res_item
-                events.append(ev)
+                    any_write_succeeded = True
 
             await _finalize_domain_session(
                 api=api,

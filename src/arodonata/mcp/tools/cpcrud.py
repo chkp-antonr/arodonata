@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import secrets
 import uuid
@@ -84,6 +85,8 @@ def register_cpcrud_tools(
     plan_store: OrderedDict[str, tuple[str, Plan, ApplyReport | None]] = OrderedDict()
     last_report_by_caller: OrderedDict[str, ApplyReport] = OrderedDict()
     staged_session_store: OrderedDict[tuple[str, str, str, str], StagedSessionInfo] = OrderedDict()
+    staged_store_lock = asyncio.Lock()
+    in_flight_staged_keys: set[tuple[str, str, str, str]] = set()
 
     def _record_last_report(owner_id: str, report_obj: ApplyReport) -> None:
         last_report_by_caller[owner_id] = report_obj
@@ -188,51 +191,60 @@ def register_cpcrud_tools(
         if not batch_entries:
             return
 
-        new_keys = [k for k, _info in batch_entries if k not in staged_session_store]
-        if len(new_keys) > MAX_STORED_PLANS:
+        evicted_items: list[tuple[tuple[str, str, str, str], StagedSessionInfo]] = []
+        cap_error_msg: str | None = None
+        async with staged_store_lock:
+            conflict_keys = seen_batch_keys & in_flight_staged_keys
+            if conflict_keys:
+                cap_error_msg = (
+                    "One or more staged session keys are currently being finalized concurrently; "
+                    "wait for the active operation to complete."
+                )
+            else:
+                new_keys = [k for k, _info in batch_entries if k not in staged_session_store]
+                if len(new_keys) > MAX_STORED_PLANS:
+                    cap_error_msg = f"Staged session batch exceeds maximum store capacity ({MAX_STORED_PLANS} entries)."
+                else:
+                    # Pre-compute the exact eviction plan before mutating `staged_session_store`
+                    evict_plan: list[tuple[str, str, str, str]] = []
+                    sim_store = OrderedDict(staged_session_store)
+                    protected_keys = seen_batch_keys | in_flight_staged_keys
+                    needed_evictions = max(0, len(staged_session_store) + len(new_keys) - MAX_STORED_PLANS)
+                    for _ in range(needed_evictions):
+                        evict_key = _select_store_eviction_key(
+                            sim_store,
+                            owner_id,
+                            lambda k: k[0],
+                            exclude_keys=protected_keys,
+                            allow_single_peer_fallback=False,
+                        )
+                        if evict_key is None:
+                            cap_error_msg = (
+                                f"Staged session registry is full ({MAX_STORED_PLANS} active single-caller sessions); "
+                                "publish or discard an existing staged session before creating another."
+                            )
+                            break
+                        sim_store.pop(evict_key)
+                        evict_plan.append(evict_key)
+
+                    if cap_error_msg is None:
+                        for evict_key in evict_plan:
+                            evicted_items.append((evict_key, staged_session_store.pop(evict_key)))
+                        for key, info in batch_entries:
+                            staged_session_store[key] = info
+                            staged_session_store.move_to_end(key)
+
+        if cap_error_msg is not None:
             await _discard_staged_batch(client, owner_id, staged_items)
             raise ToolFailure(
-                f"Staged session batch exceeds maximum store capacity ({MAX_STORED_PLANS} entries).",
+                cap_error_msg,
                 mgmt_name=batch_entries[0][1].mgmt_name,
                 domain=batch_entries[0][1].domain_name,
             )
 
-        # Pre-compute the exact eviction plan before mutating `staged_session_store`
-        evict_plan: list[tuple[str, str, str, str]] = []
-        sim_store = OrderedDict(staged_session_store)
-        needed_evictions = max(0, len(staged_session_store) + len(new_keys) - MAX_STORED_PLANS)
-        for _ in range(needed_evictions):
-            evict_key = _select_store_eviction_key(
-                sim_store,
-                owner_id,
-                lambda k: k[0],
-                exclude_keys=seen_batch_keys,
-                allow_single_peer_fallback=False,
-            )
-            if evict_key is None:
-                await _discard_staged_batch(client, owner_id, staged_items)
-                raise ToolFailure(
-                    f"Staged session registry is full ({MAX_STORED_PLANS} active single-caller sessions); "
-                    "publish or discard an existing staged session before creating another.",
-                    mgmt_name=batch_entries[0][1].mgmt_name,
-                    domain=batch_entries[0][1].domain_name,
-                )
-            sim_store.pop(evict_key)
-            evict_plan.append(evict_key)
-
-        try:
-            for evict_key in evict_plan:
-                ev_info = staged_session_store.pop(evict_key)
-                ev_owner, ev_mgmt, _ev_dom_key, ev_uid = evict_key
-                await shielded_best_effort(_discard_staged_entry(client, ev_owner, ev_mgmt, ev_uid, ev_info))
-            for key, info in batch_entries:
-                staged_session_store[key] = info
-                staged_session_store.move_to_end(key)
-        except BaseException:
-            for key in new_keys:
-                staged_session_store.pop(key, None)
-            await _discard_staged_batch(client, owner_id, staged_items)
-            raise
+        for evict_key, ev_info in evicted_items:
+            ev_owner, ev_mgmt, _ev_dom_key, ev_uid = evict_key
+            await shielded_best_effort(_discard_staged_entry(client, ev_owner, ev_mgmt, ev_uid, ev_info))
 
     def _resolve_verified_plan(
         plan: dict[str, Any] | None,
@@ -353,12 +365,12 @@ def register_cpcrud_tools(
             session_name=session_name,
             session_description=session_description,
         )
+        if no_publish and keep_session and report.staged_sessions:
+            await _store_staged_session_batch(client, caller_id, report.staged_sessions)
         if eff_plan_id:
             _store_plan_entry(caller_id, eff_plan_id, parsed_plan, report)
         else:
             _record_last_report(caller_id, report)
-        if no_publish and keep_session and report.staged_sessions:
-            await _store_staged_session_batch(client, caller_id, report.staged_sessions)
         report_dict = report.model_dump(mode="json")
         if eff_plan_id:
             report_dict["plan_id"] = eff_plan_id
@@ -423,15 +435,24 @@ def register_cpcrud_tools(
         eff_domain = await validate_domain_or_fail(client, eff_mgmt, domain)
         target_uid = session_uid.strip()
         st_key = (caller_id, eff_mgmt, normalize_domain_key(eff_domain), target_uid)
-        stored_staged = staged_session_store.get(st_key)
-        if stored_staged is None:
-            raise ToolFailure(
-                f"Unknown or foreign staged session_uid {target_uid!r} on {eff_mgmt!r} ({eff_domain or 'System Data'}). "
-                "cpcrud_staged_session only operates on sessions created by the active caller via "
-                "cpcrud_apply(..., no_publish=True, keep_session=True) on this MCP server.",
-                mgmt_name=eff_mgmt,
-                domain=eff_domain,
-            )
+        async with staged_store_lock:
+            if st_key in in_flight_staged_keys:
+                raise ToolFailure(
+                    f"Staged session {target_uid!r} is already being finalized concurrently.",
+                    mgmt_name=eff_mgmt,
+                    domain=eff_domain,
+                    error_code="staged_session_in_flight",
+                )
+            stored_staged = staged_session_store.get(st_key)
+            if stored_staged is None:
+                raise ToolFailure(
+                    f"Unknown or foreign staged session_uid {target_uid!r} on {eff_mgmt!r} ({eff_domain or 'System Data'}). "
+                    "cpcrud_staged_session only operates on sessions created by the active caller via "
+                    "cpcrud_apply(..., no_publish=True, keep_session=True) on this MCP server.",
+                    mgmt_name=eff_mgmt,
+                    domain=eff_domain,
+                )
+            in_flight_staged_keys.add(st_key)
 
         register_active_mcp_sid(stored_staged.sid)
 
@@ -440,71 +461,78 @@ def register_cpcrud_tools(
                 base_sids.append(stored_staged.sid)
             return base_sids
 
-        if action == "publish":
-            eff_timeout = min(float(timeout), MAX_MCP_API_TIMEOUT_SECONDS) if timeout and timeout > 0 else None
-            res = await client.cpcrud.publish_staged_session(
+        completed = False
+        try:
+            if action == "publish":
+                eff_timeout = min(float(timeout), MAX_MCP_API_TIMEOUT_SECONDS) if timeout and timeout > 0 else None
+                res = await client.cpcrud.publish_staged_session(
+                    eff_mgmt,
+                    eff_domain,
+                    session_uid=target_uid,
+                    sid=stored_staged.sid,
+                    server_ip=stored_staged.server_ip,
+                    timeout=eff_timeout,
+                    force_disconnect=False,
+                    allow_stale=allow_stale,
+                    baseline_readable=stored_staged.baseline_readable,
+                    baseline_session_uid=stored_staged.baseline_session_uid,
+                    baseline_published_at=stored_staged.baseline_published_at,
+                )
+                known_sids = _collect_staged_sids(await collect_known_sids(client, eff_mgmt))
+                if not res.success:
+                    raise ToolFailure(
+                        f"cpcrud_staged_session(action='publish') failed for session {session_uid!r}: "
+                        f"{redact_sid(res.error_message or 'publish failed', known_sids=known_sids)}",
+                        mgmt_name=eff_mgmt,
+                        domain=eff_domain,
+                        known_sids=known_sids,
+                    )
+                completed = True
+                return json_tool_result(
+                    {
+                        "mgmt_name": eff_mgmt,
+                        "domain": eff_domain,
+                        "session_uid": target_uid,
+                        "action": "publish",
+                        "published": True,
+                        "discarded": False,
+                        "data": sanitize_mapping(res.data, known_sids=known_sids),
+                    },
+                    known_sids=known_sids,
+                )
+
+            res = await client.cpcrud.discard_staged_session(
                 eff_mgmt,
                 eff_domain,
                 session_uid=target_uid,
                 sid=stored_staged.sid,
                 server_ip=stored_staged.server_ip,
-                timeout=eff_timeout,
                 force_disconnect=False,
-                allow_stale=allow_stale,
-                baseline_readable=stored_staged.baseline_readable,
-                baseline_session_uid=stored_staged.baseline_session_uid,
-                baseline_published_at=stored_staged.baseline_published_at,
             )
             known_sids = _collect_staged_sids(await collect_known_sids(client, eff_mgmt))
             if not res.success:
                 raise ToolFailure(
-                    f"cpcrud_staged_session(action='publish') failed for session {session_uid!r}: "
-                    f"{redact_sid(res.error_message or 'publish failed', known_sids=known_sids)}",
+                    f"cpcrud_staged_session(action='discard') failed for session {session_uid!r}: "
+                    f"{redact_sid(res.error_message or 'discard failed', known_sids=known_sids)}",
                     mgmt_name=eff_mgmt,
                     domain=eff_domain,
                     known_sids=known_sids,
                 )
-            staged_session_store.pop(st_key, None)
+            completed = True
             return json_tool_result(
                 {
                     "mgmt_name": eff_mgmt,
                     "domain": eff_domain,
                     "session_uid": target_uid,
-                    "action": "publish",
-                    "published": True,
-                    "discarded": False,
+                    "action": "discard",
+                    "published": False,
+                    "discarded": True,
                     "data": sanitize_mapping(res.data, known_sids=known_sids),
                 },
                 known_sids=known_sids,
             )
-
-        res = await client.cpcrud.discard_staged_session(
-            eff_mgmt,
-            eff_domain,
-            session_uid=target_uid,
-            sid=stored_staged.sid,
-            server_ip=stored_staged.server_ip,
-            force_disconnect=False,
-        )
-        known_sids = _collect_staged_sids(await collect_known_sids(client, eff_mgmt))
-        if not res.success:
-            raise ToolFailure(
-                f"cpcrud_staged_session(action='discard') failed for session {session_uid!r}: "
-                f"{redact_sid(res.error_message or 'discard failed', known_sids=known_sids)}",
-                mgmt_name=eff_mgmt,
-                domain=eff_domain,
-                known_sids=known_sids,
-            )
-        staged_session_store.pop(st_key, None)
-        return json_tool_result(
-            {
-                "mgmt_name": eff_mgmt,
-                "domain": eff_domain,
-                "session_uid": target_uid,
-                "action": "discard",
-                "published": False,
-                "discarded": True,
-                "data": sanitize_mapping(res.data, known_sids=known_sids),
-            },
-            known_sids=known_sids,
-        )
+        finally:
+            async with staged_store_lock:
+                in_flight_staged_keys.discard(st_key)
+                if completed:
+                    staged_session_store.pop(st_key, None)

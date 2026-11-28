@@ -27,7 +27,7 @@ from arodonata.core.models.sentinels import (
     normalize_nat_original_sentinel,
 )
 from arodonata.core.models.services import CPService
-from arodonata.core.primitives import escape_markdown_cell, escape_markdown_code
+from arodonata.core.primitives import escape_markdown_cell, escape_markdown_code, object_ipv4_bounds
 from arodonata.rulebase.models import (
     FilteredRulebaseResult,
     NumberedLayerRulebase,
@@ -58,35 +58,19 @@ def _object_matches_ip_or_subnet(
     eff_query = parsed_query if parsed_query is not None else _parse_ip_query(query_term)
     if eff_query is None:
         return False
-    is_cidr, parsed = eff_query
-    try:
-        if is_cidr:
-            assert isinstance(parsed, ipaddress.IPv4Network)
-            if obj.ipv4_address:
-                return ipaddress.IPv4Address(obj.ipv4_address) in parsed
-            if obj.subnet4 and obj.mask_length4 is not None:
-                o_net = ipaddress.IPv4Network(f"{obj.subnet4}/{obj.mask_length4}", strict=False)
-                return o_net.overlaps(parsed)
-            if obj.ipv4_address_first and obj.ipv4_address_last:
-                first_int = int(ipaddress.IPv4Address(obj.ipv4_address_first))
-                last_int = int(ipaddress.IPv4Address(obj.ipv4_address_last))
-                q_first = int(parsed.network_address)
-                q_last = int(parsed.broadcast_address)
-                return first_int <= q_last and q_first <= last_int
-        else:
-            assert isinstance(parsed, ipaddress.IPv4Address)
-            if obj.ipv4_address:
-                return ipaddress.IPv4Address(obj.ipv4_address) == parsed
-            if obj.subnet4 and obj.mask_length4 is not None:
-                o_net = ipaddress.IPv4Network(f"{obj.subnet4}/{obj.mask_length4}", strict=False)
-                return parsed in o_net
-            if obj.ipv4_address_first and obj.ipv4_address_last:
-                first_ip = ipaddress.IPv4Address(obj.ipv4_address_first)
-                last_ip = ipaddress.IPv4Address(obj.ipv4_address_last)
-                return first_ip <= parsed <= last_ip
-    except ValueError:
+    bounds = object_ipv4_bounds(obj)
+    if bounds is None:
         return False
-    return False
+    first_int, last_int = bounds
+    is_cidr, parsed = eff_query
+    if is_cidr:
+        assert isinstance(parsed, ipaddress.IPv4Network)
+        q_first = int(parsed.network_address)
+        q_last = int(parsed.broadcast_address)
+        return first_int <= q_last and q_first <= last_int
+    assert isinstance(parsed, ipaddress.IPv4Address)
+    ip_int = int(parsed)
+    return first_int <= ip_int <= last_int
 
 
 def _port_matches_str(port_str: str, candidate: str) -> bool:

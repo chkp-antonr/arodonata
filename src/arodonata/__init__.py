@@ -1,5 +1,7 @@
 """Arodonata v2 — Async-first Python SDK for Check Point Management & MDSM."""
 
+from typing import TYPE_CHECKING, Any
+
 __version__ = "2.6.7"
 
 from arodonata.adapters.checkpoint import AMgmtClient
@@ -170,15 +172,6 @@ from arodonata.cpcrud import (
     validate_template,
     wildcard_domain_to_cp_regex_urls,
 )
-from arodonata.mcp import (
-    ArodonataASGIApp,
-    ArodonataMCPSettings,
-    MCPAuthMode,
-    StaticTokenVerifier,
-    ToolFailure,
-    create_asgi_app,
-    create_mcp_server,
-)
 from arodonata.reports import (
     CURRENT_FORMAT_VERSION,
     MAX_UID_LOOKUPS,
@@ -216,6 +209,43 @@ from arodonata.rulebase import (
     fetch_paged_rulebase,
     rule_to_cpcrud_operation,
 )
+
+if TYPE_CHECKING:
+    from arodonata.mcp import (
+        ArodonataASGIApp,
+        ArodonataMCPSettings,
+        MCPAuthMode,
+        StaticTokenVerifier,
+        ToolFailure,
+        create_asgi_app,
+        create_mcp_server,
+    )
+
+_MCP_EXPORTS: frozenset[str] = frozenset(
+    {
+        "ArodonataASGIApp",
+        "ArodonataMCPSettings",
+        "MCPAuthMode",
+        "StaticTokenVerifier",
+        "ToolFailure",
+        "create_asgi_app",
+        "create_mcp_server",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _MCP_EXPORTS:
+        try:
+            from arodonata import mcp as _mcp
+        except ImportError as exc:
+            raise ImportError(
+                f"Accessing arodonata.{name} requires optional MCP dependencies. "
+                "Install them with `pip install 'arodonata[mcp]'`."
+            ) from exc
+        return getattr(_mcp, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "AMgmtClient",

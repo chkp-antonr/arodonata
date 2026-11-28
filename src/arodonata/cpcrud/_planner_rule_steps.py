@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
-from arodonata.core.errors import redact_sid
 from arodonata.core.models.rulebase import (
     AccessRuleEntry,
     HttpsRuleEntry,
@@ -13,8 +12,11 @@ from arodonata.core.models.rulebase import (
     RulebaseType,
     ThreatRuleEntry,
 )
+from arodonata.cpcrud._planner_diff import _lookup_error_action
 from arodonata.cpcrud._planner_helpers import (
-    LOOKUP_ERROR_PREFIX,
+    _apply_list_cell_patch as _apply_list_cell_patch,
+)
+from arodonata.cpcrud._planner_helpers import (
     _build_add_rule_payload,
     _build_prior_rule_state,
     _make_error_action,
@@ -24,7 +26,7 @@ from arodonata.cpcrud._planner_helpers import (
 from arodonata.cpcrud.differ import DiffSafetyError, compute_rule_diff
 from arodonata.cpcrud.models import ConflictPolicy, Outcome, PlannedAction
 from arodonata.cpcrud.position_helper import resolve_rule_position
-from arodonata.cpcrud.rule_identity import RuleEntryUnion, deref_rule_list, match_rule, rule_spec_has_delta_mapping
+from arodonata.cpcrud.rule_identity import RuleEntryUnion, match_rule, rule_spec_has_delta_mapping
 from arodonata.cpcrud.state_reader import HybridStateReader, StateLookupError
 
 
@@ -102,35 +104,6 @@ def _build_virtual_rule_from_payload(
         service_negate=bool(payload.get("service-negate", False)),
         inline_layer_name=str(payload["inline-layer"]) if payload.get("inline-layer") else None,
     )
-
-
-def _apply_list_cell_patch(
-    exist_val: Sequence[str],
-    raw_exist_cell: Any,
-    patch_val: Any,
-    *,
-    is_traffic_field: bool,
-    obj_dict: Mapping[str, Mapping[str, Any]] | None,
-) -> list[str]:
-    if isinstance(patch_val, list):
-        return list(patch_val)
-    if isinstance(patch_val, Mapping):
-        base_items = deref_rule_list(
-            exist_val,
-            raw_exist_cell,
-            obj_dict or {},
-            default_any=is_traffic_field,
-        )
-        rem_items = {str(x) for x in (patch_val.get("remove") or [])}
-        add_items = [str(x) for x in (patch_val.get("add") or [])]
-        surviving = [x for x in base_items if x not in rem_items]
-        if is_traffic_field and add_items:
-            surviving = [x for x in surviving if x.lower() != "any"]
-        combined = list(dict.fromkeys([*surviving, *add_items]))
-        if not combined and is_traffic_field:
-            return ["Any"]
-        return combined
-    return list(exist_val)
 
 
 def _apply_update_to_virtual_rule(
@@ -241,6 +214,362 @@ def _apply_update_to_virtual_rule(
     return existing.model_copy(update=upd)
 
 
+def _plan_rule_delete(
+    *,
+    action_id: str,
+    mgmt_name: str,
+    domain_name: str,
+    spec: Mapping[str, Any],
+    reader: HybridStateReader,
+    paged: Any,
+    existing: RuleEntryUnion | None,
+    rb_type: RulebaseType,
+    rule_type: str,
+    layer: str | None,
+    package: str | None,
+    target_key: str,
+    display_name: str,
+) -> PlannedAction:
+    """Plan a `delete` operation for an existing or already-absent rule."""
+    if existing is None:
+        return PlannedAction(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation="delete",
+            object_type=rule_type,
+            name=display_name,
+            layer=layer,
+            package=package,
+            outcome=Outcome.UNCHANGED,
+            desired_spec=dict(spec),
+            message=f"{rule_type} {display_name!r} is already absent.",
+        )
+    is_planned_rule = str(existing.uid).startswith("planned:")
+    if is_planned_rule and not existing.name:
+        return _make_error_action(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation="delete",
+            object_type=rule_type,
+            name=display_name,
+            requested_name=display_name,
+            layer=layer,
+            package=package,
+            desired_spec=spec,
+            error=(
+                f"Cannot delete unnamed virtual {rule_type} {existing.uid!r} created earlier in the same plan; "
+                "assign an explicit 'name' to created rules that will be referenced later."
+            ),
+        )
+    del_payload: dict[str, Any] = (
+        {"name": existing.name} if (is_planned_rule and existing.name) else {"uid": existing.uid}
+    )
+    if rb_type == "nat":
+        del_payload["package"] = package or paged.package_name or paged.layer_name
+    else:
+        del_payload["layer"] = layer or paged.layer_name
+    reader.record_virtual_rule_delete(
+        mgmt_name,
+        domain_name,
+        rb_type,
+        target_key,
+        uid=existing.uid,
+        name=existing.name,
+    )
+    return PlannedAction(
+        action_id=action_id,
+        mgmt_name=mgmt_name,
+        domain_name=domain_name,
+        operation="delete",
+        object_type=rule_type,
+        name=existing.name or display_name,
+        target_uid=existing.uid,
+        layer=layer,
+        package=package,
+        outcome=Outcome.DELETE,
+        command=f"delete-{rule_type}",
+        payload=del_payload,
+        prior_state=_build_prior_rule_state(
+            existing,
+            rulebase_type=rb_type,
+            layer=layer,
+            package=package,
+            obj_dict=paged.objects_dictionary,
+        ),
+        desired_spec=dict(spec),
+        message=f"Delete {rule_type} {existing.name or existing.uid!r}.",
+    )
+
+
+def _plan_existing_rule_update(
+    *,
+    action_id: str,
+    mgmt_name: str,
+    domain_name: str,
+    verb: str,
+    spec: Mapping[str, Any],
+    policy: ConflictPolicy,
+    reader: HybridStateReader,
+    res_map: dict[str, str],
+    paged: Any,
+    existing: RuleEntryUnion,
+    rb_type: RulebaseType,
+    rule_type: str,
+    layer: str | None,
+    package: str | None,
+    target_key: str,
+    display_name: str,
+) -> PlannedAction:
+    """Compute rule field diffs and virtual overlay updates for an existing rule."""
+    prior_state = _build_prior_rule_state(
+        existing,
+        rulebase_type=rb_type,
+        layer=layer,
+        package=package,
+        obj_dict=paged.objects_dictionary,
+    )
+    is_planned_rule = str(existing.uid).startswith("planned:")
+    eff_target_uid = existing.uid
+    try:
+        diffs, update_payload = compute_rule_diff(
+            spec,
+            existing,
+            rulebase_type=rb_type,
+            obj_dict=paged.objects_dictionary,
+            name_resolutions=res_map,
+        )
+    except DiffSafetyError as exc:
+        return _make_error_action(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation=verb,
+            object_type=rule_type,
+            name=existing.name or display_name,
+            requested_name=display_name,
+            resolved_name=existing.name or display_name,
+            target_uid=eff_target_uid,
+            layer=layer,
+            package=package,
+            prior_state=prior_state,
+            desired_spec=spec,
+            error=str(exc),
+        )
+    if not diffs:
+        return PlannedAction(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation=verb,
+            object_type=rule_type,
+            name=existing.name or display_name,
+            target_uid=eff_target_uid,
+            layer=layer,
+            package=package,
+            outcome=Outcome.UNCHANGED,
+            prior_state=prior_state,
+            desired_spec=dict(spec),
+            message=f"{rule_type} {existing.name or existing.uid!r} is unchanged.",
+        )
+    if policy.on_name_conflict == "error":
+        err_msg = (
+            f"Rule conflict on {rule_type} {existing.name or existing.uid!r}: "
+            f"differs on [{', '.join(sorted(diffs.keys()))}] and on_name_conflict='error'."
+        )
+        return PlannedAction(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation=verb,
+            object_type=rule_type,
+            name=existing.name or display_name,
+            target_uid=eff_target_uid,
+            layer=layer,
+            package=package,
+            outcome=Outcome.ERROR,
+            diffs=diffs,
+            prior_state=prior_state,
+            desired_spec=dict(spec),
+            message=err_msg,
+            error=err_msg,
+        )
+
+    if is_planned_rule and not existing.name:
+        return _make_error_action(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation=verb,
+            object_type=rule_type,
+            name=display_name,
+            requested_name=display_name,
+            layer=layer,
+            package=package,
+            prior_state=prior_state,
+            desired_spec=spec,
+            error=(
+                f"Cannot update unnamed virtual {rule_type} {existing.uid!r} created earlier in the same plan; "
+                "assign an explicit 'name' to created rules that will be referenced later."
+            ),
+        )
+    if is_planned_rule and existing.name:
+        update_payload["name"] = existing.name
+    else:
+        update_payload["uid"] = existing.uid
+    if rb_type == "nat":
+        update_payload["package"] = package or paged.package_name or paged.layer_name
+    else:
+        update_payload["layer"] = layer or paged.layer_name
+
+    new_target_name = str(update_payload.get("new-name") or existing.name or display_name)
+    updated_virtual = _apply_update_to_virtual_rule(
+        existing,
+        update_payload,
+        obj_dict=paged.objects_dictionary,
+    )
+    reader.record_virtual_rule(
+        mgmt_name,
+        domain_name,
+        rb_type,
+        target_key,
+        updated_virtual,
+        previous_name=existing.name,
+    )
+
+    req_name = str(spec.get("name") or "").strip()
+    return PlannedAction(
+        action_id=action_id,
+        mgmt_name=mgmt_name,
+        domain_name=domain_name,
+        operation="set",
+        object_type=rule_type,
+        name=existing.name or display_name,
+        requested_name=req_name or existing.name or display_name,
+        resolved_name=new_target_name,
+        target_uid=eff_target_uid,
+        layer=layer,
+        package=package,
+        outcome=Outcome.UPDATE,
+        command=f"set-{rule_type}",
+        payload=update_payload,
+        diffs=diffs,
+        prior_state=prior_state,
+        desired_spec=dict(spec),
+        message=f"Update {rule_type} {existing.name or existing.uid!r} ({', '.join(sorted(diffs.keys()))}).",
+    )
+
+
+def _plan_rule_create(
+    *,
+    action_id: str,
+    mgmt_name: str,
+    domain_name: str,
+    verb: str,
+    spec: Mapping[str, Any],
+    reader: HybridStateReader,
+    res_map: dict[str, str],
+    paged: Any,
+    rules_list: Sequence[RuleEntryUnion],
+    rb_type: RulebaseType,
+    rule_type: str,
+    layer: str | None,
+    package: str | None,
+    target_key: str,
+    req_name: str,
+    display_name: str,
+) -> PlannedAction:
+    """Plan creation of a new rule with cleanup-rule-aware positioning and virtual overlay recording."""
+    if verb == "set":
+        return _make_error_action(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation="set",
+            object_type=rule_type,
+            name=display_name,
+            layer=layer,
+            package=package,
+            desired_spec=spec,
+            error=f"{rule_type} {display_name!r} not found for update.",
+        )
+    if rule_spec_has_delta_mapping(spec):
+        return _make_error_action(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation=verb,
+            object_type=rule_type,
+            name=display_name,
+            layer=layer,
+            package=package,
+            desired_spec=spec,
+            error=f"Cannot create {rule_type} {display_name!r} from incremental {{add, remove}} rule cell patch; target rule was not found.",
+        )
+    try:
+        resolved_pos = resolve_rule_position(
+            spec.get("position", "bottom"),
+            rules_list,
+            sections=paged.sections,
+            obj_dict=paged.objects_dictionary,
+        )
+        add_payload = _build_add_rule_payload(
+            rb_type=rb_type,
+            spec=spec,
+            layer=layer or paged.layer_name,
+            package=package or paged.package_name or paged.layer_name,
+            position=resolved_pos,
+            name_resolutions=res_map,
+        )
+    except DiffSafetyError as exc:
+        return _make_error_action(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation=verb,
+            object_type=rule_type,
+            name=display_name,
+            layer=layer,
+            package=package,
+            desired_spec=spec,
+            error=str(exc),
+        )
+    virtual_uid = f"planned:{rule_type}:{req_name or action_id}"
+    virtual_rule = _build_virtual_rule_from_payload(
+        mgmt_name=mgmt_name,
+        domain_name=domain_name,
+        rb_type=rb_type,
+        rule_type=rule_type,
+        uid=virtual_uid,
+        payload=add_payload,
+        position=len(rules_list) + 1,
+    )
+    reader.record_virtual_rule(
+        mgmt_name,
+        domain_name,
+        rb_type,
+        target_key,
+        virtual_rule,
+        placement_position=resolved_pos,
+    )
+    return PlannedAction(
+        action_id=action_id,
+        mgmt_name=mgmt_name,
+        domain_name=domain_name,
+        operation="add",
+        object_type=rule_type,
+        name=req_name or display_name,
+        layer=layer,
+        package=package,
+        outcome=Outcome.CREATE,
+        command=f"add-{rule_type}",
+        payload=add_payload,
+        desired_spec=dict(spec),
+        message=f"Create {rule_type} {req_name or display_name!r}.",
+    )
+
+
 async def plan_rule_step(
     *,
     action_id: str,
@@ -263,17 +592,9 @@ async def plan_rule_step(
     display_name = req_name or req_uid or f"{rule_type}@{layer or package}"
 
     try:
-        paged = await reader.get_rulebase(
-            mgmt_name,
-            domain_name,
-            rulebase_type=rb_type,
-            layer=layer,
-            package=package,
-        )
-
-        rules_list: list[RuleEntryUnion]
+        paged = await reader.get_rulebase(mgmt_name, domain_name, rulebase_type=rb_type, layer=layer, package=package)
         if rb_type == "nat":
-            rules_list = list(paged.nat_rules)
+            rules_list: list[RuleEntryUnion] = list(paged.nat_rules)
         elif rb_type == "https":
             rules_list = list(paged.https_rules)
         elif rb_type == "threat":
@@ -289,322 +610,70 @@ async def plan_rule_step(
             name_resolutions=res_map,
             strict_name=(verb == "set"),
         )
-
         if verb == "delete":
-            if existing is None:
-                return PlannedAction(
-                    action_id=action_id,
-                    mgmt_name=mgmt_name,
-                    domain_name=domain_name,
-                    operation="delete",
-                    object_type=rule_type,
-                    name=display_name,
-                    layer=layer,
-                    package=package,
-                    outcome=Outcome.UNCHANGED,
-                    desired_spec=dict(spec),
-                    message=f"{rule_type} {display_name!r} is already absent.",
-                )
-            is_planned_rule = str(existing.uid).startswith("planned:")
-            if is_planned_rule and not existing.name:
-                return _make_error_action(
-                    action_id=action_id,
-                    mgmt_name=mgmt_name,
-                    domain_name=domain_name,
-                    operation="delete",
-                    object_type=rule_type,
-                    name=display_name,
-                    requested_name=display_name,
-                    layer=layer,
-                    package=package,
-                    desired_spec=spec,
-                    error=(
-                        f"Cannot delete unnamed virtual {rule_type} {existing.uid!r} created earlier in the same plan; "
-                        "assign an explicit 'name' to created rules that will be referenced later."
-                    ),
-                )
-            del_payload: dict[str, Any] = (
-                {"name": existing.name} if (is_planned_rule and existing.name) else {"uid": existing.uid}
-            )
-            if rb_type == "nat":
-                del_payload["package"] = package or paged.package_name or paged.layer_name
-            else:
-                del_payload["layer"] = layer or paged.layer_name
-            reader.record_virtual_rule_delete(
-                mgmt_name,
-                domain_name,
-                rb_type,
-                target_key,
-                uid=existing.uid,
-                name=existing.name,
-            )
-            return PlannedAction(
+            return _plan_rule_delete(
                 action_id=action_id,
                 mgmt_name=mgmt_name,
                 domain_name=domain_name,
-                operation="delete",
-                object_type=rule_type,
-                name=existing.name or display_name,
-                target_uid=None if is_planned_rule else existing.uid,
-                layer=layer,
-                package=package,
-                outcome=Outcome.DELETE,
-                command=f"delete-{rule_type}",
-                payload=del_payload,
-                prior_state=_build_prior_rule_state(
-                    existing,
-                    rulebase_type=rb_type,
-                    layer=layer,
-                    package=package,
-                    obj_dict=paged.objects_dictionary,
-                ),
-                desired_spec=dict(spec),
-                message=f"Delete {rule_type} {existing.name or existing.uid!r}.",
-            )
-
-        if existing is not None:
-            prior_state = _build_prior_rule_state(
-                existing,
-                rulebase_type=rb_type,
-                layer=layer,
-                package=package,
-                obj_dict=paged.objects_dictionary,
-            )
-            is_planned_rule = str(existing.uid).startswith("planned:")
-            eff_target_uid = None if is_planned_rule else existing.uid
-            try:
-                diffs, update_payload = compute_rule_diff(
-                    spec,
-                    existing,
-                    rulebase_type=rb_type,
-                    obj_dict=paged.objects_dictionary,
-                    name_resolutions=res_map,
-                )
-            except DiffSafetyError as exc:
-                return _make_error_action(
-                    action_id=action_id,
-                    mgmt_name=mgmt_name,
-                    domain_name=domain_name,
-                    operation=verb,
-                    object_type=rule_type,
-                    name=existing.name or display_name,
-                    requested_name=display_name,
-                    resolved_name=existing.name or display_name,
-                    target_uid=eff_target_uid,
-                    layer=layer,
-                    package=package,
-                    prior_state=prior_state,
-                    desired_spec=spec,
-                    error=str(exc),
-                )
-            if not diffs:
-                return PlannedAction(
-                    action_id=action_id,
-                    mgmt_name=mgmt_name,
-                    domain_name=domain_name,
-                    operation=verb,
-                    object_type=rule_type,
-                    name=existing.name or display_name,
-                    target_uid=eff_target_uid,
-                    layer=layer,
-                    package=package,
-                    outcome=Outcome.UNCHANGED,
-                    prior_state=prior_state,
-                    desired_spec=dict(spec),
-                    message=f"{rule_type} {existing.name or existing.uid!r} is unchanged.",
-                )
-            if policy.on_name_conflict == "error":
-                err_msg = (
-                    f"Rule conflict on {rule_type} {existing.name or existing.uid!r}: "
-                    f"differs on [{', '.join(sorted(diffs.keys()))}] and on_name_conflict='error'."
-                )
-                return PlannedAction(
-                    action_id=action_id,
-                    mgmt_name=mgmt_name,
-                    domain_name=domain_name,
-                    operation=verb,
-                    object_type=rule_type,
-                    name=existing.name or display_name,
-                    target_uid=eff_target_uid,
-                    layer=layer,
-                    package=package,
-                    outcome=Outcome.ERROR,
-                    diffs=diffs,
-                    prior_state=prior_state,
-                    desired_spec=dict(spec),
-                    message=err_msg,
-                    error=err_msg,
-                )
-
-            if is_planned_rule and not existing.name:
-                return _make_error_action(
-                    action_id=action_id,
-                    mgmt_name=mgmt_name,
-                    domain_name=domain_name,
-                    operation=verb,
-                    object_type=rule_type,
-                    name=display_name,
-                    requested_name=display_name,
-                    layer=layer,
-                    package=package,
-                    prior_state=prior_state,
-                    desired_spec=spec,
-                    error=(
-                        f"Cannot update unnamed virtual {rule_type} {existing.uid!r} created earlier in the same plan; "
-                        "assign an explicit 'name' to created rules that will be referenced later."
-                    ),
-                )
-            if is_planned_rule and existing.name:
-                update_payload["name"] = existing.name
-            else:
-                update_payload["uid"] = existing.uid
-            if rb_type == "nat":
-                update_payload["package"] = package or paged.package_name or paged.layer_name
-            else:
-                update_payload["layer"] = layer or paged.layer_name
-
-            updated_virtual = _apply_update_to_virtual_rule(
-                existing,
-                update_payload,
-                obj_dict=paged.objects_dictionary,
-            )
-            reader.record_virtual_rule(
-                mgmt_name,
-                domain_name,
-                rb_type,
-                target_key,
-                updated_virtual,
-                previous_name=existing.name,
-            )
-
-            return PlannedAction(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                operation="set",
-                object_type=rule_type,
-                name=existing.name or display_name,
-                target_uid=None if is_planned_rule else existing.uid,
-                layer=layer,
-                package=package,
-                outcome=Outcome.UPDATE,
-                command=f"set-{rule_type}",
-                payload=update_payload,
-                diffs=diffs,
-                prior_state=prior_state,
-                desired_spec=dict(spec),
-                message=f"Update {rule_type} {existing.name or existing.uid!r} ({', '.join(sorted(diffs.keys()))}).",
-            )
-
-        if verb == "set":
-            return _make_error_action(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                operation="set",
-                object_type=rule_type,
-                name=display_name,
-                layer=layer,
-                package=package,
-                desired_spec=spec,
-                error=f"{rule_type} {display_name!r} not found for update.",
-            )
-
-        if rule_spec_has_delta_mapping(spec):
-            return _make_error_action(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                operation=verb,
-                object_type=rule_type,
-                name=display_name,
-                layer=layer,
-                package=package,
-                desired_spec=spec,
-                error=(
-                    f"Cannot create {rule_type} {display_name!r} from incremental {{add, remove}} rule cell patch; "
-                    "target rule was not found."
-                ),
-            )
-
-        # Create new rule with cleanup-rule-aware position resolution
-        try:
-            resolved_pos = resolve_rule_position(
-                spec.get("position", "bottom"),
-                rules_list,
-                sections=paged.sections,
-                obj_dict=paged.objects_dictionary,
-            )
-            add_payload = _build_add_rule_payload(
-                rb_type=rb_type,
                 spec=spec,
-                layer=layer or paged.layer_name,
-                package=package or paged.package_name or paged.layer_name,
-                position=resolved_pos,
-                name_resolutions=res_map,
+                reader=reader,
+                paged=paged,
+                existing=existing,
+                rb_type=rb_type,
+                rule_type=rule_type,
+                layer=layer,
+                package=package,
+                target_key=target_key,
+                display_name=display_name,
             )
-        except DiffSafetyError as exc:
-            return _make_error_action(
+        if existing is not None:
+            return _plan_existing_rule_update(
                 action_id=action_id,
                 mgmt_name=mgmt_name,
                 domain_name=domain_name,
-                operation=verb,
-                object_type=rule_type,
-                name=display_name,
+                verb=verb,
+                spec=spec,
+                policy=policy,
+                reader=reader,
+                res_map=res_map,
+                paged=paged,
+                existing=existing,
+                rb_type=rb_type,
+                rule_type=rule_type,
                 layer=layer,
                 package=package,
-                desired_spec=spec,
-                error=str(exc),
+                target_key=target_key,
+                display_name=display_name,
             )
-        virtual_uid = f"planned:{rule_type}:{req_name or action_id}"
-        virtual_rule = _build_virtual_rule_from_payload(
+        return _plan_rule_create(
+            action_id=action_id,
             mgmt_name=mgmt_name,
             domain_name=domain_name,
+            verb=verb,
+            spec=spec,
+            reader=reader,
+            res_map=res_map,
+            paged=paged,
+            rules_list=rules_list,
             rb_type=rb_type,
             rule_type=rule_type,
-            uid=virtual_uid,
-            payload=add_payload,
-            position=len(rules_list) + 1,
-        )
-        reader.record_virtual_rule(
-            mgmt_name,
-            domain_name,
-            rb_type,
-            target_key,
-            virtual_rule,
-            placement_position=resolved_pos,
-        )
-        return PlannedAction(
-            action_id=action_id,
-            mgmt_name=mgmt_name,
-            domain_name=domain_name,
-            operation="add",
-            object_type=rule_type,
-            name=req_name or display_name,
             layer=layer,
             package=package,
-            outcome=Outcome.CREATE,
-            command=f"add-{rule_type}",
-            payload=add_payload,
-            desired_spec=dict(spec),
-            message=f"Create {rule_type} {req_name or display_name!r}.",
+            target_key=target_key,
+            req_name=req_name,
+            display_name=display_name,
         )
-
     except StateLookupError as exc:
-        known_sids = await collect_known_sids(mgmt_name)
-        err_msg = redact_sid(f"{LOOKUP_ERROR_PREFIX}{exc}", known_sids=known_sids)
-        return PlannedAction(
+        return await _lookup_error_action(
             action_id=action_id,
             mgmt_name=mgmt_name,
             domain_name=domain_name,
-            operation=verb,
-            object_type=rule_type,
-            name=display_name,
+            verb=verb,
+            entity_type=rule_type,
+            display_name=display_name,
+            spec=spec,
+            exc=exc,
+            collect_known_sids=collect_known_sids,
             layer=layer,
             package=package,
-            outcome=Outcome.ERROR,
-            status="error",
-            desired_spec=dict(spec),
-            message=err_msg,
-            error=err_msg,
         )

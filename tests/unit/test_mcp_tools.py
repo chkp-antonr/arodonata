@@ -2880,6 +2880,7 @@ async def test_mcp_wave11_list_domains_hint_multidomain_upgrade_asset_roles_and_
             "objects": [{"type": "host", "name": "H_fair_stage", "ipv4-address": "10.9.9.10"}],
         }
         monkeypatch.setattr(cpcrud_mod, "MAX_STORED_PLANS", 2)
+        fake_api.unique_dedicated_sids = True
         with user_context(user_id="PEER_A", client_id="PEER_A"):
             plan_a = _parse_tool_json(await server.call_tool("cpcrud_plan", {"template": tpl_base}))
             fake_api.staged_uid_sequence.append("sess-peer-a")
@@ -3062,3 +3063,277 @@ async def test_scn_mcp_018_2_atomic_staged_batch_and_list_assets_live_filtering(
         )
         assert live_filtered["source"] == "live"
         assert [o["name"] for o in live_filtered["objects"]] == ["corp-gw-01"]
+
+
+@pytest.mark.spec("SCN-MCP-019-1")
+@pytest.mark.asyncio
+async def test_scn_mcp_019_1_quota_dedup_caps_and_upfront_rollback() -> None:
+    """SCN-MCP-019-1: change_report dedups by (mgmt, domain, session_uid), caps >20 scopes upfront without leaking quota, and list_objects caps/charges proportional live types."""
+    from arodonata.mcp.quota import MCPToolQuotaManager
+
+    fake_api = MCPFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+
+    async with ArodonataClient(settings, api=fake_api) as client:
+        quota_mgr = MCPToolQuotaManager(live_rate_limit_per_minute=10)
+        server = create_mcp_server(client, auth_mode="host", quota_manager=quota_mgr)
+        await client.get_domains("mds1")
+
+        # 1. Reusing 30 session_uids across 2 distinct domains -> 60 unique targets (> 50) rejected cleanly without consuming quota
+        before_count = quota_mgr.live_bucket_count("anonymous")
+        multi_dom_reuse = await server.call_tool(
+            "change_report",
+            {
+                "mgmt_name": "mds1",
+                "scopes": [
+                    {"mgmt_name": "mds1", "domain": "Corp", "session_uids": [f"u-{i}" for i in range(30)]},
+                    {"mgmt_name": "mds1", "domain": "Global", "session_uids": [f"u-{i}" for i in range(30)]},
+                ],
+            },
+        )
+        assert multi_dom_reuse.is_error is True
+        assert quota_mgr.live_bucket_count("anonymous") == before_count
+
+        # 2. > 20 scopes rejected upfront without consuming quota
+        too_many_scopes = await server.call_tool(
+            "change_report",
+            {
+                "mgmt_name": "mds1",
+                "scopes": [{"mgmt_name": "mds1", "domain": "Corp", "session_uids": [f"s-{i}"]} for i in range(21)],
+            },
+        )
+        assert too_many_scopes.is_error is True
+        assert "at most 20 scopes" in _get_tool_text(too_many_scopes)
+        assert quota_mgr.live_bucket_count("anonymous") == before_count
+
+        # 3. list_objects deduplicates repeated types and charges proportional live quota (3 unique live types = 3 slots)
+        orig_call = fake_api.api_call
+
+        async def _collection_api(
+            mgmt_name: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            **kw: Any,
+        ) -> Any:
+            if command in {"show-hosts", "show-networks", "show-groups"}:
+                return ApiCallResult(success=True, data={"total": 0, "objects": []})
+            return await orig_call(mgmt_name, command, payload, **kw)
+
+        fake_api.api_call = _collection_api  # type: ignore[method-assign]
+        res_live = await server.call_tool(
+            "list_objects",
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "types": ["host", "host", "network", "group", "network"],
+                "cache_mode": "live",
+            },
+        )
+        assert res_live.is_error is False
+        assert quota_mgr.live_bucket_count("anonymous") == before_count + 3
+
+
+@pytest.mark.spec("SCN-MCP-019-2")
+@pytest.mark.asyncio
+async def test_scn_mcp_019_2_live_filters_full_assets_and_probe_miss_refresh() -> None:
+    """SCN-MCP-019-2: Cache hit on first domain does not suppress show-domains refresh on miss; live list_assets queries full and list_objects/list_services honor names/uids."""
+    from arodonata.core.models.domains import DomainInfo
+
+    fake_api = MCPFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+
+    async with ArodonataClient(settings, api=fake_api) as client:
+        server = create_mcp_server(client, auth_mode="host")
+        # Seed only "Corp" in cache while API also knows "MissingLaterDom" (not yet cached)
+        await client.cache.upsert_domains(
+            [DomainInfo(mgmt_name="mds1", uid="d-corp", name="Corp", active_ip="10.0.0.1")]
+        )
+        fake_api.domains = [
+            {"uid": "d-corp", "name": "Corp", "domain-type": "domain"},
+            {"uid": "d-global", "name": "Global", "domain-type": "global domain"},
+        ]
+
+        # 1. Domain 1 ("Corp") hits cache; Domain 2 ("Global") misses and triggers one-time show-domains refresh
+        fake_api.calls.clear()
+        res_multi = await server.call_tool(
+            "change_report",
+            {
+                "mgmt_name": "mds1",
+                "scopes": [
+                    {"mgmt_name": "mds1", "domain": "Corp", "session_uids": ["s-1"]},
+                    {"mgmt_name": "mds1", "domain": "Global", "session_uids": ["s-2"]},
+                ],
+            },
+        )
+        assert res_multi.is_error is False
+        assert any(cmd == "show-domains" for _m, cmd, _p, _d in fake_api.calls)
+
+        # 2. Live list_assets queries details_level="full" before projecting requested details_level="uid"
+        observed_asset_details: list[str] = []
+        orig_query = fake_api.api_query
+
+        async def _spy_query(
+            mgmt_name: str,
+            command: str,
+            *,
+            domain: str | None = None,
+            details_level: str = "standard",
+            **kw: Any,
+        ) -> Any:
+            if command == "show-gateways-and-servers":
+                observed_asset_details.append(details_level)
+            return await orig_query(mgmt_name, command, domain=domain, details_level=details_level, **kw)
+
+        fake_api.api_query = _spy_query  # type: ignore[method-assign]
+        res_assets = await server.call_tool(
+            "list_assets",
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "details_level": "uid",
+                "cache_mode": "live",
+            },
+        )
+        assert res_assets.is_error is False
+        assert observed_asset_details == ["full"]
+
+        # 3. Live list_objects and list_services honor names and uids filters
+        orig_call = fake_api.api_call
+
+        async def _filter_api(
+            mgmt_name: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            **kw: Any,
+        ) -> Any:
+            if command == "show-hosts":
+                from arodonata.core.models.common import ApiCallResult
+
+                return ApiCallResult(
+                    success=True,
+                    data={
+                        "total": 2,
+                        "objects": [
+                            {"uid": "h-u1", "name": "HostOne", "type": "host", "ipv4-address": "10.0.0.1"},
+                            {"uid": "h-u2", "name": "HostTwo", "type": "host", "ipv4-address": "10.0.0.2"},
+                        ],
+                    },
+                )
+            if command == "show-services-tcp":
+                from arodonata.core.models.common import ApiCallResult
+
+                return ApiCallResult(
+                    success=True,
+                    data={
+                        "total": 2,
+                        "objects": [
+                            {"uid": "s-u1", "name": "TCP_1", "type": "service-tcp", "port": "81"},
+                            {"uid": "s-u2", "name": "TCP_2", "type": "service-tcp", "port": "82"},
+                        ],
+                    },
+                )
+            return await orig_call(mgmt_name, command, payload, **kw)
+
+        fake_api.api_call = _filter_api  # type: ignore[method-assign]
+        obj_res = _parse_tool_json(
+            await server.call_tool(
+                "list_objects",
+                {"mgmt_name": "mds1", "domain": "Corp", "types": ["host"], "names": ["HostTwo"], "cache_mode": "live"},
+            )
+        )
+        assert [o["uid"] for o in obj_res["objects"]] == ["h-u2"]
+        svc_res = _parse_tool_json(
+            await server.call_tool(
+                "list_services",
+                {"mgmt_name": "mds1", "domain": "Corp", "types": ["tcp"], "uids": ["s-u1"], "cache_mode": "live"},
+            )
+        )
+        assert [o["name"] for o in svc_res["objects"]] == ["TCP_1"]
+
+
+@pytest.mark.spec("SCN-MCP-019-3")
+@pytest.mark.asyncio
+async def test_scn_mcp_019_3_staged_store_lock_and_inflight_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-MCP-019-3: Concurrent cpcrud_apply eviction stays within MAX_STORED_PLANS and concurrent cpcrud_staged_session rejects in-flight duplicates."""
+    import asyncio
+
+    from arodonata.mcp.config import ArodonataMCPSettings
+    from arodonata.mcp.tools import _common as mcp_common_mod
+    from arodonata.mcp.tools import cpcrud as mcp_cpcrud_mod
+
+    fake_api = MCPFakeApi()
+    fake_api.unique_dedicated_sids = True
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    orig_call = fake_api.api_call
+
+    async def _slow_publish_api(
+        mgmt_name: str,
+        command: str,
+        payload: dict[str, Any] | None = None,
+        **kw: Any,
+    ) -> Any:
+        if command == "publish":
+            entered.set()
+            await release.wait()
+        return await orig_call(mgmt_name, command, payload, **kw)
+
+    async with ArodonataClient(settings, api=fake_api) as client:
+        monkeypatch.setattr(mcp_cpcrud_mod, "MAX_STORED_PLANS", 2)
+        monkeypatch.setattr(mcp_common_mod, "MAX_STORED_PLANS", 2)
+        mcp_settings = ArodonataMCPSettings(cpcrud=True)
+        server = create_mcp_server(client, mcp_settings=mcp_settings, auth_mode="host")
+        await client.get_domains("mds1")
+
+        # Stage 2 sessions as different callers under tight MAX_STORED_PLANS=2 -> 3rd succeeds without KeyError/overflow
+        for idx in range(3):
+            tpl = {
+                "version": 1,
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "objects": [{"type": "host", "name": f"H_lock_{idx}", "ipv4-address": f"10.9.0.{idx + 1}"}],
+            }
+            with user_context(user_id=f"LOCK_U_{idx % 2}", client_id=f"LOCK_U_{idx % 2}"):
+                p = _parse_tool_json(await server.call_tool("cpcrud_plan", {"template": tpl}))
+                fake_api.staged_uid_sequence.append(f"sess-lock-{idx}")
+                r = await server.call_tool(
+                    "cpcrud_apply",
+                    {"plan_id": p["plan_id"], "no_publish": True, "keep_session": True},
+                )
+                assert r.is_error is False
+
+        # Concurrent cpcrud_staged_session on the same key must fail cleanly on the second call while first is in-flight
+        fake_api.api_call = _slow_publish_api  # type: ignore[method-assign]
+        with user_context(user_id="LOCK_U_0", client_id="LOCK_U_0"):
+            t1 = asyncio.create_task(
+                server.call_tool(
+                    "cpcrud_staged_session",
+                    {
+                        "mgmt_name": "mds1",
+                        "domain": "Corp",
+                        "session_uid": "sess-lock-2",
+                        "action": "publish",
+                        "allow_stale": True,
+                    },
+                )
+            )
+            await entered.wait()
+            t2 = await server.call_tool(
+                "cpcrud_staged_session",
+                {
+                    "mgmt_name": "mds1",
+                    "domain": "Corp",
+                    "session_uid": "sess-lock-2",
+                    "action": "publish",
+                    "allow_stale": True,
+                },
+            )
+            assert t2.is_error is True
+            assert "already being finalized concurrently" in _get_tool_text(t2)
+            release.set()
+            r1 = await t1
+            assert r1.is_error is False

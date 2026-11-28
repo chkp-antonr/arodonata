@@ -3061,3 +3061,62 @@ async def test_scn_report_010_2_owned_session_404_preservation_partial_package_w
     )
     assert warm_calls == [("mds1", "Corp")]
     assert sess_rep.numbering_source == "cache"
+
+
+@pytest.mark.spec("SCN-REPORT-011-1")
+def test_render_options_and_renderers_redact_secrets_and_parse_decomposed() -> None:
+    """SCN-REPORT-011-1: RenderOptions and HTML/Markdown renderers sanitize title/headers and decompose change parsing."""
+    from arodonata.reports._collector_changes import _parse_rule_and_object_changes
+    from arodonata.reports._renderer_html import _render_html_document
+    from arodonata.reports._renderer_markdown import _render_markdown_document
+    from arodonata.reports.models import ChangeReport, RenderOptions
+
+    opts = RenderOptions(
+        title="Audit sid=secret-sid-val-111",
+        header_fields={
+            "x-api-key": "raw-api-secret",
+            "note": "session X-chkp-sid: leaked-hdr-sid-222",
+        },
+    )
+    assert "secret-sid-val-111" not in opts.title
+    assert "raw-api-secret" not in str(opts.header_fields)
+    assert "leaked-hdr-sid-222" not in str(opts.header_fields)
+
+    # Also construct via model_construct to verify renderer-level defense-in-depth redaction
+    raw_opts = RenderOptions.model_construct(
+        title="Bypass sid=bypass-title-sid-333",
+        header_fields={"api_key": "bypass-key-444", "info": "sid=bypass-hdr-555"},
+        include_object_changes=True,
+        include_field_diffs=True,
+        include_warnings=True,
+        include_system_objects=False,
+    )
+    rep = ChangeReport(title="Default Report")
+    html_text = _render_html_document(rep, raw_opts).decode("utf-8")
+    md_text = _render_markdown_document(rep, raw_opts)
+    for leaked in ("bypass-title-sid-333", "bypass-key-444", "bypass-hdr-555"):
+        assert leaked not in html_text
+        assert leaked not in md_text
+
+    rules, objs, filtered = _parse_rule_and_object_changes(
+        [
+            {
+                "added-rules": [
+                    {
+                        "uid": "r-1",
+                        "name": "AllowWeb",
+                        "type": "access-rule",
+                        "layer": {"uid": "l-1", "name": "Network"},
+                        "action": {"uid": "act-1", "name": "Accept"},
+                        "rule-number": 1,
+                    }
+                ],
+                "added-objects": [{"uid": "h-1", "name": "web-01", "type": "host", "ipv4-address": "10.0.0.10"}],
+            }
+        ],
+        known_names={},
+        bare_uids_out=set(),
+    )
+    assert filtered == 0
+    assert len(rules) == 1 and rules[0].uid == "r-1" and rules[0].layer_name == "Network"
+    assert len(objs) == 1 and objs[0].uid == "h-1" and objs[0].name == "web-01"

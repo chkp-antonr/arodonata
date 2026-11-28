@@ -14,8 +14,11 @@ from arodonata.core.errors import (
     ApiTimeoutError,
     AuthenticationError,
     MissingConfigurationError,
+    RateLimitTimeoutError,
     ServerIdentityError,
     TransportError,
+    ValidationError,
+    redact_sid,
 )
 from arodonata.core.ports import SidCachePort
 from arodonata.core.telemetry import span_attrs, traced
@@ -156,6 +159,8 @@ class SessionCleaner:
             AuthenticationError,
             TransportError,
             ApiTimeoutError,
+            ValidationError,
+            RateLimitTimeoutError,
         ) as exc:
             logger.warning(
                 f"Session cleanup skipped for '{mgmt_name}:{dom_key}': {exc}",
@@ -165,28 +170,39 @@ class SessionCleaner:
             return False
 
         try:
-            pinned_ip, mds_ip, port = await self._login_coordinator.resolve_target_ips(
-                mgmt_name,
-                domain,
-                explicit_server_ip=server_ip,
-            )
-            tls_identity_host = resolve_tls_identity_host(server_ip, pinned_ip) or (
-                self._login_coordinator.get_tls_identity_host(mgmt_name, sid)
-            )
-            async with self._rate_limiter.slot(mds_ip):
-                res = await self._transport.execute(
-                    pinned_ip,
-                    "show-sessions",
-                    {
-                        "details-level": "standard",
-                        "limit": 100,
-                        "view-published-sessions": False,
-                    },
-                    port=port,
-                    sid=sid,
-                    timeout=self._settings.api_timeout,
-                    tls_identity_host=tls_identity_host,
+            try:
+                pinned_ip, mds_ip, port = await self._login_coordinator.resolve_target_ips(
+                    mgmt_name,
+                    domain,
+                    explicit_server_ip=server_ip,
                 )
+                tls_identity_host = resolve_tls_identity_host(server_ip, pinned_ip) or (
+                    self._login_coordinator.get_tls_identity_host(mgmt_name, sid)
+                )
+                async with self._rate_limiter.slot(mds_ip):
+                    res = await self._transport.execute(
+                        pinned_ip,
+                        "show-sessions",
+                        {
+                            "details-level": "standard",
+                            "limit": 100,
+                            "view-published-sessions": False,
+                        },
+                        port=port,
+                        sid=sid,
+                        timeout=self._settings.api_timeout,
+                        tls_identity_host=tls_identity_host,
+                    )
+            except ServerIdentityError:
+                raise
+            except (TransportError, ApiTimeoutError, ValidationError, RateLimitTimeoutError) as exc:
+                logger.warning(
+                    f"Session cleanup aborted during show-sessions on '{mgmt_name}:{dom_key}': "
+                    f"{redact_sid(str(exc), (sid,))}",
+                    mgmt_name=mgmt_name,
+                    domain=dom_key,
+                )
+                return False
 
             if res.success:
                 sessions_list = res.data.get("objects")
@@ -219,16 +235,28 @@ class SessionCleaner:
                             domain=dom_key,
                             session_uid=target_uid,
                         )
-                        async with self._rate_limiter.slot(mds_ip):
-                            await self._transport.execute(
-                                pinned_ip,
-                                "discard",
-                                {"uid": target_uid},
-                                port=port,
-                                sid=sid,
-                                timeout=self._settings.api_timeout,
-                                tls_identity_host=tls_identity_host,
+                        try:
+                            async with self._rate_limiter.slot(mds_ip):
+                                await self._transport.execute(
+                                    pinned_ip,
+                                    "discard",
+                                    {"uid": target_uid},
+                                    port=port,
+                                    sid=sid,
+                                    timeout=self._settings.api_timeout,
+                                    tls_identity_host=tls_identity_host,
+                                )
+                        except ServerIdentityError:
+                            raise
+                        except (TransportError, ApiTimeoutError, RateLimitTimeoutError) as exc:
+                            logger.warning(
+                                f"Failed to discard stale session uid={target_uid} on '{mgmt_name}:{dom_key}': "
+                                f"{redact_sid(str(exc), (sid,))}",
+                                mgmt_name=mgmt_name,
+                                domain=dom_key,
+                                session_uid=target_uid,
                             )
+                            continue
                         if cached_entry is not None:
                             logged_out = False
                             if cached_entry.sid:

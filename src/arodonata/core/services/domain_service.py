@@ -60,6 +60,7 @@ class DomainListRefreshTracker:
         self._ttl_seconds = float(ttl_seconds)
         self._now: Callable[[], datetime] = lambda: to_naive_utc(now_fn())
         self._last_refreshed_at: dict[str, datetime] = {}
+        self._last_failed_at: dict[str, datetime] = {}
         self._invalidated_servers: set[str] = set()
         self._invalidated_at: dict[str, datetime] = {}
         self._global_invalidated_at: datetime | None = None
@@ -97,9 +98,20 @@ class DomainListRefreshTracker:
                 self._last_refreshed_at.pop(mgmt_name, None)
                 return ts
         self._last_refreshed_at[mgmt_name] = ts
+        self._last_failed_at.pop(mgmt_name, None)
         self._invalidated_servers.discard(mgmt_name)
         self._server_refreshed_seq[mgmt_name] = self._invalidation_counter
         return ts
+
+    def mark_failed(self, mgmt_name: str, failed_at: datetime | None = None) -> datetime:
+        """Record that `mgmt_name`'s domain discovery failed at `failed_at` (for retry cooldown)."""
+        ts = to_naive_utc(failed_at) if failed_at is not None else self._now()
+        self._last_failed_at[mgmt_name] = ts
+        return ts
+
+    def last_failed_at(self, mgmt_name: str) -> datetime | None:
+        """Return the last recorded in-memory domain-discovery failure timestamp for `mgmt_name`."""
+        return self._last_failed_at.get(mgmt_name)
 
     def invalidate(self, mgmt_name: str | None = None) -> None:
         """Invalidate the domain list TTL memo for `mgmt_name` (or all servers if `None`)."""
@@ -107,12 +119,14 @@ class DomainListRefreshTracker:
         inv_ts = self._now()
         if mgmt_name is None:
             self._last_refreshed_at.clear()
+            self._last_failed_at.clear()
             self._invalidated_servers.clear()
             self._invalidated_at.clear()
             self._global_invalidated_at = inv_ts
             self._global_invalidated_seq = self._invalidation_counter
         else:
             self._last_refreshed_at.pop(mgmt_name, None)
+            self._last_failed_at.pop(mgmt_name, None)
             self._invalidated_servers.add(mgmt_name)
             self._invalidated_at[mgmt_name] = inv_ts
             self._server_invalidated_seq[mgmt_name] = self._invalidation_counter
@@ -139,6 +153,9 @@ class DomainListRefreshTracker:
             return True
         if mgmt_name in self._invalidated_servers:
             return True
+        last_failed = self._last_failed_at.get(mgmt_name)
+        if last_failed is not None and 0.0 <= (self._now() - last_failed).total_seconds() <= 5.0:
+            return False
 
         eff_ttl = float(ttl_override) if ttl_override is not None else self._ttl_seconds
         ref_time_raw = self._last_refreshed_at.get(mgmt_name) or persisted_synced_at
@@ -388,6 +405,7 @@ class DomainService:
                 error_message=err_summary,
             )
             # Record failure in domain_sync_state while preserving prior synced_at and existing cached domains
+            self._tracker.mark_failed(mgmt_name, now)
             prior_state = await self._cache.get_sync_state(mgmt_name, SYSTEM_DOMAIN_KEY, "domains", "*")
             await self._cache.upsert_sync_state(
                 DomainSyncState(

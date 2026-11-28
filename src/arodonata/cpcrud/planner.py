@@ -15,7 +15,7 @@ Implements `Planner` (`Planner.decide`):
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
 from typing import Any, Protocol
@@ -260,20 +260,11 @@ class Planner:
                 steps.append(("rule", dict(rule)))
         return steps
 
-    @traced
-    async def decide(
+    def _collect_domain_pairs_and_steps(
         self,
-        template: Mapping[str, Any],
-        *,
-        on_name_conflict: NameConflictPolicy | None = None,
-        on_ip_conflict: IpConflictPolicy | None = None,
-        naming_prefixes: NamingPrefixes | Mapping[str, Any] | None = None,
-    ) -> Plan:
-        """Produce a deterministic `Plan` for `template` using an isolated `HybridStateReader`."""
-        targets = self._expand_targets(template)
-        span_attrs(target_count=len(targets))
-
-        # 1. Discover all unique (mgmt_name, domain_name) pairs across targets and cache ordered steps
+        targets: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[tuple[str, str]], list[list[tuple[str, dict[str, Any]]]], set[str]]:
+        """Discover unique `(mgmt_name, domain_name)` pairs and validate explicit step IDs."""
         domain_pairs: list[tuple[str, str]] = []
         seen_pairs: set[tuple[str, str]] = set()
         seen_explicit_ids: set[str] = set()
@@ -300,6 +291,81 @@ class Planner:
                 if (s_mgmt, s_dom) not in seen_pairs:
                     seen_pairs.add((s_mgmt, s_dom))
                     domain_pairs.append((s_mgmt, s_dom))
+        return domain_pairs, steps_by_target, seen_explicit_ids
+
+    @staticmethod
+    def _attach_inferred_dependencies(
+        act: PlannedAction,
+        *,
+        kind: str,
+        dom_state: _DomainPlanState,
+        explicit_deps: Sequence[str],
+        inferred_deps: list[str],
+    ) -> PlannedAction:
+        """Attach inferred entity, UID, rename, and position-anchor `depends_on` edges to `act`."""
+        entity_action_ids = dom_state.entity_action_ids
+        if kind in ("object", "service", "group", "rule"):
+            scope_prefix = f"{act.layer or act.package}:" if kind == "rule" and (act.layer or act.package) else ""
+            if act.outcome in (Outcome.UPDATE, Outcome.DELETE):
+                dep_cands = [
+                    entity_action_ids.get(("uid", act.target_uid)) if act.target_uid else None,
+                    entity_action_ids.get((act.object_type, f"{scope_prefix}{act.name}")) if act.name else None,
+                    entity_action_ids.get((act.object_type, act.name)) if act.name and not scope_prefix else None,
+                    entity_action_ids.get((act.object_type, f"{scope_prefix}{act.requested_name}"))
+                    if act.requested_name
+                    else None,
+                    entity_action_ids.get((act.object_type, act.requested_name))
+                    if act.requested_name and not scope_prefix
+                    else None,
+                ]
+                for aid in dep_cands:
+                    if aid and aid != act.action_id and aid not in inferred_deps:
+                        inferred_deps.append(aid)
+            elif act.outcome == Outcome.CREATE:
+                if act.name:
+                    prev_aid = entity_action_ids.get((act.object_type, f"{scope_prefix}{act.name}")) or (
+                        entity_action_ids.get((act.object_type, act.name)) if not scope_prefix else None
+                    )
+                    if prev_aid and prev_aid != act.action_id and prev_aid not in inferred_deps:
+                        inferred_deps.append(prev_aid)
+                pos = act.payload.get("position")
+                if kind == "rule" and isinstance(pos, Mapping):
+                    for rel_key in ("above", "below"):
+                        anchor_ref = str(pos.get(rel_key) or "").strip()
+                        if not anchor_ref:
+                            continue
+                        anchor_aid = (
+                            (
+                                entity_action_ids.get((act.object_type, f"{scope_prefix}{anchor_ref}"))
+                                if scope_prefix
+                                else None
+                            )
+                            or entity_action_ids.get((act.object_type, anchor_ref))
+                            or entity_action_ids.get(("uid", anchor_ref))
+                        )
+                        if anchor_aid and anchor_aid != act.action_id and anchor_aid not in inferred_deps:
+                            inferred_deps.append(anchor_aid)
+
+        merged_deps = list(dict.fromkeys([*explicit_deps, *inferred_deps, *act.depends_on]))
+        if merged_deps and merged_deps != act.depends_on:
+            return act.model_copy(update={"depends_on": merged_deps})
+        return act
+
+    @traced
+    async def decide(
+        self,
+        template: Mapping[str, Any],
+        *,
+        on_name_conflict: NameConflictPolicy | None = None,
+        on_ip_conflict: IpConflictPolicy | None = None,
+        naming_prefixes: NamingPrefixes | Mapping[str, Any] | None = None,
+    ) -> Plan:
+        """Produce a deterministic `Plan` for `template` using an isolated `HybridStateReader`."""
+        targets = self._expand_targets(template)
+        span_attrs(target_count=len(targets))
+
+        # 1. Discover all unique (mgmt_name, domain_name) pairs across targets and cache ordered steps
+        domain_pairs, steps_by_target, seen_explicit_ids = self._collect_domain_pairs_and_steps(targets)
 
         # 2. Read DomainStamp (`show-last-published-session`) BEFORE any domain lookups
         domain_stamps: dict[str, DomainStamp] = {}
@@ -401,7 +467,6 @@ class Planner:
                     broken_deps.extend(sorted(r for r in step_refs if r in failed_refs))
 
                 ref_action_ids = dom_state.ref_action_ids
-                entity_action_ids = dom_state.entity_action_ids
                 inferred_deps: list[str] = []
                 for ref in sorted(step_refs):
                     resolved_ref = res_map.get(ref, ref)
@@ -479,37 +544,13 @@ class Planner:
                         res_map=res_map,
                     )
 
-                if kind in ("object", "service", "group", "rule"):
-                    scope_prefix = (
-                        f"{act.layer or act.package}:" if kind == "rule" and (act.layer or act.package) else ""
-                    )
-                    if act.outcome in (Outcome.UPDATE, Outcome.DELETE):
-                        dep_cands = [
-                            entity_action_ids.get(("uid", act.target_uid)) if act.target_uid else None,
-                            entity_action_ids.get((act.object_type, f"{scope_prefix}{act.name}")) if act.name else None,
-                            entity_action_ids.get((act.object_type, act.name))
-                            if act.name and not scope_prefix
-                            else None,
-                            entity_action_ids.get((act.object_type, f"{scope_prefix}{act.requested_name}"))
-                            if act.requested_name
-                            else None,
-                            entity_action_ids.get((act.object_type, act.requested_name))
-                            if act.requested_name and not scope_prefix
-                            else None,
-                        ]
-                        for aid in dep_cands:
-                            if aid and aid != act.action_id and aid not in inferred_deps:
-                                inferred_deps.append(aid)
-                    elif act.outcome == Outcome.CREATE and act.name:
-                        prev_aid = entity_action_ids.get((act.object_type, f"{scope_prefix}{act.name}")) or (
-                            entity_action_ids.get((act.object_type, act.name)) if not scope_prefix else None
-                        )
-                        if prev_aid and prev_aid != act.action_id and prev_aid not in inferred_deps:
-                            inferred_deps.append(prev_aid)
-
-                merged_deps = list(dict.fromkeys([*explicit_deps, *inferred_deps, *act.depends_on]))
-                if merged_deps and merged_deps != act.depends_on:
-                    act = act.model_copy(update={"depends_on": merged_deps})
+                act = self._attach_inferred_dependencies(
+                    act,
+                    kind=kind,
+                    dom_state=dom_state,
+                    explicit_deps=explicit_deps,
+                    inferred_deps=inferred_deps,
+                )
 
                 actions.append(act)
                 _record_action_outcome(act, dom_state)

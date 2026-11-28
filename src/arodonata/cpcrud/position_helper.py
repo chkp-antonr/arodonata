@@ -62,6 +62,21 @@ def is_cleanup_rule(
     return False
 
 
+def _above_cleanup_position(cleanup_rule: RuleEntryUnion) -> dict[str, str]:
+    """Build an `above` anchor payload for `cleanup_rule` without leaking synthetic `'planned:'` UIDs."""
+    uid = str(cleanup_rule.uid or "").strip()
+    if uid and not uid.startswith("planned:"):
+        return {"above": uid}
+    if cleanup_rule.name:
+        return {"above": cleanup_rule.name}
+    from arodonata.cpcrud.differ import DiffSafetyError
+
+    raise DiffSafetyError(
+        f"Cannot position rule above unnamed virtual cleanup rule {uid!r} created earlier in the same plan; "
+        "assign an explicit 'name' to the cleanup rule."
+    )
+
+
 def resolve_rule_position(
     requested_position: Any,
     rules: Sequence[RuleEntryUnion],
@@ -71,9 +86,9 @@ def resolve_rule_position(
     """Resolve `requested_position` into the Check Point API `position` payload value.
 
     - When `requested_position` is `"bottom"` (or `None`, defaulting to `"bottom"`) and the last rule
-      in `rules` is an `Any / Any / Any` cleanup rule, returns `{"above": "<cleanup_rule_uid>"}`.
+      in `rules` is an `Any / Any / Any` cleanup rule, returns `{"above": "<cleanup_rule_uid_or_name>"}`.
     - When `requested_position` is `{"bottom": "<section_name_or_uid>"}` and the last rule in that
-      section is a cleanup rule, returns `{"above": "<cleanup_rule_uid>"}`.
+      section is a cleanup rule, returns `{"above": "<cleanup_rule_uid_or_name>"}`.
     """
     pos = "bottom" if requested_position is None else requested_position
 
@@ -84,7 +99,7 @@ def resolve_rule_position(
         clean = pos.strip().lower()
         if clean == "bottom":
             if rules and is_cleanup_rule(rules[-1], obj_dict=obj_dict):
-                return {"above": rules[-1].uid}
+                return _above_cleanup_position(rules[-1])
             return "bottom"
         if clean == "top":
             return "top"
@@ -106,7 +121,7 @@ def resolve_rule_position(
                         sec_rules = [r for r in rules if r.uid in uid_set]
                         break
             if sec_rules and is_cleanup_rule(sec_rules[-1], obj_dict=obj_dict):
-                return {"above": sec_rules[-1].uid}
+                return _above_cleanup_position(sec_rules[-1])
             return {"bottom": sec_target}
         return {str(k): str(v) for k, v in pos.items()}
 

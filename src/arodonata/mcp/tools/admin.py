@@ -24,6 +24,7 @@ from arodonata.mcp.errors import (
     mcp_tool_guard,
     register_active_mcp_sid,
     resolve_mgmt_name,
+    rollback_active_quota_if_needed,
     validate_domain_or_fail,
 )
 from arodonata.mcp.quota import MCPToolQuotaManager
@@ -239,29 +240,46 @@ def register_admin_tools(
             if key in validated_dom_cache:
                 return validated_dom_cache[key]
             allow_live = srv not in probed_servers
-            probed_servers.add(srv)
-            res_d = await validate_domain_or_fail(client, srv, clean_d, allow_refresh=allow_live)
+            res_d = await validate_domain_or_fail(
+                client, srv, clean_d, allow_refresh=allow_live, probed_servers=probed_servers
+            )
             if res_d is not None:
                 validated_dom_cache[key] = res_d
             return res_d
 
-        all_session_uids: set[str] = set()
-        if session_uids:
-            all_session_uids.update(s.strip() for s in session_uids if isinstance(s, str) and s.strip())
-        if scopes:
-            for raw_sc in scopes:
-                if isinstance(raw_sc, dict) and isinstance(raw_sc.get("session_uids"), list):
-                    all_session_uids.update(
-                        s.strip() for s in raw_sc["session_uids"] if isinstance(s, str) and s.strip()
-                    )
-        if len(all_session_uids) > 50:
+        if scopes and len(scopes) > 20:
+            rollback_active_quota_if_needed()
             raise ToolFailure(
-                f"change_report supports at most 50 unique session_uids per request (got {len(all_session_uids)}).",
+                "change_report supports at most 20 scopes per request.",
                 mgmt_name=eff_mgmt,
                 domain=domain.strip() if domain and domain.strip() else None,
             )
 
-        eff_quota_cost = max(len(scopes or []), len(all_session_uids))
+        unique_session_targets: set[tuple[str, str, str]] = set()
+        if session_uids:
+            top_dom_key = domain.strip().lower() if domain and domain.strip() else ""
+            for s in session_uids:
+                if isinstance(s, str) and s.strip():
+                    unique_session_targets.add((eff_mgmt, top_dom_key, s.strip()))
+        if scopes:
+            for raw_sc in scopes:
+                if not isinstance(raw_sc, dict) or not isinstance(raw_sc.get("session_uids"), list):
+                    continue
+                sc_m = str(raw_sc.get("mgmt_name") or eff_mgmt).strip() or eff_mgmt
+                sc_d_raw = raw_sc.get("domain") or domain
+                sc_d = str(sc_d_raw).strip().lower() if isinstance(sc_d_raw, str) and sc_d_raw.strip() else ""
+                for s in raw_sc["session_uids"]:
+                    if isinstance(s, str) and s.strip():
+                        unique_session_targets.add((sc_m, sc_d, s.strip()))
+        if len(unique_session_targets) > 50:
+            rollback_active_quota_if_needed()
+            raise ToolFailure(
+                f"change_report supports at most 50 unique session_uids per request (got {len(unique_session_targets)}).",
+                mgmt_name=eff_mgmt,
+                domain=domain.strip() if domain and domain.strip() else None,
+            )
+
+        eff_quota_cost = max(len(scopes or []), len(unique_session_targets))
         if eff_quota_cost > 1:
             consume_live_quota_if_needed(cost=eff_quota_cost)
 
@@ -271,12 +289,6 @@ def register_admin_tools(
 
         parsed_scopes: list[ReportScope | dict[str, Any]] = []
         if scopes:
-            if len(scopes) > 20:
-                raise ToolFailure(
-                    "change_report supports at most 20 scopes per request.",
-                    mgmt_name=eff_mgmt,
-                    domain=domain.strip() if domain and domain.strip() else None,
-                )
             eff_domain = await _validate_dom_once(eff_mgmt, domain)
             for raw_sc in scopes:
                 sc_mgmt = resolve_mgmt_name(client, raw_sc.get("mgmt_name") or eff_mgmt)

@@ -55,6 +55,17 @@ def validate_command_name(command: str) -> str:
     return raw
 
 
+def canonicalize_host(host: str) -> str:
+    """Normalize an IPv4/IPv6 literal (unbracketed, RFC-5952 compressed) or DNS hostname (lowercase)."""
+    cleaned = host.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    try:
+        return ipaddress.ip_address(cleaned).compressed
+    except ValueError:
+        return cleaned.lower()
+
+
 def format_host_attr_for_url(host: str) -> str:
     """Wrap raw IPv6 literal in brackets `[...]` for URL/key construction."""
     cleaned = host.strip()
@@ -279,6 +290,7 @@ __all__ = [
     "MAX_IPV4_INT",
     "READONLY_EXACT_COMMANDS",
     "UUID_RE",
+    "canonicalize_host",
     "effective_range_prefix_len",
     "escape_markdown_cell",
     "escape_markdown_code",

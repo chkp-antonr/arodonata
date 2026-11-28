@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Iterator
 from contextlib import asynccontextmanager, contextmanager
-from typing import Any, Self
+from typing import Any, Self, Unpack
 
 from arodonata.adapters.checkpoint.pager import DEFAULT_PAGE_LIMIT
 from arodonata.client._base import ClientBase
@@ -23,6 +23,7 @@ from arodonata.core.events import CPCRUDEvent
 from arodonata.core.models.common import ApiCallResult, ApiQueryResult
 from arodonata.core.primitives import validate_command_name
 from arodonata.core.telemetry import traced
+from arodonata.cpcrud.models import StagedSessionDiscardOptions, StagedSessionPublishOptions
 
 
 class ClientLifecycleMixin(ClientBase):
@@ -275,28 +276,14 @@ class ClientLifecycleMixin(ClientBase):
         domain: str | None = None,
         *,
         session_uid: str,
-        sid: str | None = None,
-        server_ip: str | None = None,
-        timeout: float | None = None,
-        auth: AuthContext | None = None,
-        force_disconnect: bool = False,
-        expected_session_name: str | None = None,
-        allow_foreign: bool = False,
-        allow_stale: bool = False,
+        **options: Unpack[StagedSessionPublishOptions],
     ) -> ApiCallResult:
         """Adopt `session_uid`, publish it, log out, and invalidate the domain cache."""
         return await self._cpcrud.publish_staged_session(
             mgmt_name,
             domain,
             session_uid=session_uid,
-            sid=sid,
-            server_ip=server_ip,
-            timeout=timeout,
-            auth=auth,
-            force_disconnect=force_disconnect,
-            expected_session_name=expected_session_name,
-            allow_foreign=allow_foreign,
-            allow_stale=allow_stale,
+            **options,
         )
 
     async def stream_publish_staged_session(
@@ -305,28 +292,14 @@ class ClientLifecycleMixin(ClientBase):
         domain: str | None = None,
         *,
         session_uid: str,
-        sid: str | None = None,
-        server_ip: str | None = None,
-        timeout: float | None = None,
-        auth: AuthContext | None = None,
-        force_disconnect: bool = False,
-        expected_session_name: str | None = None,
-        allow_foreign: bool = False,
-        allow_stale: bool = False,
+        **options: Unpack[StagedSessionPublishOptions],
     ) -> AsyncIterator[CPCRUDEvent]:
         """Adopt `session_uid`, publish it while streaming `CPCRUDEvent` items, log out, and invalidate the domain cache."""
         async for ev in self._cpcrud.stream_publish_staged_session(
             mgmt_name,
             domain,
             session_uid=session_uid,
-            sid=sid,
-            server_ip=server_ip,
-            timeout=timeout,
-            auth=auth,
-            force_disconnect=force_disconnect,
-            expected_session_name=expected_session_name,
-            allow_foreign=allow_foreign,
-            allow_stale=allow_stale,
+            **options,
         ):
             yield ev
 
@@ -337,22 +310,12 @@ class ClientLifecycleMixin(ClientBase):
         domain: str | None = None,
         *,
         session_uid: str,
-        sid: str | None = None,
-        server_ip: str | None = None,
-        auth: AuthContext | None = None,
-        force_disconnect: bool = False,
-        expected_session_name: str | None = None,
-        allow_foreign: bool = False,
+        **options: Unpack[StagedSessionDiscardOptions],
     ) -> ApiCallResult:
         """Adopt `session_uid`, discard uncommitted changes, and log out."""
         return await self._cpcrud.discard_staged_session(
             mgmt_name,
             domain,
             session_uid=session_uid,
-            sid=sid,
-            server_ip=server_ip,
-            auth=auth,
-            force_disconnect=force_disconnect,
-            expected_session_name=expected_session_name,
-            allow_foreign=allow_foreign,
+            **options,
         )

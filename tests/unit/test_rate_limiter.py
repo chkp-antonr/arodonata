@@ -289,3 +289,33 @@ async def test_login_gate_translates_distributed_lock_timeout_to_authentication_
     with pytest.raises(AuthenticationError, match="distributed LoginGate"):
         async with gate.acquire("10.0.2.1", wait_timeout=0.5):
             pass
+
+
+@pytest.mark.spec("SCN-TRANS-009-1")
+async def test_rate_limiter_and_login_gate_canonical_ipv6_keys() -> None:
+    """SCN-TRANS-009-1: RateLimiter and LoginGate map uncanonicalized IPv6 literals to the same canonical key."""
+    from arodonata.core.primitives import canonicalize_host
+
+    assert canonicalize_host(" [2001:0DB8::1] ") == "2001:db8::1"
+    assert canonicalize_host("MGMT.EXAMPLE.COM") == "mgmt.example.com"
+
+    rl = RateLimiter(concurrent_limit=1, slot_timeout=0.2)
+    async with rl.slot("2001:0db8::1"):
+        with pytest.raises(RateLimitTimeoutError):
+            async with rl.slot("2001:db8::1", timeout=0.05):
+                pass
+        assert list(rl._queues.keys()) == ["2001:db8::1"]
+
+    sleeps: list[float] = []
+    now = [100.0]
+
+    async def _fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now[0] += sec
+
+    gate = LoginGate(monotonic_fn=lambda: now[0], sleep_fn=_fake_sleep)
+    gate.record_cooldown("2001:0db8::1", 5.0)
+    async with gate.acquire("2001:db8::1", wait_timeout=10.0) as canonical_key:
+        assert canonical_key == "2001:db8::1"
+    assert sleeps == [5.0]
+    assert list(gate._local_locks.keys()) == ["2001:db8::1"]

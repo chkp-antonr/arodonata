@@ -33,20 +33,70 @@ from arodonata.rulebase.models import (
 )
 
 
+def _uid_or_name_matches(
+    entry_uid: str | None,
+    entry_name: str | None,
+    target_uid: str | None,
+    target_name: str | None,
+) -> bool:
+    """Match by UID, falling back to non-empty name only when UIDs do not conflict."""
+    if entry_uid and target_uid:
+        return entry_uid == target_uid
+    return bool(entry_name and target_name and entry_name == target_name)
+
+
+def resolve_package_identity(
+    snapshot: DomainRulebaseSnapshot,
+    package_name_or_uid: str,
+    *,
+    rulebase_type: RulebaseType | None = None,
+    case_insensitive: bool = True,
+) -> tuple[str, str] | None:
+    """Resolve `(package_uid, package_name)` from `snapshot` with exact-first, guarded name matching."""
+    target = package_name_or_uid.strip()
+    if not target:
+        return None
+    target_low = target.lower()
+
+    def _matches(uid_val: str, name_val: str, *, ci: bool) -> bool:
+        if not ci:
+            return bool((uid_val and uid_val == target) or (name_val and name_val == target))
+        return bool((uid_val and uid_val.lower() == target_low) or (name_val and name_val.lower() == target_low))
+
+    passes = (False, True) if case_insensitive else (False,)
+    if rulebase_type is not None:
+        for ci in passes:
+            for pl in snapshot.package_layers:
+                if pl.rulebase_type == rulebase_type and _matches(pl.package_uid, pl.package_name, ci=ci):
+                    return pl.package_uid, pl.package_name
+
+    for ci in passes:
+        for pl in snapshot.package_layers:
+            if _matches(pl.package_uid, pl.package_name, ci=ci):
+                return pl.package_uid, pl.package_name
+        for nr in snapshot.nat_rules:
+            if _matches(nr.package_uid, nr.package_name, ci=ci):
+                return nr.package_uid, nr.package_name
+
+    return None
+
+
 def _find_layer_entry(
     snapshot: DomainRulebaseSnapshot,
     layer_name_or_uid: str,
     rulebase_type: RulebaseType | None = None,
 ) -> RulebaseLayerEntry | None:
     target = layer_name_or_uid.strip()
+    if not target:
+        return None
     target_low = target.lower()
 
     for case_insensitive in (False, True):
 
         def _matches(uid_val: str, name_val: str, *, ci: bool = case_insensitive) -> bool:
             if not ci:
-                return uid_val == target or name_val == target
-            return uid_val.lower() == target_low or name_val.lower() == target_low
+                return bool((uid_val and uid_val == target) or (name_val and name_val == target))
+            return bool((uid_val and uid_val.lower() == target_low) or (name_val and name_val.lower() == target_low))
 
         for layer in snapshot.layers:
             if rulebase_type is not None and layer.rulebase_type != rulebase_type:
@@ -173,7 +223,7 @@ def number_layer_rulebase(
     layer_sections = [
         s
         for s in snapshot.sections
-        if (s.layer_uid == eff_uid or s.layer_name == eff_name) and s.rulebase_type == eff_type
+        if _uid_or_name_matches(s.layer_uid, s.layer_name, eff_uid, eff_name) and s.rulebase_type == eff_type
     ]
 
     top_rules: list[NumberedRule] = []
@@ -181,7 +231,7 @@ def number_layer_rulebase(
 
     if eff_type == "access":
         raw_access = sorted(
-            [r for r in snapshot.access_rules if r.layer_uid == eff_uid or r.layer_name == eff_name],
+            [r for r in snapshot.access_rules if _uid_or_name_matches(r.layer_uid, r.layer_name, eff_uid, eff_name)],
             key=lambda r: r.position,
         )
         for idx, entry in enumerate(raw_access, start=1):
@@ -268,7 +318,7 @@ def number_layer_rulebase(
 
     elif eff_type == "https":
         raw_https = sorted(
-            [r for r in snapshot.https_rules if r.layer_uid == eff_uid or r.layer_name == eff_name],
+            [r for r in snapshot.https_rules if _uid_or_name_matches(r.layer_uid, r.layer_name, eff_uid, eff_name)],
             key=lambda r: r.position,
         )
         for idx, h_entry in enumerate(raw_https, start=1):
@@ -309,7 +359,7 @@ def number_layer_rulebase(
 
     elif eff_type == "threat":
         raw_threat = sorted(
-            [r for r in snapshot.threat_rules if r.layer_uid == eff_uid or r.layer_name == eff_name],
+            [r for r in snapshot.threat_rules if _uid_or_name_matches(r.layer_uid, r.layer_name, eff_uid, eff_name)],
             key=lambda r: r.position,
         )
         for idx, t_entry in enumerate(raw_threat, start=1):
@@ -365,72 +415,38 @@ def number_package_rulebase(
 ) -> PackageRulebase:
     """Compute SmartConsole-accurate hierarchical numbering for a policy package."""
     target = package_name_or_uid.strip()
-    target_low = target.lower()
+    resolved = resolve_package_identity(snapshot, target, rulebase_type=rulebase_type)
+    pkg_uid, pkg_name = resolved if resolved is not None else (target, target)
     pkg_layers = sorted(
         [
             pl
             for pl in snapshot.package_layers
-            if (pl.package_uid == target or pl.package_name == target) and pl.rulebase_type == rulebase_type
+            if pl.rulebase_type == rulebase_type
+            and _uid_or_name_matches(pl.package_uid, pl.package_name, pkg_uid, pkg_name)
         ],
         key=lambda pl: pl.position,
     )
-    if not pkg_layers:
-        pkg_layers = sorted(
-            [
-                pl
-                for pl in snapshot.package_layers
-                if (pl.package_uid.lower() == target_low or pl.package_name.lower() == target_low)
-                and pl.rulebase_type == rulebase_type
-            ],
-            key=lambda pl: pl.position,
-        )
-
-    pkg_uid = pkg_layers[0].package_uid if pkg_layers else target
-    pkg_name = pkg_layers[0].package_name if pkg_layers else target
-
-    # Also check if package name/uid is known from another rulebase_type or nat_rules (exact first, then .lower())
-    if not pkg_layers:
-        resolved_pkg = False
-        for case_insensitive in (False, True):
-            for pl in snapshot.package_layers:
-                if (
-                    (pl.package_uid.lower() == target_low or pl.package_name.lower() == target_low)
-                    if case_insensitive
-                    else (pl.package_uid == target or pl.package_name == target)
-                ):
-                    pkg_uid = pl.package_uid
-                    pkg_name = pl.package_name
-                    resolved_pkg = True
-                    break
-            if resolved_pkg:
-                break
-            for nr in snapshot.nat_rules:
-                if (
-                    (nr.package_uid.lower() == target_low or nr.package_name.lower() == target_low)
-                    if case_insensitive
-                    else (nr.package_uid == target or nr.package_name == target)
-                ):
-                    pkg_uid = nr.package_uid
-                    pkg_name = nr.package_name
-                    resolved_pkg = True
-                    break
-            if resolved_pkg:
-                break
 
     if rulebase_type == "nat":
         nat_entries = sorted(
-            [r for r in snapshot.nat_rules if r.package_uid == pkg_uid or r.package_name == pkg_name],
+            [r for r in snapshot.nat_rules if _uid_or_name_matches(r.package_uid, r.package_name, pkg_uid, pkg_name)],
             key=lambda r: r.position,
         )
         nat_rules: list[NumberedRule] = []
         for idx, nr in enumerate(nat_entries, start=1):
             nat_rules.append(NumberedRule.from_nat_entry(nr, rule_number=str(idx)))
 
-        nat_layer_uids = {f"nat:{pkg_uid}", pkg_uid, pkg_name}
+        nat_layer_uids = {u for u in (f"nat:{pkg_uid}", pkg_uid) if u}
+        nat_layer_names = {n for n in (pkg_name, f"{pkg_name} NAT") if n} if pkg_name else set()
         nat_sec_entries = [
             s
             for s in snapshot.sections
-            if s.rulebase_type == "nat" and (s.layer_uid in nat_layer_uids or s.layer_name in nat_layer_uids)
+            if s.rulebase_type == "nat"
+            and (
+                (s.layer_uid in nat_layer_uids)
+                if s.layer_uid and pkg_uid
+                else bool(s.layer_name and s.layer_name in nat_layer_names)
+            )
         ]
         numbered_nat_secs = _build_sections_for_layer(nat_sec_entries, nat_rules)
 
@@ -479,7 +495,10 @@ def number_package_rulebase(
 
     for pl in pkg_layers:
         for ar in snapshot.access_rules:
-            if (ar.layer_uid == pl.layer_uid or ar.layer_name == pl.layer_name) and ar.rule_type == "place-holder":
+            if (
+                _uid_or_name_matches(ar.layer_uid, ar.layer_name, pl.layer_uid, pl.layer_name)
+                and ar.rule_type == "place-holder"
+            ):
                 if (
                     ar.placeholder_domain_layer_uid
                     and allowed_dom_uids
@@ -814,4 +833,5 @@ __all__ = [
     "locate_rules_in_snapshot",
     "number_layer_rulebase",
     "number_package_rulebase",
+    "resolve_package_identity",
 ]

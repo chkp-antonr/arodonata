@@ -190,6 +190,8 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
             self._acquired.add(proto)
             if self._limit_per_host:
                 self._acquired_per_host[key].add(proto)
+            if call_ctx is not None and call_ctx.on_connected is not None:
+                call_ctx.on_connected()
             return Connection(self, key, proto, self._loop)
 
         # Ensure aiohttp's internal `_conns` does not hand back a connection when `VerifiedConnectionPool`
@@ -211,6 +213,8 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
                 pool_scope=session_scope,
                 request_count=req_count,
             )
+        if call_ctx is not None and call_ctx.on_connected is not None:
+            call_ctx.on_connected()
         return conn
 
     def _release(

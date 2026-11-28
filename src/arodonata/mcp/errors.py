@@ -167,9 +167,9 @@ def _emit_rate_limit_failure(tool_name: str, client_id: str, decision: QuotaDeci
     )
 
 
-def _rollback_active_quota(state: _ActiveQuotaState) -> None:
+def _rollback_active_quota(state: _ActiveQuotaState | None) -> None:
     """Roll back all general and live quota slots consumed by the current invocation."""
-    if state.general_units_consumed > 0 or state.live_units_consumed > 0:
+    if state is not None and (state.general_units_consumed > 0 or state.live_units_consumed > 0):
         state.quota_manager.rollback_consumed(
             state.client_id,
             general=state.general_units_consumed,
@@ -177,6 +177,11 @@ def _rollback_active_quota(state: _ActiveQuotaState) -> None:
         )
         state.general_units_consumed = 0
         state.live_units_consumed = 0
+
+
+def rollback_active_quota_if_needed() -> None:
+    """Roll back quota slots consumed for the active MCP tool invocation (used on upfront validation/cap errors)."""
+    _rollback_active_quota(_ACTIVE_MCP_QUOTA_STATE.get())
 
 
 def consume_live_quota_if_needed(*, cost: int = 1, cap_at_limit_if_empty: bool = False) -> None:
@@ -255,10 +260,13 @@ async def get_known_domain_names(
     mgmt_name: str,
     *,
     refresh_if_empty: bool = False,
+    probed_servers: set[str] | None = None,
 ) -> list[str]:
     """Return sorted known domain names for `mgmt_name` from the `domains` cache table."""
     cached = await client.cache.get_domains(mgmt_name=mgmt_name, include_global=True)
     if not cached and refresh_if_empty:
+        if probed_servers is not None:
+            probed_servers.add(mgmt_name)
         try:
             refreshed = await client.get_domains(
                 mgmt_name=mgmt_name,
@@ -284,6 +292,7 @@ async def validate_domain_or_fail(
     domain: str | None,
     *,
     allow_refresh: bool = True,
+    probed_servers: set[str] | None = None,
 ) -> str | None:
     """Pre-validate `domain` against the cached `domains` table before attempting a domain login.
 
@@ -316,6 +325,8 @@ async def validate_domain_or_fail(
         return clean_domain
 
     # 2. Perform at most a single domain-list refresh on a miss
+    if probed_servers is not None:
+        probed_servers.add(mgmt_name)
     consume_live_quota_if_needed()
     try:
         refreshed_domains = await client.get_domains(
@@ -611,5 +622,6 @@ __all__ = [
     "register_active_mcp_sid",
     "resolve_mcp_caller_id",
     "resolve_mgmt_name",
+    "rollback_active_quota_if_needed",
     "validate_domain_or_fail",
 ]

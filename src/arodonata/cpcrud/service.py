@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Unpack
 
 from arodonata.core.config import ArodonataSettings
 from arodonata.core.context import AuthContext, UserContext
@@ -30,6 +30,8 @@ from arodonata.cpcrud.models import (
     NameConflictPolicy,
     NamingPrefixes,
     Plan,
+    StagedSessionDiscardOptions,
+    StagedSessionPublishOptions,
 )
 from arodonata.cpcrud.planner import Planner, _PlannerCachePort
 from arodonata.cpcrud.validator import parse_template_input, validate_template
@@ -211,17 +213,7 @@ class CPCRUDService:
         domain: str | None = None,
         *,
         session_uid: str,
-        sid: str | None = None,
-        server_ip: str | None = None,
-        timeout: float | None = None,
-        auth: AuthContext | None = None,
-        force_disconnect: bool = False,
-        expected_session_name: str | None = None,
-        allow_foreign: bool = False,
-        allow_stale: bool = False,
-        baseline_readable: bool | None = None,
-        baseline_session_uid: str | None = None,
-        baseline_published_at: datetime | None = None,
+        **options: Unpack[StagedSessionPublishOptions],
     ) -> ApiCallResult:
         """Adopt `session_uid`, publish it, log out, and invalidate the domain cache."""
         if self._ensure_initialized is not None:
@@ -233,17 +225,7 @@ class CPCRUDService:
             mgmt_name,
             domain,
             session_uid=session_uid,
-            sid=sid,
-            server_ip=server_ip,
-            timeout=timeout,
-            auth=auth,
-            force_disconnect=force_disconnect,
-            expected_session_name=expected_session_name,
-            allow_foreign=allow_foreign,
-            allow_stale=allow_stale,
-            baseline_readable=baseline_readable,
-            baseline_session_uid=baseline_session_uid,
-            baseline_published_at=baseline_published_at,
+            **options,
         )
 
     async def stream_publish_staged_session(
@@ -252,17 +234,7 @@ class CPCRUDService:
         domain: str | None = None,
         *,
         session_uid: str,
-        sid: str | None = None,
-        server_ip: str | None = None,
-        timeout: float | None = None,
-        auth: AuthContext | None = None,
-        force_disconnect: bool = False,
-        expected_session_name: str | None = None,
-        allow_foreign: bool = False,
-        allow_stale: bool = False,
-        baseline_readable: bool | None = None,
-        baseline_session_uid: str | None = None,
-        baseline_published_at: datetime | None = None,
+        **options: Unpack[StagedSessionPublishOptions],
     ) -> AsyncIterator[CPCRUDEvent]:
         """Adopt `session_uid`, publish it while streaming `CPCRUDEvent` items, log out, and invalidate the domain cache."""
         if self._ensure_initialized is not None:
@@ -274,17 +246,7 @@ class CPCRUDService:
             mgmt_name,
             domain,
             session_uid=session_uid,
-            sid=sid,
-            server_ip=server_ip,
-            timeout=timeout,
-            auth=auth,
-            force_disconnect=force_disconnect,
-            expected_session_name=expected_session_name,
-            allow_foreign=allow_foreign,
-            allow_stale=allow_stale,
-            baseline_readable=baseline_readable,
-            baseline_session_uid=baseline_session_uid,
-            baseline_published_at=baseline_published_at,
+            **options,
         ):
             yield ev
 
@@ -299,12 +261,7 @@ class CPCRUDService:
         domain: str | None = None,
         *,
         session_uid: str,
-        sid: str | None = None,
-        server_ip: str | None = None,
-        auth: AuthContext | None = None,
-        force_disconnect: bool = False,
-        expected_session_name: str | None = None,
-        allow_foreign: bool = False,
+        **options: Unpack[StagedSessionDiscardOptions],
     ) -> ApiCallResult:
         """Adopt `session_uid`, discard uncommitted changes, and log out."""
         if self._ensure_initialized is not None:
@@ -316,12 +273,7 @@ class CPCRUDService:
             mgmt_name,
             domain,
             session_uid=session_uid,
-            sid=sid,
-            server_ip=server_ip,
-            auth=auth,
-            force_disconnect=force_disconnect,
-            expected_session_name=expected_session_name,
-            allow_foreign=allow_foreign,
+            **options,
         )
 
 

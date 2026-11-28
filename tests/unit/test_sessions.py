@@ -1706,3 +1706,272 @@ async def test_session_cleaner_passes_pinned_ip_and_tls_identity_host(
         match = [entry for entry in captured_tls_hosts if entry[0] == cmd_name]
         assert match == [(cmd_name, "10.99.0.10", 8443, "mgmt.example.com")]
     await client.close()
+
+
+@pytest.mark.spec("SCN-SESS-017-1")
+async def test_hostname_default_login_logout_cleanup_and_failover_pin_ip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-SESS-017-1: Hostname login, logout, cleanup, and failover dial pinned IP with tls_identity_host."""
+    from arodonata.adapters.checkpoint.tls import TrustStore
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.errors import ValidationError
+
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    der, fp = _make_der()
+    known_hosts = tmp_path / "tofu_hosts.json"
+    settings = ArodonataSettings(
+        mgmt_names=["mds1"],
+        mgmt_servers=["mgmt.example.com"],
+        api_keys=["secret-key"],
+        tls_trust="tofu",
+        tls_known_hosts_path=str(known_hosts),
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'sess_pin.db'}",
+    )
+
+    dns_map: dict[str, str | None] = {
+        "mgmt.example.com": "10.0.0.50",
+        "cma2.example.com": "10.0.0.51",
+    }
+
+    def _fake_getaddrinfo(host: Any, port: Any, *_args: Any, **_kwargs: Any) -> list[Any]:
+        ip = dns_map.get(str(host))
+        if not ip:
+            raise OSError("Name or service not known")
+        return [(2, 1, 6, "", (ip, int(port or 443)))]
+
+    monkeypatch.setattr("socket.getaddrinfo", _fake_getaddrinfo)
+
+    policy = TrustPolicy(mode="tofu", known_hosts_path=known_hosts)
+    transport = ApiTransport(
+        settings=settings,
+        trust_policy=policy,
+        peer_cert_getter=lambda _h, _p: der,
+        request_sender=server.sender,
+    )
+    recorded_execs: list[tuple[str, str, str | None]] = []
+    orig_exec = transport.execute
+
+    async def _spy_exec(
+        host: str, command: str, *args: Any, tls_identity_host: str | None = None, **kwargs: Any
+    ) -> Any:
+        recorded_execs.append((command, host, tls_identity_host))
+        return await orig_exec(host, command, *args, tls_identity_host=tls_identity_host, **kwargs)
+
+    transport.execute = _spy_exec  # type: ignore[method-assign]
+
+    client = AMgmtClient(
+        settings=settings,
+        transport=transport,
+        trust_policy=policy,
+        monotonic_fn=rig.monotonic,
+        now_fn=rig.now,
+        sleep_fn=rig.sleep,
+    )
+    await client._db.initialize()
+
+    # 1. Default api_call with server_ip=None resolves mgmt.example.com -> 10.0.0.50 & preserves tls_identity_host
+    server.handlers.extend(
+        [
+            (200, {"sid": "ro-sid-1", "uid": "u-ro-1"}),  # login
+            (200, {"objects": []}),  # show-hosts
+            (200, {"message": "OK"}),  # logout
+        ]
+    )
+    res = await client.api_call("mds1", "show-hosts", {})
+    assert res.success
+    assert ("login", "10.0.0.50", "mgmt.example.com") in recorded_execs
+    assert ("show-hosts", "10.0.0.50", "mgmt.example.com") in recorded_execs
+
+    # First-contact TOFU recorded BOTH 10.0.0.50:443 and mgmt.example.com:443
+    store = TrustStore(path=known_hosts)
+    assert store.get("10.0.0.50", 443) is not None
+    assert store.get("mgmt.example.com", 443) is not None
+
+    # 2. logout_sid(..., server_ip=None) also dials pinned 10.0.0.50 with tls_identity_host="mgmt.example.com"
+    recorded_execs.clear()
+    assert await client.logout_sid("mds1", "ro-sid-1", server_ip=None) is True
+    assert recorded_execs == [("logout", "10.0.0.50", "mgmt.example.com")]
+
+    # 3. Domain failover to hostname cma2.example.com resolves to 10.0.0.51 and recomputes tls_identity_host
+    recorded_execs.clear()
+    from arodonata.core.models.domains import DomainInfo
+
+    await client.cache.upsert_domains(
+        [DomainInfo(mgmt_name="mds1", uid="d-corp", name="Corp", active_ip="10.0.0.50", active_mds_ip="10.0.0.50")]
+    )
+    server.handlers.extend(
+        [
+            (200, {"sid": "corp-sid-1", "uid": "u-corp-1"}),  # initial Corp login on 10.0.0.50
+            (
+                400,
+                {"code": "err_domain_not_active", "message": "Domain is not active on this server"},
+            ),  # show-hosts fails over
+            (200, {"sid": "sys-sid-1", "uid": "u-sys-1"}),  # MDS login for refresh
+            (
+                200,
+                {
+                    "objects": [
+                        {
+                            "uid": "d-corp",
+                            "name": "Corp",
+                            "servers": [
+                                {
+                                    "ipv4-address": "10.0.0.50",
+                                    "active": False,
+                                },
+                                {
+                                    "ipv4-address": "cma2.example.com",
+                                    "active": True,
+                                    "multi-domain-server": {"ipv4-address": "10.0.0.51"},
+                                },
+                            ],
+                        }
+                    ]
+                },
+            ),  # show-domains
+            (200, {"sid": "corp-sid-2", "uid": "u-corp-2"}),  # failover Corp login on 10.0.0.51
+            (200, {"objects": [{"name": "H1"}]}),  # retried show-hosts
+        ]
+    )
+    failover_res = await client.api_call("mds1", "show-hosts", {}, domain="Corp")
+    assert failover_res.success
+    assert ("login", "10.0.0.51", "cma2.example.com") in recorded_execs
+    assert ("show-hosts", "10.0.0.51", "cma2.example.com") in recorded_execs
+
+    # 4. Unresolvable hostname fails closed with ValidationError
+    dns_map["mgmt.example.com"] = None
+    with pytest.raises(ValidationError, match="Unable to resolve"):
+        await client.login_coordinator.resolve_target_ips("mds1", None)
+
+    await client.close(logout=False)
+
+
+@pytest.mark.spec("SCN-SESS-017-2")
+async def test_session_cleaner_resilient_to_transient_show_sessions_and_discard_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-SESS-017-2: Transient show-sessions or discard errors warn without aborting other sessions/servers."""
+    from arodonata.adapters.checkpoint import session_cleaner as sc_mod
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.errors import ApiTimeoutError, CertificateMismatchError, TransportError
+
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    der, fp = _make_der()
+    settings = ArodonataSettings(
+        mgmt_names=["mds1", "mds2"],
+        mgmt_servers=["10.0.0.1", "10.0.0.2"],
+        api_keys=["secret-1", "secret-2"],
+        tls_trust="pinned",
+        tls_fingerprints=f"10.0.0.1:443={fp},10.0.0.2:443={fp}",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'cleaner_resilient.db'}",
+    )
+    policy = TrustPolicy(
+        mode="pinned", known_hosts_path=tmp_path / "kh.json", pinned_fingerprints=settings.tls_fingerprints
+    )
+    transport = ApiTransport(
+        settings=settings,
+        trust_policy=policy,
+        peer_cert_getter=lambda _h, _p: der,
+        request_sender=server.sender,
+    )
+    client = AMgmtClient(
+        settings=settings,
+        transport=transport,
+        trust_policy=policy,
+        monotonic_fn=rig.monotonic,
+        now_fn=rig.now,
+        sleep_fn=rig.sleep,
+    )
+    await client._db.initialize()
+
+    warnings: list[str] = []
+    monkeypatch.setattr(sc_mod.logger, "warning", lambda msg, *_a, **_k: warnings.append(str(msg)))
+
+    orig_exec = transport.execute
+    mode: dict[str, str] = {"case": "show_sessions_timeout"}
+
+    async def _faulty_exec(host: str, command: str, payload: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        if mode["case"] == "show_sessions_timeout" and host == "10.0.0.1" and command == "show-sessions":
+            raise ApiTimeoutError("show-sessions timed out sid=secret-cleaner-sid-1", phase="read", request_sent=True)
+        if (
+            mode["case"] == "discard_partial"
+            and host == "10.0.0.1"
+            and command == "discard"
+            and (payload or {}).get("uid") == "stale-1"
+        ):
+            raise TransportError(
+                "transient discard error sid=secret-cleaner-sid-2", phase="post-send", request_sent=True
+            )
+        if mode["case"] == "identity_error" and command == "show-sessions":
+            raise CertificateMismatchError("pinned mismatch")
+        return await orig_exec(host, command, payload, **kwargs)
+
+    transport.execute = _faulty_exec  # type: ignore[method-assign]
+
+    # 1. show-sessions timeout on mds1 warns (with SID scrubbed) and still cleans mds2
+    server.handlers.extend(
+        [
+            (200, {"sid": "secret-cleaner-sid-1", "uid": "u-c1"}),  # mds1 login
+            (200, {"message": "OK"}),  # mds1 logout
+            (200, {"sid": "secret-cleaner-sid-2", "uid": "u-c2"}),  # mds2 login
+            (200, {"objects": []}),  # mds2 show-sessions
+            (200, {"message": "OK"}),  # mds2 logout
+        ]
+    )
+    outcomes = await client._session_cleaner.run_startup_cleanup()
+    assert outcomes == {"mds1": False, "mds2": True}
+    assert any("show-sessions" in w for w in warnings)
+    assert all("secret-cleaner-sid-1" not in w for w in warnings)
+
+    # 2. Per-session discard error on stale-1 warns and continues discarding stale-2
+    warnings.clear()
+    mode["case"] = "discard_partial"
+    server.handlers.extend(
+        [
+            (200, {"sid": "secret-cleaner-sid-2", "uid": "u-c3"}),  # mds1 login
+            (
+                200,
+                {
+                    "objects": [
+                        {
+                            "uid": "stale-1",
+                            "application": "arodonata",
+                            "session-name": "arodonata-old-1",
+                            "changes": 0,
+                            "locks": 0,
+                        },
+                        {
+                            "uid": "stale-2",
+                            "application": "arodonata",
+                            "session-name": "arodonata-old-2",
+                            "changes": 0,
+                            "locks": 0,
+                        },
+                    ]
+                },
+            ),
+            (200, {"message": "OK"}),  # discard stale-2
+            (200, {"message": "OK"}),  # logout
+        ]
+    )
+    assert await client._session_cleaner.cleanup_server_sessions("mds1") is True
+    discarded_uids = [c["payload"]["uid"] for c in server.calls if c["command"] == "discard"]
+    assert "stale-2" in discarded_uids
+    assert any("stale-1" in w for w in warnings)
+    assert all("secret-cleaner-sid-2" not in w for w in warnings)
+
+    # 3. ServerIdentityError propagates immediately without suppression
+    mode["case"] = "identity_error"
+    server.handlers.extend(
+        [
+            (200, {"sid": "secret-cleaner-sid-3", "uid": "u-c4"}),
+            (200, {"message": "OK"}),
+        ]
+    )
+    with pytest.raises(CertificateMismatchError):
+        await client._session_cleaner.cleanup_server_sessions("mds1")
+
+    await client.close(logout=False)

@@ -426,3 +426,33 @@ def test_gaia_and_cme_commands_preserve_fields_and_validate_under_v2_versions() 
 
         val_cme = validate_api_payload("cme-management", {"name": "mgmt1"}, version=target_ver)
         assert val_cme["valid"] is True
+
+
+@pytest.mark.spec("SCN-APIREF-005-1")
+def test_validate_payload_rejects_non_dict_and_skips_resolve_nested(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SCN-APIREF-005-1: Non-dict non-None payloads fail with invalid_type and validate_payload skips resolve_nested."""
+    engine = get_api_reference()
+
+    for bad_payload in (["not-a-dict"], "not-a-dict", 42):
+        res = engine.validate_payload("show-hosts", bad_payload)  # type: ignore[arg-type]
+        assert res["valid"] is False
+        assert res["error_count"] == 1
+        assert [issue["code"] for issue in res["errors"]] == ["invalid_type"]
+
+    # None still validates cleanly
+    ok_none = engine.validate_payload("show-hosts", None)
+    assert ok_none["valid"] is True
+
+    # Spy on _describe_single to confirm resolve_nested=False is passed during validate_payload
+    observed_resolve_nested: list[bool] = []
+    orig_describe = engine._describe_single
+
+    def _spy_describe(command: str, **kwargs: Any) -> dict[str, Any] | None:
+        observed_resolve_nested.append(bool(kwargs.get("resolve_nested", True)))
+        return orig_describe(command, **kwargs)
+
+    monkeypatch.setattr(engine, "_describe_single", _spy_describe)
+    enum_bad = engine.validate_payload("show-hosts", {"details-level": "invalid-lvl"})
+    assert enum_bad["valid"] is False
+    assert enum_bad["errors"][0]["code"] == "invalid_enum_value"
+    assert observed_resolve_nested == [False]

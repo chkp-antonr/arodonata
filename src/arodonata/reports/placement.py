@@ -165,202 +165,57 @@ class _PlacementCachePort(RulebaseCachePort, SyncStatePort, Protocol):
 
 
 @traced
-async def apply_session_rule_placement(
+async def _try_apply_owned_session_placement(
     session_report: SessionChangeReport,
     *,
     api: ApiPort,
-    cache: _PlacementCachePort,
-    owned_session: OwnedSession | None = None,
+    owned_session: OwnedSession | None,
     warnings: list[ReportWarning],
-    now_fn: Callable[[], datetime] = utc_now,
-    refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None,
-) -> None:
-    """Populate SmartConsole rule numbers on `session_report.rule_changes` via `OwnedSession` or cached snapshot."""
+    now_fn: Callable[[], datetime],
+) -> bool:
+    """Attempt live rulebase numbering using `owned_session`; return `True` if handled."""
+    if owned_session is None:
+        return False
+
     mgmt_name = session_report.mgmt_name
     domain_name = session_report.domain_name
     session_uid = session_report.session_uid
-    span_attrs(
-        mgmt_name=mgmt_name,
-        domain=domain_name,
-        session_uid=session_uid,
-        has_owned_session=(owned_session is not None),
-    )
-
-    if not session_report.rule_changes:
-        session_report.numbering_basis = ""
-        session_report.numbering_source = "not_applicable"
-        return
-
-    if owned_session is not None:
-        raw_sid = owned_session.sid
-        srv_ip = owned_session.server_ip or None
-        if (
-            owned_session.domain is not None
-            and domain_name
-            and owned_session.domain.strip().lower() != domain_name.strip().lower()
-        ):
-            warnings.append(
-                ReportWarning(
-                    code="owned_session_not_used",
-                    mgmt_name=mgmt_name,
-                    domain=domain_name,
-                    session_uid=session_uid,
-                    message=(
-                        f"OwnedSession domain ({owned_session.domain!r}) does not match target domain "
-                        f"({domain_name!r}); falling back to cached rulebase snapshot."
-                    ),
-                )
+    if (
+        owned_session.domain is not None
+        and domain_name
+        and owned_session.domain.strip().lower() != domain_name.strip().lower()
+    ):
+        warnings.append(
+            ReportWarning(
+                code="owned_session_not_used",
+                mgmt_name=mgmt_name,
+                domain=domain_name,
+                session_uid=session_uid,
+                message=(
+                    f"OwnedSession domain ({owned_session.domain!r}) does not match target domain "
+                    f"({domain_name!r}); falling back to cached rulebase snapshot."
+                ),
             )
-            owned_session = None
+        )
+        return False
 
-    if owned_session is not None:
-        raw_sid = owned_session.sid
-        srv_ip = owned_session.server_ip or None
-        try:
-            # Verify ownership and unpublished state strictly read-only via show-session
-            verify_res = await api.api_call(
-                mgmt_name,
-                "show-session",
-                {},
-                domain=domain_name or None,
-                sid=raw_sid,
-                server_ip=srv_ip,
+    raw_sid = owned_session.sid
+    srv_ip = owned_session.server_ip or None
+    try:
+        # Verify ownership and unpublished state strictly read-only via show-session
+        verify_res = await api.api_call(
+            mgmt_name,
+            "show-session",
+            {},
+            domain=domain_name or None,
+            sid=raw_sid,
+            server_ip=srv_ip,
+        )
+        if not verify_res.success:
+            err_msg = redact_sid(
+                verify_res.error_message or verify_res.error_code or "show-session failed",
+                known_sids=[raw_sid],
             )
-            if not verify_res.success:
-                err_msg = redact_sid(
-                    verify_res.error_message or verify_res.error_code or "show-session failed",
-                    known_sids=[raw_sid],
-                )
-                warnings.append(
-                    ReportWarning(
-                        code="owned_session_error",
-                        mgmt_name=mgmt_name,
-                        domain=domain_name,
-                        session_uid=session_uid,
-                        message=(
-                            f"OwnedSession verification failed for session {session_uid}: {err_msg}; "
-                            "falling back to cached rulebase snapshot."
-                        ),
-                    )
-                )
-            else:
-                s_data = verify_res.data if isinstance(verify_res.data, dict) else {}
-                live_uid = str(s_data.get("uid") or "")
-                live_state = str(s_data.get("state") or "").strip().lower()
-                has_pub_time = bool(s_data.get("publish-time"))
-                raw_dom = s_data.get("domain")
-                rep_dom = (
-                    str(raw_dom.get("name") or "")
-                    if isinstance(raw_dom, dict)
-                    else (str(raw_dom) if isinstance(raw_dom, str) else "")
-                ).strip()
-                domain_matches = not (domain_name and rep_dom and rep_dom.lower() != domain_name.strip().lower())
-                owned_uid_matches = not (
-                    owned_session.session_uid
-                    and owned_session.session_uid.strip()
-                    and owned_session.session_uid.strip() != session_uid
-                )
-
-                has_changes_key = "changes" in s_data and s_data["changes"] is not None
-                has_locks_key = "locks" in s_data and s_data["locks"] is not None
-                live_changes = int(s_data["changes"]) if has_changes_key else -1
-                live_locks = int(s_data["locks"]) if has_locks_key else -1
-                live_pub_changes = int(s_data.get("number-of-published-changes") or 0)
-
-                target_is_published = (
-                    session_report.state.strip().lower() == "published" or session_report.published_at is not None
-                )
-
-                if (
-                    domain_matches
-                    and owned_uid_matches
-                    and (not live_uid or live_uid == session_uid)
-                    and live_state not in ("published", "discarded")
-                    and not has_pub_time
-                    and not target_is_published
-                ):
-                    # Case 1: Live read-only rulebase collection in the unpublished owned session
-                    live_snapshot = await collect_domain_rulebase_snapshot(
-                        api,
-                        mgmt_name,
-                        domain_name,
-                        sid=raw_sid,
-                        server_ip=srv_ip,
-                    )
-                    _apply_snapshot_locations_to_rules(session_report.rule_changes, live_snapshot)
-                    ts_str = _format_utc_timestamp(now_fn())
-                    session_report.numbering_basis = f"Numbering read live in the owned session at {ts_str} UTC"
-                    session_report.numbering_source = "owned_session"
-                    return
-                if (
-                    domain_matches
-                    and owned_uid_matches
-                    and target_is_published
-                    and live_state not in ("published", "discarded")
-                    and not has_pub_time
-                    and has_changes_key
-                    and has_locks_key
-                    and live_changes == 0
-                    and live_locks == 0
-                    and live_pub_changes == 0
-                ):
-                    # Case 2: Target session is published and OwnedSession is verified clean (post-publish before logout).
-                    # Number strictly in-memory without writing uncoordinated snapshots into CachePort (C2).
-                    live_snapshot = await collect_domain_rulebase_snapshot(
-                        api,
-                        mgmt_name,
-                        domain_name,
-                        sid=raw_sid,
-                        server_ip=srv_ip,
-                    )
-                    _apply_snapshot_locations_to_rules(session_report.rule_changes, live_snapshot)
-                    ts_str = _format_utc_timestamp(now_fn())
-                    session_report.numbering_basis = f"Numbering read live after publish at {ts_str} UTC"
-                    session_report.numbering_source = "live_published"
-                    return
-                if not domain_matches:
-                    warnings.append(
-                        ReportWarning(
-                            code="owned_session_not_used",
-                            mgmt_name=mgmt_name,
-                            domain=domain_name,
-                            session_uid=session_uid,
-                            message=(
-                                f"OwnedSession domain ({rep_dom!r}) does not match target domain ({domain_name!r}); "
-                                "falling back to cached rulebase snapshot."
-                            ),
-                        )
-                    )
-                elif live_uid and live_uid != session_uid:
-                    warnings.append(
-                        ReportWarning(
-                            code="owned_session_not_used",
-                            mgmt_name=mgmt_name,
-                            domain=domain_name,
-                            session_uid=session_uid,
-                            message=(
-                                f"OwnedSession UID ({live_uid}) does not match target session ({session_uid}) or is not clean; "
-                                "falling back to cached rulebase snapshot."
-                            ),
-                        )
-                    )
-                else:
-                    warnings.append(
-                        ReportWarning(
-                            code="owned_session_not_used",
-                            mgmt_name=mgmt_name,
-                            domain=domain_name,
-                            session_uid=session_uid,
-                            message=(
-                                f"OwnedSession for {session_uid} is already {live_state or 'published'} or not clean; "
-                                "falling back to cached rulebase snapshot."
-                            ),
-                        )
-                    )
-        except ServerIdentityError:
-            raise
-        except Exception as exc:
-            safe_err = redact_sid(str(exc), known_sids=[raw_sid])
             warnings.append(
                 ReportWarning(
                     code="owned_session_error",
@@ -368,13 +223,157 @@ async def apply_session_rule_placement(
                     domain=domain_name,
                     session_uid=session_uid,
                     message=(
-                        f"OwnedSession live rulebase read failed for session {session_uid}: {safe_err}; "
+                        f"OwnedSession verification failed for session {session_uid}: {err_msg}; "
                         "falling back to cached rulebase snapshot."
                     ),
                 )
             )
+            return False
 
-    # Fallback: number rules from the domain's cached rulebase snapshot
+        s_data = verify_res.data if isinstance(verify_res.data, dict) else {}
+        live_uid = str(s_data.get("uid") or "")
+        live_state = str(s_data.get("state") or "").strip().lower()
+        has_pub_time = bool(s_data.get("publish-time"))
+        raw_dom = s_data.get("domain")
+        rep_dom = (
+            str(raw_dom.get("name") or "")
+            if isinstance(raw_dom, dict)
+            else (str(raw_dom) if isinstance(raw_dom, str) else "")
+        ).strip()
+        domain_matches = not (domain_name and rep_dom and rep_dom.lower() != domain_name.strip().lower())
+        owned_uid_matches = not (
+            owned_session.session_uid
+            and owned_session.session_uid.strip()
+            and owned_session.session_uid.strip() != session_uid
+        )
+
+        has_changes_key = "changes" in s_data and s_data["changes"] is not None
+        has_locks_key = "locks" in s_data and s_data["locks"] is not None
+        live_changes = int(s_data["changes"]) if has_changes_key else -1
+        live_locks = int(s_data["locks"]) if has_locks_key else -1
+        live_pub_changes = int(s_data.get("number-of-published-changes") or 0)
+        target_is_published = (
+            session_report.state.strip().lower() == "published" or session_report.published_at is not None
+        )
+
+        if (
+            domain_matches
+            and owned_uid_matches
+            and (not live_uid or live_uid == session_uid)
+            and live_state not in ("published", "discarded")
+            and not has_pub_time
+            and not target_is_published
+        ):
+            # Case 1: Live read-only rulebase collection in the unpublished owned session
+            live_snapshot = await collect_domain_rulebase_snapshot(
+                api,
+                mgmt_name,
+                domain_name,
+                sid=raw_sid,
+                server_ip=srv_ip,
+            )
+            _apply_snapshot_locations_to_rules(session_report.rule_changes, live_snapshot)
+            ts_str = _format_utc_timestamp(now_fn())
+            session_report.numbering_basis = f"Numbering read live in the owned session at {ts_str} UTC"
+            session_report.numbering_source = "owned_session"
+            return True
+
+        if (
+            domain_matches
+            and owned_uid_matches
+            and target_is_published
+            and live_state not in ("published", "discarded")
+            and not has_pub_time
+            and has_changes_key
+            and has_locks_key
+            and live_changes == 0
+            and live_locks == 0
+            and live_pub_changes == 0
+        ):
+            # Case 2: Target session is published and OwnedSession is verified clean (post-publish before logout).
+            # Number strictly in-memory without writing uncoordinated snapshots into CachePort (C2).
+            live_snapshot = await collect_domain_rulebase_snapshot(
+                api,
+                mgmt_name,
+                domain_name,
+                sid=raw_sid,
+                server_ip=srv_ip,
+            )
+            _apply_snapshot_locations_to_rules(session_report.rule_changes, live_snapshot)
+            ts_str = _format_utc_timestamp(now_fn())
+            session_report.numbering_basis = f"Numbering read live after publish at {ts_str} UTC"
+            session_report.numbering_source = "live_published"
+            return True
+
+        if not domain_matches:
+            warnings.append(
+                ReportWarning(
+                    code="owned_session_not_used",
+                    mgmt_name=mgmt_name,
+                    domain=domain_name,
+                    session_uid=session_uid,
+                    message=(
+                        f"OwnedSession domain ({rep_dom!r}) does not match target domain ({domain_name!r}); "
+                        "falling back to cached rulebase snapshot."
+                    ),
+                )
+            )
+        elif live_uid and live_uid != session_uid:
+            warnings.append(
+                ReportWarning(
+                    code="owned_session_not_used",
+                    mgmt_name=mgmt_name,
+                    domain=domain_name,
+                    session_uid=session_uid,
+                    message=(
+                        f"OwnedSession UID ({live_uid}) does not match target session ({session_uid}) or is not clean; "
+                        "falling back to cached rulebase snapshot."
+                    ),
+                )
+            )
+        else:
+            warnings.append(
+                ReportWarning(
+                    code="owned_session_not_used",
+                    mgmt_name=mgmt_name,
+                    domain=domain_name,
+                    session_uid=session_uid,
+                    message=(
+                        f"OwnedSession for {session_uid} is already {live_state or 'published'} or not clean; "
+                        "falling back to cached rulebase snapshot."
+                    ),
+                )
+            )
+    except ServerIdentityError:
+        raise
+    except Exception as exc:
+        safe_err = redact_sid(str(exc), known_sids=[raw_sid])
+        warnings.append(
+            ReportWarning(
+                code="owned_session_error",
+                mgmt_name=mgmt_name,
+                domain=domain_name,
+                session_uid=session_uid,
+                message=(
+                    f"OwnedSession live rulebase read failed for session {session_uid}: {safe_err}; "
+                    "falling back to cached rulebase snapshot."
+                ),
+            )
+        )
+    return False
+
+
+async def _apply_cached_or_live_fallback_placement(
+    session_report: SessionChangeReport,
+    *,
+    api: ApiPort,
+    cache: _PlacementCachePort,
+    now_fn: Callable[[], datetime],
+    refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None,
+) -> None:
+    """Populate rule numbering from cached rulebase snapshot or read-only live fallback."""
+    mgmt_name = session_report.mgmt_name
+    domain_name = session_report.domain_name
     clean_domain = (domain_name or "").strip()
     is_system_or_empty_domain = not clean_domain or clean_domain.lower() == "system data"
 
@@ -413,30 +412,72 @@ async def apply_session_rule_placement(
         else:
             session_report.numbering_basis = "Numbering from cached rulebase snapshot"
         session_report.numbering_source = "cache"
-    else:
-        # Cold-cache fallback when no coordinator refresh callback ran: attempt read-only in-memory
-        # live published rulebase fetch without mutating CachePort (C2).
-        fallback_snapshot: DomainRulebaseSnapshot | None = None
-        if not warmed_via_coordinator and clean_domain.lower() != "system data":
-            try:
-                fallback_snapshot = await collect_domain_rulebase_snapshot(api, mgmt_name, domain_name)
-            except ServerIdentityError:
-                raise
-            except Exception:
-                fallback_snapshot = None
+        return
 
-        if fallback_snapshot is not None and _snapshot_has_rules_or_layers(fallback_snapshot):
-            _apply_snapshot_locations_to_rules(session_report.rule_changes, fallback_snapshot)
-            ts_str = _format_utc_timestamp(now_fn())
-            session_report.numbering_basis = f"Numbering read live from published rulebase at {ts_str} UTC"
-            session_report.numbering_source = "live_published"
-            return
+    # Cold-cache fallback when no coordinator refresh callback ran: attempt read-only in-memory
+    # live published rulebase fetch without mutating CachePort (C2).
+    fallback_snapshot: DomainRulebaseSnapshot | None = None
+    if not warmed_via_coordinator and clean_domain.lower() != "system data":
+        try:
+            fallback_snapshot = await collect_domain_rulebase_snapshot(api, mgmt_name, domain_name)
+        except ServerIdentityError:
+            raise
+        except Exception:
+            fallback_snapshot = None
 
-        for rc in session_report.rule_changes:
-            if rc.operation == "deleted" and not rc.rule_number:
-                rc.rule_number = rc.old_rule_number or "DELETED"
-        session_report.numbering_basis = "Numbering from cached rulebase snapshot (unavailable)"
-        session_report.numbering_source = "unnumbered"
+    if fallback_snapshot is not None and _snapshot_has_rules_or_layers(fallback_snapshot):
+        _apply_snapshot_locations_to_rules(session_report.rule_changes, fallback_snapshot)
+        ts_str = _format_utc_timestamp(now_fn())
+        session_report.numbering_basis = f"Numbering read live from published rulebase at {ts_str} UTC"
+        session_report.numbering_source = "live_published"
+        return
+
+    for rc in session_report.rule_changes:
+        if rc.operation == "deleted" and not rc.rule_number:
+            rc.rule_number = rc.old_rule_number or "DELETED"
+    session_report.numbering_basis = "Numbering from cached rulebase snapshot (unavailable)"
+    session_report.numbering_source = "unnumbered"
+
+
+async def apply_session_rule_placement(
+    session_report: SessionChangeReport,
+    *,
+    api: ApiPort,
+    cache: _PlacementCachePort,
+    owned_session: OwnedSession | None = None,
+    warnings: list[ReportWarning],
+    now_fn: Callable[[], datetime] = utc_now,
+    refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None,
+) -> None:
+    """Populate SmartConsole rule numbers on `session_report.rule_changes` via `OwnedSession` or cached snapshot."""
+    span_attrs(
+        mgmt_name=session_report.mgmt_name,
+        domain=session_report.domain_name,
+        session_uid=session_report.session_uid,
+        has_owned_session=(owned_session is not None),
+    )
+
+    if not session_report.rule_changes:
+        session_report.numbering_basis = ""
+        session_report.numbering_source = "not_applicable"
+        return
+
+    if await _try_apply_owned_session_placement(
+        session_report,
+        api=api,
+        owned_session=owned_session,
+        warnings=warnings,
+        now_fn=now_fn,
+    ):
+        return
+
+    await _apply_cached_or_live_fallback_placement(
+        session_report,
+        api=api,
+        cache=cache,
+        now_fn=now_fn,
+        refresh_rulebase_fn=refresh_rulebase_fn,
+    )
 
 
 __all__ = [

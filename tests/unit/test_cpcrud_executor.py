@@ -1330,3 +1330,121 @@ async def test_scn_cpcrud_019_2_user_context_owner_isolation_and_single_peer_cap
     assert "sid-peer-0" not in discarded
     assert "sid-257" in discarded
     assert "sid-257" in logged_out
+
+
+@pytest.mark.spec("SCN-CPCRUD-020-1")
+@pytest.mark.asyncio
+async def test_staged_adoption_refuses_foreign_owner_key_and_known_creator_mismatch() -> None:
+    """SCN-CPCRUD-020-1: Different UserContext/AuthContext refuses foreign SID reuse and preserves creator mismatch check."""
+    from arodonata.core.context import AuthContext, UserContext, auth_context, user_context
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.cpcrud.executor import Executor
+    from arodonata.cpcrud.models import StagedSessionInfo
+
+    api_calls: list[tuple[str, str | None]] = []
+
+    class _OwnershipApi:
+        async def create_dedicated_session(
+            self,
+            _m: str,
+            _d: str | None = None,
+            **_kw: Any,
+        ) -> tuple[str, str]:
+            return "fresh-b-sid", "10.0.0.1"
+
+        async def api_call(
+            self,
+            _m: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            sid: str | None = None,
+            **_kw: Any,
+        ) -> ApiCallResult:
+            api_calls.append((command, sid))
+            if command == "show-session" and payload and payload.get("uid") == "suid-owned-a":
+                return ApiCallResult(
+                    success=True,
+                    data={
+                        "uid": "suid-owned-a",
+                        "state": "open",
+                        "name": "arodonata-staged-a",
+                        "application": "web_api",
+                        "user-name": "admin-a",
+                    },
+                )
+            if command == "show-session":
+                return ApiCallResult(
+                    success=True,
+                    data={"uid": "helper-b-uid", "user-name": "admin-b"},
+                )
+            return ApiCallResult(success=True, data={})
+
+        async def logout_sid(self, _m: str, _sid: str, **_kw: Any) -> None:
+            return None
+
+    async def _head_ok(*_a: Any, **_kw: Any) -> tuple[bool, str | None, datetime | None, str | None]:
+        return True, "pub-1", None, None
+
+    ex = Executor(api=_OwnershipApi(), check_domain_head=_head_ok)  # type: ignore[arg-type]
+    auth_shared = AuthContext(api_key="tok-1", username="admin-a")
+    user_a = UserContext(client_id="client-a", user_id="u-a")
+    user_b = UserContext(client_id="client-b", user_id="u-b")
+
+    from arodonata.cpcrud._executor_helpers import _resolve_executor_owner_key
+
+    owner_a = _resolve_executor_owner_key(auth_shared, user_a)
+    ex._staged_sessions[("mds1", "Corp", "suid-owned-a")] = StagedSessionInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        sid="sid-caller-a-secret",
+        server_ip="10.0.0.1",
+        session_uid="suid-owned-a",
+        owner_key=owner_a,
+        baseline_readable=True,
+    )
+
+    # 1. Same AuthContext, different UserContext -> refused without touching Caller A's SID
+    with auth_context(auth_shared), user_context(user=user_b):
+        pub_res = await ex.publish_staged_session(
+            "mds1",
+            "Corp",
+            session_uid="suid-owned-a",
+            allow_foreign=False,
+        )
+        assert pub_res.success is False
+        assert pub_res.error_code == "foreign_session_refused"
+        assert ("show-session", "sid-caller-a-secret") not in api_calls
+
+        disc_res = await ex.discard_staged_session(
+            "mds1",
+            "Corp",
+            session_uid="suid-owned-a",
+            allow_foreign=False,
+        )
+        assert disc_res.success is False
+        assert disc_res.error_code == "foreign_session_refused"
+        assert ("show-session", "sid-caller-a-secret") not in api_calls
+
+    # 2. Staged entry with legacy empty owner_key cannot bypass known_creator_mismatch when creator differs
+    api_calls.clear()
+    ex._staged_sessions.clear()
+    ex._staged_sessions[("mds1", "Corp", "suid-owned-a")] = StagedSessionInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        sid="sid-legacy",
+        server_ip="10.0.0.1",
+        session_uid="suid-owned-a",
+        owner_key="",
+        baseline_readable=True,
+    )
+    with auth_context(AuthContext(api_key="tok-b", username="admin-b")), user_context(user=user_b):
+        takeover_refused = await ex.publish_staged_session(
+            "mds1",
+            "Corp",
+            session_uid="suid-owned-a",
+            allow_foreign=False,
+        )
+        assert takeover_refused.success is False
+        assert takeover_refused.error_code == "foreign_session_refused"
+        assert not any(cmd == "take-over-session" for cmd, _ in api_calls)

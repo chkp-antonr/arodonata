@@ -447,3 +447,64 @@ async def test_pager_unifies_synthetic_fallback_uids_across_sections_and_rulebas
         assert res.sections[0].rule_uids[1] == f"{expected_prefix}2"
         assert res.sections[0].from_rule == 1
         assert res.sections[0].to_rule == 2
+
+
+@pytest.mark.spec("SCN-RULE-011-2")
+@pytest.mark.asyncio
+async def test_pager_traced_on_fetch_and_filter_delegates_object_ipv4_bounds() -> None:
+    """SCN-RULE-011-2: @traced wraps async fetch_paged_rulebase (not payload builder); IP filter uses object_ipv4_bounds."""
+    from arodonata.core.models.objects import CPObject
+    from arodonata.rulebase.filter import _object_matches_ip_or_subnet
+    from arodonata.rulebase.pager import _build_rulebase_page_payload
+
+    assert hasattr(fetch_paged_rulebase, "__wrapped__")
+    assert not hasattr(_build_rulebase_page_payload, "__wrapped__")
+
+    res = await fetch_paged_rulebase(
+        PagerFakeApi(
+            {
+                0: {
+                    "uid": "layer-t",
+                    "name": "TracedLayer",
+                    "from": 1,
+                    "to": 1,
+                    "total": 1,
+                    "rulebase": [{"uid": "r-1", "name": "R1", "type": "access-rule", "rule-number": 1}],
+                }
+            }
+        ),
+        "mds1",
+        "Corp",
+        rulebase_type="access",
+        layer_uid="layer-t",
+        limit=10,
+    )
+    assert len(res.access_rules) == 1
+
+    # Dotted subnet-mask support comes from object_ipv4_bounds()
+    dotted_mask_net = CPObject.from_cp_dict(
+        "mds1",
+        "Corp",
+        {
+            "uid": "net-dotted",
+            "name": "NetDotted",
+            "type": "network",
+            "subnet4": "10.77.0.0",
+            "subnet-mask": "255.255.255.0",
+        },
+    )
+    rng_obj = CPObject.from_cp_dict(
+        "mds1",
+        "Corp",
+        {
+            "uid": "rng-1",
+            "name": "Range1",
+            "type": "address-range",
+            "ipv4-address-first": "10.77.1.10",
+            "ipv4-address-last": "10.77.1.20",
+        },
+    )
+    assert _object_matches_ip_or_subnet(dotted_mask_net, "10.77.0.42") is True
+    assert _object_matches_ip_or_subnet(dotted_mask_net, "10.77.0.0/25") is True
+    assert _object_matches_ip_or_subnet(rng_obj, "10.77.1.15") is True
+    assert _object_matches_ip_or_subnet(rng_obj, "10.77.1.25") is False

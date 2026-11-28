@@ -44,6 +44,7 @@ from arodonata.rulebase.numbering import (
     locate_rules_in_snapshot,
     number_layer_rulebase,
     number_package_rulebase,
+    resolve_package_identity,
 )
 from arodonata.rulebase.refresh import RulebaseRefreshService
 
@@ -139,29 +140,13 @@ class CachedRulebaseSource:
             for dom in dom_list:
                 if kind == "package":
                     pkg_snap = await self._cache.get_domain_rulebase_packages(mgmt_name, dom)
-                    pkg_uid_exact: str | None = None
-                    pkg_uid_ci: str | None = None
-                    for pl in pkg_snap.package_layers:
-                        if pl.package_uid == target or pl.package_name == target:
-                            pkg_uid_exact = pl.package_uid
-                            break
-                        if pkg_uid_ci is None and (
-                            pl.package_uid.lower() == target_low or pl.package_name.lower() == target_low
-                        ):
-                            pkg_uid_ci = pl.package_uid
-                    if pkg_uid_exact is None:
-                        for nr in pkg_snap.nat_rules:
-                            if nr.package_uid == target or nr.package_name == target:
-                                pkg_uid_exact = nr.package_uid
-                                break
-                            if pkg_uid_ci is None and (
-                                nr.package_uid.lower() == target_low or nr.package_name.lower() == target_low
-                            ):
-                                pkg_uid_ci = nr.package_uid
-                    if pkg_uid_exact is not None:
-                        exact_found.append((dom, pkg_uid_exact))
-                    elif pkg_uid_ci is not None:
-                        ci_found.append((dom, pkg_uid_ci))
+                    exact_match = resolve_package_identity(pkg_snap, target, case_insensitive=False)
+                    if exact_match is not None:
+                        exact_found.append((dom, exact_match[0]))
+                    else:
+                        ci_match = resolve_package_identity(pkg_snap, target, case_insensitive=True)
+                        if ci_match is not None:
+                            ci_found.append((dom, ci_match[0]))
                 else:
                     snap = await self._cache.get_domain_rulebase(mgmt_name, dom)
                     layer_uid_exact: str | None = None
@@ -293,34 +278,8 @@ class CachedRulebaseSource:
 
         snapshot = await self._cache.get_domain_rulebase(mgmt_name, domain_name)
         target = package.strip()
-        target_low = target.lower()
-        pkg_uid = target
-        resolved_pkg = False
-        for case_insensitive in (False, True):
-            for pl in snapshot.package_layers:
-                matched = (
-                    (pl.package_uid.lower() == target_low or pl.package_name.lower() == target_low)
-                    if case_insensitive
-                    else (pl.package_uid == target or pl.package_name == target)
-                )
-                if matched:
-                    pkg_uid = pl.package_uid
-                    resolved_pkg = True
-                    break
-            if resolved_pkg:
-                break
-            for nr in snapshot.nat_rules:
-                matched = (
-                    (nr.package_uid.lower() == target_low or nr.package_name.lower() == target_low)
-                    if case_insensitive
-                    else (nr.package_uid == target or nr.package_name == target)
-                )
-                if matched:
-                    pkg_uid = nr.package_uid
-                    resolved_pkg = True
-                    break
-            if resolved_pkg:
-                break
+        resolved = resolve_package_identity(snapshot, target)
+        pkg_uid = resolved[0] if resolved is not None else target
 
         st_slice = await self._cache.get_sync_state(
             mgmt_name,

@@ -1103,3 +1103,127 @@ async def test_scn_rule_010_1_case_insensitive_lookup_placeholder_precedence_and
     assert len(paged.sections) == 1
     assert paged.sections[0].rule_uids == ["r-fresh"]
     assert callable(_RulebasePageAccumulator.reset) and callable(_materialize_paged_rulebase)
+
+
+@pytest.mark.spec("SCN-RULE-011-1")
+def test_guarded_uid_name_fallbacks_and_shared_resolve_package_identity() -> None:
+    """SCN-RULE-011-1: Conflicting UIDs with identical or empty names never cross-match; resolve_package_identity is shared."""
+    from arodonata.rulebase.numbering import number_layer_rulebase, number_package_rulebase, resolve_package_identity
+
+    snap = DomainRulebaseSnapshot(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layers=[
+            RulebaseLayerEntry(
+                mgmt_name="mds1", domain_name="Corp", uid="l-a", name="SharedNet", rulebase_type="access"
+            ),
+            RulebaseLayerEntry(
+                mgmt_name="mds1", domain_name="Corp", uid="l-b", name="SharedNet", rulebase_type="access"
+            ),
+        ],
+        sections=[
+            RulebaseSectionEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-a",
+                layer_name="SharedNet",
+                rulebase_type="access",
+                uid="sec-a",
+                name="SecA",
+                position=1,
+            ),
+            RulebaseSectionEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-b",
+                layer_name="SharedNet",
+                rulebase_type="access",
+                uid="sec-b",
+                name="SecB",
+                position=1,
+            ),
+        ],
+        access_rules=[
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-a",
+                layer_name="SharedNet",
+                uid="r-a",
+                name="RuleA",
+                position=1,
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-b",
+                layer_name="SharedNet",
+                uid="r-b",
+                name="RuleB",
+                position=1,
+            ),
+            # Empty UID + empty name must never match a valid layer or empty target
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="",
+                layer_name="",
+                uid="r-orphan",
+                name="Orphan",
+                position=2,
+            ),
+        ],
+        package_layers=[
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-a",
+                package_name="SharedPkg",
+                rulebase_type="access",
+                layer_uid="l-a",
+                layer_name="SharedNet",
+                position=1,
+            ),
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-b",
+                package_name="SharedPkg",
+                rulebase_type="access",
+                layer_uid="l-b",
+                layer_name="SharedNet",
+                position=1,
+            ),
+        ],
+        nat_rules=[
+            NatRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-a",
+                package_name="SharedPkg",
+                uid="nat-a",
+                name="NatA",
+                position=1,
+            ),
+            NatRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-b",
+                package_name="SharedPkg",
+                uid="nat-b",
+                name="NatB",
+                position=1,
+            ),
+        ],
+    )
+
+    rb_a = number_layer_rulebase(snap, "l-a")
+    assert [r.uid for r in rb_a.rules] == ["r-a"]
+    assert [s.uid for s in rb_a.sections] == ["sec-a"]
+
+    nat_a = number_package_rulebase(snap, "pkg-a", rulebase_type="nat")
+    assert [r.uid for r in nat_a.rules] == ["nat-a"]
+
+    assert resolve_package_identity(snap, "   ") is None
+    assert resolve_package_identity(snap, "pkg-b") == ("pkg-b", "SharedPkg")
+    assert number_layer_rulebase(snap, "").rules == []

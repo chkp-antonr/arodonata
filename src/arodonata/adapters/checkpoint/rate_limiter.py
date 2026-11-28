@@ -19,6 +19,7 @@ import arlogi
 
 from arodonata.core.errors import AuthenticationError, LockAcquisitionError, RateLimitTimeoutError
 from arodonata.core.ports import LockPort
+from arodonata.core.primitives import canonicalize_host
 from arodonata.core.telemetry import span_attrs, traced
 
 logger = arlogi.get_logger(__name__)
@@ -168,7 +169,8 @@ class RateLimiter:
         timeout: float | None = None,
     ) -> AsyncIterator[int]:
         """Acquire a concurrency slot for `mds_ip` in FIFO order and release on exit."""
-        target_ip = (mds_ip or "default").strip()
+        raw_ip = (mds_ip or "").strip()
+        target_ip = canonicalize_host(raw_ip) if raw_ip else "default"
         budget = float(timeout) if timeout is not None else self._slot_timeout
         deadline = self._monotonic() + budget
         span_attrs(mds_ip=target_ip, concurrent_limit=self._concurrent_limit)
@@ -245,7 +247,8 @@ class LoginGate:
 
     def record_cooldown(self, mds_ip: str, cooldown_seconds: float, *, principal: str | None = None) -> None:
         """Record a shared throttle or backoff cooldown window for `mds_ip` (`W4`)."""
-        target_ip = (mds_ip or "default").strip()
+        raw_ip = (mds_ip or "").strip()
+        target_ip = canonicalize_host(raw_ip) if raw_ip else "default"
         wait_sec = max(0.0, float(cooldown_seconds))
         clean_principal = principal.strip() if isinstance(principal, str) and principal.strip() else None
         candidate = self._monotonic() + wait_sec
@@ -273,7 +276,8 @@ class LoginGate:
         wait_timeout: float = 900.0,
     ) -> AsyncIterator[str]:
         """Serialize login execution for `mds_ip` across in-process coroutines and distributed workers."""
-        target_ip = (mds_ip or "default").strip()
+        raw_ip = (mds_ip or "").strip()
+        target_ip = canonicalize_host(raw_ip) if raw_ip else "default"
         budget = max(0.01, float(wait_timeout))
         deadline = self._monotonic() + budget
         local_lock = self._local_locks[target_ip]

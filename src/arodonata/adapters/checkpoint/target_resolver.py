@@ -22,6 +22,7 @@ from arodonata.core.errors import ServerIdentityError, ValidationError
 from arodonata.core.models.common import ApiCallResult
 from arodonata.core.models.domains import DomainInfo
 from arodonata.core.ports import DomainCachePort, SidCachePort
+from arodonata.core.primitives import canonicalize_host
 from arodonata.core.services._domain_discovery import discover_mds_domains, fetch_global_domain_entry
 
 # Canonical logger shared across `sessions`, `session_cleaner`, and `target_resolver` so
@@ -35,13 +36,7 @@ class TargetResolverCachePort(DomainCachePort, SidCachePort, Protocol):
 
 def _canonicalize_host(host: str) -> str:
     """Normalize an IP literal (IPv4/IPv6) or hostname into canonical lowercase string form."""
-    cleaned = host.strip()
-    if cleaned.startswith("[") and cleaned.endswith("]"):
-        cleaned = cleaned[1:-1].strip()
-    try:
-        return str(ipaddress.ip_address(cleaned))
-    except ValueError:
-        return cleaned.lower()
+    return canonicalize_host(host)
 
 
 def _is_ip_literal(host: str) -> bool:
@@ -57,11 +52,11 @@ def _is_ip_literal(host: str) -> bool:
 
 
 def resolve_tls_identity_host(raw_host: str | None, pinned_ip: str) -> str | None:
-    """Return `raw_host` when it is a non-IP hostname that resolved to a different `pinned_ip`."""
+    """Return canonical lowercase `raw_host` when it is a non-IP hostname that resolved to `pinned_ip`."""
     if not raw_host:
         return None
-    cleaned = raw_host.strip()
-    if not cleaned or cleaned == pinned_ip or _is_ip_literal(cleaned):
+    cleaned = canonicalize_host(raw_host)
+    if not cleaned or cleaned == canonicalize_host(pinned_ip) or _is_ip_literal(cleaned):
         return None
     return cleaned
 
@@ -285,6 +280,7 @@ async def validate_explicit_server_ip(
             )
             trusted_ips, cached_domains = await collect_hosts_fn(mgmt_name, endpoint.host)
 
+    endpoint_resolved: set[str] = set()
     if not _is_ip_literal(endpoint.host):
         endpoint_resolved = await _resolve_hostname_ips(endpoint.host)
         trusted_ips.update(endpoint_resolved)
@@ -307,7 +303,40 @@ async def validate_explicit_server_ip(
             f"Known trusted hosts: {sorted(trusted_ips)}."
         )
     resolved_mds_ip = resolve_active_mds_ip_for_target(pinned_target, endpoint.host, cached_domains)
+    if _is_ip_literal(resolved_mds_ip):
+        resolved_mds_ip = canonicalize_host(resolved_mds_ip)
+    elif canonicalize_host(resolved_mds_ip) == canonicalize_host(endpoint.host) and endpoint_resolved:
+        resolved_mds_ip = sorted(endpoint_resolved)[0]
+    else:
+        mds_resolved = await _resolve_hostname_ips(resolved_mds_ip)
+        resolved_mds_ip = sorted(mds_resolved)[0] if mds_resolved else canonicalize_host(resolved_mds_ip)
     return pinned_target, resolved_mds_ip, endpoint.port
+
+
+async def resolve_default_target_ips(
+    raw_target: str,
+    raw_mds: str,
+    endpoint_port: int,
+) -> tuple[str, str, int]:
+    """Resolve and pin default `raw_target` and `raw_mds` hosts to canonical IPs (failing closed on DNS miss)."""
+    cleaned_target = raw_target.strip()
+    if _is_ip_literal(cleaned_target):
+        target_ip = canonicalize_host(cleaned_target)
+    else:
+        resolved_targets = await _resolve_hostname_ips(cleaned_target)
+        if not resolved_targets:
+            raise ValidationError(f"Unable to resolve management server hostname {raw_target!r} to an IP address.")
+        target_ip = sorted(resolved_targets)[0]
+
+    cleaned_mds = raw_mds.strip()
+    if _is_ip_literal(cleaned_mds):
+        mds_ip = canonicalize_host(cleaned_mds)
+    elif canonicalize_host(cleaned_mds) == canonicalize_host(cleaned_target):
+        mds_ip = target_ip
+    else:
+        resolved_mds = await _resolve_hostname_ips(cleaned_mds)
+        mds_ip = sorted(resolved_mds)[0] if resolved_mds else canonicalize_host(cleaned_mds)
+    return target_ip, mds_ip, endpoint_port
 
 
 async def resolve_failover_domain_ip(
@@ -323,9 +352,10 @@ async def resolve_failover_domain_ip(
     refreshed = await refresh_domain_fn(mgmt_name, dom_key)
     if refreshed is None or not refreshed.active_ip:
         return None
-    if require_change and refreshed.active_ip == target_ip:
+    cleaned_target = canonicalize_host(target_ip)
+    if require_change and canonicalize_host(refreshed.active_ip) == cleaned_target:
         return None
-    if refreshed.active_ip != target_ip:
+    if canonicalize_host(refreshed.active_ip) != cleaned_target:
         logger.debug(
             f"Domain '{mgmt_name}:{dom_key}' active server {reason}: "
             f"{target_ip} -> {refreshed.active_ip}; retrying login.",
@@ -347,6 +377,7 @@ __all__ = [
     "fetch_domain_topology_from_mds",
     "logger",
     "resolve_active_mds_ip_for_target",
+    "resolve_default_target_ips",
     "resolve_failover_domain_ip",
     "validate_explicit_server_ip",
 ]

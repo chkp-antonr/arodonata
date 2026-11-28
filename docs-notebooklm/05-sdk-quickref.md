@@ -23,8 +23,8 @@ def logout_sid(self, mgmt_name: str, sid: str, *, server_ip: str | None = None) 
 def auth_context(self, auth: AuthContext | None = None, *, username: str | None = None, password: str | None = None, api_key: str | None = None, user_id: str | None = None) -> Iterator[AuthContext]
 def user_context(self, user: UserContext | None = None, *, user_id: str | None = None, username: str | None = None, session_name: str | None = None, session_description: str | None = None, client_id: str | None = None, extra: dict[str, Any] | None = None) -> Iterator[UserContext]
 async def write_session(self, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, publish_on_exit: bool = True) -> AsyncIterator[WriteSession]
-async def publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, timeout: float | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False, allow_stale: bool = False) -> ApiCallResult
-async def discard_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False) -> ApiCallResult
+async def publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionPublishOptions]) -> ApiCallResult
+async def discard_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionDiscardOptions]) -> ApiCallResult
 ```
 
 ### Inventory, Cache, Search & CRUD
@@ -308,10 +308,10 @@ async def plan(self, template: dict[str, Any] | str, *, on_name_conflict: NameCo
 async def apply(self, plan: Plan, *, force: bool = False, no_publish: bool = False, keep_session: bool = False, retry_remaining: int = 0, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None) -> ApplyReport
 async def stream_apply(self, plan: Plan, *, force: bool = False, no_publish: bool = False, keep_session: bool = False, retry_remaining: int = 0, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None) -> AsyncIterator[CPCRUDEvent]
 def inverse(self, plan: Plan, report: ApplyReport | None = None) -> dict[str, Any]
-async def publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, timeout: float | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False, allow_stale: bool = False, baseline_readable: bool | None = None, baseline_session_uid: str | None = None, baseline_published_at: datetime | None = None) -> ApiCallResult
-async def stream_publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, timeout: float | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False, allow_stale: bool = False, baseline_readable: bool | None = None, baseline_session_uid: str | None = None, baseline_published_at: datetime | None = None) -> AsyncIterator[CPCRUDEvent]
+async def publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionPublishOptions]) -> ApiCallResult
+async def stream_publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionPublishOptions]) -> AsyncIterator[CPCRUDEvent]
 def notify_sid_logged_out(self, mgmt_name: str, sid: str) -> None
-async def discard_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False) -> ApiCallResult
+async def discard_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionDiscardOptions]) -> ApiCallResult
 ```
 
 ## 6. `ApiReferenceEngine` & Offline Reference (`arodonata.api_reference`)

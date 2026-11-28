@@ -426,9 +426,27 @@ class ApiReferenceEngine:
             )
             return res.model_dump(mode="json")
 
-        eff_payload = payload if isinstance(payload, dict) else {}
+        if payload is not None and not isinstance(payload, dict):
+            res = ApiPayloadValidationResult(
+                valid=False,
+                command=raw_cmd["name"],
+                target_version=eff_version,
+                error_count=1,
+                errors=[
+                    ApiValidationIssue(
+                        code="invalid_type",
+                        message=(
+                            f"Invalid root payload type {type(payload).__name__!r} for command {raw_cmd['name']!r}; "
+                            "expected a JSON object (dict) or None."
+                        ),
+                    )
+                ],
+            )
+            return res.model_dump(mode="json")
+
+        eff_payload: dict[str, Any] = payload if payload is not None else {}
         described = self._describe_single(
-            raw_cmd["name"], version=eff_version, resolve_nested=True, include_examples=False
+            raw_cmd["name"], version=eff_version, resolve_nested=False, include_examples=False
         )
         assert described is not None
 

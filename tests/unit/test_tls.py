@@ -642,3 +642,36 @@ def test_atomic_multi_key_tofu_and_symmetric_hostname_binding(tmp_path: Path) ->
     # Subsequent IP change to 10.0.0.81 presenting rogue cert must fail closed due to bound hostname entry
     with pytest.raises(CertificateMismatchError):
         sym_policy.verify_der("10.0.0.81", 443, der_mitm, identity_host="mds.example.com")
+
+
+@pytest.mark.spec("SCN-TRANS-009-1")
+def test_tls_case_insensitive_hostname_pins_and_trust_store(tmp_path: Path) -> None:
+    """SCN-TRANS-009-1: Mixed-case DNS hostnames normalize to lowercase RFC-1035 pin/store keys."""
+    from arodonata.adapters.checkpoint.tls import format_host_port
+
+    der_legit = b"legit-mgmt-cert-case-test"
+    der_rogue = b"rogue-mgmt-cert-case-test"
+    fp_legit = compute_der_fingerprint(der_legit)
+
+    assert format_host_port("MGMT.EXAMPLE.COM", 443) == "mgmt.example.com:443"
+    assert format_host_port("[2001:0DB8::1]:8443", 443) == "[2001:db8::1]:8443"
+
+    pinned_policy = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "pinned_case.json",
+        pinned_fingerprints=f"mgmt.example.com:443={fp_legit}",
+    )
+    assert pinned_policy.verify_der("MGMT.EXAMPLE.COM", 443, der_legit) == fp_legit
+    assert pinned_policy.verify_der("10.0.0.50", 443, der_legit, identity_host="MGMT.EXAMPLE.COM") == fp_legit
+    with pytest.raises(CertificateMismatchError):
+        pinned_policy.verify_der("MGMT.EXAMPLE.COM", 443, der_rogue)
+    with pytest.raises(CertificateMismatchError):
+        pinned_policy.verify_der("10.0.0.50", 443, der_rogue, identity_host="MGMT.EXAMPLE.COM")
+
+    tofu_path = tmp_path / "tofu_case.json"
+    tofu_policy = TrustPolicy(mode="tofu", known_hosts_path=tofu_path)
+    assert tofu_policy.verify_der("10.0.0.50", 443, der_legit, identity_host="MGMT.EXAMPLE.COM") == fp_legit
+    store = TrustStore(path=tofu_path)
+    assert "mgmt.example.com:443" in store.entries
+    assert "MGMT.EXAMPLE.COM:443" not in store.entries
+    assert store.get("MGMT.EXAMPLE.COM", 443) is not None

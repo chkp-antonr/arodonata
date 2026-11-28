@@ -5513,3 +5513,530 @@ def test_scn_topo_024_3_exclusion_group_same_if_summary_scoring_and_case_insensi
     assert is_standby is True
     assert any(d.code == "admin_standby_dynamic" for d in deltas)
     assert warns == []
+
+
+@pytest.mark.spec("SCN-TOPO-025-1")
+@pytest.mark.asyncio
+async def test_active_global_write_session_isolated_from_non_global_sql_topology_refresh() -> None:
+    """SCN-TOPO-025-1: Active Global WriteSession neither leaks into Corp SQL topology cache nor leaks SID on failure."""
+    from arodonata.adapters.storage import DatabaseManager, SqlCacheAdapter, SqlLockAdapter
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.context import SessionOverlay, WriteSession, write_session_context
+    from arodonata.core.models.assets import Asset
+    from arodonata.core.models.common import ApiCallResult, ApiQueryResult
+    from arodonata.core.models.domains import DomainInfo
+    from arodonata.core.models.objects import CPObject
+    from arodonata.core.services.asset_service import AssetRefreshService
+    from arodonata.core.services.domain_service import DomainService
+    from arodonata.core.services.object_service import ObjectService
+    from arodonata.core.services.sync_coordinator import DomainSyncCoordinator
+    from arodonata.core.services.topology_service import TopologyService
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+
+    global_queries: list[tuple[str, str | None]] = []
+
+    class _IsolationApi:
+        async def api_call(
+            self,
+            mgmt_name: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            domain: str | None = None,
+            sid: str | None = None,
+            server_ip: str | None = None,
+            wait_for_task: bool = True,
+            timeout: float | None = None,
+        ) -> ApiCallResult:
+            if command == "show-last-published-session":
+                return ApiCallResult(success=True, data={"uid": "pub-1"})
+            if command == "show-session":
+                return ApiCallResult(success=True, data={"locks": 0, "changes": 0, "number-of-published-changes": 0})
+            if command == "show-object":
+                if domain == "Global":
+                    global_queries.append((command, domain))
+                    return ApiCallResult(
+                        success=True,
+                        data={
+                            "uid": "glob-grp-1",
+                            "name": "G_Net",
+                            "type": "network",
+                            "subnet4": "192.168.99.0",
+                            "mask-length4": 24,
+                            "domain": {"name": "Global", "domain-type": "global domain"},
+                        },
+                    )
+                return ApiCallResult(success=False, status_code=404, error_message="not found")
+            if command == "show-simple-gateway":
+                return ApiCallResult(
+                    success=True,
+                    data={
+                        "uid": "gw-corp-1",
+                        "name": "gw-corp",
+                        "type": "simple-gateway",
+                        "interfaces": [
+                            {
+                                "name": "eth1",
+                                "ipv4-address": "10.1.0.1",
+                                "ipv4-network-mask": "255.255.255.0",
+                                "topology": "internal",
+                                "topology-settings": {
+                                    "ip-address-behind-this-interface": "specific",
+                                    "specific-network": {"uid": "glob-grp-1", "name": "G_Net"},
+                                },
+                            }
+                        ],
+                    },
+                )
+            return ApiCallResult(success=True, data={})
+
+        async def api_query(self, mgmt_name: str, command: str, **kwargs: Any) -> ApiQueryResult:
+            if command == "show-objects" and kwargs.get("domain") == "Global":
+                global_queries.append((command, "Global"))
+            if command == "show-gateways-and-servers" and kwargs.get("domain") == "Corp":
+                return ApiQueryResult(
+                    success=True,
+                    objects=[
+                        {
+                            "uid": "gw-corp-1",
+                            "name": "gw-corp",
+                            "type": "simple-gateway",
+                            "ipv4-address": "10.1.0.1",
+                        }
+                    ],
+                    total=1,
+                )
+            return ApiQueryResult(success=True, objects=[], total=0)
+
+    api = _IsolationApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    ds = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)  # type: ignore[arg-type]
+    ds.tracker.mark_refreshed("mds1")
+    await cache.upsert_domains(
+        [
+            DomainInfo(mgmt_name="mds1", uid="d-glob", name="Global", is_global=True, active_ip="10.0.0.1"),
+            DomainInfo(mgmt_name="mds1", uid="d-corp", name="Corp", active_ip="10.0.0.2", active_mds_ip="10.0.0.1"),
+        ]
+    )
+    await cache.replace_domain_objects(
+        "mds1",
+        "Global",
+        [
+            CPObject.from_cp_dict(
+                "mds1",
+                "Global",
+                {
+                    "uid": "glob-grp-1",
+                    "name": "G_Net",
+                    "type": "network",
+                    "subnet4": "10.200.0.0",
+                    "mask-length4": 16,
+                },
+            )
+        ],
+        types=["network"],
+    )
+    await cache.replace_domain_assets(
+        "mds1",
+        "Corp",
+        [
+            Asset(
+                id="mds1:Corp:gw-corp-1",
+                asset_id="mds1:Corp:gw-corp-1",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="gw-corp-1",
+                name="gw-corp",
+                type="simple-gateway",
+                ipv4_address="10.1.0.1",
+                interfaces=[
+                    {
+                        "name": "eth1",
+                        "ipv4-address": "10.1.0.1",
+                        "ipv4-network-mask": "255.255.255.0",
+                        "topology": "internal",
+                        "topology-settings": {
+                            "ip-address-behind-this-interface": "network defined by topology",
+                            "specific-network": {"uid": "glob-grp-1", "name": "G_Net"},
+                        },
+                    }
+                ],
+            )
+        ],
+    )
+    coord = DomainSyncCoordinator(
+        settings=settings,
+        api=api,
+        cache=cache,
+        lock_port=lock_port,
+        domain_service=ds,  # type: ignore[arg-type]
+    )
+    asset_svc = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)  # type: ignore[arg-type]
+    obj_svc = ObjectService(settings=settings, api=api, cache=cache, coordinator=coord)  # type: ignore[arg-type]
+    topo_svc = TopologyService(
+        settings=settings,
+        api=api,  # type: ignore[arg-type]
+        cache=cache,
+        coordinator=coord,
+        asset_service=asset_svc,
+        object_service=obj_svc,
+    )
+
+    global_ws = WriteSession(
+        mgmt_name="mds1",
+        domain_name="Global",
+        sid="global-ws-secret-sid-999",
+        server_ip="10.0.0.1",
+        overlay=SessionOverlay(mgmt_name="mds1", domain_name="Global"),
+    )
+    with write_session_context(global_ws):
+        await topo_svc.refresh_topology(domains=["Corp"], mode="force")
+
+        assert global_queries == []
+        entries = await cache.get_gateway_topology(mgmt_name="mds1", domain_name="Corp")
+        cidrs = {e.cidr_or_range for e in entries}
+        assert "10.200.0.0/16" in cidrs
+        assert "192.168.99.0/24" not in cidrs
+
+        # Targeted refresh failure also redacts the active Global WriteSession SID
+        async def _boom_detail(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("failed with sid=global-ws-secret-sid-999")
+
+        api.api_call = _boom_detail  # type: ignore[method-assign]
+        events = [
+            ev async for ev in topo_svc.stream_refresh_topology(domains=["Corp"], gateways=["gw-corp"], mode="force")
+        ]
+        failed_ev = [e for e in events if getattr(e, "error", None)]
+        assert failed_ev
+        assert "global-ws-secret-sid-999" not in str(failed_ev[0].error)
+
+    await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-025-2")
+def test_clish_show_route_parses_ospf_bgp_subtypes_and_rejects_inactive_lowercase_i() -> None:
+    """SCN-TOPO-025-2: parse_clish_show_route parses O IA/O E1/O N2/B D and ignores lowercase inactive i routes."""
+    from arodonata.core.services.topology.route_parsers import parse_clish_show_route
+
+    clish_out = (
+        "Codes: C - Connected, S - Static, R - RIP, B - BGP,\n"
+        "       O - OSPF, i - Inactive\n"
+        "O IA 10.10.0.0/16 via 172.16.0.1, eth1, cost 20, age 100\n"
+        "O E1 10.20.0.0/16 via 172.16.0.2, eth2, cost 30, age 50\n"
+        "O N2 10.30.0.0/16 via 172.16.0.3, eth3, cost 40, age 60\n"
+        "B D  0.0.0.0/0 via 203.0.113.1, eth0, age 99\n"
+        "i    10.99.0.0/16 via 172.16.0.9, eth9, cost 10\n"
+        "i    10.98.0.0/16 is directly connected, eth9\n"
+    )
+    parsed = parse_clish_show_route(clish_out)
+    by_dest = {str(r.destination): r for r in parsed}
+
+    assert by_dest["10.10.0.0/16"].source_type == "ospf_route"
+    assert by_dest["10.10.0.0/16"].protocol_label == "clish:O IA"
+    assert by_dest["10.20.0.0/16"].source_type == "ospf_route"
+    assert by_dest["10.20.0.0/16"].protocol_label == "clish:O E1"
+    assert by_dest["10.30.0.0/16"].source_type == "ospf_route"
+    assert by_dest["10.30.0.0/16"].protocol_label == "clish:O N2"
+    assert by_dest["0.0.0.0/0"].source_type == "bgp_route"
+    assert by_dest["0.0.0.0/0"].protocol_label == "clish:B D"
+    assert "10.99.0.0/16" not in by_dest
+    assert "10.98.0.0/16" not in by_dest
+
+
+@pytest.mark.spec("SCN-TOPO-025-3")
+async def test_reconciliation_wildcard_trust_static_and_ecmp_memoization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-TOPO-025-3: Wildcard annotations & trust_static_topology=False in Phases 1-3; tied ECMP & dst cache."""
+    from types import SimpleNamespace
+
+    from arodonata.core.config import TopologyConfidenceWeights
+    from arodonata.core.models.topology import (
+        GatewayTopologyEntry,
+        TopologyAnnotation,
+    )
+    from arodonata.core.services.topology import flow_matching, reconciler, scoring
+    from arodonata.core.services.topology._shared import _ResolvedEndpointInterval
+
+    gw = Asset(
+        mgmt_name="mds-1",
+        domain_name="Corp",
+        id="gw-1",
+        asset_id="gw-1",
+        uid="gw-uid-1",
+        name="gw-corp",
+        type="simple-gateway",
+        ipv4_address="192.0.2.1",
+    )
+    weights = TopologyConfidenceWeights()
+
+    static_default = GatewayTopologyEntry(
+        mgmt_name="mds-1",
+        domain_name="Corp",
+        gateway_uid="gw-uid-1",
+        gateway_name="gw-corp",
+        gateway_type="simple-gateway",
+        interface_name="eth0",
+        cidr_or_range="0.0.0.0/0",
+        ip_first_int=0,
+        ip_last_int=0xFFFFFFFF,
+        prefix_len=0,
+        topology_zone="external",
+        source_type="external_interface",
+        source_ref="eth0",
+    )
+    live_default_eth9 = GatewayTopologyEntry(
+        mgmt_name="mds-1",
+        domain_name="Corp",
+        gateway_uid="gw-uid-1",
+        gateway_name="gw-corp",
+        gateway_type="simple-gateway",
+        interface_name="eth9",
+        cidr_or_range="0.0.0.0/0",
+        ip_first_int=0,
+        ip_last_int=0xFFFFFFFF,
+        prefix_len=0,
+        topology_zone="external",
+        source_type="gaia_static_route",
+        source_ref="clish",
+    )
+    static_eth2 = GatewayTopologyEntry(
+        mgmt_name="mds-1",
+        domain_name="Corp",
+        gateway_uid="gw-uid-1",
+        gateway_name="gw-corp",
+        gateway_type="simple-gateway",
+        interface_name="eth2",
+        cidr_or_range="10.2.0.0/24",
+        ip_first_int=0x0A020000,
+        ip_last_int=0x0A0200FF,
+        prefix_len=24,
+        topology_zone="internal",
+        source_type="interface_specific",
+        source_ref="eth2",
+    )
+    route_eth1_extra = GatewayTopologyEntry(
+        mgmt_name="mds-1",
+        domain_name="Corp",
+        gateway_uid="gw-uid-1",
+        gateway_name="gw-corp",
+        gateway_type="simple-gateway",
+        interface_name="eth1",
+        cidr_or_range="10.1.0.0/24",
+        ip_first_int=0x0A010000,
+        ip_last_int=0x0A0100FF,
+        prefix_len=24,
+        topology_zone="internal",
+        source_type="gaia_static_route",
+        source_ref="clish",
+    )
+    ann_eth2_wild = TopologyAnnotation(
+        mgmt_name="mds-1",
+        domain_name="Corp",
+        gateway_uid="gw-uid-1",
+        gateway_name="gw-corp",
+        interface_name="eth2",
+        cidr_or_range="*",
+        disposition="standby_dynamic",
+    )
+    ann_eth0_wild = TopologyAnnotation(
+        mgmt_name="mds-1",
+        domain_name="Corp",
+        gateway_uid="gw-uid-1",
+        gateway_name="gw-corp",
+        interface_name="eth0",
+        cidr_or_range="*",
+        disposition="ignore",
+    )
+    _, _, ann_by_if_cidr, ann_by_if_wildcard = scoring._index_annotations_for_gateway([ann_eth2_wild, ann_eth0_wild])
+
+    p1 = reconciler._reconcile_default_route(
+        gw,
+        static_entries=[static_default],
+        route_entries=[live_default_eth9],
+        ann_by_if_cidr=ann_by_if_cidr,
+        ann_by_if_wildcard=ann_by_if_wildcard,
+        gw_trust_static=None,
+        if_trust_static={},
+        weights=weights,
+    )
+    assert len(p1) == 1
+    assert p1[0].suppressed_by_annotation is True
+    assert p1[0].annotation_disposition == "ignore"
+
+    p2, mismatched_routed = reconciler._reconcile_static_against_routes(
+        gw,
+        static_internal=[static_eth2],
+        route_internal=[],
+        route_by_if={},
+        ann_by_if_cidr=ann_by_if_cidr,
+        ann_by_if_wildcard=ann_by_if_wildcard,
+        gw_trust_static=None,
+        if_trust_static={},
+        weights=weights,
+    )
+    assert mismatched_routed == set()
+    assert len(p2) == 1
+    assert p2[0].suppressed_by_annotation is True
+    assert p2[0].annotation_disposition == "standby_dynamic"
+
+    p3 = reconciler._reconcile_routes_against_static(
+        gw,
+        route_entries=[route_eth1_extra],
+        static_by_if={},
+        norm_ifs_by_name={"eth1": SimpleNamespace(behind_mode="specific")},  # type: ignore[dict-item]
+        mismatched_routed_if_cidrs=set(),
+        ann_by_if_cidr=ann_by_if_cidr,
+        ann_by_if_wildcard=ann_by_if_wildcard,
+        gw_trust_static=None,
+        if_trust_static={"eth1": False},
+        weights=weights,
+    )
+    assert len(p3) == 1
+    assert p3[0].discrepancy_type == "missing_in_topology"
+    assert p3[0].suppressed_by_annotation is True
+    assert p3[0].severity == "info"
+
+    # ECMP tied routes on eth1 and eth2 + memoization of dst_matches across repeated dst endpoints
+    ecmp_eth1 = GatewayTopologyEntry(
+        mgmt_name="mds-1",
+        domain_name="Corp",
+        gateway_uid="gw-uid-1",
+        gateway_name="gw-corp",
+        gateway_type="simple-gateway",
+        interface_name="eth1",
+        cidr_or_range="10.50.0.0/16",
+        ip_first_int=0x0A320000,
+        ip_last_int=0x0A32FFFF,
+        prefix_len=16,
+        topology_zone="internal",
+        source_type="ospf_route",
+        source_ref="clish",
+    )
+    ecmp_eth2 = GatewayTopologyEntry(
+        mgmt_name="mds-1",
+        domain_name="Corp",
+        gateway_uid="gw-uid-1",
+        gateway_name="gw-corp",
+        gateway_type="simple-gateway",
+        interface_name="eth2",
+        cidr_or_range="10.50.0.0/16",
+        ip_first_int=0x0A320000,
+        ip_last_int=0x0A32FFFF,
+        prefix_len=16,
+        topology_zone="internal",
+        source_type="ospf_route",
+        source_ref="clish",
+    )
+    unique_dst = GatewayTopologyEntry(
+        mgmt_name="mds-1",
+        domain_name="Corp",
+        gateway_uid="gw-uid-1",
+        gateway_name="gw-corp",
+        gateway_type="simple-gateway",
+        interface_name="eth3",
+        cidr_or_range="10.60.0.0/16",
+        ip_first_int=0x0A3C0000,
+        ip_last_int=0x0A3CFFFF,
+        prefix_len=16,
+        topology_zone="internal",
+        source_type="ospf_route",
+        source_ref="clish",
+    )
+    gw_entries = [ecmp_eth1, ecmp_eth2, unique_dst]
+
+    # 1. Both tied ECMP interfaces returned by _locate_intervals_on_gateway
+    ecmp_ep = _ResolvedEndpointInterval(
+        query_raw="10.50.1.0/24",
+        cidr_or_range="10.50.1.0/24",
+        ip_first_int=0x0A320100,
+        ip_last_int=0x0A3201FF,
+    )
+    located = scoring._locate_intervals_on_gateway(
+        ecmp_ep,
+        gw_entries,
+        external_if_names=set(),
+        has_live_routes=True,
+        ann_by_if_cidr={},
+        weights=weights,
+        gw_trust_static=True,
+        if_trust_static={},
+        internal_live_entries=gw_entries,
+        internal_static_entries=[],
+    )
+    assert [m.interface_name for m in located] == ["eth1", "eth2"]
+
+    # 2. Same-prefix ECMP self-match suppressed; cross-interface dst_matches memoized
+    calls = 0
+    orig_locate = flow_matching._locate_intervals_on_gateway
+
+    def _counting_locate(*args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal calls
+        calls += 1
+        return orig_locate(*args, **kwargs)
+
+    monkeypatch.setattr(flow_matching, "_locate_intervals_on_gateway", _counting_locate)
+
+    ep_src_1 = _ResolvedEndpointInterval(
+        query_raw="10.50.1.1",
+        cidr_or_range="10.50.1.1/32",
+        ip_first_int=0x0A320101,
+        ip_last_int=0x0A320101,
+    )
+    ep_src_2 = _ResolvedEndpointInterval(
+        query_raw="10.50.2.1",
+        cidr_or_range="10.50.2.1/32",
+        ip_first_int=0x0A320201,
+        ip_last_int=0x0A320201,
+    )
+    ep_dst = _ResolvedEndpointInterval(
+        query_raw="10.60.1.1",
+        cidr_or_range="10.60.1.1/32",
+        ip_first_int=0x0A3C0101,
+        ip_last_int=0x0A3C0101,
+    )
+    # Self-match on identical ECMP prefix produces zero cross-interface flows
+    self_flows = flow_matching._match_l3_cross_interface_flows(
+        src_intervals=[ep_src_1],
+        dst_intervals=[ep_src_2],
+        gw_entries=gw_entries,
+        external_if_names=set(),
+        has_live_routes=True,
+        ann_by_if_cidr={},
+        weights=weights,
+        gw_trust_static=True,
+        if_trust_static={},
+        internal_live=gw_entries,
+        internal_static=[],
+        include_standby=True,
+        seen_flow_keys=set(),
+    )
+    assert self_flows == []
+
+    calls = 0
+    seen_flows: set[tuple[str, str, str, str, str, str]] = set()
+    real_flows = flow_matching._match_l3_cross_interface_flows(
+        src_intervals=[ep_src_1, ep_src_2],
+        dst_intervals=[ep_dst],
+        gw_entries=gw_entries,
+        external_if_names=set(),
+        has_live_routes=True,
+        ann_by_if_cidr={},
+        weights=weights,
+        gw_trust_static=True,
+        if_trust_static={},
+        internal_live=gw_entries,
+        internal_static=[],
+        include_standby=True,
+        seen_flow_keys=seen_flows,
+    )
+    assert {(f.src_interface, f.dst_interface) for f in real_flows} == {
+        ("eth1", "eth3"),
+        ("eth2", "eth3"),
+    }
+    # 2 src lookups + 1 memoized dst lookup = 3 total calls instead of 4
+    assert calls == 3

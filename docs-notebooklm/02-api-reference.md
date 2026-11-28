@@ -5,7 +5,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 ## Package Map
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 1 module(s)
-- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 54 module(s)
+- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 59 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 29 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 23 module(s)
@@ -2452,6 +2452,10 @@ Return `True` if `command` is a read-only Check Point Web API command (`C8`).
 
 Validate and normalize a Check Point Web API command name against `^[a-z0-9]+(-[a-z0-9]+)*$`.
 
+##### `def canonicalize_host(host: str) -> str`
+
+Normalize an IPv4/IPv6 literal (unbracketed, RFC-5952 compressed) or DNS hostname (lowercase).
+
 ##### `def format_host_attr_for_url(host: str) -> str`
 
 Wrap raw IPv6 literal in brackets `[...]` for URL/key construction.
@@ -2714,6 +2718,14 @@ Record that `mgmt_name`'s domain list was refreshed at `refreshed_at`.
 
 When `target_seq` is provided and an invalidation occurred after `target_seq`
 (either globally or for `mgmt_name`), the mid-flight invalidation is preserved.
+
+###### `def mark_failed(self, mgmt_name: str, failed_at: datetime | None = None) -> datetime`
+
+Record that `mgmt_name`'s domain discovery failed at `failed_at` (for retry cooldown).
+
+###### `def last_failed_at(self, mgmt_name: str) -> datetime | None`
+
+Return the last recorded in-memory domain-discovery failure timestamp for `mgmt_name`.
 
 ###### `def invalidate(self, mgmt_name: str | None = None) -> None`
 
@@ -3138,35 +3150,124 @@ Fetch a single `CPService` by `(mgmt_name, domain, uid)`, checking active `Write
 ```
 Merge active `WriteSession` overlay from `contextvars` onto `cached_services`.
 
-### `arodonata/core/services/sync_coordinator.py`
+### `arodonata/core/services/sync/__init__.py`
+
+Decomposed domain synchronization coordinator subpackage (`arodonata.core.services.sync`).
+
+_No public classes or functions in this module._
+
+### `arodonata/core/services/sync/coordinator.py`
 
 Unified domain synchronization coordinator (`DomainSyncCoordinator`).
 
-Coordinates multi-domain cache synchronization across `"domains"`, `"objects"`, `"services"`,
-`"assets"`, and `"rulebase"`:
-- Groups target domains by `active_mds_ip` and bounds concurrent domain refreshes per MDS member
-  to `settings.domain_sync_concurrency` (default `min(2, max(1, concurrent_limit - 1))`, shared
-  process-wide across coordinators attached to the same database engine, with MDS members running
-  in parallel).
-- Verifies freshness in `domain_sync_state` per `(mgmt_name, domain_name, scope, item_type)`,
-  comparing `last_published_at` first and `last_session_uid` when timestamps match.
-- Honors `cache_ttl` freshness memos unless invalidated via `invalidate_domain(mgmt_name, domain)`.
-- Acquires per-domain distributed locks (`sync:{mgmt_name}:{domain_name}:{scope}`) via `LockPort`.
-- Verifies that the shared read session is not dirty (`locks == 0` and
-  `number-of-published-changes == 0`), raising `DirtySessionError` if uncommitted changes exist.
-- Handles `InvalidCredentialsError` during staleness probes by reporting the domain as stale so
-  the reload path records `RefreshOutcome.failed_domains` and emits `DomainSyncFailedEvent`
-  while keeping previously cached rows intact.
+#### class `DomainSyncCoordinator(SyncInvalidationMixin)`
+
+Coordinates bounded per-MDS-member domain synchronization, locking, and staleness probes.
+
+##### Methods
+
+###### `def __init__(self, *, settings: ArodonataSettings, api: ApiPort, cache: _SyncCoordinatorCachePort, lock_port: LockPort, domain_service: DomainService, now_fn: Callable[[], datetime] = utc_now) -> None`
+
+_No docstring._
+
+###### `def invalidate_domain(self, mgmt_name: str, domain_name: str | None = None) -> None`
+
+Invalidate freshness memo for `(mgmt_name, domain_name)` (or all domains on `mgmt_name` if None).
+
+###### `async def resolve_target_domains(self, *, mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, include_global: bool = False, mode: CacheMode = 'smart') -> list[DomainInfo]`
+
+Resolve the list of `DomainInfo` targets for a synchronization run.
+
+###### `async def verify_session_clean(self, mgmt_name: str, domain_name: str) -> None`
+
+```python
+@traced(module=_SYNC_MODULE)
+```
+Verify that the shared read session for `(mgmt_name, domain_name)` has no uncommitted changes.
+
+###### `async def probe_domain_staleness(self, domain: DomainInfo, *, scope: SyncScope, item_types: Sequence[str], mode: CacheMode = 'smart', cache_ttl: float | None = None) -> DomainProbeResult`
+
+```python
+@traced(module=_SYNC_MODULE)
+```
+Determine which `item_types` are stale for `domain` under `scope` and `mode`.
+
+###### `async def stream_ensure(self, *, scope: SyncScope, item_types: Sequence[str], handler: DomainSyncHandler, mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, include_global: bool = False, mode: CacheMode = 'smart', cache_ttl: float | None = None, lock_ttl_seconds: float = 300.0) -> AsyncIterator[SyncProgressEvent]`
+
+Stream `SyncProgressEvent` items while synchronizing target domains concurrently per MDS member.
+
+###### `async def ensure(self, *, scope: SyncScope, item_types: Sequence[str], handler: DomainSyncHandler, mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, include_global: bool = False, mode: CacheMode = 'smart', cache_ttl: float | None = None, lock_ttl_seconds: float = 300.0) -> RefreshOutcome`
+
+```python
+@traced(module=_SYNC_MODULE)
+```
+Synchronize target domains and return the aggregated `RefreshOutcome`.
+
+### `arodonata/core/services/sync/invalidation.py`
+
+Per-domain and per-slice monotonic invalidation tracking (`invalidation.py`).
+
+#### class `SyncInvalidationMixin`
+
+Mixin managing monotonic invalidation watermarks for `DomainSyncCoordinator`.
+
+##### Fields / Class Variables
+
+```python
+_invalidated_at: dict[tuple[str, str], datetime]
+_invalidated_seq: dict[tuple[str, str], int]
+_invalidation_counter: int
+_slice_synced_seq: dict[tuple[str, str, str, str], int]
+```
+##### Methods
+
+###### `def invalidated_domains(self) -> set[tuple[str, str]]`
+
+```python
+@property
+```
+Set of `(mgmt_name, domain_name)` pairs invalidated via `invalidate_domain`.
+
+Entries act as monotonic lifetime watermarks (retained across subsequent syncs and compared
+against per-slice `synced_at` timestamps and `_slice_synced_seq` rather than deleted on sync).
+
+###### `def invalidation_timestamp(self, mgmt_name: str, domain_name: str | None = None) -> datetime | None`
+
+Return the latest invalidation UTC timestamp for `(mgmt_name, domain_name)` (including `*` wildcard).
+
+###### `def is_slice_invalidated(self, mgmt_name: str, domain_name: str, scope: str, item_type: str, synced_at: datetime | None) -> bool`
+
+Return `True` when `(mgmt_name, domain_name)` invalidation is newer than `(scope, item_type)` `synced_at`.
+
+###### `def is_domain_invalidated(self, mgmt_name: str, domain_name: str | None = None, *, scope: str | None = None, item_type: str | None = None, synced_at: datetime | None = None) -> bool`
+
+Return `True` if `(mgmt_name, domain_name)` has an active invalidation (optionally compared against `synced_at`).
+
+### `arodonata/core/services/sync/probe.py`
+
+Domain staleness probing, session cleanliness verification, and discovery helpers (`probe.py`).
 
 #### Module-Level Functions
 
-##### `def resolve_engine_registry(cache: Any, registries: WeakKeyDictionary[Any, T], fallback: T, factory: Callable[[], T]) -> T`
+##### `async def collect_known_sids(cache: SidCachePort, mgmt_name: str | None = None) -> list[str]`
 
-Resolve process-wide state keyed weakly by the shared database engine exposed by `cache`.
+Collect active cached SIDs from `arodonata_sid_cache` for strict error redaction (`W22`).
 
-##### `def resolve_loop_state(loop_states: WeakKeyDictionary[asyncio.AbstractEventLoop, T], fallback_by_id: dict[int, T], factory: Callable[[], T]) -> T`
+##### `async def resolve_target_domains(*, settings: ArodonataSettings, cache: _SyncCoordinatorCachePort, domain_service: DomainService, now_fn: Callable[[], datetime], mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, include_global: bool = False, mode: CacheMode = 'smart') -> list[DomainInfo]`
 
-Resolve per-event-loop state weakly keyed by the running loop so closed loops are pruned automatically.
+Resolve the list of `DomainInfo` targets for a synchronization run.
+
+##### `async def verify_session_clean(*, api: ApiPort, cache: SidCachePort, mgmt_name: str, domain_name: str) -> None`
+
+Verify that the shared read session for `(mgmt_name, domain_name)` has no uncommitted changes.
+
+##### `async def probe_domain_staleness(*, api: ApiPort, cache: _SyncCoordinatorCachePort, settings: ArodonataSettings, now_fn: Callable[[], datetime], effective_invalidation_fn: Callable[[str, str | None], tuple[datetime | None, int]], is_slice_invalidated_fn: Callable[[str, str, str, str, datetime | None], bool], record_slice_synced_fn: Callable[..., None], domain: DomainInfo, scope: SyncScope, item_types: Sequence[str], mode: CacheMode = 'smart', cache_ttl: float | None = None) -> DomainProbeResult`
+
+Determine which `item_types` are stale for `domain` under `scope` and `mode`.
+
+##### `async def collect_discovery_failures(*, cache: _SyncCoordinatorCachePort, domain_service: DomainService, scope: SyncScope, mgmt_name: str | None, domains: Sequence[str] | str | None, target_domains: list[DomainInfo], mode: CacheMode) -> tuple[dict[str, str], list[DomainSyncFailedEvent]]`
+
+Collect per-server domain-discovery failures when `mode != 'cache'`.
 
 #### class `DomainProbeResult`
 
@@ -3185,73 +3286,28 @@ _No docstring._
 ```
 Return `True` if any requested `item_type` is stale or the probe failed.
 
-#### class `DomainSyncCoordinator`
+### `arodonata/core/services/sync/registry.py`
 
-Coordinates bounded per-MDS-member domain synchronization, locking, and staleness probes.
+Process-wide and event-loop-scoped synchronization registries (`registry.py`).
 
-##### Methods
+#### Module-Level Functions
 
-###### `def __init__(self, *, settings: ArodonataSettings, api: ApiPort, cache: _SyncCoordinatorCachePort, lock_port: LockPort, domain_service: DomainService, now_fn: Callable[[], datetime] = utc_now) -> None`
+##### `def resolve_engine_registry(cache: Any, registries: WeakKeyDictionary[Any, T], fallback: T, factory: Callable[[], T]) -> T`
 
-_No docstring._
+Resolve process-wide state keyed weakly by the shared database engine exposed by `cache`.
 
-###### `def invalidated_domains(self) -> set[tuple[str, str]]`
+##### `def resolve_loop_state(loop_states: WeakKeyDictionary[asyncio.AbstractEventLoop, T], fallback_by_id: dict[int, T], factory: Callable[[], T]) -> T`
 
-```python
-@property
-```
-Set of `(mgmt_name, domain_name)` pairs invalidated via `invalidate_domain`.
+Resolve per-event-loop state weakly keyed by the running loop so closed loops are pruned automatically.
 
-Entries act as monotonic lifetime watermarks (retained across subsequent syncs and compared
-against per-slice `synced_at` timestamps and `_slice_synced_seq` rather than deleted on sync).
+### `arodonata/core/services/sync_coordinator.py`
 
-###### `def invalidate_domain(self, mgmt_name: str, domain_name: str | None = None) -> None`
+Unified domain synchronization coordinator (`DomainSyncCoordinator`).
 
-Invalidate freshness memo for `(mgmt_name, domain_name)` (or all domains on `mgmt_name` if None).
+Backward-compatible re-export shim preserving all imports and `@traced` telemetry
+from `arodonata.core.services.sync`.
 
-###### `def invalidation_timestamp(self, mgmt_name: str, domain_name: str | None = None) -> datetime | None`
-
-Return the latest invalidation UTC timestamp for `(mgmt_name, domain_name)` (including `*` wildcard).
-
-###### `def is_slice_invalidated(self, mgmt_name: str, domain_name: str, scope: str, item_type: str, synced_at: datetime | None) -> bool`
-
-Return `True` when `(mgmt_name, domain_name)` invalidation is newer than `(scope, item_type)` `synced_at`.
-
-###### `def is_domain_invalidated(self, mgmt_name: str, domain_name: str | None = None, *, scope: str | None = None, item_type: str | None = None, synced_at: datetime | None = None) -> bool`
-
-Return `True` if `(mgmt_name, domain_name)` has an active invalidation (optionally compared against `synced_at`).
-
-###### `async def resolve_target_domains(self, *, mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, include_global: bool = False, mode: CacheMode = 'smart') -> list[DomainInfo]`
-
-Resolve the list of `DomainInfo` targets for a synchronization run.
-
-###### `async def verify_session_clean(self, mgmt_name: str, domain_name: str) -> None`
-
-```python
-@traced
-```
-Verify that the shared read session for `(mgmt_name, domain_name)` has no uncommitted changes.
-
-Checks `locks == 0` and `number-of-published-changes == 0` (and `changes == 0`).
-Raises `DirtySessionError` if the session is dirty.
-
-###### `async def probe_domain_staleness(self, domain: DomainInfo, *, scope: SyncScope, item_types: Sequence[str], mode: CacheMode = 'smart', cache_ttl: float | None = None) -> DomainProbeResult`
-
-```python
-@traced
-```
-Determine which `item_types` are stale for `domain` under `scope` and `mode`.
-
-###### `async def stream_ensure(self, *, scope: SyncScope, item_types: Sequence[str], handler: DomainSyncHandler, mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, include_global: bool = False, mode: CacheMode = 'smart', cache_ttl: float | None = None, lock_ttl_seconds: float = 300.0) -> AsyncIterator[SyncProgressEvent]`
-
-Stream `SyncProgressEvent` items while synchronizing target domains concurrently per MDS member.
-
-###### `async def ensure(self, *, scope: SyncScope, item_types: Sequence[str], handler: DomainSyncHandler, mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, include_global: bool = False, mode: CacheMode = 'smart', cache_ttl: float | None = None, lock_ttl_seconds: float = 300.0) -> RefreshOutcome`
-
-```python
-@traced
-```
-Synchronize target domains and return the aggregated `RefreshOutcome`.
+_No public classes or functions in this module._
 
 ### `arodonata/core/services/topology/__init__.py`
 
@@ -4413,7 +4469,7 @@ Shared session logger, target host/IP resolution, and MDS domain topology lookup
 
 ##### `def resolve_tls_identity_host(raw_host: str | None, pinned_ip: str) -> str | None`
 
-Return `raw_host` when it is a non-IP hostname that resolved to a different `pinned_ip`.
+Return canonical lowercase `raw_host` when it is a non-IP hostname that resolved to `pinned_ip`.
 
 ##### `def resolve_active_mds_ip_for_target(target_ip: str, default_mds_ip: str, cached_domains: Sequence[DomainInfo]) -> str`
 
@@ -4433,6 +4489,10 @@ Validate `explicit_server_ip` against trusted endpoints and return `(pinned_ip, 
 
 Explicit hostnames are resolved and pinned to a trusted IP literal; hostnames that cannot be resolved fail
 closed with `ValidationError` before any connection is attempted.
+
+##### `async def resolve_default_target_ips(raw_target: str, raw_mds: str, endpoint_port: int) -> tuple[str, str, int]`
+
+Resolve and pin default `raw_target` and `raw_mds` hosts to canonical IPs (failing closed on DNS miss).
 
 ##### `async def resolve_failover_domain_ip(*, mgmt_name: str, dom_key: str, target_ip: str, require_change: bool, reason: str, refresh_domain_fn: Callable[[str, str], Awaitable[DomainInfo | None]]) -> tuple[str, str] | None`
 
@@ -4508,7 +4568,7 @@ Compute the canonical colon-separated uppercase SHA-256 fingerprint of DER certi
 
 ##### `def format_host_port(host: str, port: int = 443) -> str`
 
-Format `(host, port)` into canonical `host:port` or `[ipv6]:port` key.
+Format `(host, port)` into canonical lowercase `host:port` or `[ipv6]:port` key.
 
 ##### `def parse_tls_fingerprints(raw: str | dict[str, str] | None, *, default_port: int = 443) -> dict[str, str]`
 
@@ -6049,6 +6109,10 @@ standalone layer context (`number_layer_rulebase`) and policy package context
 
 #### Module-Level Functions
 
+##### `def resolve_package_identity(snapshot: DomainRulebaseSnapshot, package_name_or_uid: str, *, rulebase_type: RulebaseType | None = None, case_insensitive: bool = True) -> tuple[str, str] | None`
+
+Resolve `(package_uid, package_name)` from `snapshot` with exact-first, guarded name matching.
+
 ##### `def number_layer_rulebase(snapshot: DomainRulebaseSnapshot, layer_name_or_uid: str, *, rulebase_type: RulebaseType | None = None, prefix: str = '', package_uid: str | None = None, package_name: str | None = None, parent_rule_uid: str | None = None, fallback_domain_layer_uid: str | None = None, allowed_domain_layer_uids: set[str] | None = None, expand_placeholders: bool = False, expand_inline_layers: bool = True, snapshot_session_uid: str | None = None, snapshot_published_at: datetime | None = None, sync_status: SyncStatus = 'idle', _visited_layers: set[str] | None = None) -> NumberedLayerRulebase`
 
 Compute SmartConsole hierarchical numbering for a layer (and its inline / placeholder sub-layers).
@@ -6089,6 +6153,9 @@ Convert a raw Check Point Threat Prevention rule dict into `ThreatRuleEntry`.
 
 ##### `async def fetch_paged_rulebase(api: ApiPort, mgmt_name: str, domain_name: str | None, *, rulebase_type: RulebaseType, layer_uid: str = '', layer_name: str = '', package_uid: str | None = None, package_name: str | None = None, details_level: str = 'standard', use_object_dictionary: bool = True, limit: int = MAX_RULEBASE_PAGE_LIMIT, extra_payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, max_pages: int = MAX_RULEBASE_PAGES, max_objects: int = MAX_RULEBASE_OBJECTS) -> PagedRulebaseResult`
 
+```python
+@traced
+```
 Page `show-*-rulebase` in chunks of up to 100 rules, stitching split sections and preserving empty trailing sections.
 
 ##### `async def list_collection_with_fallback(api: ApiPort, mgmt_name: str, domain_name: str, command: str, *, data_keys: tuple[str, ...], sid: str | None = None, server_ip: str | None = None, strict: bool = True) -> list[dict[str, Any]]`
@@ -6281,7 +6348,7 @@ Staged session verification, provenance checking, and adoption (`arodonata.cpcru
 
 #### Module-Level Functions
 
-##### `async def adopt_staged_session(*, api: ApiPort, staged_registry: OrderedDict[tuple[str, str, str], StagedSessionInfo], mgmt_name: str, domain: str | None, session_uid: str, sid: str | None = None, server_ip: str | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False) -> tuple[str | None, str | None, ApiCallResult]`
+##### `async def adopt_staged_session(*, api: ApiPort, staged_registry: OrderedDict[tuple[str, str, str], StagedSessionInfo], mgmt_name: str, domain: str | None, session_uid: str, sid: str | None = None, server_ip: str | None = None, auth: AuthContext | None = None, user: UserContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False) -> tuple[str | None, str | None, ApiCallResult]`
 
 Adopt ownership of `session_uid` via direct SID reuse or verified `take-over-session`.
 
@@ -6449,11 +6516,11 @@ Execute `plan` in a dedicated `WriteSession` per domain and yield `CPCRUDEvent` 
 ```
 Execute `plan` and return the final `ApplyReport`.
 
-###### `async def stream_publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, timeout: float | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False, allow_stale: bool = False, baseline_readable: bool | None = None, baseline_session_uid: str | None = None, baseline_published_at: datetime | None = None) -> AsyncIterator[CPCRUDEvent]`
+###### `async def stream_publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionPublishOptions]) -> AsyncIterator[CPCRUDEvent]`
 
 Adopt `session_uid`, publish it while streaming `CPCRUDEvent` items, log out, and invalidate domain cache.
 
-###### `async def publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, timeout: float | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False, allow_stale: bool = False, baseline_readable: bool | None = None, baseline_session_uid: str | None = None, baseline_published_at: datetime | None = None) -> ApiCallResult`
+###### `async def publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionPublishOptions]) -> ApiCallResult`
 
 ```python
 @traced
@@ -6464,7 +6531,7 @@ Adopt `session_uid`, publish it, log out, and invalidate the domain cache.
 
 Clear `_sid` on any tracked staged session whose `sid` was explicitly logged out.
 
-###### `async def discard_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False) -> ApiCallResult`
+###### `async def discard_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionDiscardOptions]) -> ApiCallResult`
 
 ```python
 @traced
@@ -6808,6 +6875,34 @@ Number of actions with `Outcome.UNCHANGED` or `Outcome.REUSE`.
 ```
 Number of actions that failed or were aborted due to error/stale plan.
 
+#### class `StagedSessionDiscardOptions(TypedDict)`
+
+Shared keyword options for adopting or discarding a staged session.
+
+##### Fields / Class Variables
+
+```python
+sid: str | None
+server_ip: str | None
+auth: AuthContext | None
+user: UserContext | None
+force_disconnect: bool
+expected_session_name: str | None
+allow_foreign: bool
+```
+#### class `StagedSessionPublishOptions(StagedSessionDiscardOptions)`
+
+Shared keyword options for publishing a staged session.
+
+##### Fields / Class Variables
+
+```python
+timeout: float | None
+allow_stale: bool
+baseline_readable: bool | None
+baseline_session_uid: str | None
+baseline_published_at: datetime | None
+```
 ### `arodonata/cpcrud/planner.py`
 
 Declarative CPCRUD planner (`src/arodonata/cpcrud/planner.py`).
@@ -6861,9 +6956,9 @@ Return `True` if `rule` is an `Any / Any / Any` cleanup rule.
 Resolve `requested_position` into the Check Point API `position` payload value.
 
 - When `requested_position` is `"bottom"` (or `None`, defaulting to `"bottom"`) and the last rule
-  in `rules` is an `Any / Any / Any` cleanup rule, returns `{"above": "<cleanup_rule_uid>"}`.
+  in `rules` is an `Any / Any / Any` cleanup rule, returns `{"above": "<cleanup_rule_uid_or_name>"}`.
 - When `requested_position` is `{"bottom": "<section_name_or_uid>"}` and the last rule in that
-  section is a cleanup rule, returns `{"above": "<cleanup_rule_uid>"}`.
+  section is a cleanup rule, returns `{"above": "<cleanup_rule_uid_or_name>"}`.
 
 ### `arodonata/cpcrud/rule_identity.py`
 
@@ -7012,14 +7107,14 @@ Execute `plan` in an isolated `WriteSession` per domain and stream `CPCRUDEvent`
 ```
 Build a schema-valid compensating rollback template from `plan` (and optional `report`).
 
-###### `async def publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, timeout: float | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False, allow_stale: bool = False, baseline_readable: bool | None = None, baseline_session_uid: str | None = None, baseline_published_at: datetime | None = None) -> ApiCallResult`
+###### `async def publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionPublishOptions]) -> ApiCallResult`
 
 ```python
 @traced
 ```
 Adopt `session_uid`, publish it, log out, and invalidate the domain cache.
 
-###### `async def stream_publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, timeout: float | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False, allow_stale: bool = False, baseline_readable: bool | None = None, baseline_session_uid: str | None = None, baseline_published_at: datetime | None = None) -> AsyncIterator[CPCRUDEvent]`
+###### `async def stream_publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionPublishOptions]) -> AsyncIterator[CPCRUDEvent]`
 
 Adopt `session_uid`, publish it while streaming `CPCRUDEvent` items, log out, and invalidate the domain cache.
 
@@ -7027,7 +7122,7 @@ Adopt `session_uid`, publish it while streaming `CPCRUDEvent` items, log out, an
 
 Propagate `logout_sid` notification to the underlying CPCRUD executor.
 
-###### `async def discard_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False) -> ApiCallResult`
+###### `async def discard_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionDiscardOptions]) -> ApiCallResult`
 
 ```python
 @traced
@@ -7433,9 +7528,6 @@ Numbers added, modified, moved, and deleted rules according to SmartConsole hier
 
 ##### `async def apply_session_rule_placement(session_report: SessionChangeReport, *, api: ApiPort, cache: _PlacementCachePort, owned_session: OwnedSession | None = None, warnings: list[ReportWarning], now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None) -> None`
 
-```python
-@traced
-```
 Populate SmartConsole rule numbers on `session_report.rule_changes` via `OwnedSession` or cached snapshot.
 
 ### `arodonata/reports/plan_report.py`
@@ -7535,23 +7627,23 @@ Never loads `.env` files implicitly.
 ##### Fields / Class Variables
 
 ```python
-host: str = Field(default='127.0.0.1', validation_alias=AliasChoices('host', 'ARODONATA_MCP_HOST'))
-port: int = Field(default=8000, ge=1, le=65535, validation_alias=AliasChoices('port', 'ARODONATA_MCP_PORT'))
-path: str = Field(default='/mcp', validation_alias=AliasChoices('path', 'ARODONATA_MCP_PATH'))
-auth_mode: MCPAuthMode = Field(default='static', validation_alias=AliasChoices('auth_mode', 'ARODONATA_MCP_AUTH_MODE'))
-token_vars: CsvStrList = Field(default_factory=list, validation_alias=AliasChoices('token_vars', 'ARODONATA_MCP_TOKEN_VARS'))
-tokens: CsvStrList = Field(default_factory=list, repr=False, validation_alias=AliasChoices('tokens', 'ARODONATA_MCP_TOKENS'))
-enable_dns_rebinding_protection: bool = Field(default=True, validation_alias=AliasChoices('enable_dns_rebinding_protection', 'ARODONATA_MCP_ENABLE_DNS_REBINDING_PROTECTION'))
-allowed_hosts: CsvStrList = Field(default_factory=lambda: list(DEFAULT_ALLOWED_HOSTS), validation_alias=AliasChoices('allowed_hosts', 'ARODONATA_MCP_ALLOWED_HOSTS'))
-allowed_origins: CsvStrList = Field(default_factory=lambda: list(DEFAULT_ALLOWED_ORIGINS), validation_alias=AliasChoices('allowed_origins', 'ARODONATA_MCP_ALLOWED_ORIGINS'))
-allow_write_api: bool = Field(default=False, validation_alias=AliasChoices('allow_write_api', 'ARODONATA_MCP_ALLOW_WRITE_API'))
-cpcrud: bool = Field(default=False, validation_alias=AliasChoices('cpcrud', 'ARODONATA_MCP_CPCRUD'))
-allow_insecure_unauthenticated: bool = Field(default=False, validation_alias=AliasChoices('allow_insecure_unauthenticated', 'ARODONATA_MCP_ALLOW_INSECURE_UNAUTHENTICATED'))
-tool_rate_limit_per_minute: int = Field(default=120, ge=0, validation_alias=AliasChoices('tool_rate_limit_per_minute', 'ARODONATA_MCP_TOOL_RATE_LIMIT_PER_MINUTE'))
-live_tool_rate_limit_per_minute: int = Field(default=30, ge=0, validation_alias=AliasChoices('live_tool_rate_limit_per_minute', 'ARODONATA_MCP_LIVE_TOOL_RATE_LIMIT_PER_MINUTE'))
-json_response: bool = Field(default=False, validation_alias=AliasChoices('json_response', 'ARODONATA_MCP_JSON_RESPONSE'))
-stateless_http: bool = Field(default=False, validation_alias=AliasChoices('stateless_http', 'ARODONATA_MCP_STATELESS_HTTP'))
-server_name: str = Field(default='arodonata-mcp', validation_alias=AliasChoices('server_name', 'ARODONATA_MCP_SERVER_NAME'))
+host: str = Field(default='127.0.0.1')
+port: int = Field(default=8000, ge=1, le=65535)
+path: str = Field(default='/mcp')
+auth_mode: MCPAuthMode = Field(default='static')
+token_vars: CsvStrList = Field(default_factory=list)
+tokens: CsvStrList = Field(default_factory=list, repr=False)
+enable_dns_rebinding_protection: bool = Field(default=True)
+allowed_hosts: CsvStrList = Field(default_factory=lambda: list(DEFAULT_ALLOWED_HOSTS))
+allowed_origins: CsvStrList = Field(default_factory=lambda: list(DEFAULT_ALLOWED_ORIGINS))
+allow_write_api: bool = Field(default=False)
+cpcrud: bool = Field(default=False)
+allow_insecure_unauthenticated: bool = Field(default=False)
+tool_rate_limit_per_minute: int = Field(default=120, ge=0)
+live_tool_rate_limit_per_minute: int = Field(default=30, ge=0)
+json_response: bool = Field(default=False)
+stateless_http: bool = Field(default=False)
+server_name: str = Field(default='arodonata-mcp')
 ```
 ##### Methods
 
@@ -7601,6 +7693,10 @@ Collect active session tokens from the SID cache, public dedicated-SID registry,
 
 Resolve the active MCP caller identity (`client_id[:user_id]`) from `UserContext`, or `'anonymous'`.
 
+##### `def rollback_active_quota_if_needed() -> None`
+
+Roll back quota slots consumed for the active MCP tool invocation (used on upfront validation/cap errors).
+
 ##### `def consume_live_quota_if_needed(*, cost: int = 1, cap_at_limit_if_empty: bool = False) -> None`
 
 Ensure at least `cost` `live` quota slots are consumed for the active guarded tool call.
@@ -7609,11 +7705,11 @@ Ensure at least `cost` `live` quota slots are consumed for the active guarded to
 
 Resolve `mgmt_name`, defaulting to the single configured server or first server in `settings`.
 
-##### `async def get_known_domain_names(client: ArodonataClient, mgmt_name: str, *, refresh_if_empty: bool = False) -> list[str]`
+##### `async def get_known_domain_names(client: ArodonataClient, mgmt_name: str, *, refresh_if_empty: bool = False, probed_servers: set[str] | None = None) -> list[str]`
 
 Return sorted known domain names for `mgmt_name` from the `domains` cache table.
 
-##### `async def validate_domain_or_fail(client: ArodonataClient, mgmt_name: str, domain: str | None, *, allow_refresh: bool = True) -> str | None`
+##### `async def validate_domain_or_fail(client: ArodonataClient, mgmt_name: str, domain: str | None, *, allow_refresh: bool = True, probed_servers: set[str] | None = None) -> str | None`
 
 Pre-validate `domain` against the cached `domains` table before attempting a domain login.
 
@@ -8549,18 +8645,18 @@ Bind operator attribution metadata (`UserContext`) in `contextvars`.
 ```
 Open a context-bound isolated `WriteSession` with `SessionOverlay` read-your-own-writes isolation.
 
-###### `async def publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, timeout: float | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False, allow_stale: bool = False) -> ApiCallResult`
+###### `async def publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionPublishOptions]) -> ApiCallResult`
 
 ```python
 @traced
 ```
 Adopt `session_uid`, publish it, log out, and invalidate the domain cache.
 
-###### `async def stream_publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, timeout: float | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False, allow_stale: bool = False) -> AsyncIterator[CPCRUDEvent]`
+###### `async def stream_publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionPublishOptions]) -> AsyncIterator[CPCRUDEvent]`
 
 Adopt `session_uid`, publish it while streaming `CPCRUDEvent` items, log out, and invalidate the domain cache.
 
-###### `async def discard_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, sid: str | None = None, server_ip: str | None = None, auth: AuthContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False) -> ApiCallResult`
+###### `async def discard_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionDiscardOptions]) -> ApiCallResult`
 
 ```python
 @traced

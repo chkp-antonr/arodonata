@@ -450,52 +450,78 @@ class ApiTransport:
             sock_read=read_timeout,
         )
 
-        pool_ctx_token = _transport_pool_ctx.set(
-            _TransportPoolContext(
-                command=command,
-                session_scope=session_scope,
-                tls_identity_host=tls_identity_host,
-            )
-        )
+        loop = asyncio.get_running_loop()
+        pool_ctx_token: Any = None
         try:
-            async with session.post(
-                url,
-                data=body_bytes,
-                headers=headers,
-                timeout=client_timeout,
-                allow_redirects=False,
-            ) as response:
-                status_code = response.status
-                conn_header = response.headers.get("Connection", "")
-                limit = self._max_response_bytes
-                declared_len = getattr(response, "content_length", None)
-                if declared_len is None:
-                    raw_cl = response.headers.get("Content-Length")
-                    if isinstance(raw_cl, str) and raw_cl.strip().isdigit():
-                        declared_len = int(raw_cl.strip())
-                if declared_len is not None and declared_len > limit:
-                    close_resp = getattr(response, "close", None)
-                    if callable(close_resp):
-                        close_resp()
-                    self._pool.close_host(host, port)
-                    raise TransportError(
-                        f"HTTP response Content-Length ({declared_len} bytes) from {host}:{port} on "
-                        f"{command!r} exceeds max_response_bytes ({limit} bytes). Request was NOT re-sent.",
-                        phase="read",
-                        request_sent=True,
-                        known_sids=known_sids,
-                    )
+            async with asyncio.timeout(None) as read_deadline:
 
-                stream = getattr(response, "content", None)
-                if stream is not None and callable(getattr(stream, "read", None)):
-                    chunks: list[bytes] = []
-                    total_bytes = 0
-                    while True:
-                        chunk = await stream.read(min(65536, (limit + 1) - total_bytes))
-                        if not chunk:
-                            break
-                        total_bytes += len(chunk)
-                        if total_bytes > limit:
+                def _arm_read_deadline() -> None:
+                    if read_deadline.when() is None:
+                        read_deadline.reschedule(loop.time() + read_timeout)
+
+                pool_ctx_token = _transport_pool_ctx.set(
+                    _TransportPoolContext(
+                        command=command,
+                        session_scope=session_scope,
+                        tls_identity_host=tls_identity_host,
+                        on_connected=_arm_read_deadline,
+                    )
+                )
+                async with session.post(
+                    url,
+                    data=body_bytes,
+                    headers=headers,
+                    timeout=client_timeout,
+                    allow_redirects=False,
+                ) as response:
+                    _arm_read_deadline()
+                    status_code = response.status
+                    conn_header = response.headers.get("Connection", "")
+                    limit = self._max_response_bytes
+                    declared_len = getattr(response, "content_length", None)
+                    if declared_len is None:
+                        raw_cl = response.headers.get("Content-Length")
+                        if isinstance(raw_cl, str) and raw_cl.strip().isdigit():
+                            declared_len = int(raw_cl.strip())
+                    if declared_len is not None and declared_len > limit:
+                        close_resp = getattr(response, "close", None)
+                        if callable(close_resp):
+                            close_resp()
+                        self._pool.close_host(host, port)
+                        raise TransportError(
+                            f"HTTP response Content-Length ({declared_len} bytes) from {host}:{port} on "
+                            f"{command!r} exceeds max_response_bytes ({limit} bytes). Request was NOT re-sent.",
+                            phase="read",
+                            request_sent=True,
+                            known_sids=known_sids,
+                        )
+
+                    stream = getattr(response, "content", None)
+                    if stream is not None and callable(getattr(stream, "read", None)):
+                        chunks: list[bytes] = []
+                        total_bytes = 0
+                        while True:
+                            chunk = await stream.read(min(65536, (limit + 1) - total_bytes))
+                            if not chunk:
+                                break
+                            total_bytes += len(chunk)
+                            if total_bytes > limit:
+                                close_resp = getattr(response, "close", None)
+                                if callable(close_resp):
+                                    close_resp()
+                                self._pool.close_host(host, port)
+                                raise TransportError(
+                                    f"HTTP response body from {host}:{port} on {command!r} exceeded max_response_bytes "
+                                    f"({limit} bytes). Request was NOT re-sent.",
+                                    phase="read",
+                                    request_sent=True,
+                                    known_sids=known_sids,
+                                )
+                            chunks.append(chunk)
+                        raw_body = b"".join(chunks)
+                    else:
+                        raw_body = await response.read()
+                        if len(raw_body) > limit:
                             close_resp = getattr(response, "close", None)
                             if callable(close_resp):
                                 close_resp()
@@ -507,22 +533,6 @@ class ApiTransport:
                                 request_sent=True,
                                 known_sids=known_sids,
                             )
-                        chunks.append(chunk)
-                    raw_body = b"".join(chunks)
-                else:
-                    raw_body = await response.read()
-                    if len(raw_body) > limit:
-                        close_resp = getattr(response, "close", None)
-                        if callable(close_resp):
-                            close_resp()
-                        self._pool.close_host(host, port)
-                        raise TransportError(
-                            f"HTTP response body from {host}:{port} on {command!r} exceeded max_response_bytes "
-                            f"({limit} bytes). Request was NOT re-sent.",
-                            phase="read",
-                            request_sent=True,
-                            known_sids=known_sids,
-                        )
         except ServerIdentityError:
             raise
         except aiohttp.ConnectionTimeoutError as exc:
@@ -585,7 +595,8 @@ class ApiTransport:
                 known_sids=known_sids,
             ) from exc
         finally:
-            _transport_pool_ctx.reset(pool_ctx_token)
+            if pool_ctx_token is not None:
+                _transport_pool_ctx.reset(pool_ctx_token)
 
         if 300 <= status_code < 400:
             self._pool.close_host(host, port)

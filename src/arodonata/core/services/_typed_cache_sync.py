@@ -102,6 +102,46 @@ def extract_changes_from_show_changes(
     return list(upserts.items()), list(deleted)
 
 
+def _extract_show_changes_pagination(data: dict[str, Any]) -> tuple[int | None, int | None, int | None]:
+    """Extract `(from, to, total)` pagination counters from a `show-changes` response if present."""
+    candidates: list[dict[str, Any]] = []
+    if isinstance(data.get("tasks"), list):
+        for task in data["tasks"]:
+            if isinstance(task, dict) and isinstance(task.get("task-details"), list):
+                for detail in task["task-details"]:
+                    if isinstance(detail, dict):
+                        candidates.append(detail)
+    candidates.append(data)
+    for container in candidates:
+        total_raw = container.get("total")
+        to_raw = container.get("to")
+        from_raw = container.get("from")
+        if (
+            isinstance(total_raw, int)
+            and not isinstance(total_raw, bool)
+            and isinstance(to_raw, int)
+            and not isinstance(to_raw, bool)
+        ):
+            from_int = from_raw if isinstance(from_raw, int) and not isinstance(from_raw, bool) else None
+            return from_int, to_raw, total_raw
+    return None, None, None
+
+
+def _merge_show_changes(
+    merged_upserts: dict[str, str],
+    merged_deleted: set[str],
+    upserts_meta: Sequence[tuple[str, str]],
+    deleted_uids: Sequence[str],
+) -> None:
+    """Merge a `show-changes` page's upserts and deletions preserving latest state across pages."""
+    for uid, obj_type in upserts_meta:
+        merged_upserts[uid] = obj_type
+        merged_deleted.discard(uid)
+    for uid in deleted_uids:
+        merged_deleted.add(uid)
+        merged_upserts.pop(uid, None)
+
+
 def can_try_incremental(probe: DomainProbeResult) -> bool:
     """Return `True` if every stale `item_type` in `probe` has a baseline `DomainSyncState`."""
     if not probe.stale_types:
@@ -162,6 +202,44 @@ async def try_incremental_sync[TEntity: _ScopedEntity](
             res.data,
             tracked_types=stale_set,
         )
+        merged_upserts: dict[str, str] = {}
+        merged_deleted: set[str] = set()
+        _merge_show_changes(merged_upserts, merged_deleted, upserts_meta, deleted_uids)
+
+        from_val, to_val, total_val = _extract_show_changes_pagination(res.data)
+        prev_offset = 0
+        while to_val is not None and total_val is not None and to_val < total_val:
+            total_so_far = len(merged_upserts) + len(merged_deleted)
+            if total_so_far > settings.max_incremental_changes:
+                break
+            next_offset = to_val if (from_val is None or from_val >= 1) else to_val + 1
+            if next_offset <= prev_offset:
+                return None
+            prev_offset = next_offset
+            prev_to = to_val
+            page_payload: dict[str, Any] = {**payload, "offset": next_offset, "limit": 50}
+            if probe.remote_session_uid is not None and "to-session" not in page_payload:
+                page_payload["to-session"] = probe.remote_session_uid
+            page_res = await api.api_call(
+                mgmt_name,
+                "show-changes",
+                page_payload,
+                domain=dom_name,
+                wait_for_task=True,
+            )
+            if not page_res.success:
+                return None
+            page_upserts, page_deleted = extract_changes_from_show_changes(
+                page_res.data,
+                tracked_types=stale_set,
+            )
+            _merge_show_changes(merged_upserts, merged_deleted, page_upserts, page_deleted)
+            from_val, to_val, total_val = _extract_show_changes_pagination(page_res.data)
+            if to_val is None or total_val is None or to_val <= prev_to:
+                return None
+
+        upserts_meta = list(merged_upserts.items())
+        deleted_uids = list(merged_deleted)
         total_changes = len(upserts_meta) + len(deleted_uids)
         if total_changes > settings.max_incremental_changes:
             await emit(

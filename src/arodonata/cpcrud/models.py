@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from arodonata.core.config import NamingPrefixes
+from arodonata.core.context import AuthContext, UserContext
 from arodonata.core.errors import REDACTED_PLACEHOLDER, redact_sid, sanitize_mapping
 from arodonata.core.models.common import to_naive_utc, utc_now
 
@@ -282,6 +283,28 @@ class ApplyReport(BaseModel):
         )
 
 
+class StagedSessionDiscardOptions(TypedDict, total=False):
+    """Shared keyword options for adopting or discarding a staged session."""
+
+    sid: str | None
+    server_ip: str | None
+    auth: AuthContext | None
+    user: UserContext | None
+    force_disconnect: bool
+    expected_session_name: str | None
+    allow_foreign: bool
+
+
+class StagedSessionPublishOptions(StagedSessionDiscardOptions, total=False):
+    """Shared keyword options for publishing a staged session."""
+
+    timeout: float | None
+    allow_stale: bool
+    baseline_readable: bool | None
+    baseline_session_uid: str | None
+    baseline_published_at: datetime | None
+
+
 __all__ = [
     "ActionResult",
     "ApplyReport",
@@ -294,5 +317,7 @@ __all__ = [
     "Outcome",
     "Plan",
     "PlannedAction",
+    "StagedSessionDiscardOptions",
     "StagedSessionInfo",
+    "StagedSessionPublishOptions",
 ]

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
+
+from arodonata.core.primitives import canonicalize_host
 
 KEEPALIVE_IDLE_LIMIT_SECONDS: float = 10.0
 MAX_KEEPALIVE_REQUESTS_PER_SOCKET: int = 95
@@ -30,13 +31,7 @@ NON_POOLABLE_SESSION_COMMANDS: frozenset[str] = frozenset(
 
 def canonicalize_pool_host(host: str) -> str:
     """Normalize IPv4/IPv6 literals (unbracketed compressed RFC-5952) and lowercase DNS hostnames."""
-    cleaned = host.strip()
-    if cleaned.startswith("[") and cleaned.endswith("]"):
-        cleaned = cleaned[1:-1].strip()
-    try:
-        return ipaddress.ip_address(cleaned).compressed
-    except ValueError:
-        return cleaned.lower()
+    return canonicalize_host(host)
 
 
 def is_readonly_poolable_command(command: str) -> bool:
@@ -299,11 +294,12 @@ class VerifiedConnectionPool:
 
 @dataclass(frozen=True)
 class _TransportPoolContext:
-    """Per-request command, session scope, and optional TLS identity host propagated via `ContextVar`."""
+    """Per-request command, session scope, optional TLS identity host, and connect callback."""
 
     command: str
     session_scope: str = ""
     tls_identity_host: str | None = None
+    on_connected: Callable[[], None] | None = None
 
 
 _transport_pool_ctx: ContextVar[_TransportPoolContext | None] = ContextVar(

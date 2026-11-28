@@ -1742,10 +1742,10 @@ async def _restore_to_baseline(
             await client.logout_sid(mgmt_name, sid, server_ip=server_ip)
         if not result.success:
             err_msg = (result.error_message or "").lower()
-            if result.code == "err_validation_failed" and "current revision" in err_msg:
+            if result.error_code == "err_validation_failed" and "current revision" in err_msg:
                 continue
             raise RuntimeError(
-                f"revert-to-revision failed for domain {domain!r}: {result.error_message} (code={result.code})"
+                f"revert-to-revision failed for domain {domain!r}: {result.error_message} (code={result.error_code})"
             )
         client.invalidate_domain(mgmt_name, domain)
         log.warning("[%s] reverted to baseline %r (uid=%.8s)", domain, rev.get("name"), target_uid)

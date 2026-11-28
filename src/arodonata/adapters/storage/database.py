@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from sqlalchemy import Connection, DateTime, MetaData, Table, event, inspect, select, text
 from sqlalchemy.engine import make_url
@@ -37,6 +38,72 @@ LEGACY_V1_TABLE_FINGERPRINTS: dict[str, frozenset[str]] = {
     "domains": frozenset({"mdm_dmn"}),
     "sid_cache": frozenset({"mgmt_dmn_key"}),
 }
+
+
+def _resolve_sqlite_file_path(raw_db_path: str | None) -> Path | None:
+    """Resolve a SQLite engine database string (including `file:` URIs) to a filesystem `Path`, or `None` for memory."""
+    if not raw_db_path:
+        return None
+    cleaned = raw_db_path.strip()
+    if not cleaned or cleaned == ":memory:":
+        return None
+    if cleaned.startswith("file:"):
+        rest = cleaned[5:].split("?", 1)[0].split("#", 1)[0]
+        if rest.startswith("///"):
+            rest = rest[2:]
+        elif rest.startswith("//localhost/"):
+            rest = rest[len("//localhost") :]
+        elif rest.startswith("//"):
+            rest = "/" + rest.lstrip("/")
+        rest = unquote(rest)
+        if not rest or rest == ":memory:":
+            return None
+        return Path(rest)
+    return Path(cleaned)
+
+
+def _prepare_and_harden_sqlite_path(raw_db_path: str | None) -> None:
+    """Harden parent directory (`0o700`), reject symlinks, and pre-create missing SQLite files (`0o600`)."""
+    db_file = _resolve_sqlite_file_path(raw_db_path)
+    if db_file is None:
+        return
+    parent = db_file.parent
+    if os.path.lexists(parent):
+        try:
+            pst = os.lstat(parent)
+        except OSError as exc:
+            raise CacheError(f"Failed to stat SQLite cache directory {str(parent)!r}: {exc}") from exc
+        if stat.S_ISLNK(pst.st_mode):
+            raise CacheError(f"Unsafe symlink SQLite cache directory {str(parent)!r}: symlinks are forbidden.")
+        if os.name != "nt" and hasattr(os, "geteuid") and hasattr(os, "chmod"):
+            euid = os.geteuid()
+            pmode = stat.S_IMODE(pst.st_mode)
+            if pst.st_uid == euid and not (pmode & stat.S_ISVTX) and (pmode & (stat.S_IRWXG | stat.S_IRWXO)) != 0:
+                os.chmod(parent, 0o700)
+    else:
+        missing_parents: list[Path] = []
+        cur = parent
+        while not cur.exists() and cur != cur.parent:
+            missing_parents.append(cur)
+            cur = cur.parent
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name != "nt" and hasattr(os, "chmod"):
+            for created_dir in missing_parents:
+                os.chmod(created_dir, 0o700)
+
+    if os.name != "nt":
+        if os.path.lexists(db_file):
+            _validate_and_harden_sqlite_file(db_file)
+        else:
+            try:
+                fd = os.open(str(db_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                try:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+                finally:
+                    os.close(fd)
+            except FileExistsError:
+                _validate_and_harden_sqlite_file(db_file)
 
 
 def _validate_and_harden_sqlite_file(db_file: Path) -> None:
@@ -278,32 +345,7 @@ class DatabaseManager:
                 )
             else:
                 db_path = make_url(url).database
-                if db_path and db_path != ":memory:":
-                    db_file = Path(db_path)
-                    parent = db_file.parent
-                    if not parent.exists():
-                        missing_parents: list[Path] = []
-                        cur = parent
-                        while not cur.exists() and cur != cur.parent:
-                            missing_parents.append(cur)
-                            cur = cur.parent
-                        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                        if os.name != "nt" and hasattr(os, "chmod"):
-                            for created_dir in missing_parents:
-                                os.chmod(created_dir, 0o700)
-                    if os.name != "nt":
-                        if os.path.lexists(db_file):
-                            _validate_and_harden_sqlite_file(db_file)
-                        else:
-                            try:
-                                fd = os.open(str(db_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                                try:
-                                    if hasattr(os, "fchmod"):
-                                        os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
-                                finally:
-                                    os.close(fd)
-                            except FileExistsError:
-                                _validate_and_harden_sqlite_file(db_file)
+                _prepare_and_harden_sqlite_path(db_path)
                 engine = create_async_engine(url, connect_args=connect_args)
             _attach_sqlite_busy_timeout(engine, busy_timeout_ms)
             return engine
@@ -327,7 +369,7 @@ class DatabaseManager:
             return False
         db_part = (self._engine.url.database or "").strip()
         query_mode = str(self._engine.url.query.get("mode", "")).lower()
-        return db_part in ("", ":memory:") or query_mode == "memory"
+        return db_part in ("", ":memory:") or query_mode == "memory" or _resolve_sqlite_file_path(db_part) is None
 
     @property
     def is_initialized(self) -> bool:
@@ -351,73 +393,71 @@ class DatabaseManager:
         dialect_name = self._engine.dialect.name
         span_attrs(db_dialect=dialect_name, schema_hash=schema_hash[:12])
 
-        if dialect_name == "sqlite" and not self.is_in_memory:
-            db_path = (self._engine.url.database or "").strip()
-            if db_path and db_path != ":memory:":
-                _validate_and_harden_sqlite_file(Path(db_path))
+        async with self._init_lock:
+            if dialect_name == "sqlite" and not self.is_in_memory:
+                _prepare_and_harden_sqlite_path(self._engine.url.database)
+            async with self._engine.connect() as conn:
+                if dialect_name == "sqlite":
+                    await conn.exec_driver_sql("BEGIN IMMEDIATE")
+                    in_explicit_tx = True
+                else:
+                    in_explicit_tx = False
 
-        async with self._init_lock, self._engine.connect() as conn:
-            if dialect_name == "sqlite":
-                await conn.exec_driver_sql("BEGIN IMMEDIATE")
-                in_explicit_tx = True
-            else:
-                in_explicit_tx = False
+                try:
+                    if not in_explicit_tx:
+                        await conn.begin()
+                    if dialect_name == "postgresql":
+                        await conn.execute(text(f"SELECT pg_advisory_xact_lock({PG_ADVISORY_MIGRATION_LOCK_KEY})"))
 
-            try:
-                if not in_explicit_tx:
-                    await conn.begin()
-                if dialect_name == "postgresql":
-                    await conn.execute(text(f"SELECT pg_advisory_xact_lock({PG_ADVISORY_MIGRATION_LOCK_KEY})"))
+                    # 1. Ensure arodonata_schema_version table exists and matches v2 schema
+                    await conn.run_sync(self._ensure_schema_version_table_sync)
 
-                # 1. Ensure arodonata_schema_version table exists and matches v2 schema
-                await conn.run_sync(self._ensure_schema_version_table_sync)
-
-                # 2. Check if current schema_hash is already recorded AND all managed tables exist (I2)
-                existing = await conn.execute(
-                    select(SchemaVersionRecord).where(
-                        SchemaVersionRecord.schema_hash == schema_hash  # type: ignore[arg-type]
+                    # 2. Check if current schema_hash is already recorded AND all managed tables exist (I2)
+                    existing = await conn.execute(
+                        select(SchemaVersionRecord).where(
+                            SchemaVersionRecord.schema_hash == schema_hash  # type: ignore[arg-type]
+                        )
                     )
-                )
-                hash_recorded = existing.scalar_one_or_none() is not None
-                if hash_recorded:
-                    all_tables_exist = await conn.run_sync(self._all_managed_tables_exist_sync)
-                    if all_tables_exist:
-                        if in_explicit_tx:
-                            await conn.exec_driver_sql("COMMIT")
-                        else:
-                            await conn.commit()
-                        self._initialized = True
-                        self._last_schema_hash = schema_hash
-                        span_attrs(schema_migrated=False)
-                        return schema_hash
+                    hash_recorded = existing.scalar_one_or_none() is not None
+                    if hash_recorded:
+                        all_tables_exist = await conn.run_sync(self._all_managed_tables_exist_sync)
+                        if all_tables_exist:
+                            if in_explicit_tx:
+                                await conn.exec_driver_sql("COMMIT")
+                            else:
+                                await conn.commit()
+                            self._initialized = True
+                            self._last_schema_hash = schema_hash
+                            span_attrs(schema_migrated=False)
+                            return schema_hash
 
-                # 3. Apply new tables, drop positively fingerprinted v1 tables, and add missing columns/indexes
-                await conn.run_sync(self._apply_schema_evolution_sync)
-                self._migration_inspection_count += 1
+                    # 3. Apply new tables, drop positively fingerprinted v1 tables, and add missing columns/indexes
+                    await conn.run_sync(self._apply_schema_evolution_sync)
+                    self._migration_inspection_count += 1
 
-                # 4. Record the new schema_hash inside a savepoint to tolerate concurrent worker inserts
-                if not hash_recorded:
-                    try:
-                        async with conn.begin_nested():
-                            await conn.execute(
-                                SchemaVersionRecord.__table__.insert().values(  # type: ignore[attr-defined]
-                                    schema_hash=schema_hash,
-                                    applied_at=utc_now(),
+                    # 4. Record the new schema_hash inside a savepoint to tolerate concurrent worker inserts
+                    if not hash_recorded:
+                        try:
+                            async with conn.begin_nested():
+                                await conn.execute(
+                                    SchemaVersionRecord.__table__.insert().values(  # type: ignore[attr-defined]
+                                        schema_hash=schema_hash,
+                                        applied_at=utc_now(),
+                                    )
                                 )
-                            )
-                    except IntegrityError:
-                        pass
+                        except IntegrityError:
+                            pass
 
-                if in_explicit_tx:
-                    await conn.exec_driver_sql("COMMIT")
-                else:
-                    await conn.commit()
-            except BaseException:
-                if in_explicit_tx:
-                    await conn.exec_driver_sql("ROLLBACK")
-                else:
-                    await conn.rollback()
-                raise
+                    if in_explicit_tx:
+                        await conn.exec_driver_sql("COMMIT")
+                    else:
+                        await conn.commit()
+                except BaseException:
+                    if in_explicit_tx:
+                        await conn.exec_driver_sql("ROLLBACK")
+                    else:
+                        await conn.rollback()
+                    raise
 
         self._initialized = True
         self._last_schema_hash = schema_hash

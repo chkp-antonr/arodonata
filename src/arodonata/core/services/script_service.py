@@ -592,6 +592,8 @@ class ScriptRepositoryService:
                 "show-repository-script",
                 payload,
                 domain=dom_key,
+                sid=active_ws.sid if active_ws is not None else None,
+                server_ip=active_ws.server_ip if active_ws is not None else None,
                 wait_for_task=True,
             )
         if not res.success:
@@ -631,6 +633,8 @@ class ScriptRepositoryService:
                 mgmt_name,
                 "show-repository-scripts",
                 domain=dom_key,
+                sid=active_ws.sid if active_ws is not None else None,
+                server_ip=active_ws.server_ip if active_ws is not None else None,
                 details_level=details_level,
                 limit=limit,
             )
@@ -809,6 +813,8 @@ class ScriptRepositoryService:
             on_phase: Callable[[str], None] | None = None,
         ) -> tuple[RepositoryScriptEnsureAction, RepositoryScript]:
             curr_ws = get_write_session(mgmt_name=mgmt_name, domain_name=dom_key)
+            eff_sid = curr_ws.sid if curr_ws is not None else None
+            eff_ip = curr_ws.server_ip if curr_ws is not None else None
             eff_known = session_sids or ([curr_ws.sid] if curr_ws and curr_ws.sid else None)
             if status.exists:
                 if on_phase is not None:
@@ -826,6 +832,8 @@ class ScriptRepositoryService:
                     "set-repository-script",
                     set_payload,
                     domain=dom_key,
+                    sid=eff_sid,
+                    server_ip=eff_ip,
                     wait_for_task=True,
                 )
                 if not res.success:
@@ -856,6 +864,8 @@ class ScriptRepositoryService:
                 "add-repository-script",
                 add_payload,
                 domain=dom_key,
+                sid=eff_sid,
+                server_ip=eff_ip,
                 wait_for_task=True,
             )
             if not res.success:
@@ -868,6 +878,8 @@ class ScriptRepositoryService:
                         "set-repository-script",
                         {"name": clean_name, "script-body": script_body, **extra_fields},
                         domain=dom_key,
+                        sid=eff_sid,
+                        server_ip=eff_ip,
                         wait_for_task=True,
                     )
                     if not set_res.success:
@@ -985,6 +997,8 @@ class ScriptRepositoryService:
                 "delete-repository-script",
                 del_payload,
                 domain=dom_key,
+                sid=curr_ws.sid if curr_ws is not None else None,
+                server_ip=curr_ws.server_ip if curr_ws is not None else None,
                 wait_for_task=True,
             )
             if not res.success:
