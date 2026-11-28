@@ -70,10 +70,10 @@ from arodonata.core.ports import AuthProvider, CachePort, LockPort
 from arodonata.core.primitives import (
     READONLY_EXACT_COMMANDS as READONLY_EXACT_COMMANDS,
 )
+from arodonata.core.primitives import canonicalize_host, validate_command_name
 from arodonata.core.primitives import (
     is_readonly_command as is_readonly_command,
 )
-from arodonata.core.primitives import validate_command_name
 from arodonata.core.telemetry import span_attrs, traced
 
 # Backward-compatible private alias (canonical implementation lives in `arodonata.core.context`).
@@ -344,7 +344,11 @@ class AMgmtClient:
             )
 
         tls_identity_host = resolve_tls_identity_host(raw_target_ip, target_ip)
-        if tls_identity_host is None and active_sid and (server_ip is None or server_ip == target_ip):
+        if (
+            tls_identity_host is None
+            and active_sid
+            and (server_ip is None or canonicalize_host(server_ip) == canonicalize_host(target_ip))
+        ):
             stored_tls_host = self._login_coordinator.get_tls_identity_host(mgmt_name, active_sid)
             if stored_tls_host is not None:
                 tls_identity_host = resolve_tls_identity_host(stored_tls_host, target_ip)
@@ -399,21 +403,35 @@ class AMgmtClient:
     ) -> tuple[bool, ApiCallResult | None]:
         """Re-resolve domain active IP from MDS and retry once if active IP changed."""
         refreshed = await self._login_coordinator.refresh_domain_active_ip(mgmt_name, dom_key)
-        if refreshed is None or not refreshed.active_ip or refreshed.active_ip == ctx.target_ip:
+        if refreshed is None or not refreshed.active_ip:
             return False, None
-        endpoint = self._login_coordinator.get_server_endpoint(mgmt_name)
-        ctx.target_ip = refreshed.active_ip
-        ctx.mds_ip = refreshed.active_mds_ip or endpoint.host
+        target_ip, mds_ip, port = await self._login_coordinator.resolve_target_ips(
+            mgmt_name,
+            domain,
+            explicit_server_ip=refreshed.active_ip,
+        )
+        if canonicalize_host(target_ip) == canonicalize_host(ctx.target_ip):
+            return False, None
+        ctx.target_ip = target_ip
+        ctx.mds_ip = mds_ip
+        ctx.port = port
         ctx.raw_target_ip = refreshed.active_ip
         ctx.tls_identity_host = resolve_tls_identity_host(ctx.raw_target_ip, ctx.target_ip)
         if ctx.using_cached_sid:
             await self._cache.evict_sid(mgmt_name, dom_key, auth_identity=ctx.active_auth_identity)
-            ctx.active_sid, ctx.target_ip = await self._login_coordinator.get_readonly_session(
+            new_sid, ro_ip = await self._login_coordinator.get_readonly_session(
                 mgmt_name,
                 domain,
-                server_ip=ctx.target_ip,
+                server_ip=refreshed.active_ip,
                 force_new=True,
             )
+            ctx.active_sid = new_sid
+            ctx.target_ip = ro_ip
+            ctx.tls_identity_host = resolve_tls_identity_host(ctx.raw_target_ip, ctx.target_ip)
+            if ctx.tls_identity_host is None:
+                stored_tls_host = self._login_coordinator.get_tls_identity_host(mgmt_name, new_sid)
+                if stored_tls_host is not None:
+                    ctx.tls_identity_host = resolve_tls_identity_host(stored_tls_host, ctx.target_ip)
         return True, await self._execute_transport_call(clean_cmd, payload, ctx, call_budget)
 
     async def _retry_expired_readonly_session(
@@ -448,7 +466,7 @@ class AMgmtClient:
         ctx.mds_ip = mds_ip
         ctx.port = port
         tls_identity = resolve_tls_identity_host(raw_target_ip, target_ip)
-        if tls_identity is None and (server_ip is None or server_ip == target_ip):
+        if tls_identity is None and (server_ip is None or canonicalize_host(server_ip) == canonicalize_host(target_ip)):
             stored_tls_host = self._login_coordinator.get_tls_identity_host(mgmt_name, new_sid)
             if stored_tls_host is not None:
                 tls_identity = resolve_tls_identity_host(stored_tls_host, target_ip)

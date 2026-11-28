@@ -260,3 +260,71 @@ def test_unified_security_policy_cli_and_settings_validation(
     rc_factory_err = run_cli(["--auth-mode", "none"], uvicorn_runner=lambda *_a, **_kw: None)
     assert rc_factory_err == EXIT_CONFIG_ERROR
     assert "simulated factory conflict" in capsys.readouterr().err
+
+
+@pytest.mark.spec("SCN-CONFIG-011-1")
+def test_mcp_settings_ignore_unprefixed_ambient_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SCN-CONFIG-011-1: Ambient OS variables like PATH/HOST/PORT/AUTH_MODE must not shadow ARODONATA_MCP_*."""
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    monkeypatch.setenv("HOST", "0.0.0.0")
+    monkeypatch.setenv("PORT", "9999")
+    monkeypatch.setenv("AUTH_MODE", "none")
+    monkeypatch.setenv("ALLOW_WRITE_API", "true")
+    monkeypatch.setenv("CPCRUD", "true")
+    monkeypatch.setenv("ALLOW_INSECURE_UNAUTHENTICATED", "true")
+    monkeypatch.setenv("TOKENS", "ambient-secret-value-0123456789abcdef")
+
+    for key in (
+        "ARODONATA_MCP_HOST",
+        "ARODONATA_MCP_PORT",
+        "ARODONATA_MCP_PATH",
+        "ARODONATA_MCP_AUTH_MODE",
+        "ARODONATA_MCP_ALLOW_WRITE_API",
+        "ARODONATA_MCP_CPCRUD",
+        "ARODONATA_MCP_ALLOW_INSECURE_UNAUTHENTICATED",
+        "ARODONATA_MCP_TOKENS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    settings = ArodonataMCPSettings()
+    assert settings.path == "/mcp"
+    assert settings.host == "127.0.0.1"
+    assert settings.port == 8000
+    assert settings.auth_mode == "static"
+    assert settings.allow_write_api is False
+    assert settings.cpcrud is False
+    assert settings.allow_insecure_unauthenticated is False
+    assert settings.tokens == []
+
+    monkeypatch.setenv("ARODONATA_MCP_HOST", "::1")
+    monkeypatch.setenv("ARODONATA_MCP_PORT", "9123")
+    prefixed = ArodonataMCPSettings()
+    assert prefixed.host == "::1"
+    assert prefixed.port == 9123
+
+    explicit = ArodonataMCPSettings(path="/custom", host="127.0.0.1")
+    assert explicit.path == "/custom"
+    assert explicit.host == "127.0.0.1"
+
+
+@pytest.mark.spec("SCN-CLIENT-021-1")
+def test_top_level_import_lazy_mcp_without_optional_deps() -> None:
+    """SCN-CLIENT-021-1: `import arodonata` succeeds when `mcp`/`starlette` are absent and raises clear ImportError."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys\n"
+        "sys.modules['mcp'] = None\n"
+        "sys.modules['starlette'] = None\n"
+        "import arodonata\n"
+        "assert arodonata.ArodonataClient is not None\n"
+        "try:\n"
+        "    _ = arodonata.create_mcp_server\n"
+        "except ImportError as exc:\n"
+        "    assert 'arodonata[mcp]' in str(exc), str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('Expected ImportError when accessing MCP export without mcp')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr + proc.stdout

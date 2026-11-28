@@ -627,3 +627,32 @@ def _build_add_rule_payload(
         payload["install-on"] = list(normalize_traffic_list(inst_val, name_resolutions=name_resolutions))
 
     return payload
+
+
+def _apply_list_cell_patch(
+    exist_val: Sequence[str],
+    raw_exist_cell: Any,
+    patch_val: Any,
+    *,
+    is_traffic_field: bool,
+    obj_dict: Mapping[str, Mapping[str, Any]] | None,
+) -> list[str]:
+    if isinstance(patch_val, list):
+        return list(patch_val)
+    if isinstance(patch_val, Mapping):
+        base_items = deref_rule_list(
+            exist_val,
+            raw_exist_cell,
+            obj_dict or {},
+            default_any=is_traffic_field,
+        )
+        rem_items = {str(x) for x in (patch_val.get("remove") or [])}
+        add_items = [str(x) for x in (patch_val.get("add") or [])]
+        surviving = [x for x in base_items if x not in rem_items]
+        if add_items:
+            surviving = [x for x in surviving if x.lower() != "any"]
+        combined = list(dict.fromkeys([*surviving, *add_items]))
+        if not combined and is_traffic_field:
+            return ["Any"]
+        return combined
+    return list(exist_val)

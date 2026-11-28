@@ -9,7 +9,7 @@ from typing import Any
 
 from arodonata.core.context import AuthContext, UserContext, shielded_best_effort
 from arodonata.core.errors import ServerIdentityError, ValidationError, redact_sid
-from arodonata.core.events import CPCRUDActionEvent
+from arodonata.core.events import CPCRUDActionEvent, CPCRUDEvent
 from arodonata.core.models.common import parse_cp_publish_timestamp, to_naive_utc
 from arodonata.core.ports import ApiPort
 from arodonata.cpcrud.models import (
@@ -290,3 +290,27 @@ async def _discard_and_logout_staged_info(api: ApiPort, info: StagedSessionInfo)
         )
     )
     info.clear_sid()
+
+
+def _record_batch_uniform_outcome(
+    dom_actions: list[PlannedAction],
+    results_by_id: dict[str, ActionResult],
+    events: list[CPCRUDEvent],
+    *,
+    outcome: Outcome | None = None,
+    message: str | None = None,
+    error: str | None = None,
+) -> None:
+    """Emit uniform `ActionResult` and `CPCRUDEvent` items when a batch ends before executing writes."""
+    for act in dom_actions:
+        eff_outcome = outcome if outcome is not None else act.outcome
+        is_ok = outcome is None and eff_outcome in (Outcome.UNCHANGED, Outcome.REUSE, Outcome.SKIPPED)
+        res_item, ev = _make_action_result_and_event(
+            act,
+            outcome=eff_outcome,
+            success=is_ok,
+            message=message if message is not None else act.message,
+            error=error if error is not None else act.error,
+        )
+        results_by_id[act.action_id] = res_item
+        events.append(ev)

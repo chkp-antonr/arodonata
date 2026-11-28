@@ -27,9 +27,11 @@ from arodonata.mcp.config import ArodonataMCPSettings
 from arodonata.mcp.errors import (
     ToolFailure,
     collect_known_sids,
+    consume_live_quota_if_needed,
     json_tool_result,
     mcp_tool_guard,
     resolve_mgmt_name,
+    rollback_active_quota_if_needed,
     validate_domain_or_fail,
 )
 from arodonata.mcp.quota import MCPToolQuotaManager
@@ -133,16 +135,28 @@ def register_object_tools(
         eff_mgmt = resolve_mgmt_name(client, mgmt_name)
         mode, is_live = _normalize_cache_mode(cache_mode, default="smart")
         eff_domain = await validate_domain_or_fail(client, eff_mgmt, domain, allow_refresh=(mode != "cache"))
-        normalized_types = [normalizer(t) for t in types if t and t.strip()] if types else None
+        normalized_types = list(dict.fromkeys(normalizer(t) for t in types if t and t.strip())) if types else None
+        if normalized_types and len(normalized_types) > 20:
+            rollback_active_quota_if_needed()
+            raise ToolFailure(
+                f"list_{scope} supports at most 20 unique types per request (got {len(normalized_types)}).",
+                mgmt_name=eff_mgmt,
+                domain=eff_domain,
+            )
 
         if is_live:
+            live_types = normalized_types or list(default_types)
+            if len(live_types) > 1:
+                consume_live_quota_if_needed(cost=len(live_types))
             live_envelope = await _fetch_live_collection(
                 client,
                 eff_mgmt=eff_mgmt,
                 eff_domain=eff_domain,
-                live_types=normalized_types or list(default_types),
+                live_types=live_types,
                 command_resolver=command_resolver,
                 filter_text=filter_text,
+                names=names,
+                uids=uids,
                 details_level=details_level,
                 limit=limit,
                 offset=offset,
@@ -315,7 +329,7 @@ def register_object_tools(
                 eff_mgmt,
                 "show-gateways-and-servers",
                 domain=eff_domain,
-                details_level=details_level or "full",
+                details_level="full",
             )
             if not q_res.success:
                 raise ToolFailure(

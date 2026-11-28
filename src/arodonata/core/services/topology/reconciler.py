@@ -47,6 +47,7 @@ from arodonata.core.services.topology.scoring import (
     _build_effective_gateway_entries,
     _index_annotations_for_gateway,
     _is_cidr_covered_by_entries,
+    _lookup_topology_annotation,
 )
 from arodonata.core.telemetry import span_attrs
 
@@ -97,6 +98,7 @@ def _reconcile_default_route(
     static_entries: Sequence[GatewayTopologyEntry],
     route_entries: Sequence[GatewayTopologyEntry],
     ann_by_if_cidr: dict[tuple[str, str], TopologyAnnotation],
+    ann_by_if_wildcard: dict[str, TopologyAnnotation],
     gw_trust_static: bool | None,
     if_trust_static: dict[str, bool],
     weights: TopologyConfidenceWeights,
@@ -116,7 +118,7 @@ def _reconcile_default_route(
 
     s_if = sorted(static_ext_ifs)[0]
     r_if = sorted(route_ext_ifs)[0]
-    ann_match = ann_by_if_cidr.get((s_if, "0.0.0.0/0")) or ann_by_if_cidr.get(("*", "0.0.0.0/0"))
+    ann_match = _lookup_topology_annotation(s_if, "0.0.0.0/0", ann_by_if_cidr, ann_by_if_wildcard)
     disp = ann_match.disposition if ann_match else None
     if_untrusted = if_trust_static.get(s_if, gw_trust_static) is False
     suppressed = disp in ("confirmed", "standby_dynamic", "ignore") or if_untrusted
@@ -148,6 +150,7 @@ def _reconcile_static_against_routes(
     route_internal: Sequence[GatewayTopologyEntry],
     route_by_if: dict[str, list[GatewayTopologyEntry]],
     ann_by_if_cidr: dict[tuple[str, str], TopologyAnnotation],
+    ann_by_if_wildcard: dict[str, TopologyAnnotation],
     gw_trust_static: bool | None,
     if_trust_static: dict[str, bool],
     weights: TopologyConfidenceWeights,
@@ -176,9 +179,7 @@ def _reconcile_static_against_routes(
                     if r_entry.ip_first_int <= se.ip_first_int and se.ip_last_int <= r_entry.ip_last_int:
                         other_if_matches.append(r_entry)
 
-        ann_match = ann_by_if_cidr.get((se.interface_name, se.cidr_or_range)) or ann_by_if_cidr.get(
-            ("*", se.cidr_or_range)
-        )
+        ann_match = _lookup_topology_annotation(se.interface_name, se.cidr_or_range, ann_by_if_cidr, ann_by_if_wildcard)
         disp = ann_match.disposition if ann_match else None
         if_untrusted = if_trust_static.get(se.interface_name, gw_trust_static) is False
         suppressed = disp in ("confirmed", "standby_dynamic", "ignore") or if_untrusted
@@ -241,6 +242,9 @@ def _reconcile_routes_against_static(
     norm_ifs_by_name: dict[str, _NormalizedInterface],
     mismatched_routed_if_cidrs: set[tuple[str, str]],
     ann_by_if_cidr: dict[tuple[str, str], TopologyAnnotation],
+    ann_by_if_wildcard: dict[str, TopologyAnnotation],
+    gw_trust_static: bool | None,
+    if_trust_static: dict[str, bool],
     weights: TopologyConfidenceWeights,
 ) -> list[TopologyDiscrepancy]:
     """Phase 3: Check each live route interval against static topology and cluster member drift."""
@@ -290,11 +294,12 @@ def _reconcile_routes_against_static(
 
         nif = norm_ifs_by_name.get(re_entry.interface_name)
         mode_lower = (nif.behind_mode if nif else "").lower()
-        ann_match = ann_by_if_cidr.get((re_entry.interface_name, re_entry.cidr_or_range)) or ann_by_if_cidr.get(
-            ("*", re_entry.cidr_or_range)
+        ann_match = _lookup_topology_annotation(
+            re_entry.interface_name, re_entry.cidr_or_range, ann_by_if_cidr, ann_by_if_wildcard
         )
         disp = ann_match.disposition if ann_match else None
-        suppressed = disp in ("confirmed", "standby_dynamic", "ignore")
+        if_untrusted = if_trust_static.get(re_entry.interface_name, gw_trust_static) is False
+        suppressed = disp in ("confirmed", "standby_dynamic", "ignore") or if_untrusted
 
         if "routing" in mode_lower or not mode_lower or "not defined" in mode_lower:
             discrepancies.append(
@@ -604,6 +609,7 @@ async def reconcile_gateway_topology(
                     static_entries=static_entries,
                     route_entries=route_entries,
                     ann_by_if_cidr=ann_by_if_cidr,
+                    ann_by_if_wildcard=ann_by_if_wildcard,
                     gw_trust_static=gw_trust_static,
                     if_trust_static=if_trust_static,
                     weights=weights,
@@ -615,6 +621,7 @@ async def reconcile_gateway_topology(
                 route_internal=route_internal,
                 route_by_if=route_by_if,
                 ann_by_if_cidr=ann_by_if_cidr,
+                ann_by_if_wildcard=ann_by_if_wildcard,
                 gw_trust_static=gw_trust_static,
                 if_trust_static=if_trust_static,
                 weights=weights,
@@ -628,6 +635,9 @@ async def reconcile_gateway_topology(
                     norm_ifs_by_name=norm_ifs_by_name,
                     mismatched_routed_if_cidrs=mismatched_routed_if_cidrs,
                     ann_by_if_cidr=ann_by_if_cidr,
+                    ann_by_if_wildcard=ann_by_if_wildcard,
+                    gw_trust_static=gw_trust_static,
+                    if_trust_static=if_trust_static,
                     weights=weights,
                 )
             )

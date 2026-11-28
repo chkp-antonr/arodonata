@@ -60,11 +60,10 @@ _SKIP_ROUTE_KEYWORDS: frozenset[str] = frozenset(
 )
 
 _CLISH_ROUTE_RE = re.compile(
-    r"^(?P<code>[CSRBOKAI])\s+"
-    r"(?P<dest>\d+\.\d+\.\d+\.\d+(?:/\d+)?|default)\s+"
-    r"(?:is\s+directly\s+connected,\s*(?P<conn_if>\S+)"
-    r"|via\s+(?P<nh>\d+\.\d+\.\d+\.\d+),\s*(?P<via_if>[^,\s]+))",
-    re.IGNORECASE,
+    r"^(?P<code>(?:O\s+(?:IA|E[12]?|N[12]?)|B\s+D|[CSRBOKAI]))\s+"
+    r"(?P<dest>\d+\.\d+\.\d+\.\d+(?:/\d+)?|(?i:default))\s+"
+    r"(?:(?i:is\s+directly\s+connected),\s*(?P<conn_if>\S+)"
+    r"|(?i:via)\s+(?P<nh>\d+\.\d+\.\d+\.\d+),\s*(?P<via_if>[^,\s]+))",
 )
 
 
@@ -515,7 +514,7 @@ def parse_clish_show_route(output: str) -> list[ParsedCliRoute]:
                             nh_ip: ipaddress.IPv4Address | None = ipaddress.IPv4Address(cont.group("nh"))
                         except ValueError:
                             nh_ip = None
-                        src_type = _CLISH_PROTOCOL_MAP.get(code, "clish_route")
+                        src_type = _CLISH_PROTOCOL_MAP.get(code.split()[0], "clish_route")
                         routes.append(
                             ParsedCliRoute(
                                 destination=dest_net,
@@ -529,7 +528,7 @@ def parse_clish_show_route(output: str) -> list[ParsedCliRoute]:
             active_header = None
             continue
 
-        code = m.group("code").upper()
+        code = " ".join(m.group("code").split())
         dest_raw = m.group("dest")
         conn_if = m.group("conn_if")
         nh_raw = m.group("nh")
@@ -564,7 +563,7 @@ def parse_clish_show_route(output: str) -> list[ParsedCliRoute]:
             except ValueError:
                 nh_ip = None
 
-        src_type = _CLISH_PROTOCOL_MAP.get(code, "clish_route")
+        src_type = _CLISH_PROTOCOL_MAP.get(code.split()[0], "clish_route")
         routes.append(
             ParsedCliRoute(
                 destination=dest_net,

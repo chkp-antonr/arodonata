@@ -1024,3 +1024,62 @@ async def test_oversized_response_body_aborted_and_not_retried(tmp_path: Path) -
             await transport.close()
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.spec("SCN-TRANS-009-2")
+async def test_slow_trickle_response_fails_closed_at_cumulative_read_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-TRANS-009-2: Slow-trickle responses below idle sock_read abort at cumulative read_timeout."""
+    cert_pem, key_pem, _der, server_fp = _generate_self_signed_cert(tmp_path, "trickle-server")
+    hits = 0
+
+    async def handle_web_api(request: web.Request) -> web.StreamResponse:
+        nonlocal hits
+        hits += 1
+        resp = web.StreamResponse(status=200, headers={"Content-Type": "application/json"})
+        await resp.prepare(request)
+        try:
+            await resp.write(b'{"objects":[')
+            for _ in range(12):
+                await asyncio.sleep(0.06)
+                await resp.write(b"1,")
+            await resp.write(b"2]}")
+            await resp.write_eof()
+        except (ConnectionResetError, asyncio.CancelledError):
+            pass
+        return resp
+
+    app = web.Application()
+    app.router.add_post("/web_api/{cmd}", handle_web_api)
+    ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ssl_ctx.load_cert_chain(certfile=str(cert_pem), keyfile=str(key_pem))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=ssl_ctx)
+    await site.start()
+    try:
+        assert site._server is not None
+        port = site._server.sockets[0].getsockname()[1]
+        cfg = ArodonataSettings(
+            tls_trust="pinned",
+            tls_fingerprints=f"127.0.0.1:{port}={server_fp}",
+        )
+        # Cumulative read_timeout=0.25s; each chunk arrives every 0.06s (< idle sock_read 0.25s)
+        monkeypatch.setattr(ArodonataSettings, "resolve_read_timeout", lambda *_a, **_kw: 0.25)
+        policy = TrustPolicy(
+            mode="pinned", known_hosts_path=tmp_path / "known.json", pinned_fingerprints=cfg.tls_fingerprints
+        )
+        pool = VerifiedConnectionPool()
+        transport = ApiTransport(settings=cfg, trust_policy=policy, connection_pool=pool)
+        try:
+            with pytest.raises(ApiTimeoutError) as exc_info:
+                await transport.execute("127.0.0.1", "show-hosts", port=port)
+            assert exc_info.value.phase == "read"
+            assert exc_info.value.request_sent is True
+            assert hits == 1
+            assert pool.pooled_count("127.0.0.1", port) == 0
+        finally:
+            await transport.close()
+    finally:
+        await runner.cleanup()

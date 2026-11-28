@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from arodonata.core.config import TopologyConfidenceWeights
 from arodonata.core.models.assets import Asset
@@ -30,6 +30,19 @@ from arodonata.core.services.topology._shared import (
 )
 from arodonata.core.services.topology.objects import _expand_cp_object, _lookup_indexed_object
 from arodonata.core.telemetry import span_attrs
+
+
+def _lookup_topology_annotation(
+    if_name: str,
+    cidr: str,
+    ann_by_if_cidr: Mapping[tuple[str, str], TopologyAnnotation],
+    ann_by_if_wildcard: Mapping[str, TopologyAnnotation] | None = None,
+) -> TopologyAnnotation | None:
+    """Resolve an annotation matching `(if_name, cidr)`, `('*', cidr)`, or interface wildcard `(if_name, '*')`."""
+    ann = ann_by_if_cidr.get((if_name, cidr)) or ann_by_if_cidr.get(("*", cidr))
+    if ann is None and ann_by_if_wildcard:
+        ann = ann_by_if_wildcard.get(if_name)
+    return ann
 
 
 def _index_annotations_for_gateway(
@@ -597,6 +610,9 @@ def _locate_intervals_on_gateway(
             )
 
         scored_candidates.sort(key=lambda item: item[0])
+        best_rank = scored_candidates[0][0][:5]
+        if best_rank[0] == 0:
+            return [cand for key, cand in scored_candidates if key[:5] == best_rank]
         return [scored_candidates[0][1]]
 
     # Case 2: The query interval is broader than any single internal entry (e.g. `10.0.0.0/8` or `0.0.0.0/0`).

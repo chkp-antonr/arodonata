@@ -1333,3 +1333,53 @@ async def test_external_sqlite_engine_and_file_exists_toctou_hardening(tmp_path:
 
     with pytest.raises(CacheError, match="symlink"):
         _validate_and_harden_sqlite_file(sym_ext)
+
+
+@pytest.mark.spec("SCN-CACHE-022-1")
+async def test_external_nonexistent_sqlite_engine_and_file_uri_hardening(tmp_path: Path) -> None:
+    """SCN-CACHE-022-1: External non-existent SQLite AsyncEngine and file: URI enforce 0o700 dir, symlink safety, 0o600 file."""
+    import os
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from arodonata import ArodonataClient, ArodonataSettings
+    from arodonata.core.errors import CacheError
+
+    if os.name == "nt":  # pragma: no cover
+        pytest.skip("POSIX permissions and symlinks required")
+
+    # 1. Externally constructed AsyncEngine targeting a non-existent file inside a 0o755 dir
+    ext_dir = tmp_path / "ext_cache_dir"
+    ext_dir.mkdir(mode=0o755)
+    os.chmod(ext_dir, 0o755)
+    ext_file = ext_dir / "new_ext.db"
+    ext_engine = create_async_engine(f"sqlite+aiosqlite:///{ext_file}")
+    client = ArodonataClient(ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k"), engine=ext_engine)
+    try:
+        await client.initialize()
+        assert (os.stat(ext_dir).st_mode & 0o777) == 0o700
+        assert (os.stat(ext_file).st_mode & 0o777) == 0o600
+    finally:
+        await client.close(logout=False)
+        await ext_engine.dispose()
+
+    # 2. file: URI path with query parameters enforces 0o700 dir and 0o600 file
+    uri_dir = tmp_path / "uri_dir"
+    uri_dir.mkdir(mode=0o755)
+    os.chmod(uri_dir, 0o755)
+    uri_file = uri_dir / "uri_cache.db"
+    db_uri = DatabaseManager(engine=f"sqlite+aiosqlite:///file:{uri_file}?uri=true")
+    try:
+        await db_uri.initialize()
+        assert (os.stat(uri_dir).st_mode & 0o777) == 0o700
+        assert (os.stat(uri_file).st_mode & 0o777) == 0o600
+    finally:
+        await db_uri.close()
+
+    # 3. file: URI pointing at a symlink is rejected before connect
+    real_target = tmp_path / "uri_real.db"
+    real_target.write_bytes(b"safe")
+    uri_sym = tmp_path / "uri_sym.db"
+    uri_sym.symlink_to(real_target)
+    with pytest.raises(CacheError, match="symlink"):
+        DatabaseManager(engine=f"sqlite+aiosqlite:///file:{uri_sym}?uri=true")

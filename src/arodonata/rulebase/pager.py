@@ -446,7 +446,6 @@ def parse_threat_rule_entry(
     )
 
 
-@traced
 def _build_rulebase_page_payload(
     *,
     rulebase_type: RulebaseType,
@@ -765,6 +764,7 @@ def _materialize_paged_rulebase(
     )
 
 
+@traced
 async def fetch_paged_rulebase(
     api: ApiPort,
     mgmt_name: str,

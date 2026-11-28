@@ -597,7 +597,16 @@ async def _persist_and_merge_resolved_objects(
     apply_overlay: bool,
 ) -> list[CPObject]:
     """Persist fetched non-WriteSession objects, update Global cache, and assemble the merged list."""
-    newly_fetched = list(fetched_by_dom_uid.values())
+    effective_fetched = (
+        fetched_by_dom_uid
+        if apply_overlay
+        else {
+            k: v
+            for k, v in fetched_by_dom_uid.items()
+            if get_write_session(mgmt_name=mgmt_name, domain_name=v.domain_name) is None
+        }
+    )
+    newly_fetched = list(effective_fetched.values())
     persistable = [
         o for o in newly_fetched if get_write_session(mgmt_name=mgmt_name, domain_name=o.domain_name) is None
     ]
@@ -609,7 +618,7 @@ async def _persist_and_merge_resolved_objects(
         await _merge_global_object_cache(mgmt_name, new_global, global_cache, global_lock)
 
     by_dom_uid: dict[tuple[str, str], CPObject] = {(o.domain_name, o.uid): o for o in existing_objects}
-    by_dom_uid.update(fetched_by_dom_uid)
+    by_dom_uid.update(effective_fetched)
     raw_dom_list = [o for o in by_dom_uid.values() if o.domain_name == domain_name]
     dom_list = (
         ObjectService.apply_context_overlay(
@@ -669,6 +678,10 @@ async def _resolve_topology_objects_on_demand(
         return merged_objects
 
     search_domains = [domain_name] if domain_name == "Global" else [domain_name, "Global"]
+    if not apply_overlay:
+        search_domains = [d for d in search_domains if get_write_session(mgmt_name=mgmt_name, domain_name=d) is None]
+        if not search_domains:
+            return merged_objects
     fetched_by_dom_uid = await _run_object_resolution_waves(
         api,
         mgmt_name=mgmt_name,

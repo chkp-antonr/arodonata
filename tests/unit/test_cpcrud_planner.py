@@ -1962,3 +1962,150 @@ async def test_scn_cpcrud_019_1_virtual_rule_ordering_delta_safety_unnamed_guard
     assert del_host_act.outcome == Outcome.ERROR
     assert "OldGrp" in (del_host_act.error or "")
     assert "AllowWeb" not in (del_host_act.error or "")
+
+
+@pytest.mark.spec("SCN-CPCRUD-020-2")
+@pytest.mark.asyncio
+async def test_virtual_rule_position_no_planned_uid_rename_chain_and_non_traffic_any_strip() -> None:
+    """SCN-CPCRUD-020-2: Chained position above planned cleanup rule avoids planned: UID, sets depends_on, preserves rename identity, and strips Any on non-traffic patches."""
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+    api.access_rulebase_payload = {"uid": "layer-net-1", "name": "Network", "rulebase": [], "to": 0, "total": 0}
+    orig_call = api.api_call
+
+    async def _threat_aware_api(
+        mgmt_name: str,
+        command: str,
+        payload: dict[str, Any] | None = None,
+        **kw: Any,
+    ) -> ApiCallResult:
+        if command == "show-threat-rulebase":
+            return ApiCallResult(
+                success=True, data={"uid": "layer-tp-1", "name": "Threat", "rulebase": [], "to": 0, "total": 0}
+            )
+        return await orig_call(mgmt_name, command, payload, **kw)
+
+    api.api_call = _threat_aware_api  # type: ignore[method-assign]
+    await _seed_fresh_cache(
+        cache,
+        objects=[
+            CPObject(
+                mgmt_name="mds1", domain_name="Corp", uid="h-a", name="Host_A", type="host", ipv4_address="10.0.0.1"
+            ),
+            CPObject(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="gw-1",
+                name="GW_1",
+                type="simple-gateway",
+                ipv4_address="10.0.0.254",
+            ),
+        ],
+    )
+    planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")  # type: ignore[arg-type]
+
+    plan = await planner.decide(
+        {
+            "mgmt_name": "mds1",
+            "domain_name": "Corp",
+            "operations": [
+                # 1. Create cleanup rule in empty layer
+                {
+                    "id": "add-cleanup",
+                    "operation": "add",
+                    "type": "access-rule",
+                    "layer": "Network",
+                    "name": "Cleanup rule",
+                    "rule_action": "Drop",
+                },
+                # 2. Create rule with position="bottom" -> should emit {"above": "Cleanup rule"} (not "planned:...") and depend on "add-cleanup"
+                {
+                    "id": "add-web",
+                    "operation": "add",
+                    "type": "access-rule",
+                    "layer": "Network",
+                    "name": "Allow_Web_v1",
+                    "rule_action": "Accept",
+                    "source": ["Host_A"],
+                    "install-on": ["Any"],
+                },
+                # 3. Rename Allow_Web_v1 -> Allow_Web_v2
+                {
+                    "id": "rename-web",
+                    "operation": "set",
+                    "type": "access-rule",
+                    "layer": "Network",
+                    "name": "Allow_Web_v1",
+                    "new-name": "Allow_Web_v2",
+                },
+                # 4. Narrow install-on via delta {add, remove: ["Any"]} cleanly
+                {
+                    "id": "update-web",
+                    "operation": "set",
+                    "type": "access-rule",
+                    "layer": "Network",
+                    "name": "Allow_Web_v2",
+                    "install-on": {"add": ["GW_1"], "remove": ["Any"]},
+                },
+                # 5. Also verify protected-scope & site-category virtual patches strip Any when adding specific values
+                {
+                    "id": "add-tp",
+                    "operation": "add",
+                    "type": "threat-rule",
+                    "layer": "Threat",
+                    "name": "TP_1",
+                    "rule_action": "Detect",
+                    "protected-scope": ["Any"],
+                },
+                {
+                    "id": "set-tp",
+                    "operation": "set",
+                    "type": "threat-rule",
+                    "layer": "Threat",
+                    "name": "TP_1",
+                    "protected-scope": {"add": ["Host_A"], "remove": ["Any"]},
+                },
+                {
+                    "id": "set-tp-2",
+                    "operation": "set",
+                    "type": "threat-rule",
+                    "layer": "Threat",
+                    "name": "TP_1",
+                    "protected-scope": ["Host_A"],
+                },
+            ],
+        }
+    )
+
+    act_web = plan.actions[1]
+    assert act_web.outcome == Outcome.CREATE
+    assert act_web.payload["position"] == {"above": "Cleanup rule"}
+    assert "planned:" not in str(act_web.payload["position"])
+    assert "add-cleanup" in act_web.depends_on
+
+    act_rename = plan.actions[2]
+    assert act_rename.outcome == Outcome.UPDATE
+    assert act_rename.resolved_name == "Allow_Web_v2"
+    assert (act_rename.target_uid or "").startswith("planned:")
+    assert "add-web" in act_rename.depends_on
+
+    act_update = plan.actions[3]
+    assert act_update.outcome == Outcome.UPDATE
+    assert "rename-web" in act_update.depends_on
+    assert act_update.payload["install-on"] == {"add": ["GW_1"], "remove": ["Any"]} or act_update.payload[
+        "install-on"
+    ] == {"add": ["GW_1"]}
+
+    act_tp_set = plan.actions[5]
+    assert act_tp_set.outcome == Outcome.UPDATE
+    act_tp_noop = plan.actions[6]
+    # Because set-tp stripped "Any" from virtual state, asserting ["Host_A"] next is UNCHANGED!
+    assert act_tp_noop.outcome == Outcome.UNCHANGED
+    from arodonata.cpcrud._planner_rule_steps import _apply_list_cell_patch
+
+    assert _apply_list_cell_patch(["Any"], ["Any"], {"add": ["Host_A"]}, is_traffic_field=False, obj_dict=None) == [
+        "Host_A"
+    ]
+    await db.close()

@@ -35,7 +35,7 @@ from arodonata.core.errors import (
     UnknownServerCertificateError,
 )
 from arodonata.core.models.common import utc_now
-from arodonata.core.primitives import format_host_attr_for_url
+from arodonata.core.primitives import canonicalize_host, format_host_attr_for_url
 from arodonata.core.telemetry import span_attrs, traced
 
 logger = arlogi.get_logger("arodonata.adapters.checkpoint.tls")
@@ -122,9 +122,9 @@ def compute_der_fingerprint(der_bytes: bytes) -> str:
 
 
 def format_host_port(host: str, port: int = 443) -> str:
-    """Format `(host, port)` into canonical `host:port` or `[ipv6]:port` key."""
+    """Format `(host, port)` into canonical lowercase `host:port` or `[ipv6]:port` key."""
     parsed_host, parsed_port = parse_host_port(host, default_port=port)
-    return f"{format_host_attr_for_url(parsed_host)}:{int(parsed_port)}"
+    return f"{format_host_attr_for_url(canonicalize_host(parsed_host))}:{int(parsed_port)}"
 
 
 def parse_tls_fingerprints(raw: str | dict[str, str] | None, *, default_port: int = 443) -> dict[str, str]:
@@ -641,8 +641,11 @@ class TrustPolicy:
     ) -> str:
         """Verify a normalized or hex SHA-256 fingerprint for `(host, port)` according to `self.mode`."""
         key = format_host_port(host, port)
-        clean_identity = identity_host.strip() if isinstance(identity_host, str) and identity_host.strip() else None
-        id_host = clean_identity if (clean_identity is not None and clean_identity != host) else None
+        canon_host = canonicalize_host(host)
+        clean_identity = (
+            canonicalize_host(identity_host) if isinstance(identity_host, str) and identity_host.strip() else None
+        )
+        id_host = clean_identity if (clean_identity is not None and clean_identity != canon_host) else None
         id_key = format_host_port(id_host, port) if id_host is not None else None
         presented = normalize_fingerprint(presented_fingerprint)
         span_attrs(tls_host=host, tls_port=port, tls_mode=self._mode, tls_fingerprint=presented[:17])

@@ -43,7 +43,7 @@ from arodonata.rulebase.collector import (
     extract_package_layer_entries,
 )
 from arodonata.rulebase.models import PolicyPackageInfo
-from arodonata.rulebase.numbering import extract_policy_packages
+from arodonata.rulebase.numbering import extract_policy_packages, resolve_package_identity
 
 
 class _RulebaseRefreshCachePort(RulebaseCachePort, SyncStatePort, Protocol):
@@ -448,17 +448,10 @@ class RulebaseRefreshService:
 
         pkg_snap = await self._cache.get_domain_rulebase_packages(mgmt_name, clean_dom)
         pkgs = extract_policy_packages(pkg_snap)
-        matched_pkg: PolicyPackageInfo | None = None
-        for p in pkgs:
-            if p.uid == clean_pkg or p.name == clean_pkg:
-                matched_pkg = p
-                break
-        if matched_pkg is None:
-            needle_lower = clean_pkg.lower()
-            for p in pkgs:
-                if p.uid.lower() == needle_lower or p.name.lower() == needle_lower:
-                    matched_pkg = p
-                    break
+        resolved_pkg = resolve_package_identity(pkg_snap, clean_pkg, rulebase_type=rulebase_type)
+        matched_pkg: PolicyPackageInfo | None = (
+            next((p for p in pkgs if p.uid == resolved_pkg[0]), None) if resolved_pkg is not None else None
+        )
 
         pkg_uid = matched_pkg.uid if matched_pkg is not None else clean_pkg
         slice_item_type = f"package:{rulebase_type}:{pkg_uid}"

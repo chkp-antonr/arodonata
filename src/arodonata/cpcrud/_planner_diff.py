@@ -37,6 +37,8 @@ async def _lookup_error_action(
     spec: Mapping[str, Any],
     exc: StateLookupError,
     collect_known_sids: Callable[[str], Awaitable[list[str]]],
+    layer: str | None = None,
+    package: str | None = None,
 ) -> PlannedAction:
     known_sids = await collect_known_sids(mgmt_name)
     err_msg = redact_sid(f"{LOOKUP_ERROR_PREFIX}{exc}", known_sids=known_sids)
@@ -51,6 +53,8 @@ async def _lookup_error_action(
         resolved_name=display_name,
         desired_spec=spec,
         error=err_msg,
+        layer=layer,
+        package=package,
     )
 
 

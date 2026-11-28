@@ -6,6 +6,7 @@ import html
 from collections.abc import Sequence
 from typing import Any
 
+from arodonata.core.errors import redact_sid, sanitize_mapping
 from arodonata.reports._renderer_formatting import (
     _HTML_FMT,
     _esc_html,
@@ -428,9 +429,10 @@ def _render_html_document(
     options: RenderOptions,
 ) -> bytes:
     """Render a self-contained UTF-8 HTML document (`bytes`) with inline CSS and zero `<script>` tags."""
-    eff_title_raw = options.title if options.title else report.title
-    eff_headers = dict(report.header_fields)
-    eff_headers.update(options.header_fields)
+    eff_title_raw = redact_sid(options.title if options.title else report.title)
+    raw_headers = dict(report.header_fields)
+    raw_headers.update(options.header_fields)
+    eff_headers = sanitize_mapping(raw_headers)
 
     title_html = render_safe_inline_markdown_html(eff_title_raw)
     plain_title = html.escape(eff_title_raw, quote=True)
@@ -453,7 +455,9 @@ def _render_html_document(
     ]
 
     for k, v in eff_headers.items():
-        parts.append(f"<div><strong>{html.escape(k, quote=True)}:</strong> {render_safe_inline_markdown_html(v)}</div>")
+        safe_k = html.escape(redact_sid(str(k)), quote=True)
+        safe_v = render_safe_inline_markdown_html(redact_sid(str(v)))
+        parts.append(f"<div><strong>{safe_k}:</strong> {safe_v}</div>")
     parts.append("</div>")
 
     if options.include_warnings and report.warnings:

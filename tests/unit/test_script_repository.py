@@ -1460,3 +1460,64 @@ async def test_script_service_attributes_true_failing_stage_on_permission_error(
     with pytest.raises(RepositoryScriptPermissionError) as exc_pub:
         await svc_pub.delete_repository_script("mds1", "demo", domain="Corp")
     assert exc_pub.value.operation == "publish"
+
+
+@pytest.mark.spec("SCN-CLIENT-021-2")
+@pytest.mark.asyncio
+async def test_script_repository_forwards_active_write_session_sid_and_server_ip() -> None:
+    """SCN-CLIENT-021-2: ScriptRepositoryService forwards active WriteSession sid and server_ip across script calls."""
+    from arodonata.core.context import WriteSession, write_session_context
+    from arodonata.core.models.common import ApiCallResult, ApiQueryResult
+    from arodonata.core.services.script_service import ScriptRepositoryService
+
+    recorded_calls: list[tuple[str, str | None, str | None]] = []
+
+    class _ForwardingApi:
+        async def api_call(
+            self,
+            _m: str,
+            command: str,
+            _p: dict[str, Any] | None = None,
+            *,
+            sid: str | None = None,
+            server_ip: str | None = None,
+            **_kw: Any,
+        ) -> ApiCallResult:
+            recorded_calls.append((command, sid, server_ip))
+            if command == "show-repository-script":
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={"uid": "s-1", "name": "demo", "script-body": "echo 1"},
+                )
+            return ApiCallResult(
+                success=True,
+                status_code=200,
+                data={"uid": "s-1", "name": "demo", "script-body": "echo 2"},
+            )
+
+        async def api_query(
+            self,
+            _m: str,
+            command: str,
+            *,
+            sid: str | None = None,
+            server_ip: str | None = None,
+            **_kw: Any,
+        ) -> ApiQueryResult:
+            recorded_calls.append((command, sid, server_ip))
+            return ApiQueryResult(success=True, objects=[], total=0)
+
+    ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="ws-script-sid-1", server_ip="10.9.9.9")
+    svc = ScriptRepositoryService(api=_ForwardingApi())  # type: ignore[arg-type]
+
+    with write_session_context(ws):
+        await svc.get_repository_script("mds1", "demo", domain="Corp")
+        await svc.list_repository_scripts("mds1", domain="Corp")
+        await svc.ensure_repository_script("mds1", "demo", "echo 2\n", domain="Corp")
+        await svc.delete_repository_script("mds1", "demo", domain="Corp")
+
+    assert recorded_calls
+    for _cmd, call_sid, call_ip in recorded_calls:
+        assert call_sid == "ws-script-sid-1"
+        assert call_ip == "10.9.9.9"

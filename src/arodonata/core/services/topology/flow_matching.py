@@ -17,6 +17,7 @@ from arodonata.core.models.topology import (
 )
 from arodonata.core.services.topology._shared import (
     _ExpandedPolicyRule,
+    _InterfaceMatch,
     _NormalizedInterface,
     _ResolvedEndpointInterval,
 )
@@ -43,6 +44,7 @@ def _match_l3_cross_interface_flows(
 ) -> list[TrafficFlowMatch]:
     """Match source and destination intervals onto distinct gateway interfaces via LPM."""
     matched_flows: list[TrafficFlowMatch] = []
+    dst_match_cache: dict[tuple[int, int], list[_InterfaceMatch]] = {}
     for src_ep in src_intervals:
         src_matches = _locate_intervals_on_gateway(
             src_ep,
@@ -59,31 +61,42 @@ def _match_l3_cross_interface_flows(
         )
         if not src_matches:
             continue
+        src_if_set = {m.interface_name for m in src_matches}
         for dst_ep in dst_intervals:
-            dst_matches = _locate_intervals_on_gateway(
-                dst_ep,
-                gw_entries,
-                external_if_names,
-                has_live_routes=has_live_routes,
-                ann_by_if_cidr=ann_by_if_cidr,
-                ann_by_if_wildcard=ann_by_if_wildcard,
-                weights=weights,
-                gw_trust_static=gw_trust_static,
-                if_trust_static=if_trust_static,
-                internal_live_entries=internal_live,
-                internal_static_entries=internal_static,
-            )
+            dst_key = (dst_ep.ip_first_int, dst_ep.ip_last_int)
+            dst_matches = dst_match_cache.get(dst_key)
+            if dst_matches is None:
+                dst_matches = _locate_intervals_on_gateway(
+                    dst_ep,
+                    gw_entries,
+                    external_if_names,
+                    has_live_routes=has_live_routes,
+                    ann_by_if_cidr=ann_by_if_cidr,
+                    ann_by_if_wildcard=ann_by_if_wildcard,
+                    weights=weights,
+                    gw_trust_static=gw_trust_static,
+                    if_trust_static=if_trust_static,
+                    internal_live_entries=internal_live,
+                    internal_static_entries=internal_static,
+                )
+                dst_match_cache[dst_key] = dst_matches
             if not dst_matches:
                 continue
 
+            same_ecmp_if_set = (
+                len(src_matches) > 1 and len(dst_matches) > 1 and src_if_set == {m.interface_name for m in dst_matches}
+            )
             for src_match in src_matches:
                 for dst_match in dst_matches:
                     # Core Exclusion Invariant:
                     # 1. Source and Destination behind the SAME interface (`src_interface == dst_interface`)
                     # 2. Both Source and Destination falling back to `external` (`external == external`)
+                    # 3. Same-prefix ECMP self-match across identical tied ECMP interface sets
                     if src_match.interface_name == dst_match.interface_name:
                         continue
                     if src_match.topology_zone == "external" and dst_match.topology_zone == "external":
+                        continue
+                    if same_ecmp_if_set and src_match.matched_cidr == dst_match.matched_cidr:
                         continue
 
                     flow_conf = round(min(src_match.confidence, dst_match.confidence), 4)

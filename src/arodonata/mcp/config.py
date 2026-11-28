@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import arlogi
-from pydantic import AliasChoices, Field, field_serializer, field_validator
+from pydantic import Field, field_serializer, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from arodonata.core.config import ArodonataSettings, _split_csv
@@ -119,95 +119,27 @@ class ArodonataMCPSettings(BaseSettings):
         populate_by_name=True,
     )
 
-    host: str = Field(
-        default="127.0.0.1",
-        validation_alias=AliasChoices("host", "ARODONATA_MCP_HOST"),
-    )
-    port: int = Field(
-        default=8000,
-        ge=1,
-        le=65535,
-        validation_alias=AliasChoices("port", "ARODONATA_MCP_PORT"),
-    )
-    path: str = Field(
-        default="/mcp",
-        validation_alias=AliasChoices("path", "ARODONATA_MCP_PATH"),
-    )
+    host: str = Field(default="127.0.0.1")
+    port: int = Field(default=8000, ge=1, le=65535)
+    path: str = Field(default="/mcp")
 
-    auth_mode: MCPAuthMode = Field(
-        default="static",
-        validation_alias=AliasChoices("auth_mode", "ARODONATA_MCP_AUTH_MODE"),
-    )
-    token_vars: CsvStrList = Field(
-        default_factory=list,
-        validation_alias=AliasChoices("token_vars", "ARODONATA_MCP_TOKEN_VARS"),
-    )
-    tokens: CsvStrList = Field(
-        default_factory=list,
-        repr=False,
-        validation_alias=AliasChoices("tokens", "ARODONATA_MCP_TOKENS"),
-    )
+    auth_mode: MCPAuthMode = Field(default="static")
+    token_vars: CsvStrList = Field(default_factory=list)
+    tokens: CsvStrList = Field(default_factory=list, repr=False)
 
-    enable_dns_rebinding_protection: bool = Field(
-        default=True,
-        validation_alias=AliasChoices(
-            "enable_dns_rebinding_protection",
-            "ARODONATA_MCP_ENABLE_DNS_REBINDING_PROTECTION",
-        ),
-    )
-    allowed_hosts: CsvStrList = Field(
-        default_factory=lambda: list(DEFAULT_ALLOWED_HOSTS),
-        validation_alias=AliasChoices("allowed_hosts", "ARODONATA_MCP_ALLOWED_HOSTS"),
-    )
-    allowed_origins: CsvStrList = Field(
-        default_factory=lambda: list(DEFAULT_ALLOWED_ORIGINS),
-        validation_alias=AliasChoices("allowed_origins", "ARODONATA_MCP_ALLOWED_ORIGINS"),
-    )
+    enable_dns_rebinding_protection: bool = Field(default=True)
+    allowed_hosts: CsvStrList = Field(default_factory=lambda: list(DEFAULT_ALLOWED_HOSTS))
+    allowed_origins: CsvStrList = Field(default_factory=lambda: list(DEFAULT_ALLOWED_ORIGINS))
 
-    allow_write_api: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("allow_write_api", "ARODONATA_MCP_ALLOW_WRITE_API"),
-    )
-    cpcrud: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("cpcrud", "ARODONATA_MCP_CPCRUD"),
-    )
-    allow_insecure_unauthenticated: bool = Field(
-        default=False,
-        validation_alias=AliasChoices(
-            "allow_insecure_unauthenticated",
-            "ARODONATA_MCP_ALLOW_INSECURE_UNAUTHENTICATED",
-        ),
-    )
-    tool_rate_limit_per_minute: int = Field(
-        default=120,
-        ge=0,
-        validation_alias=AliasChoices(
-            "tool_rate_limit_per_minute",
-            "ARODONATA_MCP_TOOL_RATE_LIMIT_PER_MINUTE",
-        ),
-    )
-    live_tool_rate_limit_per_minute: int = Field(
-        default=30,
-        ge=0,
-        validation_alias=AliasChoices(
-            "live_tool_rate_limit_per_minute",
-            "ARODONATA_MCP_LIVE_TOOL_RATE_LIMIT_PER_MINUTE",
-        ),
-    )
+    allow_write_api: bool = Field(default=False)
+    cpcrud: bool = Field(default=False)
+    allow_insecure_unauthenticated: bool = Field(default=False)
+    tool_rate_limit_per_minute: int = Field(default=120, ge=0)
+    live_tool_rate_limit_per_minute: int = Field(default=30, ge=0)
 
-    json_response: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("json_response", "ARODONATA_MCP_JSON_RESPONSE"),
-    )
-    stateless_http: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("stateless_http", "ARODONATA_MCP_STATELESS_HTTP"),
-    )
-    server_name: str = Field(
-        default="arodonata-mcp",
-        validation_alias=AliasChoices("server_name", "ARODONATA_MCP_SERVER_NAME"),
-    )
+    json_response: bool = Field(default=False)
+    stateless_http: bool = Field(default=False)
+    server_name: str = Field(default="arodonata-mcp")
 
     @field_validator("token_vars", "tokens", "allowed_hosts", "allowed_origins", mode="before")
     @classmethod

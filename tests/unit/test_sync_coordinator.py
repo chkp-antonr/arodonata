@@ -1419,3 +1419,212 @@ async def test_single_flight_cache_mode_ttl_invalidation_and_partial_failure_iso
     assert net_state is not None and net_state.status == "failed"
 
     await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-022-2")
+@pytest.mark.asyncio
+async def test_smart_fast_show_changes_pagination_fallback_and_discovery_failure_cooldown() -> None:
+    """SCN-CACHE-022-2: smart-fast paginates or falls back on truncated show-changes, and discovery cooldown skips retries."""
+    from datetime import timedelta
+
+    from arodonata.core.services.object_service import ObjectService
+
+    clock = [datetime(2026, 11, 26, 12, 0, 0)]
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    api = CoordinatorFakeApi()
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="secret",
+        cache_ttl=3600,
+        max_incremental_changes=50,
+    )
+    ds = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port, now_fn=lambda: clock[0])
+    dom = DomainInfo(mgmt_name="mds1", uid="d1", name="Corp", active_ip="10.1.0.1", active_mds_ip="10.0.0.1")
+    await cache.upsert_domains([dom])
+    ds.tracker.mark_refreshed("mds1", clock[0])
+    coordinator = DomainSyncCoordinator(
+        settings=settings,
+        api=api,
+        cache=cache,
+        lock_port=lock_port,
+        domain_service=ds,
+        now_fn=lambda: clock[0],
+    )
+    obj_svc = ObjectService(
+        settings=settings,
+        api=api,
+        cache=cache,
+        coordinator=coordinator,
+        now_fn=lambda: clock[0],
+    )
+
+    # Seed baseline state at sess-1
+    await cache.upsert_sync_state(
+        DomainSyncState(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            scope="objects",
+            item_type="host",
+            last_published_at=datetime(2026, 10, 23, 12, 0, 0),
+            last_session_uid="sess-1",
+            synced_at=clock[0],
+            status="ok",
+            object_count=0,
+        )
+    )
+
+    # 1A. Paginated show-changes (from=1, to=1, total=2 -> offset=1 fetches second item)
+    api.published_sessions["Corp"] = {
+        "uid": "sess-12",
+        "publish-time": {"iso-8601": "2026-10-23T12:10:00Z"},
+    }
+    show_changes_payloads: list[dict[str, Any]] = []
+    full_reload_queries = 0
+
+    async def _paginated_api_call(
+        mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kwargs: Any
+    ) -> ApiCallResult:
+        if command == "show-changes":
+            pl = dict(payload or {})
+            show_changes_payloads.append(pl)
+            if pl.get("offset", 0) == 0:
+                return ApiCallResult(
+                    success=True,
+                    data={
+                        "tasks": [
+                            {
+                                "task-details": [
+                                    {
+                                        "from": 1,
+                                        "to": 1,
+                                        "total": 2,
+                                        "changes": [{"added-objects": [{"uid": "h-p1", "type": "host"}]}],
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                )
+            return ApiCallResult(
+                success=True,
+                data={
+                    "tasks": [
+                        {
+                            "task-details": [
+                                {
+                                    "from": 2,
+                                    "to": 2,
+                                    "total": 2,
+                                    "changes": [{"added-objects": [{"uid": "h-p2", "type": "host"}]}],
+                                }
+                            ]
+                        }
+                    ]
+                },
+            )
+        if command == "show-object":
+            uid = str((payload or {}).get("uid"))
+            return ApiCallResult(
+                success=True,
+                data={"uid": uid, "name": f"name-{uid}", "type": "host", "ipv4-address": "10.0.0.1"},
+            )
+        if command == "show-domains":
+            return ApiCallResult(success=False, status_code=503, error_message="mds busy")
+        return await CoordinatorFakeApi.api_call(api, mgmt_name, command, payload, **kwargs)
+
+    query_objects_override: list[dict[str, Any]] | None = None
+
+    async def _counting_query(mgmt_name: str, command: str, **kwargs: Any) -> Any:
+        nonlocal full_reload_queries
+        full_reload_queries += 1
+        if query_objects_override is not None:
+            from arodonata.core.models.common import ApiQueryResult
+
+            return ApiQueryResult(
+                success=True,
+                objects=list(query_objects_override),
+                total=len(query_objects_override),
+            )
+        return await CoordinatorFakeApi.api_query(api, mgmt_name, command, **kwargs)
+
+    api.api_call = _paginated_api_call  # type: ignore[method-assign]
+    api.api_query = _counting_query  # type: ignore[method-assign]
+
+    await obj_svc.refresh_objects(mgmt_name="mds1", domains=["Corp"], types=["host"], mode="smart-fast", cache_ttl=0)
+    assert len(show_changes_payloads) == 2
+    assert show_changes_payloads[1]["offset"] == 1
+    assert show_changes_payloads[1]["to-session"] == "sess-12"
+    assert full_reload_queries == 0
+    cached_hosts = await cache.get_objects("mds1", "Corp", types=["host"])
+    assert {h.uid for h in cached_hosts} == {"h-p1", "h-p2"}
+
+    # 1B. Non-advancing truncated show-changes (to < total without progress) falls back to atomic full reload
+    api.published_sessions["Corp"] = {
+        "uid": "sess-25",
+        "publish-time": {"iso-8601": "2026-10-23T12:20:00Z"},
+    }
+    query_objects_override = [{"uid": "h-full-1", "name": "HFull1", "type": "host", "ipv4-address": "10.0.0.9"}]
+
+    async def _truncated_api_call(
+        mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kwargs: Any
+    ) -> ApiCallResult:
+        if command == "show-changes":
+            return ApiCallResult(
+                success=True,
+                data={
+                    "tasks": [
+                        {
+                            "task-details": [
+                                {
+                                    "from": 1,
+                                    "to": 10,
+                                    "total": 15,
+                                    "changes": [{"added-objects": [{"uid": "h-partial", "type": "host"}]}],
+                                }
+                            ]
+                        }
+                    ]
+                },
+            )
+        return await _paginated_api_call(mgmt_name, command, payload, **kwargs)
+
+    api.api_call = _truncated_api_call  # type: ignore[method-assign]
+    await obj_svc.refresh_objects(mgmt_name="mds1", domains=["Corp"], types=["host"], mode="smart-fast", cache_ttl=0)
+    assert full_reload_queries == 1
+    assert {h.uid for h in await cache.get_objects("mds1", "Corp", types=["host"])} == {"h-full-1"}
+    st_after = await cache.get_sync_state("mds1", "Corp", "objects", "host")
+    assert st_after is not None and st_after.last_session_uid == "sess-25"
+
+    # 2. Discovery failure cooldown: TTL expires -> show-domains fails -> resolve_target_domains honors 5s cooldown
+    show_domains_calls = 0
+
+    async def _failing_domains_api_call(
+        mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kwargs: Any
+    ) -> ApiCallResult:
+        nonlocal show_domains_calls
+        if command == "show-domains":
+            show_domains_calls += 1
+            return ApiCallResult(success=False, status_code=503, error_message="mds busy")
+        return await _paginated_api_call(mgmt_name, command, payload, **kwargs)
+
+    api.api_call = _failing_domains_api_call  # type: ignore[method-assign]
+    clock[0] += timedelta(seconds=7200)  # Expire domain_list_ttl (3600s)
+    await ds.get_domains(mgmt_name="mds1", cache_mode="smart")
+    assert show_domains_calls == 1
+    assert ds.tracker.last_failed_at("mds1") == clock[0]
+
+    # Within 5s cooldown -> resolve_target_domains("UnknownDomain") must NOT issue redundant force retry
+    clock[0] += timedelta(seconds=2)
+    await coordinator.resolve_target_domains(mgmt_name="mds1", domains=["UnknownDomain"], mode="smart")
+    assert show_domains_calls == 1
+
+    # After >5s cooldown -> force retry runs
+    clock[0] += timedelta(seconds=5)
+    await coordinator.resolve_target_domains(mgmt_name="mds1", domains=["UnknownDomain"], mode="smart")
+    assert show_domains_calls == 2
+
+    await db.close()

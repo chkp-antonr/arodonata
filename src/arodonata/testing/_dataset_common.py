@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
-
-import platformdirs
 
 DATASET_VERSION = "1.2.0"
 DEFAULT_SEED = 20261108
@@ -26,11 +25,25 @@ USER_DOMAINS: tuple[str, ...] = (
 )
 ALL_DOMAINS: tuple[str, ...] = ("Global", *USER_DOMAINS)
 
+
+def _resolve_user_cache_dir() -> Path:
+    """Resolve user cache directory with stdlib XDG/home fallback when platformdirs is absent."""
+    try:
+        import platformdirs
+
+        return Path(platformdirs.user_cache_dir("arodonata"))
+    except ImportError:
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        if xdg:
+            return Path(xdg) / "arodonata"
+        return Path.home() / ".cache" / "arodonata"
+
+
 _REPO_ROOT_CANDIDATE = Path(__file__).resolve().parents[3]
 DEFAULT_DATASET_DIR = (
     _REPO_ROOT_CANDIDATE / "tests" / "fixtures" / "enterprise_raw_dataset"
     if (_REPO_ROOT_CANDIDATE / "pyproject.toml").is_file()
-    else Path(platformdirs.user_cache_dir("arodonata")) / "enterprise_raw_dataset"
+    else _resolve_user_cache_dir() / "enterprise_raw_dataset"
 )
 
 DOMAIN_PKG_NAMES: dict[str, str] = {

@@ -24,6 +24,7 @@ from arodonata.reports._collector_diffs import (
 )
 from arodonata.reports.models import (
     ChangeOperation,
+    FieldDiff,
     ObjectChangeEntry,
     OwnedSession,
     RangeScope,
@@ -162,6 +163,185 @@ def _parse_change_containers(
     return ops_list
 
 
+def _resolve_raw_change_core(
+    raw: dict[str, Any],
+    bucket_op: ChangeOperation,
+) -> tuple[dict[str, Any], dict[str, Any], ChangeOperation, str, str, str]:
+    """Resolve effective `(core, old_core, op, uid, name, obj_type)` from a raw change item."""
+    old_core = raw.get("old-object") if isinstance(raw.get("old-object"), dict) else {}
+    if isinstance(raw.get("new-object"), dict):
+        core = raw["new-object"]
+    elif bucket_op == "deleted" and old_core:
+        core = old_core
+    else:
+        core = raw
+    assert isinstance(core, dict)
+    assert isinstance(old_core, dict)
+    op: ChangeOperation = (
+        "added" if (bucket_op == "modified" and isinstance(raw.get("new-object"), dict) and not old_core) else bucket_op
+    )
+    uid = str(core.get("uid") or raw.get("uid") or old_core.get("uid") or "")
+    name = str(core.get("name") or raw.get("name") or old_core.get("name") or "")
+    obj_type = str(core.get("type") or raw.get("type") or old_core.get("type") or "object")
+    return core, old_core, op, uid, name, obj_type
+
+
+def _extract_layer_and_package_refs(
+    raw: dict[str, Any],
+    core: dict[str, Any],
+    old_core: dict[str, Any],
+    known_names: dict[str, str],
+    bare_uids_out: set[str],
+) -> tuple[str, str, str | None, str | None]:
+    """Extract `(layer_uid, layer_name, pkg_uid, pkg_name)` from a rule change record."""
+    layer_raw = core.get("layer") or raw.get("layer") or old_core.get("layer")
+    layer_uid = ""
+    layer_name = ""
+    if isinstance(layer_raw, dict):
+        layer_uid = str(layer_raw.get("uid") or "")
+        layer_name = str(layer_raw.get("name") or "")
+    elif isinstance(layer_raw, str):
+        if is_bare_uid(layer_raw):
+            layer_uid = layer_raw
+            layer_name = known_names.get(layer_raw, "")
+        else:
+            layer_name = layer_raw
+            layer_uid = layer_raw
+    if not layer_uid and isinstance(core.get("layer-uid") or raw.get("layer_uid"), str):
+        layer_uid = str(core.get("layer-uid") or raw.get("layer_uid"))
+    if not layer_name and isinstance(core.get("layer-name") or raw.get("layer_name"), str):
+        layer_name = str(core.get("layer-name") or raw.get("layer_name"))
+    if not layer_name and is_bare_uid(layer_uid):
+        if layer_uid in known_names:
+            layer_name = known_names[layer_uid]
+        else:
+            bare_uids_out.add(layer_uid)
+
+    pkg_raw = core.get("package") or raw.get("package") or old_core.get("package")
+    pkg_uid: str | None = None
+    pkg_name: str | None = None
+    if isinstance(pkg_raw, dict):
+        pkg_uid = str(pkg_raw.get("uid") or "") or None
+        pkg_name = str(pkg_raw.get("name") or "") or None
+    elif isinstance(pkg_raw, str) and pkg_raw:
+        pkg_name = pkg_raw
+        pkg_uid = pkg_raw
+    return layer_uid, layer_name, pkg_uid, pkg_name
+
+
+def _build_rule_change_entry(
+    raw: dict[str, Any],
+    core: dict[str, Any],
+    old_core: dict[str, Any],
+    *,
+    op: ChangeOperation,
+    uid: str,
+    name: str,
+    obj_type: str,
+    f_diffs: list[FieldDiff],
+    existing_diff_fields: set[str],
+    known_names: dict[str, str],
+    bare_uids_out: set[str],
+    fallback_index: int,
+) -> RuleChangeEntry:
+    """Build a single `RuleChangeEntry` from a normalized change item."""
+    if op == "modified" and old_core:
+        f_diffs.extend(
+            _synthesize_rule_snapshot_diffs(old_core, core, existing_diff_fields, known_names, bare_uids_out)
+        )
+    rb_type = _rulebase_type_from_obj_type(obj_type)
+    layer_uid, layer_name, pkg_uid, pkg_name = _extract_layer_and_package_refs(
+        raw, core, old_core, known_names, bare_uids_out
+    )
+    rule_num_raw = core.get("rule-number") or raw.get("rule-number") or raw.get("rule_number")
+    old_num_raw = old_core.get("rule-number") or raw.get("old-rule-number") or raw.get("old_rule_number")
+    rule_num = str(rule_num_raw) if rule_num_raw is not None else None
+    old_rule_num = str(old_num_raw) if old_num_raw is not None else None
+    moved = bool(
+        raw.get("moved", False)
+        or (rule_num and old_rule_num and rule_num != old_rule_num)
+        or any(d.field_name in ("rule-number", "position") for d in f_diffs)
+    )
+    non_move_diffs = [d for d in f_diffs if d.field_name.lower() not in ("rule-number", "position")]
+    eff_op: ChangeOperation = "moved" if (op == "modified" and moved and not non_move_diffs) else op
+
+    return RuleChangeEntry(
+        uid=uid or f"rule:{fallback_index}",
+        name=name,
+        operation=eff_op,
+        rulebase_type=rb_type,
+        package_uid=pkg_uid,
+        package_name=pkg_name,
+        layer_uid=layer_uid,
+        layer_name=layer_name,
+        section_uid=str(core["section-uid"]) if core.get("section-uid") else None,
+        section_name=str(core["section-name"]) if core.get("section-name") else None,
+        rule_number=rule_num,
+        old_rule_number=old_rule_num,
+        moved=moved,
+        enabled=bool(core.get("enabled", True)),
+        action=_extract_ref_str_or_uid(core.get("action"), known_names, bare_uids_out),
+        method=str(core["method"]) if core.get("method") is not None else None,
+        source=_extract_ref_list(core.get("source"), known_names, bare_uids_out),
+        destination=_extract_ref_list(core.get("destination"), known_names, bare_uids_out),
+        service=_extract_ref_list(core.get("service"), known_names, bare_uids_out),
+        source_negate=bool(core.get("source-negate", False)),
+        destination_negate=bool(core.get("destination-negate", False)),
+        service_negate=bool(core.get("service-negate", False)),
+        original_source=_extract_ref_str_or_uid(core.get("original-source"), known_names, bare_uids_out),
+        original_destination=_extract_ref_str_or_uid(core.get("original-destination"), known_names, bare_uids_out),
+        original_service=_extract_ref_str_or_uid(core.get("original-service"), known_names, bare_uids_out),
+        translated_source=_extract_ref_str_or_uid(core.get("translated-source"), known_names, bare_uids_out),
+        translated_destination=_extract_ref_str_or_uid(core.get("translated-destination"), known_names, bare_uids_out),
+        translated_service=_extract_ref_str_or_uid(core.get("translated-service"), known_names, bare_uids_out),
+        track=_extract_track_str(core.get("track"), known_names, bare_uids_out),
+        install_on=_extract_ref_list(core.get("install-on"), known_names, bare_uids_out),
+        comments=str(core.get("comments") or ""),
+        field_diffs=f_diffs,
+        raw_data=sanitize_mapping(dict(raw)),
+    )
+
+
+def _build_object_change_entry(
+    raw: dict[str, Any],
+    core: dict[str, Any],
+    old_core: dict[str, Any],
+    *,
+    op: ChangeOperation,
+    uid: str,
+    name: str,
+    obj_type: str,
+    f_diffs: list[FieldDiff],
+    existing_diff_fields: set[str],
+    known_names: dict[str, str],
+    bare_uids_out: set[str],
+    fallback_index: int,
+) -> ObjectChangeEntry:
+    """Build a single `ObjectChangeEntry` from a normalized change item."""
+    if op == "modified" and old_core:
+        f_diffs.extend(
+            _synthesize_object_snapshot_diffs(old_core, core, existing_diff_fields, known_names, bare_uids_out)
+        )
+    members = _extract_ref_list(core.get("members"), known_names, bare_uids_out)
+    nat_settings = core.get("nat-settings") or core.get("nat_settings")
+    if isinstance(nat_settings, dict):
+        for nk in ("ipv4-address", "install-on", "hide-behind-ip"):
+            if nk in nat_settings:
+                _extract_ref_str_or_uid(nat_settings[nk], known_names, bare_uids_out)
+
+    summary_fields = _build_object_summary_fields(core, members)
+    return ObjectChangeEntry(
+        uid=uid or f"obj:{fallback_index}",
+        name=name,
+        object_type=obj_type,
+        operation=op,
+        summary=_format_object_summary_from_fields(summary_fields),
+        summary_fields=summary_fields,
+        field_diffs=f_diffs,
+        raw_data=sanitize_mapping(dict(raw)),
+    )
+
+
 def _parse_rule_and_object_changes(
     ops_list: list[dict[str, Any]],
     known_names: dict[str, str],
@@ -200,25 +380,7 @@ def _parse_rule_and_object_changes(
             for raw in items:
                 if not isinstance(raw, dict):
                     continue
-                old_core = raw.get("old-object") if isinstance(raw.get("old-object"), dict) else {}
-                if isinstance(raw.get("new-object"), dict):
-                    core = raw["new-object"]
-                elif bucket_op == "deleted" and old_core:
-                    core = old_core
-                else:
-                    core = raw
-                assert isinstance(core, dict)
-                assert isinstance(old_core, dict)
-                op: ChangeOperation = (
-                    "added"
-                    if (bucket_op == "modified" and isinstance(raw.get("new-object"), dict) and not old_core)
-                    else bucket_op
-                )
-
-                uid = str(core.get("uid") or raw.get("uid") or old_core.get("uid") or "")
-                name = str(core.get("name") or raw.get("name") or old_core.get("name") or "")
-                obj_type = str(core.get("type") or raw.get("type") or old_core.get("type") or "object")
-
+                core, old_core, op, uid, name, obj_type = _resolve_raw_change_core(raw, bucket_op)
                 is_rule = force_rule or obj_type.lower() in RULE_OBJECT_TYPES or obj_type.lower().endswith("-rule")
                 if (
                     not is_rule
@@ -230,136 +392,38 @@ def _parse_rule_and_object_changes(
 
                 f_diffs = _extract_field_diffs(raw, known_names, bare_uids_out)
                 existing_diff_fields = {d.field_name.strip().lower() for d in f_diffs}
-
                 if is_rule:
-                    if op == "modified" and old_core:
-                        f_diffs.extend(
-                            _synthesize_rule_snapshot_diffs(
-                                old_core, core, existing_diff_fields, known_names, bare_uids_out
-                            )
-                        )
-                    rb_type = _rulebase_type_from_obj_type(obj_type)
-                    layer_raw = core.get("layer") or raw.get("layer") or old_core.get("layer")
-                    layer_uid = ""
-                    layer_name = ""
-                    if isinstance(layer_raw, dict):
-                        layer_uid = str(layer_raw.get("uid") or "")
-                        layer_name = str(layer_raw.get("name") or "")
-                    elif isinstance(layer_raw, str):
-                        if is_bare_uid(layer_raw):
-                            layer_uid = layer_raw
-                            layer_name = known_names.get(layer_raw, "")
-                        else:
-                            layer_name = layer_raw
-                            layer_uid = layer_raw
-                    if not layer_uid and isinstance(core.get("layer-uid") or raw.get("layer_uid"), str):
-                        layer_uid = str(core.get("layer-uid") or raw.get("layer_uid"))
-                    if not layer_name and isinstance(core.get("layer-name") or raw.get("layer_name"), str):
-                        layer_name = str(core.get("layer-name") or raw.get("layer_name"))
-                    if not layer_name and is_bare_uid(layer_uid):
-                        if layer_uid in known_names:
-                            layer_name = known_names[layer_uid]
-                        else:
-                            bare_uids_out.add(layer_uid)
-
-                    pkg_raw = core.get("package") or raw.get("package") or old_core.get("package")
-                    pkg_uid: str | None = None
-                    pkg_name: str | None = None
-                    if isinstance(pkg_raw, dict):
-                        pkg_uid = str(pkg_raw.get("uid") or "") or None
-                        pkg_name = str(pkg_raw.get("name") or "") or None
-                    elif isinstance(pkg_raw, str) and pkg_raw:
-                        pkg_name = pkg_raw
-                        pkg_uid = pkg_raw
-
-                    rule_num_raw = core.get("rule-number") or raw.get("rule-number") or raw.get("rule_number")
-                    old_num_raw = (
-                        old_core.get("rule-number") or raw.get("old-rule-number") or raw.get("old_rule_number")
-                    )
-                    rule_num = str(rule_num_raw) if rule_num_raw is not None else None
-                    old_rule_num = str(old_num_raw) if old_num_raw is not None else None
-                    moved = bool(
-                        raw.get("moved", False)
-                        or (rule_num and old_rule_num and rule_num != old_rule_num)
-                        or any(d.field_name in ("rule-number", "position") for d in f_diffs)
-                    )
-                    non_move_diffs = [d for d in f_diffs if d.field_name.lower() not in ("rule-number", "position")]
-                    eff_op: ChangeOperation = "moved" if (op == "modified" and moved and not non_move_diffs) else op
-
                     rules.append(
-                        RuleChangeEntry(
-                            uid=uid or f"rule:{len(rules) + 1}",
+                        _build_rule_change_entry(
+                            raw,
+                            core,
+                            old_core,
+                            op=op,
+                            uid=uid,
                             name=name,
-                            operation=eff_op,
-                            rulebase_type=rb_type,
-                            package_uid=pkg_uid,
-                            package_name=pkg_name,
-                            layer_uid=layer_uid,
-                            layer_name=layer_name,
-                            section_uid=str(core["section-uid"]) if core.get("section-uid") else None,
-                            section_name=str(core["section-name"]) if core.get("section-name") else None,
-                            rule_number=rule_num,
-                            old_rule_number=old_rule_num,
-                            moved=moved,
-                            enabled=bool(core.get("enabled", True)),
-                            action=_extract_ref_str_or_uid(core.get("action"), known_names, bare_uids_out),
-                            method=str(core["method"]) if core.get("method") is not None else None,
-                            source=_extract_ref_list(core.get("source"), known_names, bare_uids_out),
-                            destination=_extract_ref_list(core.get("destination"), known_names, bare_uids_out),
-                            service=_extract_ref_list(core.get("service"), known_names, bare_uids_out),
-                            source_negate=bool(core.get("source-negate", False)),
-                            destination_negate=bool(core.get("destination-negate", False)),
-                            service_negate=bool(core.get("service-negate", False)),
-                            original_source=_extract_ref_str_or_uid(
-                                core.get("original-source"), known_names, bare_uids_out
-                            ),
-                            original_destination=_extract_ref_str_or_uid(
-                                core.get("original-destination"), known_names, bare_uids_out
-                            ),
-                            original_service=_extract_ref_str_or_uid(
-                                core.get("original-service"), known_names, bare_uids_out
-                            ),
-                            translated_source=_extract_ref_str_or_uid(
-                                core.get("translated-source"), known_names, bare_uids_out
-                            ),
-                            translated_destination=_extract_ref_str_or_uid(
-                                core.get("translated-destination"), known_names, bare_uids_out
-                            ),
-                            translated_service=_extract_ref_str_or_uid(
-                                core.get("translated-service"), known_names, bare_uids_out
-                            ),
-                            track=_extract_track_str(core.get("track"), known_names, bare_uids_out),
-                            install_on=_extract_ref_list(core.get("install-on"), known_names, bare_uids_out),
-                            comments=str(core.get("comments") or ""),
-                            field_diffs=f_diffs,
-                            raw_data=sanitize_mapping(dict(raw)),
+                            obj_type=obj_type,
+                            f_diffs=f_diffs,
+                            existing_diff_fields=existing_diff_fields,
+                            known_names=known_names,
+                            bare_uids_out=bare_uids_out,
+                            fallback_index=len(rules) + 1,
                         )
                     )
                 else:
-                    if op == "modified" and old_core:
-                        f_diffs.extend(
-                            _synthesize_object_snapshot_diffs(
-                                old_core, core, existing_diff_fields, known_names, bare_uids_out
-                            )
-                        )
-                    members = _extract_ref_list(core.get("members"), known_names, bare_uids_out)
-                    nat_settings = core.get("nat-settings") or core.get("nat_settings")
-                    if isinstance(nat_settings, dict):
-                        for nk in ("ipv4-address", "install-on", "hide-behind-ip"):
-                            if nk in nat_settings:
-                                _extract_ref_str_or_uid(nat_settings[nk], known_names, bare_uids_out)
-
-                    summary_fields = _build_object_summary_fields(core, members)
                     objects.append(
-                        ObjectChangeEntry(
-                            uid=uid or f"obj:{len(objects) + 1}",
+                        _build_object_change_entry(
+                            raw,
+                            core,
+                            old_core,
+                            op=op,
+                            uid=uid,
                             name=name,
-                            object_type=obj_type,
-                            operation=op,
-                            summary=_format_object_summary_from_fields(summary_fields),
-                            summary_fields=summary_fields,
-                            field_diffs=f_diffs,
-                            raw_data=sanitize_mapping(dict(raw)),
+                            obj_type=obj_type,
+                            f_diffs=f_diffs,
+                            existing_diff_fields=existing_diff_fields,
+                            known_names=known_names,
+                            bare_uids_out=bare_uids_out,
+                            fallback_index=len(objects) + 1,
                         )
                     )
 

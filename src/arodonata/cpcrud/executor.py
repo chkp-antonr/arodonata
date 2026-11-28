@@ -18,8 +18,16 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
+from typing import Unpack
 
-from arodonata.core.context import AuthContext, UserContext, normalize_domain_key, shielded_best_effort
+from arodonata.core.context import (
+    AuthContext,
+    UserContext,
+    get_auth_context,
+    get_user_context,
+    normalize_domain_key,
+    shielded_best_effort,
+)
 from arodonata.core.errors import ServerIdentityError, redact_sid
 from arodonata.core.events import (
     CPCRUDActionEvent,
@@ -37,12 +45,20 @@ from arodonata.cpcrud._executor_helpers import (
     _extract_published_session_uid,
     _fold_retry_report,
     _is_domain_head_stale,
+    _resolve_executor_owner_key,
     check_current_domain_head,
     resolve_allowlisted_command,
 )
 from arodonata.cpcrud._executor_pass import _HeadCheckFn, execute_single_pass
 from arodonata.cpcrud._executor_staged import adopt_staged_session
-from arodonata.cpcrud.models import ApplyReport, Outcome, Plan, StagedSessionInfo
+from arodonata.cpcrud.models import (
+    ApplyReport,
+    Outcome,
+    Plan,
+    StagedSessionDiscardOptions,
+    StagedSessionInfo,
+    StagedSessionPublishOptions,
+)
 
 
 class Executor:
@@ -269,6 +285,7 @@ class Executor:
         sid: str | None = None,
         server_ip: str | None = None,
         auth: AuthContext | None = None,
+        user: UserContext | None = None,
         force_disconnect: bool = False,
         expected_session_name: str | None = None,
         allow_foreign: bool = False,
@@ -283,6 +300,7 @@ class Executor:
             sid=sid,
             server_ip=server_ip,
             auth=auth,
+            user=user,
             force_disconnect=force_disconnect,
             expected_session_name=expected_session_name,
             allow_foreign=allow_foreign,
@@ -298,6 +316,7 @@ class Executor:
         server_ip: str | None = None,
         timeout: float | None = None,
         auth: AuthContext | None = None,
+        user: UserContext | None = None,
         force_disconnect: bool = False,
         expected_session_name: str | None = None,
         allow_foreign: bool = False,
@@ -324,6 +343,7 @@ class Executor:
             sid=sid,
             server_ip=server_ip,
             auth=auth,
+            user=user,
             force_disconnect=force_disconnect,
             expected_session_name=expected_session_name,
             allow_foreign=allow_foreign,
@@ -354,7 +374,15 @@ class Executor:
             return
 
         known_sids = [s for s in (sid, active_sid) if s]
-        staged_entry = self._staged_sessions.get((mgmt_name, dom_key, session_uid))
+        caller_owner_key = _resolve_executor_owner_key(auth or get_auth_context(), user or get_user_context())
+        raw_staged_entry = self._staged_sessions.get((mgmt_name, dom_key, session_uid))
+        staged_entry = (
+            None
+            if raw_staged_entry is not None
+            and bool(raw_staged_entry.owner_key)
+            and raw_staged_entry.owner_key != caller_owner_key
+            else raw_staged_entry
+        )
         has_explicit_baseline = (
             baseline_readable is not None or baseline_session_uid is not None or baseline_published_at is not None
         )
@@ -496,34 +524,14 @@ class Executor:
         domain: str | None = None,
         *,
         session_uid: str,
-        sid: str | None = None,
-        server_ip: str | None = None,
-        timeout: float | None = None,
-        auth: AuthContext | None = None,
-        force_disconnect: bool = False,
-        expected_session_name: str | None = None,
-        allow_foreign: bool = False,
-        allow_stale: bool = False,
-        baseline_readable: bool | None = None,
-        baseline_session_uid: str | None = None,
-        baseline_published_at: datetime | None = None,
+        **options: Unpack[StagedSessionPublishOptions],
     ) -> AsyncIterator[CPCRUDEvent]:
         """Adopt `session_uid`, publish it while streaming `CPCRUDEvent` items, log out, and invalidate domain cache."""
         async for ev in self._stream_publish_staged_session_with_box(
             mgmt_name,
             domain,
             session_uid=session_uid,
-            sid=sid,
-            server_ip=server_ip,
-            timeout=timeout,
-            auth=auth,
-            force_disconnect=force_disconnect,
-            expected_session_name=expected_session_name,
-            allow_foreign=allow_foreign,
-            allow_stale=allow_stale,
-            baseline_readable=baseline_readable,
-            baseline_session_uid=baseline_session_uid,
-            baseline_published_at=baseline_published_at,
+            **options,
         ):
             yield ev
 
@@ -534,17 +542,7 @@ class Executor:
         domain: str | None = None,
         *,
         session_uid: str,
-        sid: str | None = None,
-        server_ip: str | None = None,
-        timeout: float | None = None,
-        auth: AuthContext | None = None,
-        force_disconnect: bool = False,
-        expected_session_name: str | None = None,
-        allow_foreign: bool = False,
-        allow_stale: bool = False,
-        baseline_readable: bool | None = None,
-        baseline_session_uid: str | None = None,
-        baseline_published_at: datetime | None = None,
+        **options: Unpack[StagedSessionPublishOptions],
     ) -> ApiCallResult:
         """Adopt `session_uid`, publish it, log out, and invalidate the domain cache."""
         span_attrs(mgmt_name=mgmt_name, domain=domain, session_uid=session_uid)
@@ -553,17 +551,7 @@ class Executor:
             mgmt_name,
             domain,
             session_uid=session_uid,
-            sid=sid,
-            server_ip=server_ip,
-            timeout=timeout,
-            auth=auth,
-            force_disconnect=force_disconnect,
-            expected_session_name=expected_session_name,
-            allow_foreign=allow_foreign,
-            allow_stale=allow_stale,
-            baseline_readable=baseline_readable,
-            baseline_session_uid=baseline_session_uid,
-            baseline_published_at=baseline_published_at,
+            **options,
             result_box=result_box,
         ):
             pass
@@ -617,26 +605,18 @@ class Executor:
         domain: str | None = None,
         *,
         session_uid: str,
-        sid: str | None = None,
-        server_ip: str | None = None,
-        auth: AuthContext | None = None,
-        force_disconnect: bool = False,
-        expected_session_name: str | None = None,
-        allow_foreign: bool = False,
+        **options: Unpack[StagedSessionDiscardOptions],
     ) -> ApiCallResult:
         """Adopt `session_uid`, discard all uncommitted changes in the session, and log out."""
         span_attrs(mgmt_name=mgmt_name, domain=domain, session_uid=session_uid)
         dom_key = normalize_domain_key(domain)
+        sid = options.get("sid")
+        server_ip = options.get("server_ip")
         active_sid, active_ip, take_res = await self._adopt_staged_session(
             mgmt_name,
             domain,
             session_uid=session_uid,
-            sid=sid,
-            server_ip=server_ip,
-            auth=auth,
-            force_disconnect=force_disconnect,
-            expected_session_name=expected_session_name,
-            allow_foreign=allow_foreign,
+            **options,
         )
         if not take_res.success or active_sid is None:
             return take_res

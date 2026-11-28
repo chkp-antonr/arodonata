@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from arodonata.core.errors import redact_sid, sanitize_mapping
 from arodonata.reports._renderer_formatting import (
     _MD_FMT,
     _esc_md,
@@ -53,9 +54,10 @@ def _render_markdown_document(
     options: RenderOptions,
 ) -> str:
     """Render `report` into a standalone Markdown document (`str`)."""
-    eff_title_raw = options.title if options.title else report.title
-    eff_headers = dict(report.header_fields)
-    eff_headers.update(options.header_fields)
+    eff_title_raw = redact_sid(options.title if options.title else report.title)
+    raw_headers = dict(report.header_fields)
+    raw_headers.update(options.header_fields)
+    eff_headers = sanitize_mapping(raw_headers)
 
     lines: list[str] = [
         f"# {render_safe_inline_markdown_md(eff_title_raw)}",
@@ -65,7 +67,9 @@ def _render_markdown_document(
         f"- **Sessions**: {len(report.sessions)}",
     ]
     for k, v in eff_headers.items():
-        lines.append(f"- **{_esc_md(k)}**: {render_safe_inline_markdown_md(v)}")
+        safe_k = _esc_md(redact_sid(str(k)))
+        safe_v = render_safe_inline_markdown_md(redact_sid(str(v)))
+        lines.append(f"- **{safe_k}**: {safe_v}")
     lines.append("")
 
     if options.include_warnings and report.warnings:

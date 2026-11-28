@@ -5,10 +5,18 @@ from __future__ import annotations
 from collections import OrderedDict
 from typing import Any
 
-from arodonata.core.context import AuthContext, get_auth_context, normalize_domain_key, shielded_best_effort
+from arodonata.core.context import (
+    AuthContext,
+    UserContext,
+    get_auth_context,
+    get_user_context,
+    normalize_domain_key,
+    shielded_best_effort,
+)
 from arodonata.core.errors import ServerIdentityError, ValidationError, redact_sid
 from arodonata.core.models.common import ApiCallResult
 from arodonata.core.ports import ApiPort
+from arodonata.cpcrud._executor_helpers import _resolve_executor_owner_key
 from arodonata.cpcrud.models import StagedSessionInfo
 
 
@@ -186,7 +194,8 @@ async def _inspect_and_verify_provenance(
     )
     is_own_web_session = is_web_api_app and not known_creator_mismatch and (same_creator or is_arodonata_tagged)
     is_trusted_session = allow_foreign or (
-        is_web_api_app and (staged_entry is not None or name_matches_expected or is_own_web_session)
+        is_web_api_app
+        and (name_matches_expected or (not known_creator_mismatch and (staged_entry is not None or is_own_web_session)))
     )
     if not is_trusted_session:
         return (
@@ -298,17 +307,38 @@ async def adopt_staged_session(
     sid: str | None = None,
     server_ip: str | None = None,
     auth: AuthContext | None = None,
+    user: UserContext | None = None,
     force_disconnect: bool = False,
     expected_session_name: str | None = None,
     allow_foreign: bool = False,
 ) -> tuple[str | None, str | None, ApiCallResult]:
     """Adopt ownership of `session_uid` via direct SID reuse or verified `take-over-session`."""
     resolved_auth = auth or get_auth_context()
+    resolved_user = user or get_user_context()
+    caller_owner_key = _resolve_executor_owner_key(resolved_auth, resolved_user)
     dom_key = normalize_domain_key(domain)
     staged_entry = staged_registry.get((mgmt_name, dom_key, session_uid))
 
-    candidate_sid = sid or (staged_entry.sid if staged_entry is not None else None)
-    candidate_ip = server_ip or (staged_entry.server_ip if staged_entry is not None else None)
+    staged_owner_mismatch = (
+        staged_entry is not None and bool(staged_entry.owner_key) and staged_entry.owner_key != caller_owner_key
+    )
+    if staged_owner_mismatch and not allow_foreign:
+        return (
+            None,
+            None,
+            ApiCallResult(
+                success=False,
+                status_code=403,
+                error_code="foreign_session_refused",
+                error_message=(
+                    f"Refusing to adopt staged session {session_uid}: owned by another caller (allow_foreign=False)."
+                ),
+            ),
+        )
+
+    owned_staged_entry = None if staged_owner_mismatch else staged_entry
+    candidate_sid = sid or (owned_staged_entry.sid if owned_staged_entry is not None else None)
+    candidate_ip = server_ip or (owned_staged_entry.server_ip if owned_staged_entry is not None else None)
     expected_name_clean = (
         expected_session_name.strip().lower() if expected_session_name and expected_session_name.strip() else None
     )
@@ -360,7 +390,7 @@ async def adopt_staged_session(
             fresh_sid=fresh_sid,
             fresh_ip=fresh_ip,
             resolved_auth=resolved_auth,
-            staged_entry=staged_entry,
+            staged_entry=owned_staged_entry,
             expected_name_clean=expected_name_clean,
             allow_foreign=allow_foreign,
             known_sids=known_sids,

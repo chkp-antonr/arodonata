@@ -9,48 +9,15 @@ from datetime import datetime
 from typing import Any
 
 from ._emulator_models import BUILTIN_SENTINELS, ENTITY_SPECS
+from ._emulator_projection import (
+    EXTRA_OBJECT_BUCKETS,
+    RULE_DICT_LIST_FIELDS,
+    RULE_DICT_SCALAR_FIELDS,
+    iter_flat_rule_entries,
+    make_object_summary,
+)
 
 _IGNORED_DIFF_FIELDS: frozenset[str] = frozenset({"meta-info", "last-modify-time", "layer-uid"})
-_RULE_LIST_REF_FIELDS: tuple[str, ...] = (
-    "source",
-    "destination",
-    "service",
-    "install-on",
-    "protected-scope",
-    "site-category",
-    "vpn",
-    "content",
-    "time",
-)
-_RULE_SCALAR_REF_FIELDS: tuple[str, ...] = (
-    "action",
-    "original-source",
-    "original-destination",
-    "original-service",
-    "translated-source",
-    "translated-destination",
-    "translated-service",
-)
-
-
-def _iter_flat_rules(nodes: Any) -> list[tuple[dict[str, Any] | None, dict[str, Any]]]:
-    """Flatten a rulebase `rulebase` node list into `(section_meta, rule_dict)` pairs."""
-    if not isinstance(nodes, list):
-        return []
-    flat: list[tuple[dict[str, Any] | None, dict[str, Any]]] = []
-    for node in nodes:
-        if not isinstance(node, dict):
-            continue
-        node_type = str(node.get("type") or "")
-        if node_type.endswith("-section") or (isinstance(node.get("rulebase"), list) and "rule-number" not in node):
-            children = node.get("rulebase")
-            if isinstance(children, list):
-                for child in children:
-                    if isinstance(child, dict):
-                        flat.append((node, child))
-        else:
-            flat.append((None, node))
-    return flat
 
 
 def _build_uid_summary_index(*domain_maps: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -67,14 +34,19 @@ def _build_uid_summary_index(*domain_maps: Mapping[str, Any] | None) -> dict[str
             for item in items:
                 if isinstance(item, Mapping) and item.get("uid"):
                     uid = str(item["uid"])
-                    summary: dict[str, Any] = {
-                        "uid": uid,
-                        "name": str(item.get("name") or uid),
-                        "type": str(item.get("type") or spec.obj_type),
-                    }
-                    if isinstance(item.get("domain"), Mapping):
-                        summary["domain"] = copy.deepcopy(dict(item["domain"]))
+                    summary = make_object_summary(item)
+                    if not item.get("type"):
+                        summary["type"] = spec.obj_type
                     index.setdefault(uid, summary)
+        for cmd_key, list_key in EXTRA_OBJECT_BUCKETS:
+            raw_bucket = dom_map.get(cmd_key)
+            items = raw_bucket.get(list_key, []) if isinstance(raw_bucket, Mapping) else []
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if isinstance(item, Mapping) and item.get("uid"):
+                    uid = str(item["uid"])
+                    index.setdefault(uid, make_object_summary(item))
         for rb_cmd in ("show-access-rulebase", "show-nat-rulebase", "show-https-rulebase", "show-threat-rulebase"):
             rb_store = dom_map.get(rb_cmd)
             if not isinstance(rb_store, Mapping):
@@ -85,14 +57,7 @@ def _build_uid_summary_index(*domain_maps: Mapping[str, Any] | None) -> dict[str
                 for entry in layer_val.get("objects-dictionary", []):
                     if isinstance(entry, Mapping) and entry.get("uid"):
                         uid = str(entry["uid"])
-                        index.setdefault(
-                            uid,
-                            {
-                                "uid": uid,
-                                "name": str(entry.get("name") or uid),
-                                "type": str(entry.get("type") or "object"),
-                            },
-                        )
+                        index.setdefault(uid, make_object_summary(entry))
     return index
 
 
@@ -129,12 +94,12 @@ def _inline_rule_snapshot(
     if section_name:
         snap["section-name"] = section_name
 
-    for field in _RULE_LIST_REF_FIELDS:
+    for field in RULE_DICT_LIST_FIELDS:
         raw_list = snap.get(field)
         if isinstance(raw_list, list):
             snap[field] = [_inline_ref_item(elem, uid_index) for elem in raw_list]
 
-    for field in _RULE_SCALAR_REF_FIELDS:
+    for field in RULE_DICT_SCALAR_FIELDS:
         if field in snap:
             snap[field] = _inline_ref_item(snap[field], uid_index)
 
@@ -299,8 +264,8 @@ def compute_session_delta(
                 or ""
             )
 
-            b_flat = _iter_flat_rules(b_layer.get("rulebase"))
-            a_flat = _iter_flat_rules(a_layer.get("rulebase"))
+            b_flat = iter_flat_rule_entries(b_layer.get("rulebase"))
+            a_flat = iter_flat_rule_entries(a_layer.get("rulebase"))
 
             b_by_uid: dict[str, tuple[int, str | None, dict[str, Any]]] = {}
             for idx, (sec, r) in enumerate(b_flat, start=1):

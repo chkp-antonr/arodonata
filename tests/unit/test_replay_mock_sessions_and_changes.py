@@ -1027,3 +1027,144 @@ async def test_scn_itest_022_2_http_400_on_malformed_cmd_and_verify_install_poli
         "mds", "install-policy", {"policy-package": pkg_name, "targets": ["all"]}, domain="Branch", sid=rw_sid
     )
     assert not disc_ip.success and disc_ip.status_code == 401
+
+
+@pytest.mark.spec("SCN-ITEST-023-1")
+def test_testing_imports_cleanly_without_platformdirs(tmp_path: Any) -> None:
+    """SCN-ITEST-023-1: `arodonata.testing` imports and resolves cache dir when `platformdirs` is unavailable."""
+    import os
+    import subprocess
+    import sys
+
+    xdg_dir = tmp_path / "xdg-cache"
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "sys.modules['platformdirs'] = None\n"
+        "import arodonata.testing as testing_pkg\n"
+        "from arodonata.testing._dataset_common import _resolve_user_cache_dir\n"
+        "assert testing_pkg.FileReplayApiMock is not None\n"
+        "assert _resolve_user_cache_dir() == Path(sys.argv[1]) / 'arodonata'\n"
+    )
+    env = dict(os.environ)
+    env["XDG_CACHE_HOME"] = str(xdg_dir)
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(xdg_dir)], env=env, capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+@pytest.mark.spec("SCN-ITEST-023-2")
+@pytest.mark.asyncio
+async def test_emulator_show_changes_resolves_inline_layer_and_session_guard_error_code() -> None:
+    """SCN-ITEST-023-2: show-changes resolves inline-layer summaries and _session_guard reads result.error_code."""
+    import importlib.util
+    from pathlib import Path
+
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.testing._emulator_changes import compute_session_delta
+
+    # Part A: compute_session_delta resolves inline-layer UIDs from show-access-layers
+    inline_uid = "11111111-2222-3333-4444-555555555555"
+    before_dom: dict[str, Any] = {
+        "show-access-layers": {
+            "access-layers": [
+                {"uid": inline_uid, "name": "Inline_Sub_Layer", "type": "access-layer"},
+            ]
+        },
+        "show-access-rulebase": {
+            "Network": {
+                "uid": "lay-net-1",
+                "name": "Network",
+                "package": "Standard",
+                "rulebase": [],
+            }
+        },
+    }
+    after_dom: dict[str, Any] = {
+        "show-access-layers": before_dom["show-access-layers"],
+        "show-access-rulebase": {
+            "Network": {
+                "uid": "lay-net-1",
+                "name": "Network",
+                "package": "Standard",
+                "rulebase": [
+                    {
+                        "uid": "rule-inline-1",
+                        "name": "Inline_Jump_Rule",
+                        "type": "access-rule",
+                        "rule-number": 1,
+                        "action": "Apply Layer",
+                        "inline-layer": inline_uid,
+                        "source": ["97aeb369-9aea-11d5-bd16-0090272ccb30"],
+                        "destination": ["97aeb369-9aea-11d5-bd16-0090272ccb30"],
+                        "service": ["97aeb369-9aea-11d5-bd16-0090272ccb30"],
+                    }
+                ],
+            }
+        },
+    }
+    delta = compute_session_delta(before_dom, after_dom)
+    added_rules = delta["added-rules"]
+    matching = [r for r in added_rules if r.get("name") == "Inline_Jump_Rule"]
+    assert matching
+    assert matching[0]["inline-layer"]["uid"] == inline_uid
+    assert matching[0]["inline-layer"]["name"] == "Inline_Sub_Layer"
+    assert matching[0]["inline-layer"]["type"] == "access-layer"
+
+    # Part B: examples/_session_guard._restore_to_baseline inspects result.error_code without AttributeError
+    guard_path = Path(__file__).resolve().parents[2] / "examples" / "_session_guard.py"
+    spec = importlib.util.spec_from_file_location("examples_session_guard", guard_path)
+    assert spec is not None and spec.loader is not None
+    guard_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard_mod)
+
+    async def _make_client(revert_result: ApiCallResult) -> Any:
+        class _StubClient:
+            async def api_call(
+                self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kw: Any
+            ) -> ApiCallResult:
+                if command == "show-sessions":
+                    return ApiCallResult(success=True, data={"objects": []})
+                if command == "show-last-published-session":
+                    return ApiCallResult(success=True, data={"uid": "drifted-uid", "name": "drifted"})
+                if command == "revert-to-revision":
+                    return revert_result
+                return ApiCallResult(success=True, data={})
+
+            async def create_dedicated_session(
+                self, mgmt_name: str, domain: str | None = None, **kw: Any
+            ) -> tuple[str, str]:
+                return ("sid-guard", "10.0.0.1")
+
+            async def logout_sid(self, mgmt_name: str, sid: str, **kw: Any) -> bool:
+                return True
+
+            def invalidate_domain(self, mgmt_name: str, domain: str) -> None:
+                return None
+
+        return _StubClient()
+
+    already_current = await _make_client(
+        ApiCallResult(
+            success=False,
+            status_code=400,
+            error_code="err_validation_failed",
+            error_message="Cannot revert to current revision",
+        )
+    )
+    reverted = await guard_mod._restore_to_baseline(
+        already_current, "mds", {"Branch": {"uid": "base-uid", "name": "base"}}
+    )
+    assert reverted == []
+
+    other_err = await _make_client(
+        ApiCallResult(
+            success=False,
+            status_code=500,
+            error_code="err_internal",
+            error_message="boom",
+        )
+    )
+    with pytest.raises(RuntimeError, match="code=err_internal"):
+        await guard_mod._restore_to_baseline(other_err, "mds", {"Branch": {"uid": "base-uid", "name": "base"}})

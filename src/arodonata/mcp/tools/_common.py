@@ -329,16 +329,14 @@ async def _validate_optional_domains(
     if eff_mgmt:
         for dom in domains:
             allow_live = not offline and eff_mgmt not in probed
-            probed.add(eff_mgmt)
-            await validate_domain_or_fail(client, eff_mgmt, dom, allow_refresh=allow_live)
+            await validate_domain_or_fail(client, eff_mgmt, dom, allow_refresh=allow_live, probed_servers=probed)
         return
     mgmt_names = list(client.settings.mgmt_names) or [resolve_mgmt_name(client, None)]
     if len(mgmt_names) == 1:
         single_mgmt = resolve_mgmt_name(client, mgmt_names[0])
         for dom in domains:
             allow_live = not offline and single_mgmt not in probed
-            probed.add(single_mgmt)
-            await validate_domain_or_fail(client, single_mgmt, dom, allow_refresh=allow_live)
+            await validate_domain_or_fail(client, single_mgmt, dom, allow_refresh=allow_live, probed_servers=probed)
         return
     for raw_dom in domains:
         clean_dom = raw_dom.strip() if raw_dom else ""
@@ -350,8 +348,7 @@ async def _validate_optional_domains(
             allow_live = not offline and m_name not in probed
             if allow_live and not await client.cache.get_domains(mgmt_name=m_name, include_global=True):
                 consume_live_quota_if_needed()
-            probed.add(m_name)
-            names = await get_known_domain_names(client, m_name, refresh_if_empty=allow_live)
+            names = await get_known_domain_names(client, m_name, refresh_if_empty=allow_live, probed_servers=probed)
             if clean_dom in names:
                 found = True
                 break
@@ -397,18 +394,23 @@ async def _fetch_live_collection(
     live_types: Sequence[str],
     command_resolver: Callable[[str], tuple[str, dict[str, Any]]],
     filter_text: str | None,
+    names: Sequence[str] | None = None,
+    uids: Sequence[str] | None = None,
     details_level: str,
     limit: int,
     offset: int,
 ) -> dict[str, Any]:
     """Fetch live Check Point objects or services across one or more normalized types."""
+    clean_names = {n.strip() for n in (names or []) if isinstance(n, str) and n.strip()}
+    clean_uids = {u.strip() for u in (uids or []) if isinstance(u, str) and u.strip()}
+    has_identity_filter = bool(clean_names or clean_uids)
     combined_raw: list[dict[str, Any]] = []
     for t_name in live_types:
         live_cmd, extra_payload = command_resolver(t_name)
         payload: dict[str, Any] = {
             **extra_payload,
-            "limit": max(1, min(limit, 500)),
-            "offset": max(0, offset) if len(live_types) == 1 else 0,
+            "limit": 500 if has_identity_filter else max(1, min(limit, 500)),
+            "offset": 0 if (has_identity_filter or len(live_types) > 1) else max(0, offset),
             "details-level": details_level,
         }
         if filter_text:
@@ -421,7 +423,15 @@ async def _fetch_live_collection(
                 domain=eff_domain,
             )
         objs_raw = res.data.get("objects", []) if isinstance(res.data.get("objects"), list) else []
-        if len(live_types) == 1:
+        if has_identity_filter:
+            objs_raw = [
+                o
+                for o in objs_raw
+                if isinstance(o, dict)
+                and (not clean_names or str(o.get("name") or "") in clean_names)
+                and (not clean_uids or str(o.get("uid") or "") in clean_uids)
+            ]
+        elif len(live_types) == 1:
             return {
                 "from": res.data.get("from", (offset + 1) if objs_raw else 0),
                 "to": res.data.get("to", offset + len(objs_raw)),
