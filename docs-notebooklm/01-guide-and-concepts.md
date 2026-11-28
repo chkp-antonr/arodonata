@@ -1,6 +1,6 @@
 # Arodonata v2 — Concepts, Architecture & User Guide
 
-This document is the consolidated narrative guide to **Arodonata v2 (`2.7.2`)**: hexagonal architecture, the 17 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
+This document is the consolidated narrative guide to **Arodonata v2 (`2.7.3`)**: hexagonal architecture, the 17 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
 
 
 ---
@@ -2889,7 +2889,7 @@ Operational rules and field-proven edge cases for building Check Point automatio
 
 ---
 
-## Project Changelog (v2.7.2)
+## Project Changelog (v2.7.3)
 
 *(source: `docs/CHANGELOG.md`)*
 
@@ -2900,11 +2900,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## v2.7.3 (2026-11-28)
 
 ### Changed
 
-- **ai-builder,skill**: Enforced strict `#`-only comment syntax, minimal mode-specific variable output, and zero-warning `python-dotenv` validation when scaffolding `.env` files in `SKILL.md` and `cli-architecture-and-arlogi.md`.
+- **ai-builder,skill**: Enforced strict `#`-only comment syntax, minimal mode-specific variable output, and zero-warning `python-dotenv` validation when scaffolding `.env` files in `SKILL.md` and `cli-architecture-and-arlogi.md`. (#116)
 
 ## v2.7.2 (2026-11-28)
 
