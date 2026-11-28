@@ -30,6 +30,9 @@ Always verify Check Point Management API commands and payloads before writing co
    - Inspect the project root first to auto-detect whether it uses `uv` (`uv.lock` / PEP 723 `# /// script` header) or standard Python `venv` + `pip` (`.venv/`). Always emit runnable commands matching the detected environment (`uv run ...` vs. `.venv/bin/python ./<script>.py` / `.venv/bin/pytest`), without requiring `uv` or `npx`.
    - **Shebang & execution rule**: When the project uses `.venv` + `pip` (without `uv`), NEVER copy `#!/usr/bin/env -S uv run --script` or the `# /// script` PEP 723 block from [cli_script_pep723.py](templates/cli_script_pep723.py); use `#!/usr/bin/env python3` and instruct running via `.venv/bin/python ./<script>.py` (or `source .venv/bin/activate && python <script>.py`), never `bash ./<script>.py`. Reserve `#!/usr/bin/env -S uv run --script` strictly for `uv` PEP 723 scripts (and `chmod +x` if invoked directly).
    - Determine SMS (`domain=None`) vs. MDSM (`domains` / `include_global=False`), read-only vs. mutating (`--dry-run` mandatory for mutations), and single-file PEP 723 script vs. multi-file project.
+   - **Caching strategy (never silently assume)**: `ArodonataSettings` defaults to in-memory SQLite (`sqlite+aiosqlite:///:memory:`, cleared on exit). If the prompt does not specify caching, explicitly ask or recommend before coding:
+     - **In-memory (`:memory:`, default)** — good for occasional one-off audits or daily cron jobs (no DB file left on disk; can still be enabled later via `ARODONATA_DATABASE_URL` in `.env`).
+     - **Persistent disk SQLite (`./state/arodonata_cache.db`) + `--cache-mode smart|cache|live`** — recommended for large MDSMs, repeated queries/filters, rulebase inspection, or `plan` -> `apply` workflows (`smart` checks `show-last-published-session` and reuses disk cache when unchanged, `cache` reads offline, `live` forces refresh).
    - Separate policy installation targets (`asset.is_policy_target`) from OS/CLI execution hosts (`asset.is_execution_target`) and inspect `asset.platform_family` (`gaia`, `gaia_embedded`, `maestro`, `cloudguard`, `open_server`).
 2. **Verify Exact SDK & API Signatures**:
    - Check [sdk-quickref.md](references/sdk-quickref.md) before emitting any `ArodonataClient`, `ArodonataSettings`, `CPCRUDService`, `ScriptRepositoryService`, or `arodonata.testing` call.
@@ -48,7 +51,7 @@ Always verify Check Point Management API commands and payloads before writing co
 Never leave the operator guessing how to proceed or how to run what was generated. Always match commands to the detected project environment (`uv run ...` vs. `.venv/bin/python ...` / `.venv/bin/pytest`):
 
 - **After writing or updating `SPEC.md`**: Stop before writing Python implementation code and end your response with:
-  1. A short **Key Check Point Decisions** summary (SMS vs. MDSM and `Global` policy exclusion, `is_policy_target` vs. `is_execution_target`, `--dry-run` default, and any `# VERIFY:` items).
+  1. A short **Key Check Point Decisions** summary (SMS vs. MDSM and `Global` policy exclusion, `is_policy_target` vs. `is_execution_target`, caching strategy `:memory:` vs. persistent `./state/arodonata_cache.db` + `--cache-mode`, `--dry-run` default, and any `# VERIFY:` items).
   2. A 1-line roadmap showing the phases ahead (`SPEC.md` approval -> Stage 1 offline replay tests -> Stage 2 localhost mock server -> Stage 3 `.env` setup & live `--dry-run`).
   3. A clear **How to Continue** block giving the operator explicit copy-paste reply options:
      - Reply `Approved` (or `Approve — implement it`) to generate implementation code, `.gitignore`, `.env.example`, `.env.mock`, project `README.md`, and run Stage 1 `pytest` replay tests.
