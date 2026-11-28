@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.13"
 # dependencies = [
-#   "arodonata>=2.6.7",
+#   "arodonata>=2.7.1",
 #   "arlogi>=0.1.0",
 # ]
 # ///

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **ai-builder,docs,skill**: Enhanced `SKILL.md`, `cli-architecture-and-arlogi.md`, `docs/guides/ai-builder-developer-guide.md`, and `plugins/arodonata-aibuilder/README.md` with explicit `SPEC.md` review-gate handoffs, `uv` vs. `.venv` environment auto-detection + shebang guidance, interactive `.env` scaffolding where secrets (`ARODONATA_API_KEY`, `ARODONATA_PASSWORD`) remain blank for manual local editing (never entered in chat), and bumped starter template pins to `arodonata>=2.7.1`.
+
 ## v2.7.1 (2026-11-28)
 
 ### Feat

@@ -1,20 +1,24 @@
 # CLI Architecture & `arlogi` Bootstrap Guide
 
-Conventions for packaging, configuring, logging, and securing Check Point automation scripts built on **Arodonata v2** (`Python >= 3.13`, `uv`) and **`arlogi`**.
+Conventions for packaging, configuring, logging, and securing Check Point automation scripts built on **Arodonata v2** (`Python >= 3.13`, `uv` or standard `venv` + `pip`) and **`arlogi`**.
 
-## 1. Choosing Single-File PEP 723 vs. Multi-File `uv` Project
+## 1. Choosing Single-File PEP 723 vs. Project Layout (`uv` or `venv + pip`)
 
 - **Single-File PEP 723 (`templates/cli_script_pep723.py`)**:
   - Best for focused operational tools (inventory audits, hotfix compliance checks, single-domain reports, scheduled cron jobs).
   - Runs directly with `uv run path/to/script.py` without creating a separate virtualenv or `pyproject.toml`.
-  - Keep `# /// script` minimal (`requires-python = ">=3.13"`, `"arodonata>=2.6.7"`, `"arlogi>=0.1.0"`).
-- **Multi-File `uv` Project (`templates/cli_project_pyproject.toml`)**:
+  - Keep `# /// script` minimal (`requires-python = ">=3.13"`, `"arodonata>=2.7.1"`, `"arlogi>=0.1.0"`).
+- **Multi-File Project (`templates/cli_project_pyproject.toml`, `uv` or `venv + pip`)**:
   - Best when a script grows helper modules, Jinja2/HTML renderers, custom CPCRUD planners, or a multi-module test suite.
-  - Exposes an entry point under `[project.scripts]` and ships dev tooling (`pytest`, `pytest-asyncio`, `ruff`, `mypy`) in `[dependency-groups]`.
+  - Exposes an entry point under `[project.scripts]` and works equally with `uv run ...` or `.venv/bin/python ...` / `.venv/bin/pytest`.
 
-## 2. `ArodonataSettings` Configuration & SQLite Cache Lifecycle
+## 2. `ArodonataSettings` Configuration, `.env` Scaffolding & SQLite Cache Lifecycle
 
 Load settings from environment variables (`ARODONATA_*`) or pass explicit CLI overrides into `ArodonataSettings(...)`:
+
+- **Safe `.env` Scaffolding**:
+  - Ensure `.gitignore` ignores `.env`, `.env.*` (`!.env.example`), `.venv/`, `logs/`, `state/`, and `*.db` before creating `.env`.
+  - Generate `.env.example`, `.env.mock` (safe `offline-replay-placeholder`), and a customized `.env` (`chmod 600 .env`) with non-secret host/TLS choices populated and secret fields (`ARODONATA_API_KEY=`, `ARODONATA_PASSWORD=`, `CP_KEY_*=`) left blank for the operator to fill locally in an editor (never pasted into LLM chat).
 
 - **Credentials & Servers**:
   - Single server: `ARODONATA_MGMT_NAME`, `ARODONATA_MGMT_IP`, `ARODONATA_API_KEY` (or `ARODONATA_USERNAME` / `ARODONATA_PASSWORD`).
