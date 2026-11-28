@@ -384,6 +384,11 @@ GUIDE_SOURCES: list[tuple[str, str, str]] = [
     ),
     ("17b-mock-testing-scenarios.md", "Guides — Mock Testing Scenarios", "guides/mock-testing-scenarios.md"),
     (
+        "17ba-ai-builder-developer-guide.md",
+        "Guides — AI Builder Developer Guide",
+        "guides/ai-builder-developer-guide.md",
+    ),
+    (
         "17c-checkpoint-api-quirks.md",
         "Troubleshooting — Check Point API Quirks",
         "troubleshooting/checkpoint-api-quirks.md",

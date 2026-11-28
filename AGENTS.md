@@ -65,6 +65,10 @@ arodonata-v2/
 Always run quality checks before finishing a task or after modifying files:
 
 ```bash
+# Rebuild NotebookLM bundles (docs-notebooklm/*) & sync plugin references (plugins/arodonata-aibuilder/.../references/)
+# MUST run whenever public SDK signatures, docs/troubleshooting/*, docs/guides/*, openspec/specs/*, or CHANGELOG.md change
+uv run python docs/scripts/build_notebooklm_docs.py
+
 # Python lint and format
 uv run ruff check .
 uv run ruff format --check .

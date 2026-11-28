@@ -117,6 +117,7 @@ nav:
       - TLS Verification: configuration/tls-verification.md
       - Enterprise Replay Mock Server: guides/enterprise-replay-mock-server.md
       - Mock Testing Scenarios: guides/mock-testing-scenarios.md
+      - AI Builder Developer Guide: guides/ai-builder-developer-guide.md
       - MCP Server & Tools: mcp/index.md
       - Check Point API Quirks: troubleshooting/checkpoint-api-quirks.md
       - Check Point Operations & CLI Quirks: troubleshooting/checkpoint-ops-quirks.md
