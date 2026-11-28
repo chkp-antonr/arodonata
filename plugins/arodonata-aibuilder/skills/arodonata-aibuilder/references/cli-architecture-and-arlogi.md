@@ -18,7 +18,7 @@ Load settings from environment variables (`ARODONATA_*`) or pass explicit CLI ov
 
 - **Safe `.env` Scaffolding**:
   - Ensure `.gitignore` ignores `.env`, `.env.*` (`!.env.example`), `.venv/`, `logs/`, `state/`, and `*.db` before creating `.env`.
-  - Generate `.env.example`, `.env.mock` (safe `offline-replay-placeholder`), and a customized `.env` (`chmod 600 .env`) with non-secret host/TLS choices populated and secret fields (`ARODONATA_API_KEY=`, `ARODONATA_PASSWORD=`, `CP_KEY_*=`) left blank for the operator to fill locally in an editor (never pasted into LLM chat).
+  - Generate `.env.example`, `.env.mock` (safe `offline-replay-placeholder`), and a minimal, mode-specific `.env` (`chmod 600 .env`) using strictly `#` comments and valid `KEY=VALUE` lines only (never `***` or Markdown formatting, and never include unused alternative auth keys), verified to parse with zero `python-dotenv` warnings, with secret fields (`ARODONATA_API_KEY=`, `ARODONATA_PASSWORD=`, `CP_KEY_*=`) left blank for manual local editing (never pasted into LLM chat).
 
 - **Credentials & Servers**:
   - Single server: `ARODONATA_MGMT_NAME`, `ARODONATA_MGMT_IP`, `ARODONATA_API_KEY` (or `ARODONATA_USERNAME` / `ARODONATA_PASSWORD`).
