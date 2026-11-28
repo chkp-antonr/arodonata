@@ -1,6 +1,6 @@
 # Arodonata v2 — Full API Reference
 
-Complete, auto-generated reference of every public class, SQLModel table, function, and method in the `arodonata` v2.7.0 package, extracted directly from `src/arodonata` via AST.
+Complete, auto-generated reference of every public class, SQLModel table, function, and method in the `arodonata` v2.7.1 package, extracted directly from `src/arodonata` via AST.
 
 ## Package Map
 
