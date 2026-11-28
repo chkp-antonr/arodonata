@@ -5,7 +5,7 @@ description: Author, secure, and replay-test lightweight Check Point Security Ma
 
 # Arodonata AI Builder
 
-Build concise, production-safe Python 3.13 (`uv`) automation scripts and CLI tools for Check Point Security Management (SMS) and Multi-Domain Security Management (MDSM) using **Arodonata v2** and **`arlogi`**.
+Build concise, production-safe Python 3.13 (`uv` or standard `venv` + `pip`) automation scripts and CLI tools for Check Point Security Management (SMS) and Multi-Domain Security Management (MDSM) using **Arodonata v2** and **`arlogi`**.
 
 ## Core Principle: Delegate, Never Duplicate
 
@@ -26,8 +26,10 @@ Always verify Check Point Management API commands and payloads before writing co
 
 ## 5-Step Script Authoring Workflow
 
-1. **Clarify Scope & Target Classification**:
-   - Determine SMS (`domain=None`) vs. MDSM (`domains` / `include_global=False`), read-only vs. mutating (`--dry-run` mandatory for mutations), and single-file PEP 723 script vs. multi-file `uv` project.
+1. **Clarify Scope, Environment & Target Classification**:
+   - Inspect the project root first to auto-detect whether it uses `uv` (`uv.lock` / PEP 723 `# /// script` header) or standard Python `venv` + `pip` (`.venv/`). Always emit runnable commands matching the detected environment (`uv run ...` vs. `.venv/bin/python ./<script>.py` / `.venv/bin/pytest`), without requiring `uv` or `npx`.
+   - **Shebang & execution rule**: When the project uses `.venv` + `pip` (without `uv`), NEVER copy `#!/usr/bin/env -S uv run --script` or the `# /// script` PEP 723 block from [cli_script_pep723.py](templates/cli_script_pep723.py); use `#!/usr/bin/env python3` and instruct running via `.venv/bin/python ./<script>.py` (or `source .venv/bin/activate && python <script>.py`), never `bash ./<script>.py`. Reserve `#!/usr/bin/env -S uv run --script` strictly for `uv` PEP 723 scripts (and `chmod +x` if invoked directly).
+   - Determine SMS (`domain=None`) vs. MDSM (`domains` / `include_global=False`), read-only vs. mutating (`--dry-run` mandatory for mutations), and single-file PEP 723 script vs. multi-file project.
    - Separate policy installation targets (`asset.is_policy_target`) from OS/CLI execution hosts (`asset.is_execution_target`) and inspect `asset.platform_family` (`gaia`, `gaia_embedded`, `maestro`, `cloudguard`, `open_server`).
 2. **Verify Exact SDK & API Signatures**:
    - Check [sdk-quickref.md](references/sdk-quickref.md) before emitting any `ArodonataClient`, `ArodonataSettings`, `CPCRUDService`, `ScriptRepositoryService`, or `arodonata.testing` call.
@@ -40,6 +42,42 @@ Always verify Check Point Management API commands and payloads before writing co
    - On Gaia boxes, run `cpinfo -y all` in a single pass; run `clish -c "<cmd>" < /dev/null` with `lock database override` (aborting on `CLINFR0771`); use stdlib `python3` on Gaia (`gaia` / `maestro`) and pure POSIX `sh` on Quantum Spark (`gaia_embedded`).
 5. **Write & Run Offline Replay Tests First**:
    - Follow [replay-testing-guide.md](references/replay-testing-guide.md) and start from [test_script_replay.py](templates/test_script_replay.py) using `FileReplayApiMock` and `FileReplayCliMock` with zero network access.
+
+## `SPEC.md` Review Gate & Next-Step Handoff
+
+Never leave the operator guessing how to proceed or how to run what was generated. Always match commands to the detected project environment (`uv run ...` vs. `.venv/bin/python ...` / `.venv/bin/pytest`):
+
+- **After writing or updating `SPEC.md`**: Stop before writing Python implementation code and end your response with:
+  1. A short **Key Check Point Decisions** summary (SMS vs. MDSM and `Global` policy exclusion, `is_policy_target` vs. `is_execution_target`, `--dry-run` default, and any `# VERIFY:` items).
+  2. A 1-line roadmap showing the phases ahead (`SPEC.md` approval -> Stage 1 offline replay tests -> Stage 2 localhost mock server -> Stage 3 `.env` setup & live `--dry-run`).
+  3. A clear **How to Continue** block giving the operator explicit copy-paste reply options:
+     - Reply `Approved` (or `Approve — implement it`) to generate implementation code, `.gitignore`, `.env.example`, `.env.mock`, project `README.md`, and run Stage 1 `pytest` replay tests.
+     - Or reply with edits/questions in plain text to revise `SPEC.md` first.
+- **After implementation and Stage 1 offline replay tests pass**:
+  1. Create or update a concise project `README.md` documenting install, `.env.mock`/`.env` setup, CLI flags, and log/report paths.
+  2. End your response with a **How to Run & Next Steps** block containing exact copy-paste commands matched to the project's environment (`uv` vs. `.venv`):
+     - Re-running the Stage 1 offline `pytest` suite (`uv run pytest -v` or `.venv/bin/pytest -v`);
+     - Inspecting CLI options (`--help`);
+     - Running **Stage 2** locally against `CheckPointReplayHttpServer` in **Terminal 1** (`python -m arodonata.testing.mock_server --host 127.0.0.1 --port 8443`) and **Terminal 2** (exact script/CLI command with `.env.mock`, `--dry-run`, and a safe output flag such as `--format table`), plus where `./logs/*.jsonl` and any `./reports/` appear;
+     - Proceeding to **Stage 3** by replying: `"Create .env — ask me what to fill"`.
+
+## Interactive `.env` Scaffolding & Strict Secret Boundary
+
+When scaffolding a project or asked to create `.env` (for example, `"create .env — ask me what to fill"`):
+
+1. Ensure `.gitignore` already ignores `.env`, `.env.*` (`!.env.example`), `.venv/`, `logs/`, `state/`, and `*.db`.
+2. Ask concise questions **only for non-secret architecture choices**:
+   - Single SMS/MDSM vs. multi-server fleet (`ARODONATA_MGMT_NAME`/`IP` vs. `ARODONATA_MGMT_NAMES`/`SERVERS`);
+   - Logical server name(s) and IP/hostname[:port];
+   - Auth mode (`api_key` vs. `username`/`password`);
+   - TLS verification mode (`tofu`, `pinned`, or `lab-memory`);
+   - Whether persistent SQLite cache (`ARODONATA_DATABASE_URL`) or `cprid_script_mode` (`inline` / `repository`) is needed.
+3. Generate `.env.example`, `.env.mock` (safe `offline-replay-placeholder`), and `.env` (with `chmod 600 .env` on POSIX) containing the filled non-secret settings and **blank or commented secret lines** (`ARODONATA_API_KEY=`, `ARODONATA_PASSWORD=`, `CP_KEY_*=`).
+4. **NEVER ask or offer to let the user paste real API keys, passwords, or private keys into chat.** Always instruct the user to open `.env` locally in their editor to enter secrets on the exact line number(s).
+5. End the `.env` setup reply with a complete **How to Run Against Live / Lab Check Point** block matched to the project's environment (`uv run --env-file .env ...` vs. `set -a && source .env && set +a && .venv/bin/python ...`, or direct `.venv/bin/python ...` when `load_dotenv()` is wired):
+   - Safe connection/config check (`--help` and `--dry-run`);
+   - First real run (read-only audit command, or single-domain `--apply` + `--rollback` for mutating tools);
+   - Where to inspect audit logs (`./logs/*.jsonl`), SQLite cache (`./state/*.db`), and verify no leftover open sessions remain in SmartConsole.
 
 ## References (Progressive Disclosure)
 

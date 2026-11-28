@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Check Point Security Management / MDSM automation project built on Arodonata v2 and arlogi"
 requires-python = ">=3.13"
 dependencies = [
-    "arodonata>=2.6.7",
+    "arodonata>=2.7.1",
     "arlogi>=0.1.0",
 ]
 

@@ -39,7 +39,7 @@ By default, `arodonata-skill install` uses `--target both --mode copy`, installi
 
 - **Manifests**: `plugin.json` (Antigravity) and `.claude-plugin/plugin.json` (Claude Code) kept in sync with `arodonata.__version__`.
 - **Portable Skill (`skills/arodonata-aibuilder/`)**:
-  - `SKILL.md`: Enforces "Delegate, Never Duplicate", the 3-Tier API Lookup Ladder, a 5-step authoring workflow, and strict secret/SID hygiene.
+  - `SKILL.md`: Enforces "Delegate, Never Duplicate", the 3-Tier API Lookup Ladder, `uv`/`venv` auto-detection, explicit `SPEC.md` review handoffs, interactive `.env` scaffolding with manual local secret entry, and strict secret/SID hygiene.
   - `references/sdk-quickref.md`: Compact AST-extracted `arodonata` & `arlogi` signature reference (synced).
   - `references/checkpoint-api-quirks.md` & `checkpoint-ops-quirks.md`: Check Point API, MDSM, Gaia/VSX, and CLI pitfalls (synced).
   - `references/cli-architecture-and-arlogi.md` & `replay-testing-guide.md`: CLI structure, `.env`/SQLite, `--dry-run`, and `FileReplayApiMock` guides.

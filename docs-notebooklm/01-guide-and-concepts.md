@@ -2342,7 +2342,7 @@ Across 315 policy-enforcing gateways, full reconciliation surfaces **13 static d
 
 A complete step-by-step handbook for Check Point Security Management and MDSM administrators who want to build reliable, auditable Python automation tools using **Arodonata AI Builder** (`arodonata-aibuilder`) and an AI coding assistant such as **Claude Code** (or Antigravity, Codex CLI, Cursor, and Gemini CLI).
 
-You do **not** need to be a Python expert. Your job as the Check Point administrator is to clearly describe the operational goal, review the specification and safety boundaries the agent proposes, and verify the offline test results before running against a live SmartCenter or MDSM.
+You do **not** need to be a Python expert. Your job as the Check Point administrator is to clearly describe the operational goal, review the specification and safety boundaries the agent proposes, verify the offline test results, and enter your real Check Point API key/password locally into `.env` before running against a live SmartCenter or MDSM.
 
 ---
 
@@ -2401,9 +2401,9 @@ By default, `arodonata-skill install` uses `--target both --mode copy`, placing 
 - **Works everywhere**: copied files survive `.venv` rebuilds, work without symlinks across Windows/macOS/Linux, and can be committed to a team repo without requiring collaborators to have `.venv` or `arodonata_v2` paths matching yours.
 - **Updating after `arodonata` upgrade**: re-run `arodonata-skill install --force` (add `--target claude` or `--target agents` if you only want one directory, or `--mode symlink` if you prefer linking into your `.venv`).
 
-### Step 1C — Add `.gitignore` before creating `.env`
+### Step 1C — Add `.gitignore` right away
 
-Create a `.gitignore` file immediately so credentials, SQLite cache databases, and logs are never committed:
+Before generating code or `.env` files (Claude Code will also double-check this for you), create `.gitignore` so credentials, SQLite cache databases, and logs are never committed:
 
 ```gitignore
 .env
@@ -2423,84 +2423,7 @@ logs/
 
 ---
 
-## 2. Configuring `.env`: What Variables Are Expected & How It Loads
-
-### Important: How `ArodonataSettings` reads `.env`
-
-By design (`env_file=None`), `ArodonataSettings()` reads **process environment variables (`os.environ`)**, not `.env` files automatically. This avoids hidden configuration surprises in production libraries. You have three clean ways to load your `.env` file:
-
-1. **`uv run --env-file .env my_script.py`** (simplest with `uv`, zero extra dependencies).
-2. **Shell export** before running without `uv`: `set -a && source .env && set +a && .venv/bin/python my_script.py`.
-3. **Explicit `python-dotenv` call in your CLI entrypoint**: ask Claude Code to add `from dotenv import load_dotenv; load_dotenv()` at startup so running the CLI command directly (`uv run cp-tool ...` or `.venv/bin/cp-tool`) picks up `.env` automatically (without overriding already-exported shell variables).
-
-### Template 1: Single SmartCenter (SMS) with API Key
-
-```ini
-# Server connection
-ARODONATA_MGMT_NAME=prod-sms
-ARODONATA_MGMT_IP=192.0.2.10
-ARODONATA_MGMT_PORT=443
-ARODONATA_API_KEY=your-management-api-key
-
-# TLS certificate verification ("tofu", "pinned", or "lab-memory")
-ARODONATA_TLS_TRUST=tofu
-# Optional override path (defaults to ~/.config/arodonata/tls_known_hosts.json):
-# ARODONATA_TLS_KNOWN_HOSTS_PATH=./state/tls_known_hosts.json
-```
-
-### Template 2: Multi-Server / MDSM Setup with Persistent Cache
-
-Use plural list settings (`ARODONATA_MGMT_NAMES`, `ARODONATA_MGMT_SERVERS`, `ARODONATA_API_KEY_VARS`) when connecting to multiple MDSes or separate management servers:
-
-```ini
-# Comma-separated positional lists (1st server -> 1st host -> 1st key env var)
-ARODONATA_MGMT_NAMES=mds-eu,mds-us
-ARODONATA_MGMT_SERVERS=198.51.100.10,198.51.100.20:443
-ARODONATA_API_KEY_VARS=CP_KEY_MDS_EU,CP_KEY_MDS_US
-
-# Actual secret values referenced above
-CP_KEY_MDS_EU=eu-api-key-value
-CP_KEY_MDS_US=us-api-key-value
-
-# TLS pinning for production (recommended)
-ARODONATA_TLS_TRUST=pinned
-ARODONATA_TLS_FINGERPRINTS=198.51.100.10:443=SHA256:...,198.51.100.20:443=SHA256:...
-
-# Persistent SQLite cache for multi-step plan -> apply workflows (default is :memory:)
-ARODONATA_DATABASE_URL=sqlite+aiosqlite:///./state/arodonata_cache.db
-```
-
-### Template 3: Username & Password Authentication
-
-If your lab or RBAC policy uses administrator username/password instead of an API key:
-
-```ini
-ARODONATA_MGMT_NAME=lab-sms
-ARODONATA_MGMT_IP=203.0.113.50
-ARODONATA_AUTH_MODE=credential
-ARODONATA_USERNAME=admin
-ARODONATA_PASSWORD=change-me
-ARODONATA_TLS_TRUST=tofu
-```
-
-### `.env` Variable Cheat Sheet
-
-| Variable | What it controls | When to set it |
-| --- | --- | --- |
-| `ARODONATA_MGMT_NAME` / `ARODONATA_MGMT_IP` | Logical name and IP/hostname of a single SMS/MDSM | Any single-server script |
-| `ARODONATA_MGMT_NAMES` / `ARODONATA_MGMT_SERVERS` | Comma-separated server names and `host[:port]` entries | Multi-MDS or multi-SMS fleets |
-| `ARODONATA_API_KEY` or `ARODONATA_API_KEY_VARS` | API key value (single) or names of key env vars (multi) | Standard API key auth |
-| `ARODONATA_TLS_TRUST` | `"tofu"` (save fingerprint on 1st connect), `"pinned"` (require exact `ARODONATA_TLS_FINGERPRINTS`), `"lab-memory"` (trust ephemeral cert in memory only) | Always `"tofu"` or `"pinned"` in production; `"lab-memory"` only for temporary labs or local mock server |
-| `ARODONATA_TLS_FINGERPRINTS` | SHA-256 server fingerprints (`host:port=SHA256:...`) | Production / CI with `tls_trust="pinned"` |
-| `ARODONATA_DATABASE_URL` | SQLAlchemy cache DB (`sqlite+aiosqlite:///./state/cache.db` or `:memory:`) | Keep `:memory:` for one-shot reads; set a file path for repeated runs or `plan` -> `apply` |
-| `ARODONATA_CPRID_SCRIPT_MODE` | `"inline"` (default), `"repository"`, or `"auto"` | Set `"repository"` if RBAC forbids one-time scripts (`run-script`) |
-| `ARODONATA_CONCURRENT_LIMIT` | Parallel requests per server (`1..20`, default `4`) | Lower to `1..2` on overloaded MDSM boxes |
-
-> **Security rule**: Commit an `.env.example` with placeholders only. Never commit real `.env` files, and never paste real API keys or session IDs (`sid`) into prompts, bug reports, or code.
-
----
-
-## 3. Giving the Task to Claude Code (Prompt Guide & Examples)
+## 2. Giving the Task to Claude Code (Prompt Guide & Examples)
 
 Launch `claude` inside your project folder:
 
@@ -2509,7 +2432,7 @@ cd ~/Code/cp-hotfix-audit
 claude
 ```
 
-First, press **`Shift+Tab` in Claude Code to switch into Plan Mode** (or explicitly tell Claude to draft `SPEC.md` and pause for approval before writing Python code). This lets you catch Check Point misunderstandings before a single line of code is written.
+First, press **`Shift+Tab` in Claude Code to switch into Plan Mode** (or explicitly tell Claude to draft `SPEC.md` and pause for approval before writing Python code). This lets you catch Check Point misunderstandings before a single line of code is written. You do **not** need real `.env` credentials yet — Stages 1 and 2 run completely offline.
 
 ### What to include in your prompt (6 quick questions)
 
@@ -2520,7 +2443,7 @@ Before typing your prompt, answer whichever of these apply:
 3. **Target devices**: Management DB objects/rules only, **policy targets** (clusters + standalone gateways), or **execution targets** (actual OS nodes for SSH/`cprid`)?
 4. **On-box checks** (if running gateway commands): Do we need Gaia `python3`, Quantum Spark `sh`, `cpinfo -y all`, `clish`, or `ScriptRepositoryService`?
 5. **Outputs**: Console table, CSV/JSON file, and/or Arodonata `ChangeReport` (Markdown/HTML)?
-6. **Project shape**: Single-file PEP 723 script or multi-file `uv` project with `pytest` tests on `FileReplayApiMock`?
+6. **Project shape**: Single-file PEP 723 script or multi-file project (using `uv` or standard `.venv` + `pip`) with `pytest` tests on `FileReplayApiMock`?
 
 ### Prompt Example 1 — Read-Only MDSM Gateway & Role Inventory (Single-File Script)
 
@@ -2528,7 +2451,7 @@ Before typing your prompt, answer whichever of these apply:
 Use the `arodonata-aibuilder` skill.
 Create `SPEC.md` first and wait for my confirmation before writing code.
 
-Goal: Build a single-file Python 3.13 `uv` CLI script (`inventory.py`) that connects to our Check Point MDSM using `ArodonataSettings` (loading `.env` automatically if present via `python-dotenv` or `--env-file`), discovers all user domains (excluding `Global`), refreshes gateway assets, and outputs a JSON/CSV/table report separating:
+Goal: Build a single-file Python 3.13 CLI script (`inventory.py`) that connects to our Check Point MDSM using `ArodonataSettings` (loading `.env` automatically if present via `python-dotenv` or `--env-file`), discovers all user domains (excluding `Global`), refreshes gateway assets, and outputs a JSON/CSV/table report separating:
 - Policy targets (`is_policy_target=True`) vs. OS execution targets (`is_execution_target=True`)
 - Platform families (`gaia`, `gaia_embedded`, `maestro`, `cloudguard`, `open_server`)
 - Failed domains (`failed_domains`) so unreachable domains are reported cleanly instead of silently showing zero gateways.
@@ -2545,7 +2468,7 @@ Constraints:
 Use the `arodonata-aibuilder` skill.
 First draft `SPEC.md` describing the architecture, CLI options, Check Point commands, and error handling, and wait for my approval.
 
-Goal: Build a multi-file `uv` project (`cp-hotfix-audit`) that checks installed Jumbo Hotfix Take numbers across Check Point gateways in MDSM without direct SSH access (using Management API `ScriptRepositoryService`):
+Goal: Build a multi-file Python project (`cp-hotfix-audit`, using the environment already set up in this directory) that checks installed Jumbo Hotfix Take numbers across Check Point gateways in MDSM without direct SSH access (using Management API `ScriptRepositoryService`):
 1. Query cached/refreshed assets and target only `is_execution_target=True` nodes, ignoring ClusterXL parent objects and VSX Virtual Systems without execution endpoints.
 2. Run a single-pass `cpinfo -y all` check via `ScriptRepositoryService` (supporting RBAC `"write"` auto-ensure or `"read"` pre-staged scripts via CLI flags), respecting `gaia` vs. `gaia_embedded` (POSIX `sh` only).
 3. Support `--domain`, `--min-take`, `--format table|json|csv`, and `--dry-run` (lists target execution nodes without running any on-box script).
@@ -2558,7 +2481,7 @@ Goal: Build a multi-file `uv` project (`cp-hotfix-audit`) that checks installed 
 ```text
 Use the `arodonata-aibuilder` skill. Write `SPEC.md` first for review.
 
-Goal: Create a `uv` CLI (`cp-provision`) that reads a YAML list of hosts and access rules and applies them safely to a target MDSM domain (never `Global`) using `CPCRUDService`:
+Goal: Create a Python CLI (`cp-provision`) that reads a YAML list of hosts and access rules and applies them safely to a target MDSM domain (never `Global`) using `CPCRUDService`:
 - Default to `--dry-run`: load persistent SQLite cache (`./state/arodonata_cache.db`), run `cpcrud.plan(...)`, and print the planned actions (`CREATE`, `UPDATE`, `UNCHANGED`, `CONFLICT`, `ERROR`) + saved plan JSON without modifying Check Point.
 - Require explicit `--apply` to execute `cpcrud.apply(...)` and produce a Markdown + HTML `ChangeReport` in `./reports/`.
 - Support `--rollback` using `cpcrud.inverse(...)` when a previous apply report is given.
@@ -2567,7 +2490,7 @@ Goal: Create a `uv` CLI (`cp-provision`) that reads a YAML list of hosts and acc
 
 ---
 
-## 4. What Specification Claude Code Creates — and What You Should Check
+## 3. Reviewing `SPEC.md` and Continuing to Implementation
 
 When you ask for `SPEC.md` first, expect a concise 1–2 page engineering spec before code generation begins. Here is an abbreviated example of what `SPEC.md` looks like for **Example 2**:
 
@@ -2584,7 +2507,7 @@ When you ask for `SPEC.md` first, expect a concise 1–2 page engineering spec b
 - On-box execution: `ScriptRepositoryService.ensure_repository_script(...)` + `run_repository_script(...)` running single-pass `cpinfo -y all` (with POSIX `sh` compatibility for `gaia_embedded`).
 
 ## 3. CLI Interface & Configuration
-- `uv run --env-file .env cp-hotfix-audit --domain Branch --min-take 90 [--dry-run] [--rbac-mode write|read] [--format table|json|csv]`
+- `cp-hotfix-audit --domain Branch --min-take 90 [--dry-run] [--rbac-mode write|read] [--format table|json|csv]`
 - Reads `ARODONATA_*` settings from environment / `.env`; TLS defaults to `tofu` (or `pinned` when `ARODONATA_TLS_FINGERPRINTS` is set).
 
 ## 4. Failure Modes & Security Hygiene
@@ -2610,11 +2533,27 @@ Read the generated `SPEC.md` through the eyes of a Check Point firewall admin:
 | Did the agent list any **`# VERIFY:`** comments? | Anything flagged `# VERIFY:` came from Tier 3 (unconfirmed by `arodonata.api_reference`/quirks) — inspect or test it in lab before production. |
 | Are **no `sid` / `api_key` / `password`** values printed or exported? | Protects SmartCenter admin sessions from leaking into terminal recordings or SIEM logs. |
 
-Once `SPEC.md` looks right, tell Claude Code: *"Approved — implement the project and run the offline replay tests."*
+### How to Continue After `SPEC.md` Is Created
+
+When `SPEC.md` looks right (Claude Code will pause and print a review summary plus copy-paste next-step choices), reply with one of these prompts:
+
+- **Approve and build**:
+
+  ```text
+  Approved — implement the project, generate `.gitignore` + `.env.example` + `.env.mock` + `README.md`, and run the offline replay tests.
+  ```
+
+  Once implementation finishes, Claude Code creates your CLI/script, tests, project `README.md`, and `.env.mock`, and prints the exact Stage 1 / Stage 2 commands to run in your terminal.
+
+- **Request adjustments to `SPEC.md` first**:
+
+  ```text
+  Update SPEC.md before coding: also export CSV to ./reports/, skip Quantum Spark gateways, and use `.venv/bin/pytest` instead of `uv`.
+  ```
 
 ---
 
-## 5. Testing Everything Safely in 3 Stages Before Touching Production
+## 4. Testing Everything Safely in 3 Stages Before Touching Production
 
 Never jump straight from code generation to a production MDSM. Follow this 3-stage ladder:
 
@@ -2623,9 +2562,12 @@ Never jump straight from code generation to a production MDSM. Follow this 3-sta
 Claude Code writes `pytest` tests using Arodonata's built-in 10-domain, 315-gateway enterprise simulator (`FileReplayApiMock` + `FileReplayCliMock`) — **zero sockets, zero VPN, zero credentials**:
 
 ```bash
+# If using uv:
 uv run pytest -v
-uv run ruff check .
-uv run mypy src
+uv run ruff check . && uv run mypy src
+
+# If using standard venv + pip:
+.venv/bin/pytest -v
 ```
 
 What Stage 1 proves:
@@ -2633,17 +2575,21 @@ What Stage 1 proves:
 - Your code handles ClusterXL, VSX chassis, Virtual Systems, `Global` domain protections, RBAC restrictions (`manage_repository_scripts="read"` or `"none"`), and missing targets cleanly.
 - Call assertions like `api_mock.assert_no_global_mutations()` and `api_mock.assert_command_not_called("publish")` verify your `--dry-run` mode truly sends zero mutations.
 
-### Stage 2 — Real CLI + `.env` End-to-End Against Localhost Mock Server (`CheckPointReplayHttpServer`)
+### Stage 2 — Real CLI + `.env.mock` End-to-End Against Localhost Mock Server (`CheckPointReplayHttpServer`)
 
-Even when Stage 1 unit tests pass, you should verify your **real CLI entrypoint, `.env` parsing, argument flags, TLS certificate verification, and `arlogi` output** without touching a real Check Point server.
+Even when Stage 1 unit tests pass, verify your **real CLI entrypoint, `.env` parsing, argument flags, TLS certificate verification, and `arlogi` output** against a local mock server before creating real Check Point credentials.
 
-Open **Terminal 1** in your project folder (using the virtualenv that has `arodonata` installed) and start the local HTTPS Check Point emulator:
+Open **Terminal 1** in your project folder and start the local HTTPS Check Point emulator:
 
 ```bash
+# uv:
 uv run python -m arodonata.testing.mock_server --host 127.0.0.1 --port 8443
+
+# standard venv:
+.venv/bin/python -m arodonata.testing.mock_server --host 127.0.0.1 --port 8443
 ```
 
-Create a temporary **`.env.mock`** file (never real credentials!):
+Create a temporary **`.env.mock`** file (Claude Code can generate this for you — never put real credentials here!):
 
 ```ini
 ARODONATA_MGMT_NAME=local-mock-mds
@@ -2656,18 +2602,155 @@ ARODONATA_TLS_TRUST=lab-memory
 Now in **Terminal 2**, run your real script against the mock HTTPS server:
 
 ```bash
-# Multi-step uv run (or Option C with set -a && source .env.mock && set +a)
+# With uv:
 uv run --env-file .env.mock python inventory.py --format table
 uv run --env-file .env.mock cp-hotfix-audit --domain Branch --min-take 90 --dry-run
+
+# Or with standard venv + pip:
+set -a && source .env.mock && set +a
+.venv/bin/python inventory.py --format table
 ```
 
 Inspect stdout and `./logs/*.jsonl` to confirm formatting, filtering, domain lists, and absence of secrets/SIDs look right.
 
 ### Stage 3 — Controlled Live Lab / Production Dry-Run
 
-1. Point `.env` at your **lab SmartCenter/MDSM** first (`ARODONATA_TLS_TRUST=tofu`), then run `--dry-run`.
-2. Inspect the saved `Plan` or dry-run summary, verify `./state/arodonata_cache.db` populated cleanly, and check SmartConsole *Sessions* view to confirm no open locked sessions remain after exit.
-3. Only after `--dry-run` looks exact, run `--apply` on a single test domain and inspect the generated `ChangeReport` before expanding scope.
+1. Create your real `.env` file using **Section 5** below (keeping API keys/passwords out of LLM chat!).
+2. Fill `ARODONATA_API_KEY` (or `ARODONATA_PASSWORD`) locally inside `.env` pointing at your **lab SmartCenter/MDSM** first (`ARODONATA_TLS_TRUST=tofu`).
+3. Inspect available CLI options and run `--dry-run` first:
+
+   ```bash
+   # With uv:
+   uv run --env-file .env python inventory.py --help
+   uv run --env-file .env cp-hotfix-audit --domain Branch --min-take 90 --dry-run
+
+   # With standard venv + pip (if script does not call load_dotenv(), source .env first):
+   set -a && source .env && set +a
+   .venv/bin/python inventory.py --help
+   .venv/bin/python -m cp_hotfix_audit --domain Branch --min-take 90 --dry-run
+   ```
+
+4. Inspect stdout, `./logs/*.jsonl`, and `./state/arodonata_cache.db` (if file cache is enabled), and verify in SmartConsole *Sessions* view that no open locked sessions remain after exit.
+5. Only after `--dry-run` looks exact, run the real read-only audit or single-domain `--apply` (for mutating scripts, review generated `./reports/` and keep the `ApplyReport` JSON in case you ever need `--rollback`).
+
+---
+
+## 5. Creating `.env` Safely (Interactive Prompt & Variable Reference)
+
+Once Stage 2 passes against `.env.mock`, ask Claude Code to generate the real `.env` structure interactively — without ever pasting real passwords or API keys into the chat.
+
+### Fastest Way: Ask Claude Code to Scaffold `.env` for You
+
+Type in Claude Code:
+
+```text
+Create .env and .env.example — ask me what to fill (leave secrets blank for me to enter locally).
+```
+
+Claude Code (guided by the `arodonata-aibuilder` skill) will:
+
+1. Ensure `.gitignore` ignores `.env` (`chmod 600 .env`) and `.env.*` (while keeping `!.env.example`).
+2. Ask short architecture questions (single SMS/MDSM vs. multi-server, auth mode: API key vs. username/password, TLS trust mode: `tofu` / `pinned` / `lab-memory`, optional SQLite cache path).
+3. Write `.env` with the right variable names pre-configured, leaving secret lines (`ARODONATA_API_KEY=`, `ARODONATA_PASSWORD=`) blank and telling you the exact line number to edit locally in your editor, followed by exact commands to run after saving `.env`.
+
+> **Security rule**: Commit `.env.example` with placeholders only. **Never paste real API keys, passwords, private keys, or session IDs (`sid`) into LLM prompts or commit `.env`.** Open `.env` locally in VS Code / `nano` / `vim` to paste your secrets.
+
+### Running Your Script After Saving Secrets in `.env`
+
+Pick the commands matching your environment (check the project `README.md` generated by Claude Code for script-specific flags):
+
+```bash
+# --- Option A / B: uv (single-file PEP 723 script or uv project) ---
+uv run --env-file .env python my_script.py --help
+uv run --env-file .env python my_script.py --dry-run
+uv run --env-file .env python my_script.py --domain Branch --format table
+
+# --- Option C: Standard venv + pip (without uv) ---
+# Load .env into shell env (or omit set/source if your CLI calls python-dotenv load_dotenv())
+set -a && source .env && set +a
+.venv/bin/python my_script.py --help
+.venv/bin/python my_script.py --dry-run
+.venv/bin/python my_script.py --domain Branch --format table
+```
+
+> **Note**: Never launch Python scripts with `bash ./my_script.py` — `bash` ignores the Python `#!` shebang and tries to run Python source lines as shell commands. Always invoke `.venv/bin/python ./my_script.py` (or activate `.venv/bin/activate` first) in `venv + pip` projects, or `uv run ...` in `uv` projects.
+
+After running, check:
+
+- **Console output / reports**: summary table or `./reports/*.md` / `./reports/*.html` / `.csv`.
+- **Audit logs**: `./logs/*.jsonl` (structured JSONL entries via `arlogi`, scrubbed of any secrets or SIDs).
+- **Persistent SQLite cache** (when enabled): `./state/arodonata_cache.db`.
+
+### How `ArodonataSettings` loads `.env`
+
+By design (`env_file=None`), `ArodonataSettings()` reads **process environment variables (`os.environ`)**, not `.env` files automatically. This avoids hidden configuration surprises in production libraries. You have three clean ways to load `.env`:
+
+1. **`uv run --env-file .env my_script.py`** (simplest with `uv`, zero extra code).
+2. **Shell export** before running without `uv`: `set -a && source .env && set +a && .venv/bin/python my_script.py`.
+3. **Explicit `python-dotenv` call in your CLI entrypoint**: ask Claude Code to add `from dotenv import load_dotenv; load_dotenv()` at startup so `.venv/bin/python my_script.py` or `uv run cp-tool ...` picks up `.env` automatically (without overriding already-exported shell variables).
+
+### Template 1: Single SmartCenter (SMS) or MDSM with API Key
+
+```ini
+# Server connection
+ARODONATA_MGMT_NAME=prod-sms
+ARODONATA_MGMT_IP=192.0.2.10
+ARODONATA_MGMT_PORT=443
+ARODONATA_API_KEY=
+
+# TLS certificate verification ("tofu", "pinned", or "lab-memory")
+ARODONATA_TLS_TRUST=tofu
+# Optional override path (defaults to ~/.config/arodonata/tls_known_hosts.json):
+# ARODONATA_TLS_KNOWN_HOSTS_PATH=./state/tls_known_hosts.json
+```
+
+### Template 2: Multi-Server / MDSM Setup with Persistent Cache
+
+Use plural list settings (`ARODONATA_MGMT_NAMES`, `ARODONATA_MGMT_SERVERS`, `ARODONATA_API_KEY_VARS`) when connecting to multiple MDSes or separate management servers:
+
+```ini
+# Comma-separated positional lists (1st server -> 1st host -> 1st key env var)
+ARODONATA_MGMT_NAMES=mds-eu,mds-us
+ARODONATA_MGMT_SERVERS=198.51.100.10,198.51.100.20:443
+ARODONATA_API_KEY_VARS=CP_KEY_MDS_EU,CP_KEY_MDS_US
+
+# Actual secret values referenced above (fill locally, never in chat)
+CP_KEY_MDS_EU=
+CP_KEY_MDS_US=
+
+# TLS pinning for production (recommended)
+ARODONATA_TLS_TRUST=pinned
+ARODONATA_TLS_FINGERPRINTS=198.51.100.10:443=SHA256:...,198.51.100.20:443=SHA256:...
+
+# Persistent SQLite cache for multi-step plan -> apply workflows (default is :memory:)
+ARODONATA_DATABASE_URL=sqlite+aiosqlite:///./state/arodonata_cache.db
+```
+
+### Template 3: Username & Password Authentication
+
+If your lab or RBAC policy uses administrator username/password instead of an API key:
+
+```ini
+ARODONATA_MGMT_NAME=lab-sms
+ARODONATA_MGMT_IP=203.0.113.50
+ARODONATA_AUTH_MODE=credential
+ARODONATA_USERNAME=admin
+ARODONATA_PASSWORD=
+ARODONATA_TLS_TRUST=tofu
+```
+
+### `.env` Variable Cheat Sheet
+
+| Variable | What it controls | When to set it |
+| --- | --- | --- |
+| `ARODONATA_MGMT_NAME` / `ARODONATA_MGMT_IP` | Logical name and IP/hostname of a single SMS/MDSM | Any single-server script |
+| `ARODONATA_MGMT_NAMES` / `ARODONATA_MGMT_SERVERS` | Comma-separated server names and `host[:port]` entries | Multi-MDS or multi-SMS fleets |
+| `ARODONATA_API_KEY` or `ARODONATA_API_KEY_VARS` | API key value (single) or names of key env vars (multi) | Standard API key auth |
+| `ARODONATA_TLS_TRUST` | `"tofu"` (save fingerprint on 1st connect), `"pinned"` (require exact `ARODONATA_TLS_FINGERPRINTS`), `"lab-memory"` (trust ephemeral cert in memory only) | Always `"tofu"` or `"pinned"` in production; `"lab-memory"` only for temporary labs or local mock server |
+| `ARODONATA_TLS_FINGERPRINTS` | SHA-256 server fingerprints (`host:port=SHA256:...`) | Production / CI with `tls_trust="pinned"` |
+| `ARODONATA_DATABASE_URL` | SQLAlchemy cache DB (`sqlite+aiosqlite:///./state/cache.db` or `:memory:`) | Keep `:memory:` for one-shot reads; set a file path for repeated runs or `plan` -> `apply` |
+| `ARODONATA_CPRID_SCRIPT_MODE` | `"inline"` (default), `"repository"`, or `"auto"` | Set `"repository"` if RBAC forbids one-time scripts (`run-script`) |
+| `ARODONATA_CONCURRENT_LIMIT` | Parallel requests per server (`1..20`, default `4`) | Lower to `1..2` on overloaded MDSM boxes |
 
 ---
 
@@ -2675,7 +2758,7 @@ Inspect stdout and `./logs/*.jsonl` to confirm formatting, filtering, domain lis
 
 | Symptom / Error | Likely Cause | Fix |
 | --- | --- | --- |
-| `MissingConfigurationError: api_key or username/password required` | `.env` exists on disk but wasn't loaded into process env (`env_file=None`). | Run via `uv run --env-file .env ...`, `source .env`, or call `load_dotenv()` in CLI startup. |
+| `MissingConfigurationError: api_key or username/password required` | `.env` exists on disk with blank secrets or wasn't loaded into process env (`env_file=None`). | Ensure you filled `ARODONATA_API_KEY` / `ARODONATA_PASSWORD` locally in `.env`, then run via `uv run --env-file .env ...`, `source .env`, or `load_dotenv()`. |
 | `ServerIdentityError` / TLS fingerprint mismatch | Certificate changed or `--port 8443` mock server regenerated an ephemeral cert while `tofu` stored an older one. | For `CheckPointReplayHttpServer`, use `ARODONATA_TLS_TRUST=lab-memory` in `.env.mock`. For real servers, verify the new cert SHA-256 fingerprint out-of-band before updating `tls_known_hosts.json` or `ARODONATA_TLS_FINGERPRINTS`. |
 | `generic_err_object_read_only` | Script tried mutating an object owned by the MDSM `Global` domain. | Filter out `Global` for domain writes (`include_global=False`) or route global changes explicitly. |
 | `CLINFR0771` / Gaia configuration locked | Another admin/session holds the Gaia `clish` config database lock. | Ask the agent to respect `CLINFR0771` (fail safely or `lock database override` only when explicitly authorized) and never run `clish` without `< /dev/null`. |
@@ -2816,6 +2899,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Changed
+
+- **ai-builder,docs,skill**: Enhanced `SKILL.md`, `cli-architecture-and-arlogi.md`, `docs/guides/ai-builder-developer-guide.md`, and `plugins/arodonata-aibuilder/README.md` with explicit `SPEC.md` review-gate handoffs, `uv` vs. `.venv` environment auto-detection + shebang guidance, interactive `.env` scaffolding where secrets (`ARODONATA_API_KEY`, `ARODONATA_PASSWORD`) remain blank for manual local editing (never entered in chat), and bumped starter template pins to `arodonata>=2.7.1`.
 
 ## v2.7.1 (2026-11-28)
 
