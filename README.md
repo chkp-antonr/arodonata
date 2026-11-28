@@ -33,7 +33,7 @@ uv add "arodonata @ git+https://github.com/chkp-antonr/arodonata.git@master_v1"
   - [Consolidated MCP Server & Tools](docs/mcp/index.md)
   - [Architecture Overview](docs/architecture/index.md) · [Caching & Sync](docs/architecture/caching-and-sync.md) · [Sessions & `SessionOverlay`](docs/architecture/sessions-and-mdm.md) · [CPCRUD Engine](docs/architecture/cpcrud.md)
   - [Configuration Reference](docs/configuration/index.md) · [Multi-Server Setup](docs/configuration/multi-server.md) · [TLS Verification](docs/configuration/tls-verification.md)
-  - [Enterprise Replay Mock Server](docs/guides/enterprise-replay-mock-server.md) · [Mock Testing Scenarios & Rule Creation Guide](docs/guides/mock-testing-scenarios.md)
+  - [Enterprise Replay Mock Server](docs/guides/enterprise-replay-mock-server.md) · [Mock Testing Scenarios & Rule Creation Guide](docs/guides/mock-testing-scenarios.md) · [AI Builder Developer Guide](docs/guides/ai-builder-developer-guide.md)
 - **Portable Single-File HTML Documentation**:
   - [`docs/_html/arodonata-v2-docs.html`](docs/_html/arodonata-v2-docs.html) — standalone offline HTML file with dark/light theme toggle, sidebar navigation across all 33 documentation pages, and interactive pan/zoom pre-rendered SVG Mermaid diagrams.
 - **NotebookLM / LLM Context Bundles (`docs-notebooklm/`)**:
@@ -42,7 +42,7 @@ uv add "arodonata @ git+https://github.com/chkp-antonr/arodonata.git@master_v1"
   - [`03-examples-and-recipes.md`](docs-notebooklm/03-examples-and-recipes.md) — all 13 runnable examples (`01`..`13`) with inline source code.
   - [`04-capabilities-db-mcp-and-openspec.md`](docs-notebooklm/04-capabilities-db-mcp-and-openspec.md) — downstream integration guide, SQLModel table definitions (`tables.py`), MCP tool specs, and all 13 OpenSpec system specifications.
   - [`05-sdk-quickref.md`](docs-notebooklm/05-sdk-quickref.md) — compact AST-derived SDK & CLI quick-reference for AI coding agents.
-- **AI Coding Agent Plugin (`plugins/arodonata-aibuilder/`)**: Self-contained multi-agent skill bundle for Antigravity, Claude Code, Codex CLI, Cursor, and Gemini CLI — see [plugins/arodonata-aibuilder/README.md](plugins/arodonata-aibuilder/README.md). Running `uv run python docs/scripts/build_notebooklm_docs.py` also synchronizes `plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references/` (`sdk-quickref.md`, `checkpoint-api-quirks.md`, and `checkpoint-ops-quirks.md`).
+- **AI Coding Agent Plugin (`plugins/arodonata-aibuilder/`)**: Self-contained multi-agent skill bundle for Claude Code, Antigravity, Codex CLI, Cursor, and Gemini CLI — see [plugins/arodonata-aibuilder/README.md](plugins/arodonata-aibuilder/README.md) (quick setup) and the step-by-step [AI Builder Developer Guide](docs/guides/ai-builder-developer-guide.md) (for Check Point administrators). Running `uv run python docs/scripts/build_notebooklm_docs.py` also synchronizes `plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references/` (`sdk-quickref.md`, `checkpoint-api-quirks.md`, and `checkpoint-ops-quirks.md`).
 - **Runnable Examples (`examples/`)**: Progressive scripts (`01_basic_queries.py` through `13_gateway_topology_matching.py`) — see [examples/README.md](examples/README.md) and [examples/README_CRUD.md](examples/README_CRUD.md).
 - **Engineering Standards**: See [AGENTS.md](AGENTS.md) for Spec-Driven Development (`openspec/`), quality gates, and git workflow rules.
 
