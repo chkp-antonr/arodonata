@@ -220,7 +220,7 @@ otel = [
 
 [[package]]
 name = "arodonata"
-version = "2.6.7"
+version = "2.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },

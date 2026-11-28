@@ -1,6 +1,6 @@
 # Arodonata v2 — Concepts, Architecture & User Guide
 
-This document is the consolidated narrative guide to **Arodonata v2 (`2.6.7`)**: hexagonal architecture, the 17 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
+This document is the consolidated narrative guide to **Arodonata v2 (`2.7.0`)**: hexagonal architecture, the 17 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
 
 
 ---
@@ -2807,7 +2807,7 @@ Operational rules and field-proven edge cases for building Check Point automatio
 
 ---
 
-## Project Changelog (v2.6.7)
+## Project Changelog (v2.7.0)
 
 *(source: `docs/CHANGELOG.md`)*
 
@@ -2818,7 +2818,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## v2.7.0 (2026-11-28)
+
+### Feat
+
+- **aibuilder,assets,wave-11,wave-12**: add ai-builder plugin, asset classification, and wave 11-12 audit remediations (#108)
+
+### Fix
+
+- **wave-13**: remediate 38 deep-audit findings and archive OpenSpec change (#110)
+- **wave-10**: remediate 43 deep-audit findings and sync specs (#107)
 
 ### Added
 
@@ -2846,7 +2855,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **openspec,docs,tests**: Synced and archived `wave-13-audit-remediation` across 12 canonical `openspec/specs/` capabilities (`201` requirements, `430` scenarios, `100%` traceability), saved session note under `docs/_notes/`, and regenerated `docs-notebooklm/01..05.md` alongside synced `plugins/arodonata-aibuilder/` references.
 - **openspec,docs,tests**: Synced and archived `add-arodonata-aibuilder-plugin` and `wave-12-audit-remediation` into canonical `openspec/specs/` (`189` requirements, `407` scenarios, `100%` traceability), aligned `AGENTS.md`, `openspec/config.yaml`, and `plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references/replay-testing-guide.md`, and regenerated `docs-notebooklm/01..05.md` alongside synced plugin references.
-
 - **openspec,tests**: Synced all 10 `wave-10-audit-remediation` delta specs into canonical `openspec/specs/` (replacing legacy startup-seed `REQ-SESS-004` with fail-closed session cleanup without RW cache seeding and adding `REQ-CACHE-020`, `REQ-CLIENT-019`, `REQ-CPCRUD-017`, `REQ-MCP-016`, `REQ-REPORT-008`, `REQ-RULE-009`, `REQ-SESS-014`, `REQ-TOPO-022`, `REQ-ITEST-021`, plus `REQ-APIREF-003`/`REQ-MCP-013` updates) with full `@pytest.mark.spec("SCN-...")` traceability across 361 scenarios.
 - **openspec,docs**: Synced `add-asset-role-and-platform-classification` and `wave-11-audit-remediation` (including Wave-7 `configuration` and `transport-and-tls` clauses) into canonical `openspec/specs/` (`175` requirements, `380` scenarios, `100%` traceability), regenerated `docs-notebooklm/01..05.md`, and updated `README.md`, `AGENTS.md`, and `docs/architecture/database-schema.md`.
 
