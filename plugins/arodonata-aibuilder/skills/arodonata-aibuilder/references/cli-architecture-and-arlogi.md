@@ -26,8 +26,8 @@ Load settings from environment variables (`ARODONATA_*`) or pass explicit CLI ov
 - **TLS Verification**:
   - Default `tls_trust="tofu"` verifies against `tls_known_hosts_path`; for strict CI/CD or production automation, use `tls_trust="pinned"` with `tls_fingerprints`.
 - **SQLite Cache Mode**:
-  - **Single-shot read/inventory scripts**: omit `database_url` (defaults to `sqlite+aiosqlite:///:memory:`).
-  - **Multi-step workflows (`plan` -> operator review -> `apply`)**: set `database_url="sqlite+aiosqlite:///./state/arodonata_cache.db"` so cached objects, rulebases, and sync checkpoints survive across CLI invocations.
+  - **Single-shot read/inventory scripts**: omit `database_url` (defaults to `sqlite+aiosqlite:///:memory:`). Even these scripts can enable persistent disk caching later without code changes by setting `ARODONATA_DATABASE_URL=sqlite+aiosqlite:///./state/arodonata_cache.db` in `.env` (`mode="smart"` then skips unchanged domains).
+  - **Repeated queries, large MDSMs, rulebases, or multi-step workflows (`plan` -> `apply`)**: set `database_url="sqlite+aiosqlite:///./state/arodonata_cache.db"` (and default env/CLI cache flag `--cache-mode smart|cache|live`, defaulting to `smart`) so cached objects, rulebases, and sync checkpoints survive across CLI invocations.
 - **Session Hygiene**:
   - Always open `ArodonataClient` with `async with ArodonataClient(settings=settings) as client:` so `await client.close(logout=True)` runs automatically even on exceptions.
 

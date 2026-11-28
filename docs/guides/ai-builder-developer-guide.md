@@ -94,7 +94,7 @@ claude
 
 First, press **`Shift+Tab` in Claude Code to switch into Plan Mode** (or explicitly tell Claude to draft `SPEC.md` and pause for approval before writing Python code). This lets you catch Check Point misunderstandings before a single line of code is written. You do **not** need real `.env` credentials yet — Stages 1 and 2 run completely offline.
 
-### What to include in your prompt (6 quick questions)
+### What to include in your prompt (7 quick questions)
 
 Before typing your prompt, answer whichever of these apply:
 
@@ -104,6 +104,7 @@ Before typing your prompt, answer whichever of these apply:
 4. **On-box checks** (if running gateway commands): Do we need Gaia `python3`, Quantum Spark `sh`, `cpinfo -y all`, `clish`, or `ScriptRepositoryService`?
 5. **Outputs**: Console table, CSV/JSON file, and/or Arodonata `ChangeReport` (Markdown/HTML)?
 6. **Project shape**: Single-file PEP 723 script or multi-file project (using `uv` or standard `.venv` + `pip`) with `pytest` tests on `FileReplayApiMock`?
+7. **Caching across runs**: By default, Arodonata stores cache **in memory (`:memory:`)** and discards it on exit — fine for occasional one-off audits or daily cron jobs. For **large MDSMs, repeated runs/filtering, rulebases, or `plan` -> `apply`**, ask for **persistent SQLite on disk (`./state/arodonata_cache.db`) + `--cache-mode smart|cache|live`**: in `smart` mode, Arodonata checks each domain's last published session and reuses local disk cache whenever nothing changed.
 
 ### Prompt Example 1 — Read-Only MDSM Gateway & Role Inventory (Single-File Script)
 
@@ -188,6 +189,7 @@ Read the generated `SPEC.md` through the eyes of a Check Point firewall admin:
 | Does it separate **`is_policy_target`** from **`is_execution_target`**? | You install policy on a ClusterXL object (`is_policy_target`), **never** via SSH/`cprid`. Conversely, `cpinfo`/`clish` run on cluster members (`is_execution_target`), not the parent cluster object. |
 | Does it respect **`gaia_embedded`** vs **`gaia`**? | Quantum Spark (`SMB` / `gaia_embedded`) lacks Python 3 and supports only POSIX `sh` (`/bin/sh`). |
 | For mutating tools, is **`--dry-run` (or `plan`-first) the default**? | Prevents accidental production changes from a typo or unexpected object conflict. |
+| Does the **caching choice** (`:memory:` vs. `./state/arodonata_cache.db` + `--cache-mode`) fit your workflow? | `:memory:` re-fetches from Management on every run (fine for rare one-shot scripts); disk SQLite + `smart` avoids re-downloading unchanged domains on large MDSMs or multi-step `plan` -> `apply`. |
 | For Gaia `clish`, does it handle **`CLINFR0771`** and `< /dev/null`? | Prevents hung SSH channels and broken database locks (`lock database override`). |
 | Are **`RefreshOutcome.failed_domains`** checked instead of assuming empty = zero devices? | A domain whose CMA is down returns zero assets in that slice; ignoring `failed_domains` produces dangerously misleading compliance "100% clean" reports. |
 | Did the agent list any **`# VERIFY:`** comments? | Anything flagged `# VERIFY:` came from Tier 3 (unconfirmed by `arodonata.api_reference`/quirks) — inspect or test it in lab before production. |
@@ -348,6 +350,8 @@ By design (`env_file=None`), `ArodonataSettings()` reads **process environment v
 1. **`uv run --env-file .env my_script.py`** (simplest with `uv`, zero extra code).
 2. **Shell export** before running without `uv`: `set -a && source .env && set +a && .venv/bin/python my_script.py`.
 3. **Explicit `python-dotenv` call in your CLI entrypoint**: ask Claude Code to add `from dotenv import load_dotenv; load_dotenv()` at startup so `.venv/bin/python my_script.py` or `uv run cp-tool ...` picks up `.env` automatically (without overriding already-exported shell variables).
+
+> **Tip — Switching an existing script from in-memory to disk cache via `.env`**: Any script that uses `ArodonataSettings()` can keep cache on disk without editing Python code by adding `ARODONATA_DATABASE_URL=sqlite+aiosqlite:///./state/arodonata_cache.db` to `.env`.
 
 ### Template 1: Single SmartCenter (SMS) or MDSM with API Key
 
