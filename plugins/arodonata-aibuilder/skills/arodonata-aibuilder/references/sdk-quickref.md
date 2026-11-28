@@ -1,6 +1,6 @@
-# Arodonata v2 (`2.7.0`) — SDK & CLI Quick-Reference
+# Arodonata v2 (`2.7.1`) — SDK & CLI Quick-Reference
 
-Auto-generated deterministic cheat sheet from `src/arodonata` (`arodonata==2.7.0`). Use this quick-reference to verify exact symbols, method signatures, and model fields without loading the full multi-megabyte `02-api-reference.md` bundle.
+Auto-generated deterministic cheat sheet from `src/arodonata` (`arodonata==2.7.1`). Use this quick-reference to verify exact symbols, method signatures, and model fields without loading the full multi-megabyte `02-api-reference.md` bundle.
 
 ## 1. `ArodonataClient` (`arodonata.ArodonataClient`)
 
