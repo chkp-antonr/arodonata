@@ -26,6 +26,7 @@ from arodonata.core.ports import ApiPort, GatewayCliCallable, GatewayCliPort, Ru
 from arodonata.core.primitives import normalize_str_sequence
 from arodonata.core.services.asset_service import AssetRefreshService
 from arodonata.core.services.script_service import ScriptRepositoryService
+from arodonata.core.services.sync.probe import collect_known_sids
 from arodonata.core.services.topology._shared import (
     RepositoryScriptArgsCallable,
     _matches_gateway_filter,
@@ -575,11 +576,14 @@ async def _collect_gateway_routes_impl(
             raise eg.exceptions[0] from None
         except* Exception as eg:
             raise eg.exceptions[0] from None
-        known_sid_set = {sid for sid, _ in cprid_sessions.values() if sid}
-        active_gw_ws = get_write_session(mgmt_name=gw_asset.mgmt_name, domain_name=gw_asset.domain_name)
-        if active_gw_ws is not None and active_gw_ws.sid:
-            known_sid_set.add(active_gw_ws.sid)
-        known_sids = list(known_sid_set) or None
+        known_sids = (
+            await collect_known_sids(
+                cache,
+                gw_asset.mgmt_name,
+                extra_sids=[sid for sid, _ in cprid_sessions.values() if sid],
+            )
+            or None
+        )
 
         parsed_by_node: dict[str, list[ParsedCliRoute]] = {}
         node_errors: list[str] = []

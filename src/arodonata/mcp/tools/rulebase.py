@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult
@@ -18,6 +18,7 @@ from arodonata.mcp.errors import (
     json_tool_result,
     mcp_tool_guard,
     resolve_mgmt_name,
+    rollback_active_quota_if_needed,
     validate_domain_or_fail,
 )
 from arodonata.mcp.quota import MCPToolQuotaManager
@@ -245,7 +246,6 @@ def register_rulebase_tools(
         eff_mgmt = resolve_mgmt_name(client, mgmt_name)
         mode, is_live_mode = _normalize_cache_mode(cache_mode, default="smart")
         eff_domain = await validate_domain_or_fail(client, eff_mgmt, domain, allow_refresh=(mode != "cache"))
-        target_domain = eff_domain or "default"
 
         eff_package = package.strip() if package and package.strip() else None
         eff_layer = layer.strip() if layer and layer.strip() else None
@@ -253,24 +253,6 @@ def register_rulebase_tools(
             eff_package = eff_package or (name.strip() if name else None) or (uid.strip() if uid else None) or eff_layer
         elif not eff_layer and not eff_package:
             eff_layer = (name.strip() if name else None) or (uid.strip() if uid else None)
-
-        # Discovery mode: when neither package nor layer is specified, return cached packages and layers
-        if not eff_package and not eff_layer:
-            await _enforce_live_quota_if_sync_required(client, eff_mgmt, target_domain, "rulebase", mode)
-            snap, _, _, _, snap_age = await client.rulebase_source.ensure_and_load_snapshot(
-                eff_mgmt, target_domain, cache_mode=mode
-            )
-            known_sids = await collect_known_sids(client, eff_mgmt)
-            return json_tool_result(
-                _build_catalog_payload(
-                    snap,
-                    snap_age,
-                    eff_mgmt=eff_mgmt,
-                    target_domain=target_domain,
-                    rulebase_type=rulebase_type,
-                ),
-                known_sids=known_sids,
-            )
 
         has_live_only_params = any(
             [
@@ -285,7 +267,7 @@ def register_rulebase_tools(
             ]
         )
 
-        if is_live_mode or has_live_only_params:
+        if (is_live_mode or has_live_only_params) and (eff_package or eff_layer):
             return await _fetch_live_rulebase(
                 client,
                 live_command=live_command,
@@ -306,6 +288,64 @@ def register_rulebase_tools(
                 hits_settings=hits_settings,
                 dereference_group_members=dereference_group_members,
                 show_membership=show_membership,
+            )
+
+        if eff_domain is not None:
+            target_domain = eff_domain
+        elif eff_package or eff_layer:
+            await _enforce_live_quota_if_sync_required(client, eff_mgmt, None, "rulebase", mode)
+            target_kind: Literal["package", "layer"] = "package" if (rulebase_type == "nat" or eff_package) else "layer"
+            target_ref = eff_package if (rulebase_type == "nat" or eff_package) else eff_layer
+            assert target_ref is not None
+            target_domain = await client.rulebase_source.resolve_domain_for_target(
+                eff_mgmt,
+                None,
+                target_ref,
+                kind=target_kind,
+                rulebase_type=rulebase_type,
+                cache_mode=mode,
+            )
+        else:
+            known_domains = await client.get_domains(
+                mgmt_name=eff_mgmt,
+                include_global=True,
+                cache_mode=("cache" if mode == "cache" else "smart"),
+            )
+            non_global = [d.name for d in known_domains if d.name != "Global"]
+            if len(non_global) == 1:
+                target_domain = non_global[0]
+            elif not non_global and len(known_domains) == 1:
+                target_domain = known_domains[0].name
+            elif len(non_global) > 1:
+                rollback_active_quota_if_needed()
+                raise ToolFailure(
+                    f"Multiple domains found on {eff_mgmt!r} ({', '.join(non_global[:5])}). "
+                    "Specify `domain` when listing the rulebase catalog without `package` or `layer`.",
+                    mgmt_name=eff_mgmt,
+                )
+            else:
+                rollback_active_quota_if_needed()
+                raise ToolFailure(
+                    f"No domains found on {eff_mgmt!r}. Specify `domain` explicitly for `show_rulebase`.",
+                    mgmt_name=eff_mgmt,
+                )
+
+        # Discovery mode: when neither package nor layer is specified, return cached packages and layers
+        if not eff_package and not eff_layer:
+            await _enforce_live_quota_if_sync_required(client, eff_mgmt, target_domain, "rulebase", mode)
+            snap, _, _, _, snap_age = await client.rulebase_source.ensure_and_load_snapshot(
+                eff_mgmt, target_domain, cache_mode=mode
+            )
+            known_sids = await collect_known_sids(client, eff_mgmt)
+            return json_tool_result(
+                _build_catalog_payload(
+                    snap,
+                    snap_age,
+                    eff_mgmt=eff_mgmt,
+                    target_domain=target_domain,
+                    rulebase_type=rulebase_type,
+                ),
+                known_sids=known_sids,
             )
 
         await _enforce_live_quota_if_sync_required(client, eff_mgmt, target_domain, "rulebase", mode)

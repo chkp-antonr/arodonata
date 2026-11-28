@@ -675,3 +675,77 @@ def test_tls_case_insensitive_hostname_pins_and_trust_store(tmp_path: Path) -> N
     assert "mgmt.example.com:443" in store.entries
     assert "MGMT.EXAMPLE.COM:443" not in store.entries
     assert store.get("MGMT.EXAMPLE.COM", 443) is not None
+
+
+@pytest.mark.spec("SCN-TRANS-010-1")
+async def test_port_less_tls_pin_binds_mgmt_port_and_discovery_uses_sys_ip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-TRANS-010-1: Port-less TLS pins bind to settings.mgmt_port and MDS discovery uses sys_ip rate slots."""
+    from arodonata.adapters.checkpoint.client import AMgmtClient
+    from arodonata.adapters.checkpoint.transport import ApiTransport
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.models.common import ApiCallResult
+
+    der_legit = b"legit-port-8443-cert"
+    der_rogue = b"rogue-other-host-cert"
+    fp_legit = compute_der_fingerprint(der_legit)
+    fp_rogue = compute_der_fingerprint(der_rogue)
+
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="mgmt.example.com",
+        mgmt_port=8443,
+        api_key="secret-key",
+        tls_trust="pinned",
+        tls_known_hosts_path=str(tmp_path / "known.json"),
+        tls_fingerprints=f"10.0.0.50={fp_legit},10.0.0.99:443={fp_rogue}",
+        database_url="sqlite+aiosqlite:///:memory:",
+    )
+
+    transport = ApiTransport(settings)
+    assert transport.trust_policy.pinned_fingerprints["10.0.0.50:8443"] == fp_legit
+    assert transport.trust_policy.verify_der("10.0.0.50", 8443, der_legit) == fp_legit
+    with pytest.raises(CertificateMismatchError):
+        transport.trust_policy.verify_der("10.0.0.50", 8443, der_rogue)
+
+    client = AMgmtClient(settings)
+    assert client.trust_policy.pinned_fingerprints["10.0.0.50:8443"] == fp_legit
+    await client._db.initialize()
+    monkeypatch.setattr("socket.getaddrinfo", lambda *_a, **_k: [(2, 1, 6, "", ("10.0.0.50", 8443))])
+
+    slot_keys: list[str] = []
+    orig_slot = client.rate_limiter.slot
+
+    def _recording_slot(server_ip: str, timeout: float | None = None) -> Any:
+        slot_keys.append(server_ip)
+        return orig_slot(server_ip, timeout=timeout)
+
+    monkeypatch.setattr(client.rate_limiter, "slot", _recording_slot)
+
+    async def _fake_exec(host: str, command: str, payload: Any = None, **_kw: Any) -> ApiCallResult:
+        if command == "login":
+            return ApiCallResult(success=True, status_code=200, data={"sid": "sys-sid-1", "uid": "u1"})
+        if command == "show-domains":
+            return ApiCallResult(
+                success=True,
+                status_code=200,
+                data={
+                    "objects": [
+                        {
+                            "uid": "d1",
+                            "name": "Corp",
+                            "domain-type": "domain",
+                            "servers": [{"ipv4-address": "10.0.0.51", "active": True}],
+                        }
+                    ]
+                },
+            )
+        return ApiCallResult(success=True, status_code=200, data={})
+
+    monkeypatch.setattr(client.transport, "execute", _fake_exec)
+    dom = await client.login_coordinator.refresh_domain_active_ip("mds1", "Corp")
+    assert dom is not None
+    assert dom.active_ip == "10.0.0.51"
+    assert slot_keys and all(k == "10.0.0.50" for k in slot_keys)
+    await client.close()

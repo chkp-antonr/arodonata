@@ -25,7 +25,7 @@ from arodonata.cpcrud._planner_helpers import (
 )
 from arodonata.cpcrud.differ import DiffSafetyError, compute_rule_diff
 from arodonata.cpcrud.models import ConflictPolicy, Outcome, PlannedAction
-from arodonata.cpcrud.position_helper import resolve_rule_position
+from arodonata.cpcrud.position_helper import infer_rule_section_metadata, resolve_rule_position
 from arodonata.cpcrud.rule_identity import RuleEntryUnion, match_rule, rule_spec_has_delta_mapping
 from arodonata.cpcrud.state_reader import HybridStateReader, StateLookupError
 
@@ -39,6 +39,8 @@ def _build_virtual_rule_from_payload(
     uid: str,
     payload: Mapping[str, Any],
     position: int,
+    section_uid: str | None = None,
+    section_name: str | None = None,
 ) -> RuleEntryUnion:
     """Synthesize a rulebase entry model representing a planned rule creation for intra-plan reads."""
     name = str(payload.get("name") or "")
@@ -72,6 +74,8 @@ def _build_virtual_rule_from_payload(
         "domain_name": domain_name,
         "layer_uid": "",
         "layer_name": layer_name,
+        "section_uid": section_uid,
+        "section_name": section_name,
         "uid": uid,
         "name": name,
         "rule_type": rule_type,
@@ -535,7 +539,13 @@ def _plan_rule_create(
             desired_spec=spec,
             error=str(exc),
         )
-    virtual_uid = f"planned:{rule_type}:{req_name or action_id}"
+    inferred_sec_uid, inferred_sec_name = infer_rule_section_metadata(
+        resolved_pos,
+        paged.sections,
+        rules_list,
+    )
+
+    virtual_uid = f"planned:{rule_type}:{target_key}:{req_name or action_id}"
     virtual_rule = _build_virtual_rule_from_payload(
         mgmt_name=mgmt_name,
         domain_name=domain_name,
@@ -544,6 +554,8 @@ def _plan_rule_create(
         uid=virtual_uid,
         payload=add_payload,
         position=len(rules_list) + 1,
+        section_uid=inferred_sec_uid,
+        section_name=inferred_sec_name,
     )
     reader.record_virtual_rule(
         mgmt_name,

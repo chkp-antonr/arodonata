@@ -128,7 +128,35 @@ def resolve_rule_position(
     return "bottom"
 
 
+def infer_rule_section_metadata(
+    resolved_pos: Any,
+    sections: Sequence[RulebaseSectionEntry] | None,
+    rules: Sequence[RuleEntryUnion],
+) -> tuple[str | None, str | None]:
+    """Infer `(section_uid, section_name)` for a newly planned rule from `resolved_pos`."""
+    if not isinstance(resolved_pos, Mapping):
+        return None, None
+    sec_ref = resolved_pos.get("bottom") or resolved_pos.get("top")
+    if isinstance(sec_ref, str) and sec_ref.strip():
+        sec_clean = sec_ref.strip()
+        for sec in sections or ():
+            if sec.uid == sec_clean or sec.name == sec_clean:
+                return (sec.uid or None), (sec.name or None)
+        return None, sec_clean
+    anchor_ref = resolved_pos.get("above") or resolved_pos.get("below")
+    if isinstance(anchor_ref, str) and anchor_ref.strip():
+        a_clean = anchor_ref.strip()
+        for existing_r in rules:
+            if existing_r.uid == a_clean or (existing_r.name and existing_r.name == a_clean):
+                return (
+                    getattr(existing_r, "section_uid", None),
+                    getattr(existing_r, "section_name", None),
+                )
+    return None, None
+
+
 __all__ = [
+    "infer_rule_section_metadata",
     "is_cleanup_rule",
     "resolve_rule_position",
 ]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 
 from arodonata.core.config import TopologyConfidenceWeights
 from arodonata.core.models.assets import Asset
@@ -38,10 +39,10 @@ def _lookup_topology_annotation(
     ann_by_if_cidr: Mapping[tuple[str, str], TopologyAnnotation],
     ann_by_if_wildcard: Mapping[str, TopologyAnnotation] | None = None,
 ) -> TopologyAnnotation | None:
-    """Resolve an annotation matching `(if_name, cidr)`, `('*', cidr)`, or interface wildcard `(if_name, '*')`."""
+    """Resolve an annotation matching `(if_name, cidr)`, `('*', cidr)`, `(if_name, '*')`, or `('*', '*')`."""
     ann = ann_by_if_cidr.get((if_name, cidr)) or ann_by_if_cidr.get(("*", cidr))
     if ann is None and ann_by_if_wildcard:
-        ann = ann_by_if_wildcard.get(if_name)
+        ann = ann_by_if_wildcard.get(if_name) or ann_by_if_wildcard.get("*")
     return ann
 
 
@@ -61,6 +62,7 @@ def _index_annotations_for_gateway(
 
     for ann in annotations:
         if ann.interface_name == "*" and ann.cidr_or_range == "*":
+            by_if_wildcard["*"] = ann
             if ann.trust_static_topology is not None:
                 gw_trust_static = ann.trust_static_topology
         elif ann.interface_name != "*" and ann.cidr_or_range == "*":
@@ -137,10 +139,11 @@ def _build_effective_gateway_entries(
     filtered: list[GatewayTopologyEntry] = []
 
     for entry in gw_entries:
-        ann = (
-            ann_by_if_cidr.get((entry.interface_name, entry.cidr_or_range))
-            or ann_by_if_cidr.get(("*", entry.cidr_or_range))
-            or ann_by_if_wildcard.get(entry.interface_name)
+        ann = _lookup_topology_annotation(
+            entry.interface_name,
+            entry.cidr_or_range,
+            ann_by_if_cidr,
+            ann_by_if_wildcard,
         )
         if ann is not None and ann.disposition == "ignore":
             continue
@@ -219,54 +222,20 @@ def _build_effective_gateway_entries(
     return filtered, has_live_routes, ann_by_if_cidr, ann_by_if_wildcard, gw_trust_static, if_trust_static
 
 
-def _score_interface_group(
+def _append_evidence_deltas(
     *,
     if_name: str,
+    src_types: AbstractSet[str],
     matching_entries: Sequence[GatewayTopologyEntry],
-    all_gw_entries: Sequence[GatewayTopologyEntry],
-    has_live_routes: bool,
-    ann_by_if_cidr: dict[tuple[str, str], TopologyAnnotation],
+    if_trust: bool | None,
+    matched_ann: TopologyAnnotation | None,
     weights: TopologyConfidenceWeights,
-    gw_trust_static: bool | None = None,
-    if_trust_static: dict[str, bool] | None = None,
-    internal_live_entries: Sequence[GatewayTopologyEntry] | None = None,
-    internal_static_entries: Sequence[GatewayTopologyEntry] | None = None,
-    ann_by_if_wildcard: dict[str, TopologyAnnotation] | None = None,
-) -> tuple[GatewayTopologyEntry, float, bool, list[ConfidenceDelta], list[str]]:
-    """Compute the cumulative clamped `[0.0, 1.0]` confidence score and deltas for `matching_entries` on `if_name`."""
-    eff_if_trust_map = if_trust_static or {}
-    if_trust = eff_if_trust_map.get(if_name, gw_trust_static)
-
-    # Pick the primary representative entry (prefer live routes or manual over static, then smallest span)
-    best_entry = min(
-        matching_entries,
-        key=lambda e: (
-            0 if e.source_type in (*LIVE_ROUTE_SOURCES, "manual") else 1,
-            (e.ip_last_int - e.ip_first_int),
-            -e.prefix_len,
-            e.cidr_or_range,
-        ),
-    )
-    src_types = {e.source_type for e in matching_entries}
-    deltas: list[ConfidenceDelta] = []
-    warnings: list[str] = []
+    deltas: list[ConfidenceDelta],
+    warnings: list[str],
+) -> bool:
+    """Append positive route, static topology, VPN, and admin annotation deltas; return `is_standby`."""
     is_standby = False
 
-    # Match prefix annotations against the LPM `best_entry` CIDR (or entries sharing its exact span).
-    matched_ann: TopologyAnnotation | None = ann_by_if_cidr.get((if_name, best_entry.cidr_or_range)) or (
-        ann_by_if_cidr.get(("*", best_entry.cidr_or_range))
-    )
-    if matched_ann is None:
-        for e in matching_entries:
-            if e.ip_first_int == best_entry.ip_first_int and e.ip_last_int == best_entry.ip_last_int:
-                cand_ann = ann_by_if_cidr.get((if_name, e.cidr_or_range)) or ann_by_if_cidr.get(("*", e.cidr_or_range))
-                if cand_ann is not None:
-                    matched_ann = cand_ann
-                    break
-    if matched_ann is None and ann_by_if_wildcard:
-        matched_ann = ann_by_if_wildcard.get(if_name)
-
-    # 1. Live Route Evidence Deltas (highest single route delta on this interface)
     if "connected_route" in src_types:
         deltas.append(
             ConfidenceDelta(
@@ -293,7 +262,6 @@ def _score_interface_group(
             )
         )
 
-    # 2. Static SmartConsole Topology Evidence Deltas
     if "interface_connected" in src_types:
         deltas.append(
             ConfidenceDelta(
@@ -335,7 +303,6 @@ def _score_interface_group(
             )
         )
 
-    # 3. Administrator Annotation Evidence Deltas
     if "manual" in src_types or (matched_ann is not None and matched_ann.disposition == "manual"):
         deltas.append(
             ConfidenceDelta(
@@ -361,9 +328,29 @@ def _score_interface_group(
                 detail=f"Administrator marked standby/asymmetric dynamic path on {if_name}",
             )
         )
+    return is_standby
 
-    # 4. Negative Conflict / Anomaly Deltas when live routes exist on this gateway
-    has_live_on_this_if = bool(src_types.intersection(LIVE_ROUTE_SOURCES))
+
+def _append_conflict_and_drift_deltas(
+    *,
+    if_name: str,
+    best_entry: GatewayTopologyEntry,
+    matching_entries: Sequence[GatewayTopologyEntry],
+    all_gw_entries: Sequence[GatewayTopologyEntry],
+    src_types: AbstractSet[str],
+    has_live_routes: bool,
+    is_standby: bool,
+    matched_ann: TopologyAnnotation | None,
+    weights: TopologyConfidenceWeights,
+    eff_if_trust_map: Mapping[str, bool],
+    gw_trust_static: bool | None,
+    internal_live_entries: Sequence[GatewayTopologyEntry] | None,
+    internal_static_entries: Sequence[GatewayTopologyEntry] | None,
+    deltas: list[ConfidenceDelta],
+    warnings: list[str],
+) -> None:
+    """Append negative static/live conflict penalties and cluster member drift deltas."""
+    has_live_on_this_if = bool(src_types & LIVE_ROUTE_SOURCES)
     if has_live_routes and not is_standby and (matched_ann is None or matched_ann.disposition != "confirmed"):
         q_lo = best_entry.ip_first_int
         q_hi = best_entry.ip_last_int
@@ -438,7 +425,6 @@ def _score_interface_group(
                     f"Live route on {if_name!r} ({best_entry.cidr_or_range}) differs from static topology on {static_if!r}."
                 )
 
-    # 5. Cluster Member Drift Penalty
     if any(";drift:" in e.source_ref for e in matching_entries):
         deltas.append(
             ConfidenceDelta(
@@ -448,6 +434,77 @@ def _score_interface_group(
             )
         )
         warnings.append(f"Cluster member route drift detected on {if_name!r} ({best_entry.cidr_or_range}).")
+
+
+def _score_interface_group(
+    *,
+    if_name: str,
+    matching_entries: Sequence[GatewayTopologyEntry],
+    all_gw_entries: Sequence[GatewayTopologyEntry],
+    has_live_routes: bool,
+    ann_by_if_cidr: dict[tuple[str, str], TopologyAnnotation],
+    weights: TopologyConfidenceWeights,
+    gw_trust_static: bool | None = None,
+    if_trust_static: dict[str, bool] | None = None,
+    internal_live_entries: Sequence[GatewayTopologyEntry] | None = None,
+    internal_static_entries: Sequence[GatewayTopologyEntry] | None = None,
+    ann_by_if_wildcard: dict[str, TopologyAnnotation] | None = None,
+) -> tuple[GatewayTopologyEntry, float, bool, list[ConfidenceDelta], list[str]]:
+    """Compute the cumulative clamped `[0.0, 1.0]` confidence score and deltas for `matching_entries` on `if_name`."""
+    eff_if_trust_map = if_trust_static or {}
+    if_trust = eff_if_trust_map.get(if_name, gw_trust_static)
+
+    best_entry = min(
+        matching_entries,
+        key=lambda e: (
+            0 if e.source_type in (*LIVE_ROUTE_SOURCES, "manual") else 1,
+            (e.ip_last_int - e.ip_first_int),
+            -e.prefix_len,
+            e.cidr_or_range,
+        ),
+    )
+    src_types = {e.source_type for e in matching_entries}
+    deltas: list[ConfidenceDelta] = []
+    warnings: list[str] = []
+
+    matched_ann = _lookup_topology_annotation(if_name, best_entry.cidr_or_range, ann_by_if_cidr)
+    if matched_ann is None:
+        for e in matching_entries:
+            if e.ip_first_int == best_entry.ip_first_int and e.ip_last_int == best_entry.ip_last_int:
+                cand_ann = _lookup_topology_annotation(if_name, e.cidr_or_range, ann_by_if_cidr)
+                if cand_ann is not None:
+                    matched_ann = cand_ann
+                    break
+    if matched_ann is None and ann_by_if_wildcard:
+        matched_ann = ann_by_if_wildcard.get(if_name) or ann_by_if_wildcard.get("*")
+
+    is_standby = _append_evidence_deltas(
+        if_name=if_name,
+        src_types=src_types,
+        matching_entries=matching_entries,
+        if_trust=if_trust,
+        matched_ann=matched_ann,
+        weights=weights,
+        deltas=deltas,
+        warnings=warnings,
+    )
+    _append_conflict_and_drift_deltas(
+        if_name=if_name,
+        best_entry=best_entry,
+        matching_entries=matching_entries,
+        all_gw_entries=all_gw_entries,
+        src_types=src_types,
+        has_live_routes=has_live_routes,
+        is_standby=is_standby,
+        matched_ann=matched_ann,
+        weights=weights,
+        eff_if_trust_map=eff_if_trust_map,
+        gw_trust_static=gw_trust_static,
+        internal_live_entries=internal_live_entries,
+        internal_static_entries=internal_static_entries,
+        deltas=deltas,
+        warnings=warnings,
+    )
 
     raw_score = sum(d.delta for d in deltas)
     clamped = round(max(0.0, min(1.0, raw_score)), 4)
@@ -822,10 +879,11 @@ async def export_topology_prefixes(
                 internal_live_entries=internal_live,
                 internal_static_entries=internal_static,
             )
-            matched_ann: TopologyAnnotation | None = (
-                ann_by_if_cidr.get((if_name, cidr_str))
-                or ann_by_if_cidr.get(("*", cidr_str))
-                or ann_by_if_wild.get(if_name)
+            matched_ann = _lookup_topology_annotation(
+                if_name,
+                cidr_str,
+                ann_by_if_cidr,
+                ann_by_if_wild,
             )
             src_types: list[str] = []
             src_refs: list[str] = []

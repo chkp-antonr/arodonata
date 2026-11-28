@@ -386,13 +386,13 @@ def handle_show_changes(
     change_entries: list[dict[str, Any]] = []
     if to_uid and to_uid in mock._work_sessions and mock._work_sessions[to_uid].state in ("open", "disconnected"):
         ws = mock._work_sessions[to_uid]
-        before_dom = mock._domain_data.get(ws.domain, {})
+        before_dom = ws.base_snapshot if ws.base_snapshot is not None else mock._domain_data.get(ws.domain, {})
         after_dom = ws.overlay_data if ws.overlay_data is not None else before_dom
         delta = compute_session_delta(
             before_dom,
             after_dom,
-            global_before=mock._domain_data.get("Global", {}),
-            global_after=global_dom,
+            global_before=before_dom if ws.domain == "Global" else mock._domain_data.get("Global", {}),
+            global_after=after_dom if ws.domain == "Global" else global_dom,
             session_meta=ws.to_checkpoint_dict(),
         )
         if count_delta_items(delta) > 0:

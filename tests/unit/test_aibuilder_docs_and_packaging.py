@@ -628,3 +628,29 @@ def test_arodonata_skill_path_resolves_packaged_and_editable_via_stdlib(
         check=True,
     )
     assert Path(proc.stdout.strip()) == repo_src
+
+
+@pytest.mark.spec("SCN-AIBUILD-009-1")
+def test_arodonata_skill_force_reinstall_over_existing_symlink(tmp_path: Path) -> None:
+    """SCN-AIBUILD-009-1: Reinstalling with --force over an existing symlink to skill source succeeds without false overlap."""
+    from arodonata.skill_cli import main, resolve_skill_source_dir
+
+    src_dir = resolve_skill_source_dir()
+    orig_skill_md = (src_dir / "SKILL.md").read_text(encoding="utf-8")
+
+    proj = tmp_path / "proj-sym-force"
+    proj.mkdir()
+    assert main(["install", "--project", str(proj), "--target", "claude", "--mode", "symlink"]) == 0
+    sym_dest = proj / ".claude" / "skills" / "arodonata-aibuilder"
+    assert sym_dest.is_symlink()
+
+    # Overwriting existing symlink with --force (both copy and symlink modes) succeeds without deleting source
+    assert main(["install", "--project", str(proj), "--target", "claude", "--mode", "copy", "--force"]) == 0
+    assert sym_dest.is_dir() and not sym_dest.is_symlink()
+    assert (src_dir / "SKILL.md").read_text(encoding="utf-8") == orig_skill_md
+
+    assert main(["install", "--project", str(proj), "--target", "claude", "--mode", "symlink", "--force"]) == 0
+    assert sym_dest.is_symlink()
+    assert main(["install", "--project", str(proj), "--target", "claude", "--mode", "symlink", "--force"]) == 0
+    assert sym_dest.is_symlink()
+    assert (src_dir / "SKILL.md").read_text(encoding="utf-8") == orig_skill_md

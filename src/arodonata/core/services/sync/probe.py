@@ -9,6 +9,7 @@ from typing import Protocol
 import arlogi
 
 from arodonata.core.config import ArodonataSettings
+from arodonata.core.context import get_write_session
 from arodonata.core.errors import (
     DirtySessionError,
     InvalidCredentialsError,
@@ -74,13 +75,55 @@ DomainSyncHandler = Callable[
 ]
 
 
-async def collect_known_sids(cache: SidCachePort, mgmt_name: str | None = None) -> list[str]:
-    """Collect active cached SIDs from `arodonata_sid_cache` for strict error redaction (`W22`)."""
-    try:
-        entries = await cache.list_sids(mgmt_name=mgmt_name)
-        return [e.sid for e in entries if e.sid]
-    except Exception:
-        return []
+def collect_active_write_sids(
+    mgmt_name: str | None = None,
+    *,
+    extra_sids: Sequence[str] | None = None,
+) -> list[str]:
+    """Collect active management-server `WriteSession` SIDs and caller-supplied SIDs for redaction."""
+    collected: list[str] = []
+    seen: set[str] = set()
+
+    def _add(sid: str | None) -> None:
+        if sid and sid not in seen:
+            seen.add(sid)
+            collected.append(sid)
+
+    active_ws = get_write_session(mgmt_name=mgmt_name)
+    if active_ws is not None:
+        _add(active_ws.sid)
+    if extra_sids:
+        for sid in extra_sids:
+            _add(sid)
+    return collected
+
+
+async def collect_known_sids(
+    cache: SidCachePort | object | None,
+    mgmt_name: str | None = None,
+    *,
+    extra_sids: Sequence[str] | None = None,
+) -> list[str]:
+    """Collect active cached SIDs, server-scoped write SIDs, and extra SIDs for strict error redaction (`W22`)."""
+    collected: list[str] = []
+    seen: set[str] = set()
+
+    def _add(sid: str | None) -> None:
+        if sid and sid not in seen:
+            seen.add(sid)
+            collected.append(sid)
+
+    list_sids_fn = getattr(cache, "list_sids", None) if cache is not None else None
+    if callable(list_sids_fn):
+        try:
+            entries = await list_sids_fn(mgmt_name=mgmt_name)
+            for entry in entries:
+                _add(getattr(entry, "sid", None))
+        except Exception:
+            pass
+    for sid in collect_active_write_sids(mgmt_name=mgmt_name, extra_sids=extra_sids):
+        _add(sid)
+    return collected
 
 
 async def resolve_target_domains(
@@ -482,6 +525,7 @@ __all__ = [
     "DomainProbeResult",
     "DomainSyncHandler",
     "_SyncCoordinatorCachePort",
+    "collect_active_write_sids",
     "collect_discovery_failures",
     "collect_known_sids",
     "logger",

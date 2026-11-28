@@ -306,13 +306,25 @@ async def describe_objects_impl(
     *,
     mgmt_name: str | None = None,
     domain_name: str | None = None,
+    domains: Sequence[str] | None = None,
     include_global: bool = True,
 ) -> dict[str, Any]:
     """Return progressive-disclosure schema and summary counts for cached objects, services, and assets."""
-    objects = await svc._cache.get_objects(mgmt_name=mgmt_name, domain_name=domain_name)
-    services = await svc._cache.get_services(mgmt_name=mgmt_name, domain_name=domain_name)
-    assets = await svc._cache.get_assets(mgmt_name=mgmt_name, domain_name=domain_name)
-    if not include_global and domain_name is None:
+    target_domains = list(domains) if domains is not None else ([domain_name] if domain_name else None)
+    want_global_dom = (
+        include_global or domain_name == "Global" or (target_domains is not None and "Global" in target_domains)
+    )
+    cache_domain_filter = target_domains[0] if target_domains and len(target_domains) == 1 else None
+
+    objects = await svc._cache.get_objects(mgmt_name=mgmt_name, domain_name=cache_domain_filter)
+    services = await svc._cache.get_services(mgmt_name=mgmt_name, domain_name=cache_domain_filter)
+    assets = await svc._cache.get_assets(mgmt_name=mgmt_name, domain_name=cache_domain_filter)
+    if target_domains is not None:
+        allowed_set = set(target_domains)
+        objects = [o for o in objects if o.domain_name in allowed_set]
+        services = [s for s in services if s.domain_name in allowed_set]
+        assets = [a for a in assets if a.domain_name in allowed_set]
+    elif not want_global_dom:
         objects = [o for o in objects if o.domain_name != "Global"]
         services = [s for s in services if s.domain_name != "Global"]
         assets = [a for a in assets if a.domain_name != "Global"]
@@ -320,14 +332,16 @@ async def describe_objects_impl(
     objects = ObjectService.apply_context_overlay(
         objects,
         mgmt_name=mgmt_name,
-        domain_name=domain_name,
-        include_global=include_global,
+        domain_name=cache_domain_filter,
+        allowed_domains=target_domains,
+        include_global=want_global_dom,
     )
     services = ServiceCacheService.apply_context_overlay(
         services,
         mgmt_name=mgmt_name,
-        domain_name=domain_name,
-        include_global=include_global,
+        domain_name=cache_domain_filter,
+        allowed_domains=target_domains,
+        include_global=want_global_dom,
     )
 
     obj_type_counts: dict[str, int] = defaultdict(int)
@@ -435,29 +449,45 @@ async def query_objects_impl(
     want_global_dom = (
         include_global or domain_name == "Global" or (target_domains is not None and "Global" in target_domains)
     )
+    cache_domain_filter = target_domains[0] if target_domains and len(target_domains) == 1 else None
 
     if aggregate == "describe":
-        if (
-            cache_mode != "cache"
-            and not await svc._cache.list_sync_states(mgmt_name=mgmt_name, domain_name=domain_name, scope="objects")
-            and (
-                bool(await svc._cache.list_sync_states(mgmt_name=mgmt_name, domain_name=domain_name, scope="topology"))
-                or not await svc._cache.get_objects(mgmt_name=mgmt_name, domain_name=domain_name)
+        if cache_mode != "cache":
+            obj_states = await svc._cache.list_sync_states(
+                mgmt_name=mgmt_name, domain_name=cache_domain_filter, scope="objects"
             )
-        ):
-            await svc._object_service.refresh_objects(
-                mgmt_name=mgmt_name,
-                domains=target_domains,
-                include_global=want_global_dom,
-                mode=cache_mode,
-                cache_ttl=cache_ttl,
-            )
+            needs_refresh = False
+            if target_domains is not None:
+                synced_doms = {st.domain_name for st in obj_states}
+                missing_doms = [d for d in target_domains if d not in synced_doms]
+                if missing_doms:
+                    topo_states = await svc._cache.list_sync_states(
+                        mgmt_name=mgmt_name, domain_name=cache_domain_filter, scope="topology"
+                    )
+                    topo_doms = {st.domain_name for st in topo_states}
+                    cached_objs = await svc._cache.get_objects(mgmt_name=mgmt_name, domain_name=cache_domain_filter)
+                    cached_obj_doms = {o.domain_name for o in cached_objs}
+                    needs_refresh = any(d in topo_doms or d not in cached_obj_doms for d in missing_doms)
+            elif not obj_states and (
+                bool(await svc._cache.list_sync_states(mgmt_name=mgmt_name, domain_name=None, scope="topology"))
+                or not await svc._cache.get_objects(mgmt_name=mgmt_name, domain_name=None)
+            ):
+                needs_refresh = True
+            if needs_refresh:
+                await svc._object_service.refresh_objects(
+                    mgmt_name=mgmt_name,
+                    domains=target_domains,
+                    include_global=want_global_dom,
+                    mode=cache_mode,
+                    cache_ttl=cache_ttl,
+                )
         return cast(
             dict[str, Any],
             await svc.describe_objects(
                 mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                include_global=True if domain_name is not None else include_global,
+                domain_name=cache_domain_filter,
+                domains=target_domains,
+                include_global=want_global_dom,
             ),
         )
 
@@ -508,29 +538,29 @@ async def query_objects_impl(
 
     combined_items: list[CPObject | CPService | Asset] = []
     if want_objects:
-        objs = await svc._cache.get_objects(mgmt_name=mgmt_name, domain_name=domain_name)
+        objs = await svc._cache.get_objects(mgmt_name=mgmt_name, domain_name=cache_domain_filter)
         combined_items.extend(
             ObjectService.apply_context_overlay(
                 objs,
                 mgmt_name=mgmt_name,
-                domain_name=domain_name,
+                domain_name=cache_domain_filter,
                 allowed_domains=target_domains,
                 include_global=want_global_dom,
             )
         )
     if want_services:
-        svcs = await svc._cache.get_services(mgmt_name=mgmt_name, domain_name=domain_name)
+        svcs = await svc._cache.get_services(mgmt_name=mgmt_name, domain_name=cache_domain_filter)
         combined_items.extend(
             ServiceCacheService.apply_context_overlay(
                 svcs,
                 mgmt_name=mgmt_name,
-                domain_name=domain_name,
+                domain_name=cache_domain_filter,
                 allowed_domains=target_domains,
                 include_global=want_global_dom,
             )
         )
     if want_assets:
-        combined_items.extend(await svc._cache.get_assets(mgmt_name=mgmt_name, domain_name=domain_name))
+        combined_items.extend(await svc._cache.get_assets(mgmt_name=mgmt_name, domain_name=cache_domain_filter))
 
     filtered_items = _apply_query_filters(
         combined_items,

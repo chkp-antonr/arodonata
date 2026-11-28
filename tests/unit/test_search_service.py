@@ -1720,3 +1720,122 @@ async def test_asset_ip_subnet_query_empty_types_short_circuit_and_partitioning(
         assert api_calls == []
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-023-3")
+@pytest.mark.asyncio
+async def test_describe_and_query_objects_domain_filter_and_cold_cache_check() -> None:
+    """SCN-CACHE-023-3: describe_objects and query_objects honor domains filter and per-target cold-cache check."""
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    api = SearchFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    domain_svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+    domain_svc.tracker.mark_refreshed("mds1")
+    coord = DomainSyncCoordinator(
+        settings=settings,
+        api=api,
+        cache=cache,
+        lock_port=lock_port,
+        domain_service=domain_svc,
+    )
+    obj_svc = ObjectService(settings=settings, api=api, cache=cache, coordinator=coord)
+    svc_svc = ServiceCacheService(settings=settings, api=api, cache=cache, coordinator=coord)
+    search_service = SearchService(cache=cache, object_service=obj_svc, service_cache=svc_svc)
+    try:
+        await cache.upsert_domains(
+            [
+                DomainInfo(mgmt_name="mds1", uid="d1", name="Corp"),
+                DomainInfo(mgmt_name="mds1", uid="d2", name="Branch"),
+            ]
+        )
+        await cache.replace_domain_objects(
+            "mds1",
+            "Corp",
+            [
+                CPObject(
+                    id="mds1:Corp:h1",
+                    object_id="mds1:Corp:h1",
+                    uid="u-c1",
+                    name="h1",
+                    type="host",
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    ipv4_address="10.1.1.1",
+                )
+            ],
+            types=["host"],
+        )
+        await cache.replace_domain_assets(
+            "mds1",
+            "Branch",
+            [
+                Asset(
+                    id="mds1:Branch:gw-b1",
+                    asset_id="mds1:Branch:gw-b1",
+                    uid="u-b1",
+                    name="gw-b1",
+                    type="simple-gateway",
+                    mgmt_name="mds1",
+                    domain_name="Branch",
+                    ipv4_address="10.2.2.2",
+                )
+            ],
+        )
+        await cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                scope="objects",
+                item_type="host",
+                status="ok",
+                object_count=1,
+            )
+        )
+        # Branch objects slice is NOT synced yet -> warm Corp + cold Branch
+
+        desc_corp = await search_service.describe_objects(mgmt_name="mds1", domains=["Corp"])
+        assert desc_corp["total_objects"] == 1
+        assert desc_corp["total_assets"] == 0
+
+        desc_via_query = await search_service.query_objects(
+            mgmt_name="mds1",
+            domains=["Corp"],
+            aggregate="describe",
+            cache_mode="cache",
+        )
+        assert desc_via_query["total_objects"] == 1
+
+        # Cold-cache check in query_objects(..., domains=["Branch"], aggregate="describe", cache_mode="smart")
+        # triggers Branch sync rather than skipping because Corp had unrelated rows
+        sync_calls: list[tuple[str, list[str] | None]] = []
+        orig_ensure = coord.ensure
+
+        async def _spy_ensure(*args: Any, **kwargs: Any) -> Any:
+            doms = kwargs.get("domains")
+            sync_calls.append((str(kwargs.get("scope", "")), list(doms) if doms is not None else None))
+            return await orig_ensure(*args, **kwargs)
+
+        coord.ensure = _spy_ensure  # type: ignore[method-assign]
+        await search_service.query_objects(
+            mgmt_name="mds1",
+            domains=["Branch"],
+            types=["host"],
+            aggregate="describe",
+            cache_mode="smart",
+        )
+        assert any(doms == ["Branch"] for _sc, doms in sync_calls)
+
+        # Cache-mode list filtered strictly by domains=["Corp"] must exclude Branch rows
+        res_corp_only = await search_service.query_objects(
+            mgmt_name="mds1",
+            domains=["Corp"],
+            types=["host"],
+            cache_mode="cache",
+        )
+        assert res_corp_only["total"] == 1
+        assert res_corp_only["objects"][0]["domain_name"] == "Corp"
+    finally:
+        await db.close()

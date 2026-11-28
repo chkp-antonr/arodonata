@@ -170,6 +170,7 @@ async def _enforce_live_quota_if_sync_required(
     *,
     domains: Sequence[str] | None = None,
     item_types: Sequence[str] | None = None,
+    include_global: bool = False,
     now_fn: Callable[[], datetime] = utc_now,
 ) -> None:
     """Charge the active caller's `live` quota bucket when `mode` requires a remote Management API sync.
@@ -231,7 +232,7 @@ async def _enforce_live_quota_if_sync_required(
         return
 
     if scope != "domains":
-        cached_doms = await client.cache.get_domains(mgmt_name=mgmt_name, include_global=False)
+        cached_doms = await client.cache.get_domains(mgmt_name=mgmt_name, include_global=include_global)
         for d in cached_doms:
             if not _domain_states_fresh(
                 by_dom.get((d.mgmt_name, d.name), ()),

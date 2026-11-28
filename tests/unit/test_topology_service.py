@@ -6040,3 +6040,266 @@ async def test_reconciliation_wildcard_trust_static_and_ecmp_memoization(
     }
     # 2 src lookups + 1 memoized dst lookup = 3 total calls instead of 4
     assert calls == 3
+
+
+@pytest.mark.spec("SCN-TOPO-026-1")
+@pytest.mark.asyncio
+async def test_topology_server_scoped_sid_redaction_and_vsx_bundle_run_failed() -> None:
+    """SCN-TOPO-026-1: Topology error redaction captures server-scoped write SIDs and VSX errors use vsx_bundle_run_failed."""
+    from arodonata.core.context import WriteSession, write_session_context
+    from arodonata.core.errors import REDACTED_PLACEHOLDER
+    from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
+    from arodonata.core.services.sync.probe import collect_active_write_sids, collect_known_sids
+    from arodonata.core.services.topology.route_executor import _run_repository_cprid
+    from arodonata.core.services.topology.route_parsers import extract_vs_slice_from_bundle
+    from arodonata.core.services.topology.route_scripts import VSX_BUNDLE_END_MARKER, VSX_BUNDLE_START_MARKER
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    try:
+        # 1. Server-scoped WriteSession opened for Global must still be redacted on Corp operations
+        ws = WriteSession(mgmt_name="mds1", domain_name="Global", sid="ws_cross_dom_sid_888", server_ip="10.0.0.1")
+        with write_session_context(ws):
+            active_sids = collect_active_write_sids("mds1")
+            assert "ws_cross_dom_sid_888" in active_sids
+            all_known = await collect_known_sids(cache, "mds1")
+            assert "ws_cross_dom_sid_888" in all_known
+
+            target = GatewayCliTarget(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                gateway_uid="gw-1",
+                gateway_name="gw1",
+                gateway_type="simple-gateway",
+                node_uid="gw-1",
+                node_name="gw1",
+            )
+
+            def _exploding_args(_t: GatewayCliTarget, _mr: int | None) -> list[str]:
+                raise RuntimeError("bad args while holding sid ws_cross_dom_sid_888")
+
+            cli_res = await _run_repository_cprid(
+                target,
+                api=object(),  # type: ignore[arg-type]
+                timeout=5.0,
+                cprid_session_getter=None,
+                repository_script_name="repo-script",
+                repository_script_args_fn=_exploding_args,
+                max_routes=100,
+                script_service=None,
+                ssh_error=None,
+            )
+            assert cli_res.success is False
+            assert cli_res.error_message is not None
+            assert "ws_cross_dom_sid_888" not in cli_res.error_message
+            assert REDACTED_PLACEHOLDER in cli_res.error_message
+
+        # 2. Failed VSX bundle base_result with error_code=None -> error_code="vsx_bundle_run_failed"
+        bundle_stdout = "\n".join(
+            [
+                VSX_BUNDLE_START_MARKER,
+                "===VSX_SLICE_BEGIN vsid=1 vs_name=VS1===",
+                "default via 10.1.1.1 dev eth1",
+                "===VSX_SLICE_END===",
+                VSX_BUNDLE_END_MARKER,
+            ]
+        )
+        base_fail = GatewayCliResult(
+            success=False,
+            stdout=bundle_stdout,
+            stderr="partial vs execution failure",
+            exit_code=1,
+            executor="cprid",
+            error_code=None,
+            error_message="script exited non-zero",
+        )
+        vs_res = extract_vs_slice_from_bundle(
+            bundle_stdout,
+            vsid=1,
+            vs_name="VS1",
+            executor="cprid",
+            base_result=base_fail,
+        )
+        assert vs_res.success is False
+        assert vs_res.error_code == "vsx_bundle_run_failed"
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-026-2")
+@pytest.mark.asyncio
+async def test_gateway_wide_wildcard_annotation_suppresses_matching_and_reconciliation() -> None:
+    """SCN-TOPO-026-2: ('*', '*') TopologyAnnotation indexes in by_if_wildcard['*'] and suppresses policy-inferred/mismatch."""
+    from arodonata.core.models.assets import Asset
+    from arodonata.core.models.rulebase import (
+        AccessRuleEntry,
+        DomainRulebaseSnapshot,
+        RulebaseLayerEntry,
+        RulebasePackageLayerEntry,
+    )
+    from arodonata.core.models.topology import GatewayTopologyEntry, TopologyAnnotation
+    from arodonata.core.services.topology import scoring
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = object()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    svc = TopologyService(
+        settings=settings,
+        api=api,  # type: ignore[arg-type]
+        cache=cache,
+        coordinator=object(),  # type: ignore[arg-type]
+        asset_service=object(),  # type: ignore[arg-type]
+        object_service=object(),  # type: ignore[arg-type]
+    )
+    try:
+        await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d1", name="Corp")])
+        gw = Asset(
+            id="mds1:Corp:gw-ign",
+            asset_id="mds1:Corp:gw-ign",
+            uid="gw-ign",
+            name="gw-ign",
+            type="simple-gateway",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            ipv4_address="10.10.0.1",
+            policy="Standard",
+            interfaces=[
+                {"name": "eth0", "ipv4-address": "10.10.1.1", "ipv4-network-mask": "255.255.255.0"},
+                {"name": "eth1", "ipv4-address": "10.10.2.1", "ipv4-network-mask": "255.255.255.0"},
+            ],
+        )
+        await cache.replace_domain_assets("mds1", "Corp", [gw])
+        await cache.replace_domain_rulebase(
+            DomainRulebaseSnapshot(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_layers=[
+                    RulebasePackageLayerEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        package_uid="pkg1",
+                        package_name="Standard",
+                        rulebase_type="access",
+                        layer_uid="l1",
+                        layer_name="Network",
+                        position=0,
+                    )
+                ],
+                layers=[
+                    RulebaseLayerEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        uid="l1",
+                        name="Network",
+                        rulebase_type="access",
+                    )
+                ],
+                access_rules=[
+                    AccessRuleEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        layer_uid="l1",
+                        layer_name="Network",
+                        uid="r1",
+                        position=1,
+                        rule_number="1",
+                        name="allow-all",
+                        source=["10.99.0.0/24"],
+                        destination=["10.98.0.0/24"],
+                        service=["Any"],
+                        action="Accept",
+                        install_on=["gw-ign"],
+                    )
+                ],
+            )
+        )
+        await cache.upsert_gateway_topology(
+            [
+                GatewayTopologyEntry(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    gateway_id="mds1:Corp:gw-ign",
+                    gateway_asset_id="mds1:Corp:gw-ign",
+                    gateway_uid="gw-ign",
+                    gateway_name="gw-ign",
+                    gateway_type="simple-gateway",
+                    interface_name="eth0",
+                    topology_zone="internal",
+                    source_type="interface_connected",
+                    cidr_or_range="10.10.1.0/24",
+                    ip_first_int=0x0A0A0100,
+                    ip_last_int=0x0A0A01FF,
+                    prefix_len=24,
+                    installed_access_policy="Standard",
+                    policy_packages=["Standard"],
+                ),
+                GatewayTopologyEntry(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    gateway_id="mds1:Corp:gw-ign",
+                    gateway_asset_id="mds1:Corp:gw-ign",
+                    gateway_uid="gw-ign",
+                    gateway_name="gw-ign",
+                    gateway_type="simple-gateway",
+                    interface_name="eth1",
+                    topology_zone="internal",
+                    source_type="interface_connected",
+                    cidr_or_range="10.10.2.0/24",
+                    ip_first_int=0x0A0A0200,
+                    ip_last_int=0x0A0A02FF,
+                    prefix_len=24,
+                    installed_access_policy="Standard",
+                    policy_packages=["Standard"],
+                ),
+            ]
+        )
+
+        # Gateway-wide ('*', '*', disposition='ignore')
+        gw_ignore = TopologyAnnotation(
+            id="mds1:Corp:gw-ign:*:*",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            gateway_uid="gw-ign",
+            gateway_name="gw-ign",
+            interface_name="*",
+            cidr_or_range="*",
+            disposition="ignore",
+        )
+        await svc.upsert_topology_annotations([gw_ignore])
+
+        _, _, by_if_cidr, by_if_wildcard = scoring._index_annotations_for_gateway([gw_ignore])
+        assert by_if_wildcard.get("*") is not None
+        assert scoring._lookup_topology_annotation("eth0", "10.10.1.0/24", by_if_cidr, by_if_wildcard) is gw_ignore
+
+        eff_entries, _, _, _, _, _ = scoring._build_effective_gateway_entries(
+            await cache.get_gateway_topology(mgmt_name="mds1", domain_name="Corp"),
+            [gw_ignore],
+            gateway_asset=gw,
+        )
+        assert eff_entries == []
+
+        # Suppresses BOTH L3 flow match AND policy_inferred fallback
+        candidates = await svc.find_affected_gateways(
+            sources=["10.10.1.5", "10.99.0.5"],
+            destinations=["10.10.2.5", "10.98.0.5"],
+            mgmt_name="mds1",
+            domain="Corp",
+            include_policy_inferred=True,
+            cache_mode="cache",
+        )
+        assert candidates == []
+
+        # Policy reconciliation suppresses policy_topology_mismatch under gateway-wide ('*', '*') ignore
+        report = await svc.reconcile_gateway_topology(
+            mgmt_name="mds1",
+            domain="Corp",
+            check_policy=True,
+            cache_mode="cache",
+        )
+        mismatches = [d for d in report.discrepancies if d.discrepancy_type == "policy_topology_mismatch"]
+        assert all(d.suppressed_by_annotation and d.annotation_disposition == "ignore" for d in mismatches)
+    finally:
+        await db.close()

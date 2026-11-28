@@ -12,7 +12,6 @@ from arodonata.core.errors import ValidationError
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import CacheMode
 from arodonata.core.models.objects import CPObject
-from arodonata.core.models.rulebase import DomainRulebaseSnapshot
 from arodonata.core.models.topology import (
     LIVE_ROUTE_SOURCES,
     AffectedGatewayCandidate,
@@ -21,10 +20,9 @@ from arodonata.core.models.topology import (
     TopologySourceType,
 )
 from arodonata.core.ports import ApiPort, RulebaseRefreshPort
-from arodonata.core.primitives import is_uuid, normalize_str_sequence
+from arodonata.core.primitives import normalize_str_sequence
 from arodonata.core.services.search_service import classify_search_term
 from arodonata.core.services.topology._shared import (
-    _ExpandedPolicyRule,
     _NormalizedInterface,
     _RefreshTopologyFn,
     _ResolvedEndpointInterval,
@@ -39,10 +37,9 @@ from arodonata.core.services.topology.flow_matching import (
     _match_l3_cross_interface_flows,
 )
 from arodonata.core.services.topology.normalizer import _normalize_gateway_interfaces
-from arodonata.core.services.topology.objects import (
-    _index_objects,
-    _load_domain_scoped_objects,
-    _resolve_topology_objects_on_demand,
+from arodonata.core.services.topology.objects import _load_domain_scoped_objects
+from arodonata.core.services.topology.policy_rules import (
+    _DomainRulebaseContext,
 )
 from arodonata.core.services.topology.policy_rules import (
     _expand_domain_policy_rules as _expand_domain_policy_rules,
@@ -168,6 +165,209 @@ def _group_and_order_gateways(
     return assets_by_id, assets_by_dom, entries_by_gw_id, anns_by_gw_id, all_gw_ids
 
 
+async def _evaluate_gateway_candidate(
+    *,
+    gw_id: str,
+    cache: _TopologyServiceCachePort,
+    rulebase_refresh: RulebaseRefreshPort | None,
+    ctx: _DomainRulebaseContext,
+    assets_by_id: dict[str, Asset],
+    assets_by_dom: dict[tuple[str, str], list[Asset]],
+    entries_by_gw_id: dict[str, list[GatewayTopologyEntry]],
+    anns_by_gw_id: dict[str, list[TopologyAnnotation]],
+    norm_ifs_by_gw_id: dict[str, list[_NormalizedInterface]],
+    static_endpoints: tuple[list[_ResolvedEndpointInterval], list[_ResolvedEndpointInterval]] | None,
+    endpoint_object_terms: list[str],
+    src_list: list[str],
+    dst_list: list[str],
+    allowed_source_types: set[str] | None,
+    weights: TopologyConfidenceWeights,
+    min_confidence: float,
+    include_standby: bool,
+    include_policy_inferred: bool,
+) -> AffectedGatewayCandidate | None:
+    """Evaluate a single gateway candidate against L3 topology and policy rules."""
+    raw_gw_entries = entries_by_gw_id.get(gw_id, [])
+    gw_anns = anns_by_gw_id.get(gw_id, [])
+    gw_asset = assets_by_id.get(gw_id)
+    (
+        gw_entries,
+        has_live_routes,
+        ann_by_if_cidr,
+        ann_by_if_wildcard,
+        gw_trust_static,
+        if_trust_static,
+    ) = _build_effective_gateway_entries(
+        raw_gw_entries,
+        gw_anns,
+        gateway_asset=gw_asset,
+    )
+    gw_wide_ann = ann_by_if_wildcard.get("*")
+    if gw_wide_ann is not None and gw_wide_ann.disposition == "ignore":
+        return None
+    if allowed_source_types is not None:
+        gw_entries = [e for e in gw_entries if e.source_type in allowed_source_types]
+        has_live_routes = any(e.source_type in LIVE_ROUTE_SOURCES for e in gw_entries)
+    if not gw_entries and not (include_policy_inferred and gw_asset is not None):
+        return None
+
+    first_entry = gw_entries[0] if gw_entries else None
+    if first_entry is not None:
+        gw_mgmt = first_entry.mgmt_name
+        gw_dom = first_entry.domain_name
+        gw_uid = first_entry.gateway_uid
+        gw_name = first_entry.gateway_name
+        gw_type = first_entry.gateway_type
+        eff_gw_id = first_entry.gateway_id
+        eff_gw_asset_id = first_entry.gateway_asset_id
+    elif gw_asset is not None:
+        gw_mgmt = gw_asset.mgmt_name
+        gw_dom = gw_asset.domain_name
+        gw_uid = gw_asset.uid
+        gw_name = gw_asset.name
+        gw_type = gw_asset.type
+        eff_gw_id = gw_asset.id
+        eff_gw_asset_id = gw_asset.asset_id
+    else:
+        return None
+
+    dom_key = ctx.activate_domain(gw_mgmt, gw_dom)
+
+    if static_endpoints is not None:
+        src_intervals, dst_intervals = static_endpoints
+    else:
+        if dom_key not in ctx.resolved_endpoints_by_dom:
+            obj_by_uid, obj_by_name = await ctx.get_domain_index(
+                gw_mgmt,
+                gw_dom,
+                seed_terms=endpoint_object_terms,
+            )
+            ctx.resolved_endpoints_by_dom[dom_key] = (
+                _resolve_endpoint_intervals(src_list, obj_by_uid=obj_by_uid, obj_by_name=obj_by_name),
+                _resolve_endpoint_intervals(dst_list, obj_by_uid=obj_by_uid, obj_by_name=obj_by_name),
+            )
+        src_intervals, dst_intervals = ctx.resolved_endpoints_by_dom[dom_key]
+    if not src_intervals or not dst_intervals:
+        return None
+
+    internal_live = [e for e in gw_entries if e.source_type in LIVE_ROUTE_SOURCES and e.topology_zone == "internal"]
+    internal_static = [
+        e
+        for e in gw_entries
+        if e.source_type in ("interface_connected", "interface_specific", "vpn_domain")
+        and e.topology_zone == "internal"
+    ]
+
+    external_if_names = {e.interface_name for e in gw_entries if e.topology_zone == "external"}
+    seen_flow_keys: set[tuple[str, str, str, str, str, str]] = set()
+    match_types_seen: list[str] = []
+
+    matched_flows = (
+        _match_l3_cross_interface_flows(
+            src_intervals=src_intervals,
+            dst_intervals=dst_intervals,
+            gw_entries=gw_entries,
+            external_if_names=external_if_names,
+            has_live_routes=has_live_routes,
+            ann_by_if_cidr=ann_by_if_cidr,
+            ann_by_if_wildcard=ann_by_if_wildcard,
+            weights=weights,
+            gw_trust_static=gw_trust_static,
+            if_trust_static=if_trust_static,
+            internal_live=internal_live,
+            internal_static=internal_static,
+            include_standby=include_standby,
+            seen_flow_keys=seen_flow_keys,
+        )
+        if gw_entries
+        else []
+    )
+
+    gw_norm_ifs: list[_NormalizedInterface] | None = None
+    if gw_asset is not None and not matched_flows and include_policy_inferred:
+        if gw_id not in norm_ifs_by_gw_id:
+            norm_ifs_by_gw_id[gw_id] = _normalize_gateway_interfaces(gw_asset)
+        gw_norm_ifs = norm_ifs_by_gw_id[gw_id]
+
+    need_policy_check = bool(matched_flows) or (
+        include_policy_inferred
+        and _is_one_arm_or_incomplete_topology_gateway(gw_asset, gw_entries, norm_ifs=gw_norm_ifs)
+    )
+    if not need_policy_check:
+        return None
+
+    dom_snapshot = await ctx.get_domain_snapshot(gw_mgmt, gw_dom, hydrate_packages=True)
+    installed_pol, pkg_names, layer_names = await _resolve_gateway_policy_metadata(
+        cache,
+        rulebase_refresh,
+        gw_mgmt,
+        gw_dom,
+        gw_asset,
+        gw_uid,
+        gw_name,
+        all_assets=assets_by_dom.get(dom_key, []),
+        snapshot=dom_snapshot,
+    )
+
+    expanded_rules = await ctx.get_expanded_rules(gw_mgmt, gw_dom, dom_snapshot=dom_snapshot)
+    gw_rules = _filter_rules_for_gateway(
+        expanded_rules,
+        gateway_uid=gw_uid,
+        gateway_name=gw_name,
+        gateway_id=eff_gw_id,
+        gateway_asset_id=eff_gw_asset_id,
+        installed_policy=installed_pol,
+        policy_packages=pkg_names,
+    )
+
+    if matched_flows:
+        matched_flows = _apply_policy_rule_evidence(
+            matched_flows=matched_flows,
+            src_intervals=src_intervals,
+            dst_intervals=dst_intervals,
+            gw_rules=gw_rules,
+            gw_name=gw_name,
+            weights=weights,
+            min_confidence=min_confidence,
+            match_types_seen=match_types_seen,
+        )
+    elif include_policy_inferred and gw_rules:
+        matched_flows = _infer_one_arm_policy_flows(
+            first_entry=first_entry,
+            gw_norm_ifs=gw_norm_ifs,
+            external_if_names=external_if_names,
+            src_intervals=src_intervals,
+            dst_intervals=dst_intervals,
+            gw_rules=gw_rules,
+            gw_name=gw_name,
+            weights=weights,
+            min_confidence=min_confidence,
+            seen_flow_keys=seen_flow_keys,
+            match_types_seen=match_types_seen,
+        )
+
+    if not matched_flows:
+        return None
+
+    return _build_affected_gateway_candidate(
+        gw_mgmt=gw_mgmt,
+        gw_dom=gw_dom,
+        eff_gw_id=eff_gw_id,
+        eff_gw_asset_id=eff_gw_asset_id,
+        gw_uid=gw_uid,
+        gw_name=gw_name,
+        gw_type=gw_type,
+        gw_asset=gw_asset,
+        installed_pol=installed_pol,
+        pkg_names=pkg_names,
+        layer_names=layer_names,
+        match_types_seen=match_types_seen,
+        src_list=src_list,
+        dst_list=dst_list,
+        matched_flows=matched_flows,
+    )
+
+
 async def find_affected_gateways(
     *,
     api: ApiPort,
@@ -277,258 +477,42 @@ async def find_affected_gateways(
         include_policy_inferred=include_policy_inferred,
     )
 
-    active_dom_key: tuple[str, str] | None = None
-    indexed_objs_by_dom: dict[tuple[str, str], tuple[dict[str, CPObject], dict[str, CPObject]]] = {}
-    resolved_endpoints_by_dom: dict[
-        tuple[str, str],
-        tuple[list[_ResolvedEndpointInterval], list[_ResolvedEndpointInterval]],
-    ] = {}
-    snapshots_by_dom: dict[tuple[str, str], DomainRulebaseSnapshot] = {}
-    expanded_rules_by_dom: dict[tuple[str, str], list[_ExpandedPolicyRule]] = {}
     norm_ifs_by_gw_id: dict[str, list[_NormalizedInterface]] = {}
-
-    async def _ensure_domain_index(
-        target_mgmt: str,
-        target_dom: str,
-        *,
-        resolve_endpoints: bool = False,
-    ) -> tuple[dict[str, CPObject], dict[str, CPObject]]:
-        d_key = (target_mgmt, target_dom)
-        if d_key not in indexed_objs_by_dom:
-            scoped_objs = await _load_domain_scoped_objects(
-                cache,
-                target_mgmt,
-                target_dom,
-                global_cache=global_obj_cache,
-                global_lock=global_obj_lock,
-            )
-            if resolve_endpoints and cache_mode != "cache" and endpoint_object_terms:
-                scoped_objs = await _resolve_topology_objects_on_demand(
-                    api,
-                    cache,
-                    target_mgmt,
-                    target_dom,
-                    seed_refs=[(t if is_uuid(t) else None, t) for t in endpoint_object_terms],
-                    existing_objects=scoped_objs,
-                    force_refresh=(cache_mode == "force"),
-                    global_cache=global_obj_cache,
-                    global_lock=global_obj_lock,
-                )
-            indexed_objs_by_dom[d_key] = _index_objects(scoped_objs, domain_name=target_dom)
-        return indexed_objs_by_dom[d_key]
+    ctx = _DomainRulebaseContext(
+        cache=cache,
+        rulebase_refresh=rulebase_refresh,
+        assets_by_dom=assets_by_dom,
+        global_obj_cache=global_obj_cache,
+        global_obj_lock=global_obj_lock,
+        api=api,
+        cache_mode=cache_mode,
+        cache_ttl=cache_ttl,
+    )
 
     candidates: list[AffectedGatewayCandidate] = []
-
     for gw_id in all_gw_ids:
-        raw_gw_entries = entries_by_gw_id.get(gw_id, [])
-        gw_anns = anns_by_gw_id.get(gw_id, [])
-        gw_asset = assets_by_id.get(gw_id)
-        (
-            gw_entries,
-            has_live_routes,
-            ann_by_if_cidr,
-            ann_by_if_wildcard,
-            gw_trust_static,
-            if_trust_static,
-        ) = _build_effective_gateway_entries(
-            raw_gw_entries,
-            gw_anns,
-            gateway_asset=gw_asset,
+        cand = await _evaluate_gateway_candidate(
+            gw_id=gw_id,
+            cache=cache,
+            rulebase_refresh=rulebase_refresh,
+            ctx=ctx,
+            assets_by_id=assets_by_id,
+            assets_by_dom=assets_by_dom,
+            entries_by_gw_id=entries_by_gw_id,
+            anns_by_gw_id=anns_by_gw_id,
+            norm_ifs_by_gw_id=norm_ifs_by_gw_id,
+            static_endpoints=static_endpoints,
+            endpoint_object_terms=endpoint_object_terms,
+            src_list=src_list,
+            dst_list=dst_list,
+            allowed_source_types=allowed_source_types,
+            weights=weights,
+            min_confidence=min_confidence,
+            include_standby=include_standby,
+            include_policy_inferred=include_policy_inferred,
         )
-        if allowed_source_types is not None:
-            gw_entries = [e for e in gw_entries if e.source_type in allowed_source_types]
-            has_live_routes = any(e.source_type in LIVE_ROUTE_SOURCES for e in gw_entries)
-        if not gw_entries and not (include_policy_inferred and gw_asset is not None):
-            continue
-
-        first_entry = gw_entries[0] if gw_entries else None
-        if first_entry is not None:
-            gw_mgmt = first_entry.mgmt_name
-            gw_dom = first_entry.domain_name
-            gw_uid = first_entry.gateway_uid
-            gw_name = first_entry.gateway_name
-            gw_type = first_entry.gateway_type
-            eff_gw_id = first_entry.gateway_id
-            eff_gw_asset_id = first_entry.gateway_asset_id
-        elif gw_asset is not None:
-            gw_mgmt = gw_asset.mgmt_name
-            gw_dom = gw_asset.domain_name
-            gw_uid = gw_asset.uid
-            gw_name = gw_asset.name
-            gw_type = gw_asset.type
-            eff_gw_id = gw_asset.id
-            eff_gw_asset_id = gw_asset.asset_id
-        else:
-            continue
-
-        dom_key = (gw_mgmt, gw_dom)
-        if active_dom_key != dom_key:
-            indexed_objs_by_dom.clear()
-            resolved_endpoints_by_dom.clear()
-            snapshots_by_dom.clear()
-            expanded_rules_by_dom.clear()
-            active_dom_key = dom_key
-
-        if static_endpoints is not None:
-            src_intervals, dst_intervals = static_endpoints
-        else:
-            if dom_key not in resolved_endpoints_by_dom:
-                obj_by_uid, obj_by_name = await _ensure_domain_index(
-                    gw_mgmt,
-                    gw_dom,
-                    resolve_endpoints=True,
-                )
-                resolved_endpoints_by_dom[dom_key] = (
-                    _resolve_endpoint_intervals(src_list, obj_by_uid=obj_by_uid, obj_by_name=obj_by_name),
-                    _resolve_endpoint_intervals(dst_list, obj_by_uid=obj_by_uid, obj_by_name=obj_by_name),
-                )
-            src_intervals, dst_intervals = resolved_endpoints_by_dom[dom_key]
-        if not src_intervals or not dst_intervals:
-            continue
-
-        internal_live = [e for e in gw_entries if e.source_type in LIVE_ROUTE_SOURCES and e.topology_zone == "internal"]
-        internal_static = [
-            e
-            for e in gw_entries
-            if e.source_type in ("interface_connected", "interface_specific", "vpn_domain")
-            and e.topology_zone == "internal"
-        ]
-
-        external_if_names = {e.interface_name for e in gw_entries if e.topology_zone == "external"}
-        seen_flow_keys: set[tuple[str, str, str, str, str, str]] = set()
-        match_types_seen: list[str] = []
-
-        matched_flows = (
-            _match_l3_cross_interface_flows(
-                src_intervals=src_intervals,
-                dst_intervals=dst_intervals,
-                gw_entries=gw_entries,
-                external_if_names=external_if_names,
-                has_live_routes=has_live_routes,
-                ann_by_if_cidr=ann_by_if_cidr,
-                ann_by_if_wildcard=ann_by_if_wildcard,
-                weights=weights,
-                gw_trust_static=gw_trust_static,
-                if_trust_static=if_trust_static,
-                internal_live=internal_live,
-                internal_static=internal_static,
-                include_standby=include_standby,
-                seen_flow_keys=seen_flow_keys,
-            )
-            if gw_entries
-            else []
-        )
-
-        gw_norm_ifs: list[_NormalizedInterface] | None = None
-        if gw_asset is not None and not matched_flows and include_policy_inferred:
-            if gw_id not in norm_ifs_by_gw_id:
-                norm_ifs_by_gw_id[gw_id] = _normalize_gateway_interfaces(gw_asset)
-            gw_norm_ifs = norm_ifs_by_gw_id[gw_id]
-
-        need_policy_check = bool(matched_flows) or (
-            include_policy_inferred
-            and _is_one_arm_or_incomplete_topology_gateway(gw_asset, gw_entries, norm_ifs=gw_norm_ifs)
-        )
-        if not need_policy_check:
-            continue
-
-        if dom_key not in snapshots_by_dom:
-            dom_snap = await cache.get_domain_rulebase(gw_mgmt, gw_dom)
-            if cache_mode != "cache" and not dom_snap.package_layers:
-                pkg_snap = await _load_domain_package_snapshot(
-                    cache,
-                    rulebase_refresh,
-                    gw_mgmt,
-                    gw_dom,
-                    allow_refresh=True,
-                    cache_ttl=cache_ttl,
-                )
-                if pkg_snap.package_layers:
-                    dom_snap = dom_snap.model_copy(update={"package_layers": pkg_snap.package_layers})
-            snapshots_by_dom[dom_key] = dom_snap
-        dom_snapshot = snapshots_by_dom[dom_key]
-
-        installed_pol, pkg_names, layer_names = await _resolve_gateway_policy_metadata(
-            cache,
-            rulebase_refresh,
-            gw_mgmt,
-            gw_dom,
-            gw_asset,
-            gw_uid,
-            gw_name,
-            all_assets=assets_by_dom.get(dom_key, []),
-            snapshot=dom_snapshot,
-        )
-
-        if dom_key not in expanded_rules_by_dom:
-            if not dom_snapshot.access_rules and not dom_snapshot.nat_rules:
-                expanded_rules_by_dom[dom_key] = []
-            else:
-                obj_by_uid, obj_by_name = await _ensure_domain_index(gw_mgmt, gw_dom)
-                expanded_rules_by_dom[dom_key] = _expand_domain_policy_rules(
-                    dom_snapshot,
-                    domain_assets=assets_by_dom.get(dom_key, []),
-                    obj_by_uid=obj_by_uid,
-                    obj_by_name=obj_by_name,
-                )
-        gw_rules = _filter_rules_for_gateway(
-            expanded_rules_by_dom[dom_key],
-            gateway_uid=gw_uid,
-            gateway_name=gw_name,
-            gateway_id=eff_gw_id,
-            gateway_asset_id=eff_gw_asset_id,
-            installed_policy=installed_pol,
-            policy_packages=pkg_names,
-        )
-
-        if matched_flows:
-            matched_flows = _apply_policy_rule_evidence(
-                matched_flows=matched_flows,
-                src_intervals=src_intervals,
-                dst_intervals=dst_intervals,
-                gw_rules=gw_rules,
-                gw_name=gw_name,
-                weights=weights,
-                min_confidence=min_confidence,
-                match_types_seen=match_types_seen,
-            )
-        elif include_policy_inferred and gw_rules:
-            matched_flows = _infer_one_arm_policy_flows(
-                first_entry=first_entry,
-                gw_norm_ifs=gw_norm_ifs,
-                external_if_names=external_if_names,
-                src_intervals=src_intervals,
-                dst_intervals=dst_intervals,
-                gw_rules=gw_rules,
-                gw_name=gw_name,
-                weights=weights,
-                min_confidence=min_confidence,
-                seen_flow_keys=seen_flow_keys,
-                match_types_seen=match_types_seen,
-            )
-
-        if not matched_flows:
-            continue
-
-        candidates.append(
-            _build_affected_gateway_candidate(
-                gw_mgmt=gw_mgmt,
-                gw_dom=gw_dom,
-                eff_gw_id=eff_gw_id,
-                eff_gw_asset_id=eff_gw_asset_id,
-                gw_uid=gw_uid,
-                gw_name=gw_name,
-                gw_type=gw_type,
-                gw_asset=gw_asset,
-                installed_pol=installed_pol,
-                pkg_names=pkg_names,
-                layer_names=layer_names,
-                match_types_seen=match_types_seen,
-                src_list=src_list,
-                dst_list=dst_list,
-                matched_flows=matched_flows,
-            )
-        )
+        if cand is not None:
+            candidates.append(cand)
 
     candidates.sort(
         key=lambda c: (

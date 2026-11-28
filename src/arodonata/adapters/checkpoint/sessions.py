@@ -44,6 +44,7 @@ from arodonata.adapters.checkpoint.session_credentials import (
     resolve_auth_credentials,
 )
 from arodonata.adapters.checkpoint.target_resolver import (
+    PinnedTarget,
     _canonicalize_host,
     _is_ip_literal,
     _resolve_hostname_ips,
@@ -70,6 +71,7 @@ from arodonata.core.errors import (
     ConfigurationError,
     ServerIdentityError,
     TransportError,
+    redact_sid,
 )
 from arodonata.core.models.common import ApiCallResult, utc_now
 from arodonata.core.models.domains import DomainInfo, SIDCacheEntry
@@ -213,6 +215,79 @@ class LoginCoordinator:
 
         return await resolve_default_target_ips(raw_target, raw_mds, endpoint.port)
 
+    async def resolve_pinned_target(
+        self,
+        mgmt_name: str,
+        domain: str | None = None,
+        *,
+        explicit_server_ip: str | None = None,
+        sid: str | None = None,
+        cached_entry: SIDCacheEntry | None = None,
+    ) -> PinnedTarget:
+        """Resolve pinned target IP, MDS rate-limit IP, port, TLS identity host, and default-endpoint flag."""
+        endpoint = self.get_server_endpoint(mgmt_name)
+        dom_key = normalize_domain_key(domain)
+
+        if explicit_server_ip:
+            target_ip, mds_ip, port = await self.resolve_target_ips(
+                mgmt_name,
+                domain,
+                explicit_server_ip=explicit_server_ip,
+            )
+            tls_identity_host = resolve_tls_identity_host(explicit_server_ip, target_ip)
+            used_default_endpoint = canonicalize_host(explicit_server_ip) == canonicalize_host(endpoint.host)
+        else:
+            raw_target = endpoint.host
+            raw_mds = endpoint.host
+            used_default_endpoint = True
+            if dom_key != SYSTEM_DOMAIN_SENTINEL:
+                cached_dom = await self._cache.get_domain(mgmt_name, dom_key)
+                if cached_dom is not None:
+                    if cached_dom.active_ip:
+                        raw_target = cached_dom.active_ip
+                        used_default_endpoint = canonicalize_host(raw_target) == canonicalize_host(endpoint.host)
+                    raw_mds = cached_dom.active_mds_ip or raw_target or endpoint.host
+            target_ip, mds_ip, port = await resolve_default_target_ips(raw_target, raw_mds, endpoint.port)
+            tls_identity_host = resolve_tls_identity_host(raw_target, target_ip)
+
+        if tls_identity_host is None and sid:
+            canon_explicit = canonicalize_host(explicit_server_ip) if explicit_server_ip else None
+            canon_target = canonicalize_host(target_ip)
+            dedicated_ip = self._active_dedicated_sids.get((mgmt_name, sid))
+            dedicated_tls_host = self._dedicated_tls_identity_hosts.get((mgmt_name, sid))
+            if dedicated_tls_host and (
+                canon_explicit is None
+                or canon_explicit in {canonicalize_host(x) for x in (dedicated_ip, dedicated_tls_host, target_ip) if x}
+            ):
+                tls_identity_host = resolve_tls_identity_host(dedicated_tls_host, target_ip)
+            if (
+                tls_identity_host is None
+                and cached_entry is not None
+                and cached_entry.tls_identity_host
+                and (
+                    canon_explicit is None
+                    or canon_explicit
+                    in {
+                        canonicalize_host(x)
+                        for x in (cached_entry.server_ip, cached_entry.tls_identity_host, target_ip)
+                        if x
+                    }
+                )
+            ):
+                tls_identity_host = resolve_tls_identity_host(cached_entry.tls_identity_host, target_ip)
+            if tls_identity_host is None and (canon_explicit is None or canon_explicit == canon_target):
+                stored_tls_host = self.get_tls_identity_host(mgmt_name, sid)
+                if stored_tls_host:
+                    tls_identity_host = resolve_tls_identity_host(stored_tls_host, target_ip)
+
+        return PinnedTarget(
+            target_ip=target_ip,
+            mds_ip=mds_ip,
+            port=port,
+            tls_identity_host=tls_identity_host,
+            used_default_endpoint=used_default_endpoint,
+        )
+
     async def resolve_credentials(
         self,
         mgmt_name: str,
@@ -284,15 +359,14 @@ class LoginCoordinator:
         span_attrs(mgmt_name=mgmt_name, domain=dom_key, force_new=force_new)
 
         validated_ip: str | None = None
-        prevalidated_target: tuple[str, str, int, str | None] | None = None
+        prevalidated_target: PinnedTarget | None = None
         if server_ip:
-            v_ip, v_mds_ip, v_port = await self.resolve_target_ips(
+            prevalidated_target = await self.resolve_pinned_target(
                 mgmt_name,
                 domain,
                 explicit_server_ip=server_ip,
             )
-            validated_ip = v_ip
-            prevalidated_target = (v_ip, v_mds_ip, v_port, resolve_tls_identity_host(server_ip, v_ip))
+            validated_ip = prevalidated_target.target_ip
 
         auth = await self.resolve_credentials(mgmt_name, domain)
         identity = auth.identity_key
@@ -409,7 +483,7 @@ class LoginCoordinator:
         *,
         auth: AuthContext,
         explicit_server_ip: str | None = None,
-        prevalidated_target: tuple[str, str, int, str | None] | None = None,
+        prevalidated_target: PinnedTarget | None = None,
         session_name: str | None = None,
         session_description: str | None = None,
         read_only: bool = False,
@@ -417,23 +491,16 @@ class LoginCoordinator:
     ) -> tuple[str, str, str | None, str | None]:
         """Authenticate under `LoginGate` and return `(sid, target_ip, session_uid, tls_identity_host)`."""
         dom_key = normalize_domain_key(domain)
-        if prevalidated_target is not None:
-            target_ip, mds_ip, port, tls_identity_host = prevalidated_target
-        else:
-            target_ip, mds_ip, port = await self.resolve_target_ips(
-                mgmt_name,
-                domain,
-                explicit_server_ip=explicit_server_ip,
-            )
-            raw_host_for_tls = explicit_server_ip
-            if raw_host_for_tls is None:
-                endpoint = self.get_server_endpoint(mgmt_name)
-                raw_host_for_tls = endpoint.host
-                if dom_key != SYSTEM_DOMAIN_SENTINEL:
-                    cached_dom = await self._cache.get_domain(mgmt_name, dom_key)
-                    if cached_dom is not None and cached_dom.active_ip:
-                        raw_host_for_tls = cached_dom.active_ip
-            tls_identity_host = resolve_tls_identity_host(raw_host_for_tls, target_ip)
+        pinned = prevalidated_target or await self.resolve_pinned_target(
+            mgmt_name,
+            domain,
+            explicit_server_ip=explicit_server_ip,
+        )
+        target_ip = pinned.target_ip
+        mds_ip = pinned.mds_ip
+        port = pinned.port
+        tls_identity_host = pinned.tls_identity_host
+        used_default_endpoint = pinned.used_default_endpoint
 
         payload = build_login_payload(
             session_timeout=self._settings.session_timeout,
@@ -478,7 +545,7 @@ class LoginCoordinator:
                     not failover_attempted
                     and dom_key != SYSTEM_DOMAIN_SENTINEL
                     and explicit_server_ip is None
-                    and canonicalize_host(target_ip) != canonicalize_host(self.get_server_endpoint(mgmt_name).host)
+                    and not used_default_endpoint
                 ):
                     failover_attempted = True
                     switched = await resolve_failover_domain_ip(
@@ -491,12 +558,16 @@ class LoginCoordinator:
                     )
                     if switched is not None:
                         switched_target, _switched_mds = switched
-                        target_ip, mds_ip, port = await self.resolve_target_ips(
+                        switched_pinned = await self.resolve_pinned_target(
                             mgmt_name,
                             domain,
                             explicit_server_ip=switched_target,
                         )
-                        tls_identity_host = resolve_tls_identity_host(switched_target, target_ip)
+                        target_ip = switched_pinned.target_ip
+                        mds_ip = switched_pinned.mds_ip
+                        port = switched_pinned.port
+                        tls_identity_host = switched_pinned.tls_identity_host
+                        used_default_endpoint = switched_pinned.used_default_endpoint
                         transport_retries = 0
                         transient_delay = 2.0
                         continue
@@ -580,7 +651,7 @@ class LoginCoordinator:
                 not failover_attempted
                 and dom_key != SYSTEM_DOMAIN_SENTINEL
                 and explicit_server_ip is None
-                and (is_failover_or_unreachable_result(res) or target_ip == self.get_server_endpoint(mgmt_name).host)
+                and (is_failover_or_unreachable_result(res) or used_default_endpoint)
             ):
                 failover_attempted = True
                 switched = await resolve_failover_domain_ip(
@@ -592,8 +663,17 @@ class LoginCoordinator:
                     refresh_domain_fn=self.refresh_domain_active_ip,
                 )
                 if switched is not None:
-                    target_ip, mds_ip = switched
-                    tls_identity_host = None
+                    switched_target, _switched_mds = switched
+                    switched_pinned = await self.resolve_pinned_target(
+                        mgmt_name,
+                        domain,
+                        explicit_server_ip=switched_target,
+                    )
+                    target_ip = switched_pinned.target_ip
+                    mds_ip = switched_pinned.mds_ip
+                    port = switched_pinned.port
+                    tls_identity_host = switched_pinned.tls_identity_host
+                    used_default_endpoint = switched_pinned.used_default_endpoint
                     continue
 
             # 4. Max sessions refusal -> trigger SessionCleaner once (guarded against recursion) if available
@@ -710,34 +790,20 @@ class LoginCoordinator:
 
         endpoint = self.get_server_endpoint(mgmt_name)
         dedicated_ip = self._active_dedicated_sids.get((mgmt_name, target_sid)) if sid else None
-        dedicated_tls_host = self._dedicated_tls_identity_hosts.get((mgmt_name, target_sid)) if sid else None
         raw_target_ip = server_ip or (cached.server_ip if cached is not None else dedicated_ip or endpoint.host)
-        target_ip, mds_ip, port = await self.resolve_target_ips(mgmt_name, domain, explicit_server_ip=raw_target_ip)
-        tls_identity_host = resolve_tls_identity_host(raw_target_ip, target_ip)
-        canon_server_ip = canonicalize_host(server_ip) if server_ip is not None else None
-        if (
-            tls_identity_host is None
-            and dedicated_tls_host
-            and (
-                canon_server_ip is None
-                or canon_server_ip in {canonicalize_host(x) for x in (dedicated_ip, dedicated_tls_host) if x}
-            )
-        ):
-            tls_identity_host = resolve_tls_identity_host(dedicated_tls_host, target_ip)
-        if (
-            tls_identity_host is None
-            and cached is not None
-            and cached.tls_identity_host
-            and (
-                canon_server_ip is None
-                or canon_server_ip in {canonicalize_host(x) for x in (cached.server_ip, cached.tls_identity_host) if x}
-            )
-        ):
-            tls_identity_host = resolve_tls_identity_host(cached.tls_identity_host, target_ip)
-        if tls_identity_host is None and server_ip is None:
-            stored_ro_host = self._readonly_tls_identity_hosts.get((mgmt_name, target_sid))
-            if stored_ro_host:
-                tls_identity_host = resolve_tls_identity_host(stored_ro_host, target_ip)
+        pinned = await self.resolve_pinned_target(
+            mgmt_name,
+            domain,
+            explicit_server_ip=raw_target_ip,
+            sid=target_sid,
+            cached_entry=cached,
+        )
+        target_ip, mds_ip, port, tls_identity_host = (
+            pinned.target_ip,
+            pinned.mds_ip,
+            pinned.port,
+            pinned.tls_identity_host,
+        )
 
         try:
             async with self._rate_limiter.slot(mds_ip):
@@ -804,41 +870,23 @@ class LoginCoordinator:
         """Log out a specific session identifier and remove it from `arodonata_sid_cache` / dedicated tracking (`W7`)."""
         if not sid:
             return False
-        endpoint = self.get_server_endpoint(mgmt_name)
         dedicated_ip = self._active_dedicated_sids.get((mgmt_name, sid))
-        dedicated_tls_host = self._dedicated_tls_identity_hosts.get((mgmt_name, sid))
         cached_entries = await self._cache.list_sids(mgmt_name=mgmt_name)
         matching_entries = [entry for entry in cached_entries if entry.sid == sid]
-        cached_tls_host = next((e.tls_identity_host for e in matching_entries if e.tls_identity_host), None)
-        ro_tls_host = self._readonly_tls_identity_hosts.get((mgmt_name, sid))
-
-        if server_ip:
-            target_ip, mds_ip, port = await self.resolve_target_ips(
-                mgmt_name,
-                explicit_server_ip=server_ip,
-            )
-            tls_identity_host = resolve_tls_identity_host(server_ip, target_ip)
-            if tls_identity_host is None:
-                canon_server_ip = canonicalize_host(server_ip)
-                known_host_candidate: str | None = None
-                if dedicated_ip and canon_server_ip == canonicalize_host(dedicated_ip) and dedicated_tls_host:
-                    known_host_candidate = dedicated_tls_host
-                elif any(
-                    e.server_ip and canonicalize_host(e.server_ip) == canon_server_ip for e in matching_entries
-                ) and (cached_tls_host or ro_tls_host):
-                    known_host_candidate = cached_tls_host or ro_tls_host
-                tls_identity_host = resolve_tls_identity_host(known_host_candidate, target_ip)
-        else:
-            cached_ip = matching_entries[0].server_ip if matching_entries else None
-            known_ip = dedicated_ip or cached_ip
-            target_ip, mds_ip, port = await self.resolve_target_ips(
-                mgmt_name,
-                explicit_server_ip=known_ip,
-            )
-            tls_candidate = dedicated_tls_host or cached_tls_host or ro_tls_host
-            if tls_candidate is None and known_ip is None:
-                tls_candidate = endpoint.host
-            tls_identity_host = resolve_tls_identity_host(tls_candidate, target_ip)
+        cached_entry = matching_entries[0] if matching_entries else None
+        explicit_ip = server_ip or dedicated_ip or (cached_entry.server_ip if cached_entry is not None else None)
+        pinned = await self.resolve_pinned_target(
+            mgmt_name,
+            explicit_server_ip=explicit_ip,
+            sid=sid,
+            cached_entry=cached_entry,
+        )
+        target_ip, mds_ip, port, tls_identity_host = (
+            pinned.target_ip,
+            pinned.mds_ip,
+            pinned.port,
+            pinned.tls_identity_host,
+        )
 
         for entry in matching_entries:
             await self._cache.evict_sid(
@@ -876,21 +924,49 @@ class LoginCoordinator:
     async def logout_all(self, *, include_cached_readonly: bool = True) -> int:
         """Log out all dedicated sessions and optionally all cached read-only sessions."""
         logged_out = 0
+        first_identity_err: ServerIdentityError | None = None
+
         for (mgmt_name, sid), srv_ip in list(self._active_dedicated_sids.items()):
-            if await self.logout_sid(mgmt_name, sid, server_ip=srv_ip):
-                logged_out += 1
+            try:
+                if await self.logout_sid(mgmt_name, sid, server_ip=srv_ip):
+                    logged_out += 1
+            except ServerIdentityError as exc:
+                if first_identity_err is None:
+                    first_identity_err = exc
+            except Exception as exc:
+                logger.warning(
+                    f"Failed to log out dedicated session on '{mgmt_name}': {redact_sid(str(exc), (sid,))}",
+                    mgmt_name=mgmt_name,
+                )
 
         if include_cached_readonly:
             for entry in await self._cache.list_sids():
-                if await self.logout_sid(entry.mgmt_name, entry.sid, server_ip=entry.server_ip):
+                ok = False
+                try:
+                    ok = await self.logout_sid(entry.mgmt_name, entry.sid, server_ip=entry.server_ip)
+                except ServerIdentityError as exc:
+                    if first_identity_err is None:
+                        first_identity_err = exc
+                except Exception as exc:
+                    logger.warning(
+                        f"Failed to log out cached session on '{entry.mgmt_name}:{entry.domain_name}': "
+                        f"{redact_sid(str(exc), (entry.sid,))}",
+                        mgmt_name=entry.mgmt_name,
+                        domain=entry.domain_name,
+                    )
+                if ok:
                     logged_out += 1
                 else:
                     self._readonly_tls_identity_hosts.pop((entry.mgmt_name, entry.sid), None)
-                    await self._cache.evict_sid(
-                        entry.mgmt_name,
-                        entry.domain_name,
-                        auth_identity=entry.auth_identity,
-                    )
+                    with suppress(Exception):
+                        await self._cache.evict_sid(
+                            entry.mgmt_name,
+                            entry.domain_name,
+                            auth_identity=entry.auth_identity,
+                        )
+
+        if first_identity_err is not None:
+            raise first_identity_err
         return logged_out
 
 

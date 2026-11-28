@@ -105,3 +105,49 @@ async def test_lock_adapter_retries_transient_operational_error() -> None:
         assert calls == 2
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-023-1")
+async def test_lock_adapter_reraises_non_transient_errors_and_preserves_body_exception() -> None:
+    """SCN-CACHE-023-1: SqlLockAdapter re-raises non-transient DB errors and never masks body exceptions."""
+    db = DatabaseManager(engine=None)
+    await db.initialize()
+    try:
+
+        async def _fatal_db_now(_session: AsyncSession) -> datetime:
+            raise OperationalError("SELECT", {}, Exception("no such table: arodonata_distributed_locks"))
+
+        lock_mgr = DatabaseLockManager(db, default_owner_id="worker-a", db_now_fn=_fatal_db_now)
+        with pytest.raises(OperationalError, match="no such table"):
+            await lock_mgr.acquire("lock:fatal", ttl_seconds=30.0, owner_id="worker-a")
+        with pytest.raises(OperationalError, match="no such table"):
+            await lock_mgr.renew("lock:fatal", ttl_seconds=30.0, owner_id="worker-a")
+        with patch.object(
+            AsyncSession,
+            "execute",
+            side_effect=OperationalError("DELETE", {}, Exception("no such table: arodonata_distributed_locks")),
+        ):
+            with pytest.raises(OperationalError, match="no such table"):
+                await lock_mgr.release("lock:fatal", owner_id="worker-a")
+
+        # Body exception in `async with lock_mgr.lock(...)` must not be masked by release() failure
+        ok_mgr = DatabaseLockManager(
+            db,
+            default_owner_id="worker-a",
+            db_now_fn=lambda _s: _const_now(),
+        )
+
+        async def _const_now() -> datetime:
+            return datetime(2026, 10, 25, 12, 0, 0)
+
+        async def _boom_release(*_args: object, **_kwargs: object) -> bool:
+            raise OperationalError("DELETE", {}, Exception("fatal release error"))
+
+        with (
+            patch.object(ok_mgr, "release", side_effect=_boom_release),
+            pytest.raises(ValueError, match="body boom"),
+        ):
+            async with ok_mgr.lock("lock:body-exc", ttl_seconds=30.0):
+                raise ValueError("body boom")
+    finally:
+        await db.close()

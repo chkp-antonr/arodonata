@@ -939,3 +939,25 @@ async def test_midflight_domain_invalidation_cold_failure_synced_at_and_discover
     assert await _compute_cache_age(stub_client, "mds1", "Corp", "objects", "host", now_fn=lambda: clock[0]) is None
 
     await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-023-1")
+def test_domain_list_tracker_cooldown_precedes_invalidation() -> None:
+    """SCN-CACHE-023-1: DomainListRefreshTracker honors 5s failure cooldown even when server is invalidated."""
+    from datetime import timedelta
+
+    clock = [datetime(2026, 11, 28, 12, 0, 0)]
+    tracker = DomainListRefreshTracker(ttl_seconds=3600.0, now_fn=lambda: clock[0])
+    tracker.mark_refreshed("mds1", clock[0])
+    tracker.invalidate("mds1")
+    assert tracker.needs_refresh("mds1", has_cached_domains=True, mode="smart") is True
+
+    # Pending invalidation + recent failure: 5s cooldown takes precedence over _invalidated_servers
+    tracker.invalidate("mds1")
+    assert tracker.needs_refresh("mds1", has_cached_domains=True, mode="smart") is True
+    tracker.mark_failed("mds1")
+    assert tracker.needs_refresh("mds1", has_cached_domains=True, mode="smart") is False
+
+    # After >5s cooldown passes, invalidation triggers refresh again
+    clock[0] += timedelta(seconds=6)
+    assert tracker.needs_refresh("mds1", has_cached_domains=True, mode="smart") is True

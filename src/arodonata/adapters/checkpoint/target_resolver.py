@@ -7,6 +7,7 @@ import ipaddress
 import socket
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 import arlogi
@@ -32,6 +33,17 @@ logger = arlogi.get_logger("arodonata.adapters.checkpoint.sessions")
 
 class TargetResolverCachePort(DomainCachePort, SidCachePort, Protocol):
     """Combined domain + SID cache port required by target/topology resolution."""
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedTarget:
+    """Resolved canonical target IP, MDS rate-limit IP, port, and hostname-pin identity."""
+
+    target_ip: str
+    mds_ip: str
+    port: int
+    tls_identity_host: str | None = None
+    used_default_endpoint: bool = False
 
 
 def _canonicalize_host(host: str) -> str:
@@ -179,7 +191,7 @@ async def fetch_domain_topology_from_mds(
         }
         if sys_tls_identity is not None:
             exec_kwargs["tls_identity_host"] = sys_tls_identity
-        async with rate_limiter.slot(endpoint.host):
+        async with rate_limiter.slot(sys_ip):
             res = await transport.execute(sys_ip, cmd, payload, **exec_kwargs)
         if not retried_expired and cmd == "show-domains" and is_session_expired_result(res):
             retried_expired = True
@@ -198,7 +210,7 @@ async def fetch_domain_topology_from_mds(
                 exec_kwargs["tls_identity_host"] = sys_tls_identity
             else:
                 exec_kwargs.pop("tls_identity_host", None)
-            async with rate_limiter.slot(endpoint.host):
+            async with rate_limiter.slot(sys_ip):
                 res = await transport.execute(sys_ip, cmd, payload, **exec_kwargs)
         return res
 
@@ -290,9 +302,9 @@ async def validate_explicit_server_ip(
         if canonical_ip in trusted_ips:
             pinned_target = canonical_ip
     else:
-        # Resolve explicit hostname and require EVERY returned A/AAAA record to be a subset of trusted_ips.
+        # Resolve explicit hostname: accept if the hostname itself is trusted or all resolved IPs are trusted.
         explicit_resolved = await _resolve_hostname_ips(cleaned_ip)
-        if explicit_resolved and explicit_resolved.issubset(trusted_ips):
+        if explicit_resolved and (canonical_ip in trusted_ips or explicit_resolved.issubset(trusted_ips)):
             pinned_target = sorted(explicit_resolved)[0]
         # Unresolvable non-IP hostnames fail closed: forwarding a raw hostname would reintroduce connect-time DNS
         # resolution (TOCTOU), so `pinned_target` stays `None` and `ValidationError` is raised below.
@@ -369,6 +381,7 @@ async def resolve_failover_domain_ip(
 
 
 __all__ = [
+    "PinnedTarget",
     "TargetResolverCachePort",
     "_canonicalize_host",
     "_is_ip_literal",

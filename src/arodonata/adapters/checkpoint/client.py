@@ -141,6 +141,7 @@ class AMgmtClient:
             mode=self._settings.tls_trust,
             known_hosts_path=self._settings.tls_known_hosts_path,
             pinned_fingerprints=self._settings.tls_fingerprints,
+            default_port=self._settings.mgmt_port,
         )
         if transport is not None:
             self._transport = transport
@@ -309,19 +310,33 @@ class AMgmtClient:
 
         if sid is not None:
             active_sid = sid
-            raw_target_ip = server_ip
-            target_ip, mds_ip, port = await self._login_coordinator.resolve_target_ips(
+            pinned = await self._login_coordinator.resolve_pinned_target(
                 mgmt_name,
                 domain,
                 explicit_server_ip=server_ip,
+                sid=sid,
+            )
+            raw_target_ip = server_ip or pinned.tls_identity_host or pinned.target_ip
+            target_ip, mds_ip, port, tls_identity_host = (
+                pinned.target_ip,
+                pinned.mds_ip,
+                pinned.port,
+                pinned.tls_identity_host,
             )
         elif active_ws is not None:
             active_sid = active_ws.sid
             raw_target_ip = server_ip or active_ws.server_ip
-            target_ip, mds_ip, port = await self._login_coordinator.resolve_target_ips(
+            pinned = await self._login_coordinator.resolve_pinned_target(
                 mgmt_name,
                 active_ws.domain_name,
                 explicit_server_ip=raw_target_ip,
+                sid=active_ws.sid,
+            )
+            target_ip, mds_ip, port, tls_identity_host = (
+                pinned.target_ip,
+                pinned.mds_ip,
+                pinned.port,
+                pinned.tls_identity_host,
             )
         else:
             if not is_readonly:
@@ -337,21 +352,14 @@ class AMgmtClient:
                 server_ip=server_ip,
             )
             raw_target_ip = server_ip or (endpoint.host if dom_key == SYSTEM_DOMAIN_SENTINEL else ro_ip)
-            target_ip, mds_ip, port = await self._login_coordinator.resolve_target_ips(
+            pinned = await self._login_coordinator.resolve_pinned_target(
                 mgmt_name,
                 domain,
                 explicit_server_ip=ro_ip,
+                sid=active_sid,
             )
-
-        tls_identity_host = resolve_tls_identity_host(raw_target_ip, target_ip)
-        if (
-            tls_identity_host is None
-            and active_sid
-            and (server_ip is None or canonicalize_host(server_ip) == canonicalize_host(target_ip))
-        ):
-            stored_tls_host = self._login_coordinator.get_tls_identity_host(mgmt_name, active_sid)
-            if stored_tls_host is not None:
-                tls_identity_host = resolve_tls_identity_host(stored_tls_host, target_ip)
+            target_ip, mds_ip, port = pinned.target_ip, pinned.mds_ip, pinned.port
+            tls_identity_host = resolve_tls_identity_host(raw_target_ip, target_ip) or pinned.tls_identity_host
         session_scope = derive_session_pool_scope(active_sid) if (not using_cached_sid and active_sid) else None
         return _ResolvedCallSession(
             active_sid=active_sid,
@@ -405,18 +413,18 @@ class AMgmtClient:
         refreshed = await self._login_coordinator.refresh_domain_active_ip(mgmt_name, dom_key)
         if refreshed is None or not refreshed.active_ip:
             return False, None
-        target_ip, mds_ip, port = await self._login_coordinator.resolve_target_ips(
+        pinned = await self._login_coordinator.resolve_pinned_target(
             mgmt_name,
             domain,
             explicit_server_ip=refreshed.active_ip,
         )
-        if canonicalize_host(target_ip) == canonicalize_host(ctx.target_ip):
+        if canonicalize_host(pinned.target_ip) == canonicalize_host(ctx.target_ip):
             return False, None
-        ctx.target_ip = target_ip
-        ctx.mds_ip = mds_ip
-        ctx.port = port
+        ctx.target_ip = pinned.target_ip
+        ctx.mds_ip = pinned.mds_ip
+        ctx.port = pinned.port
         ctx.raw_target_ip = refreshed.active_ip
-        ctx.tls_identity_host = resolve_tls_identity_host(ctx.raw_target_ip, ctx.target_ip)
+        ctx.tls_identity_host = pinned.tls_identity_host
         if ctx.using_cached_sid:
             await self._cache.evict_sid(mgmt_name, dom_key, auth_identity=ctx.active_auth_identity)
             new_sid, ro_ip = await self._login_coordinator.get_readonly_session(
@@ -425,13 +433,17 @@ class AMgmtClient:
                 server_ip=refreshed.active_ip,
                 force_new=True,
             )
+            ro_pinned = await self._login_coordinator.resolve_pinned_target(
+                mgmt_name,
+                domain,
+                explicit_server_ip=ro_ip,
+                sid=new_sid,
+            )
             ctx.active_sid = new_sid
-            ctx.target_ip = ro_ip
-            ctx.tls_identity_host = resolve_tls_identity_host(ctx.raw_target_ip, ctx.target_ip)
-            if ctx.tls_identity_host is None:
-                stored_tls_host = self._login_coordinator.get_tls_identity_host(mgmt_name, new_sid)
-                if stored_tls_host is not None:
-                    ctx.tls_identity_host = resolve_tls_identity_host(stored_tls_host, ctx.target_ip)
+            ctx.target_ip = ro_pinned.target_ip
+            ctx.tls_identity_host = (
+                resolve_tls_identity_host(ctx.raw_target_ip, ctx.target_ip) or ro_pinned.tls_identity_host
+            )
         return True, await self._execute_transport_call(clean_cmd, payload, ctx, call_budget)
 
     async def _retry_expired_readonly_session(
@@ -455,22 +467,18 @@ class AMgmtClient:
             force_new=True,
         )
         raw_target_ip = server_ip or (endpoint.host if dom_key == SYSTEM_DOMAIN_SENTINEL else ro_ip)
-        target_ip, mds_ip, port = await self._login_coordinator.resolve_target_ips(
+        pinned = await self._login_coordinator.resolve_pinned_target(
             mgmt_name,
             domain,
             explicit_server_ip=ro_ip,
+            sid=new_sid,
         )
         ctx.active_sid = new_sid
         ctx.raw_target_ip = raw_target_ip
-        ctx.target_ip = target_ip
-        ctx.mds_ip = mds_ip
-        ctx.port = port
-        tls_identity = resolve_tls_identity_host(raw_target_ip, target_ip)
-        if tls_identity is None and (server_ip is None or canonicalize_host(server_ip) == canonicalize_host(target_ip)):
-            stored_tls_host = self._login_coordinator.get_tls_identity_host(mgmt_name, new_sid)
-            if stored_tls_host is not None:
-                tls_identity = resolve_tls_identity_host(stored_tls_host, target_ip)
-        ctx.tls_identity_host = tls_identity
+        ctx.target_ip = pinned.target_ip
+        ctx.mds_ip = pinned.mds_ip
+        ctx.port = pinned.port
+        ctx.tls_identity_host = resolve_tls_identity_host(raw_target_ip, pinned.target_ip) or pinned.tls_identity_host
         return await self._execute_transport_call(clean_cmd, payload, ctx, call_budget)
 
     async def _poll_task_if_needed(
@@ -777,13 +785,17 @@ class AMgmtClient:
     @traced
     async def close(self, *, logout: bool | None = None) -> None:
         """Close transport connections, drain startup cleanup tasks, and dispose owned engine."""
-        await self._session_cleaner.drain_startup_tasks()
-        is_ephemeral_db = self._owns_engine and self._db.is_in_memory
-        should_logout = is_ephemeral_db if logout is None else bool(logout)
-        if self._db.is_initialized:
-            await self._login_coordinator.logout_all(include_cached_readonly=should_logout)
-        await self._transport.close()
-        await self._db.close()
+        try:
+            await self._session_cleaner.drain_startup_tasks()
+            is_ephemeral_db = self._owns_engine and self._db.is_in_memory
+            should_logout = is_ephemeral_db if logout is None else bool(logout)
+            if self._db.is_initialized:
+                await self._login_coordinator.logout_all(include_cached_readonly=should_logout)
+        finally:
+            try:
+                await self._transport.close()
+            finally:
+                await self._db.close()
 
 
 __all__ = [

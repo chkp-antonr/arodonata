@@ -208,10 +208,29 @@ async def try_incremental_sync[TEntity: _ScopedEntity](
 
         from_val, to_val, total_val = _extract_show_changes_pagination(res.data)
         prev_offset = 0
+        pages_fetched = 1
+        max_show_changes_pages = min(20, max(1, int(getattr(settings, "max_query_pages", 20))))
         while to_val is not None and total_val is not None and to_val < total_val:
             total_so_far = len(merged_upserts) + len(merged_deleted)
             if total_so_far > settings.max_incremental_changes:
                 break
+            if pages_fetched >= max_show_changes_pages:
+                await emit(
+                    DomainSyncProgressEvent(
+                        scope=scope,
+                        mgmt_name=mgmt_name,
+                        domain=dom_name,
+                        item_type=",".join(probe.stale_types),
+                        processed=0,
+                        total=total_val,
+                        message=(
+                            f"Incremental show-changes exceeded {max_show_changes_pages} pages; "
+                            "falling back to full type-scoped reload."
+                        ),
+                    )
+                )
+                return None
+            pages_fetched += 1
             next_offset = to_val if (from_val is None or from_val >= 1) else to_val + 1
             if next_offset <= prev_offset:
                 return None

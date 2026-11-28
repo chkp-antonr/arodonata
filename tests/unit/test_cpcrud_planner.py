@@ -205,6 +205,7 @@ async def test_planner_idempotent_replan_yields_unchanged_or_reuse_with_zero_wri
 
     await _seed_fresh_cache(
         cache,
+        session_uid=api.published_uid,
         objects=[
             CPObject(
                 mgmt_name="mds1",
@@ -311,6 +312,7 @@ async def test_planner_two_axis_conflict_resolution_and_naming_prefixes() -> Non
 
     await _seed_fresh_cache(
         cache,
+        session_uid=api.published_uid,
         objects=[
             CPObject(
                 mgmt_name="mds1",
@@ -679,6 +681,7 @@ async def test_planner_application_site_create_unchanged_update_delete_and_error
 
     await _seed_fresh_cache(
         cache,
+        session_uid=api.published_uid,
         objects=[
             CPObject.from_cp_dict(
                 "mds1",
@@ -1175,6 +1178,7 @@ async def test_planner_incremental_url_list_and_rule_cell_updates_with_depends_o
 
     await _seed_fresh_cache(
         cache,
+        session_uid=api.published_uid,
         objects=[
             CPObject.from_cp_dict(
                 "mds1",
@@ -1487,6 +1491,7 @@ async def test_check_where_used_blocks_referenced_entities_and_ignores_deleted_s
 
     await _seed_fresh_cache(
         cache,
+        session_uid=api.published_uid,
         objects=[
             CPObject.from_cp_dict(
                 "mds1", "Corp", {"uid": "u-h1", "name": "H_Used", "type": "host", "ipv4-address": "10.1.1.1"}
@@ -1990,6 +1995,7 @@ async def test_virtual_rule_position_no_planned_uid_rename_chain_and_non_traffic
     api.api_call = _threat_aware_api  # type: ignore[method-assign]
     await _seed_fresh_cache(
         cache,
+        session_uid=api.published_uid,
         objects=[
             CPObject(
                 mgmt_name="mds1", domain_name="Corp", uid="h-a", name="Host_A", type="host", ipv4_address="10.0.0.1"
@@ -2108,4 +2114,417 @@ async def test_virtual_rule_position_no_planned_uid_rename_chain_and_non_traffic
     assert _apply_list_cell_patch(["Any"], ["Any"], {"add": ["Host_A"]}, is_traffic_field=False, obj_dict=None) == [
         "Host_A"
     ]
+    await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-022-1")
+@pytest.mark.asyncio
+async def test_rule_namespace_isolation_and_target_scoped_virtual_uids() -> None:
+    """SCN-CPCRUD-022-1: Rule actions do not pollute entity refs/failed_refs/runtime_failed_names and scope virtual/DELETE keys by target_key."""
+    from arodonata.cpcrud._executor_helpers import _record_runtime_failure
+    from arodonata.cpcrud.models import PlannedAction
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+
+    orig_call = api.api_call
+
+    async def _dual_layer_api(
+        mgmt_name: str,
+        command: str,
+        payload: dict[str, Any] | None = None,
+        **kw: Any,
+    ) -> ApiCallResult:
+        if command == "show-access-rulebase":
+            layer_name = (payload or {}).get("name") or "Network"
+            if layer_name == "LayerA":
+                return ApiCallResult(
+                    success=True,
+                    data={
+                        "uid": "layer-a",
+                        "name": "LayerA",
+                        "rulebase": [
+                            {
+                                "uid": "r-a-1",
+                                "name": "SharedName",
+                                "type": "access-rule",
+                                "rule-number": 1,
+                                "source": ["Any"],
+                                "destination": ["Any"],
+                                "service": ["Any"],
+                                "action": {"name": "Accept"},
+                            }
+                        ],
+                        "to": 1,
+                        "total": 1,
+                    },
+                )
+            return ApiCallResult(
+                success=True,
+                data={"uid": "layer-b", "name": "LayerB", "rulebase": [], "to": 0, "total": 0},
+            )
+        return await orig_call(mgmt_name, command, payload, **kw)
+
+    api.api_call = _dual_layer_api  # type: ignore[method-assign]
+    await _seed_fresh_cache(
+        cache,
+        session_uid=api.published_uid,
+        objects=[
+            CPObject(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="h-shared",
+                name="SharedName",
+                type="host",
+                ipv4_address="10.0.0.10",
+            ),
+        ],
+    )
+    planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")  # type: ignore[arg-type]
+
+    plan = await planner.decide(
+        {
+            "mgmt_name": "mds1",
+            "domain_name": "Corp",
+            "operations": [
+                # 1. Failing access-rule named "SharedName" -> must NOT add "SharedName" to failed_refs!
+                {
+                    "id": "fail-rule",
+                    "operation": "set",
+                    "type": "access-rule",
+                    "layer": "LayerB",
+                    "name": "MissingRule",
+                },
+                {
+                    "id": "fail-rule-shared",
+                    "operation": "set",
+                    "type": "access-rule",
+                    "layer": "LayerB",
+                    "name": "SharedName",
+                },
+                # 2. Group referencing host "SharedName" -> must NOT be skipped due to failed rule!
+                {
+                    "id": "grp-using-host",
+                    "operation": "add",
+                    "type": "group",
+                    "name": "Grp_Host",
+                    "members": ["SharedName"],
+                },
+                # 3. Delete rule SharedName in LayerA, then create SharedName in LayerB with scoped virtual_uid
+                {
+                    "id": "del-a",
+                    "operation": "delete",
+                    "type": "access-rule",
+                    "layer": "LayerA",
+                    "name": "SharedName",
+                },
+                {
+                    "id": "add-b",
+                    "operation": "add",
+                    "type": "access-rule",
+                    "layer": "LayerB",
+                    "name": "SharedName",
+                    "rule_action": "Accept",
+                },
+                {
+                    "id": "set-b",
+                    "operation": "set",
+                    "type": "access-rule",
+                    "layer": "LayerB",
+                    "name": "SharedName",
+                    "comments": "updated in LayerB",
+                },
+            ],
+        }
+    )
+
+    grp_act = plan.actions[2]
+    assert grp_act.outcome == Outcome.CREATE
+    assert "fail-rule-shared" not in grp_act.depends_on
+
+    add_b_act = plan.actions[4]
+    assert add_b_act.outcome == Outcome.CREATE
+    # Delete on LayerA must NOT become a cross-layer dependency for LayerB add
+    assert "del-a" not in add_b_act.depends_on
+
+    # Subsequent update on LayerB targets the target_key-scoped virtual UID
+    set_b_act = plan.actions[5]
+    assert set_b_act.outcome == Outcome.UPDATE
+    assert set_b_act.target_uid == "planned:access-rule:LayerB:SharedName"
+
+    # Runtime failure tracking excludes rule names from runtime_failed_names
+    r_failed_names: set[str] = set()
+    r_failed_ids: set[str] = set()
+    _record_runtime_failure(
+        PlannedAction(
+            action_id="r-act-1",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            operation="set",
+            object_type="access-rule",
+            name="SharedName",
+            requested_name="SharedName",
+            outcome=Outcome.ERROR,
+        ),
+        r_failed_names,
+        r_failed_ids,
+    )
+    assert "r-act-1" in r_failed_ids
+    assert "SharedName" not in r_failed_names
+    await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-022-2")
+@pytest.mark.asyncio
+async def test_section_aware_virtual_rules_and_top_anchors() -> None:
+    """SCN-CPCRUD-022-2: _plan_rule_create infers section metadata and HybridStateReader honors 'top' / {'top': sec} anchors."""
+    from arodonata.cpcrud.state_reader import HybridStateReader
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+    api.access_rulebase_payload = {
+        "uid": "layer-sec",
+        "name": "Network",
+        "rulebase": [
+            {
+                "type": "access-section",
+                "uid": "sec-dmz",
+                "name": "DMZ",
+                "from": 1,
+                "to": 1,
+                "rulebase": [
+                    {
+                        "uid": "r-dmz-1",
+                        "name": "DMZ_Existing",
+                        "type": "access-rule",
+                        "rule-number": 1,
+                        "source": ["10.1.1.0/24"],
+                        "destination": ["Any"],
+                        "service": ["Any"],
+                        "action": {"name": "Accept"},
+                    }
+                ],
+            }
+        ],
+        "to": 1,
+        "total": 1,
+    }
+    await _seed_fresh_cache(
+        cache,
+        session_uid=api.published_uid,
+        objects=[
+            CPObject(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="net-1",
+                name="10.1.1.0/24",
+                type="network",
+                subnet4="10.1.1.0",
+                mask_length4=24,
+            ),
+            CPObject(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="net-2",
+                name="10.2.2.0/24",
+                type="network",
+                subnet4="10.2.2.0",
+                mask_length4=24,
+            ),
+            CPObject(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="net-3",
+                name="10.3.3.0/24",
+                type="network",
+                subnet4="10.3.3.0",
+                mask_length4=24,
+            ),
+        ],
+    )
+    planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")  # type: ignore[arg-type]
+
+    plan = await planner.decide(
+        {
+            "mgmt_name": "mds1",
+            "domain_name": "Corp",
+            "operations": [
+                {
+                    "id": "add-sec-top",
+                    "operation": "add",
+                    "type": "access-rule",
+                    "layer": "Network",
+                    "name": "DMZ_SecTop",
+                    "source": ["10.2.2.0/24"],
+                    "rule_action": "Accept",
+                    "position": {"top": "DMZ"},
+                },
+                {
+                    "id": "add-global-top",
+                    "operation": "add",
+                    "type": "access-rule",
+                    "layer": "Network",
+                    "name": "Layer_Top",
+                    "source": ["10.3.3.0/24"],
+                    "rule_action": "Drop",
+                    "position": "top",
+                },
+            ],
+        }
+    )
+
+    assert plan.actions[0].outcome == Outcome.CREATE
+    assert plan.actions[1].outcome == Outcome.CREATE
+
+    reader = HybridStateReader(api=api, cache=cache)  # type: ignore[arg-type]
+    from arodonata.cpcrud._planner_rule_steps import _build_virtual_rule_from_payload
+
+    for act in plan.actions:
+        v_rule = _build_virtual_rule_from_payload(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            rb_type="access",
+            rule_type="access-rule",
+            uid=f"planned:access-rule:Network:{act.name}",
+            payload=act.payload,
+            position=1,
+            section_uid="sec-dmz" if act.name == "DMZ_SecTop" else None,
+            section_name="DMZ" if act.name == "DMZ_SecTop" else None,
+        )
+        reader.record_virtual_rule(
+            "mds1",
+            "Corp",
+            "access",
+            "Network",
+            v_rule,
+            placement_position=act.payload["position"],
+        )
+
+    paged_after = await reader.get_rulebase("mds1", "Corp", rulebase_type="access", layer="Network")
+    names_in_order = [r.name for r in paged_after.access_rules]
+    assert names_in_order[0] == "Layer_Top"
+    assert names_in_order[1] == "DMZ_SecTop"
+    assert names_in_order[2] == "DMZ_Existing"
+    await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-022-3")
+@pytest.mark.asyncio
+async def test_parent_groups_on_create_exact_icmp_and_https_prior_state() -> None:
+    """SCN-CPCRUD-022-3: Parent groups resolve/depend on CREATE, ICMP matches code exactly, action strips whitespace, and HttpsRuleEntry omits inline-layer."""
+    from arodonata.core.models.rulebase import HttpsRuleEntry
+    from arodonata.core.models.services import CPService
+    from arodonata.cpcrud._planner_helpers import _build_prior_rule_state
+    from arodonata.cpcrud.differ import compute_rule_diff
+    from arodonata.cpcrud.rule_identity import extract_explicit_rule_action
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+    await _seed_fresh_cache(
+        cache,
+        session_uid=api.published_uid,
+        objects=[
+            CPObject(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="h-clash",
+                name="AppGrp",
+                type="group",
+            ),
+        ],
+        services=[
+            CPService(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="icmp-8-1",
+                name="icmp_type8_code1",
+                type="service-icmp",
+                icmp_type=8,
+                icmp_code=1,
+            ),
+        ],
+    )
+    from arodonata.cpcrud.models import DomainStamp
+    from arodonata.cpcrud.state_reader import HybridStateReader
+
+    planner = Planner(
+        api=api,
+        cache=cache,
+        default_mgmt_name="mds1",  # type: ignore[arg-type]
+    )
+    reader = HybridStateReader(api=api, cache=cache)  # type: ignore[arg-type]
+    reader.set_domain_stamp(
+        DomainStamp(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            readable=True,
+            last_session_uid=api.published_uid,
+            last_published_at=datetime(2026, 10, 24, 8, 0, 0),
+        )
+    )
+
+    # 1. Exact ICMP matching: icmp_code=None must NOT match existing service with icmp_code=1
+    no_code_matches = await reader.find_icmp_service("mds1", "Corp", "service-icmp", 8, None)
+    assert no_code_matches == []
+    exact_matches = await reader.find_icmp_service("mds1", "Corp", "service-icmp", 8, 1)
+    assert len(exact_matches) == 1 and exact_matches[0].name == "icmp_type8_code1"
+
+    # 2. Rename group AppGrp -> AppGrp_Renamed via name_resolutions -> CREATE host with groups=["AppGrp"] gets renamed name & depends_on
+    plan = await planner.decide(
+        {
+            "mgmt_name": "mds1",
+            "domain_name": "Corp",
+            "operations": [
+                {
+                    "id": "rename-parent-grp",
+                    "operation": "set",
+                    "type": "group",
+                    "name": "AppGrp",
+                    "new_name": "AppGrp_Renamed",
+                },
+                {
+                    "id": "create-child-host",
+                    "operation": "add",
+                    "type": "host",
+                    "name": "ChildHost",
+                    "ipv4-address": "10.9.9.10",
+                    "groups": ["AppGrp"],
+                },
+            ],
+        },
+        on_name_conflict="update",
+    )
+    grp_act, host_act = plan.actions[0], plan.actions[1]
+    assert grp_act.outcome == Outcome.UPDATE
+    assert grp_act.resolved_name == "AppGrp_Renamed"
+    assert host_act.outcome == Outcome.CREATE
+    assert "rename-parent-grp" in host_act.depends_on
+    assert host_act.payload["groups"] == ["AppGrp_Renamed"]
+
+    # 3. Stripped extract_explicit_rule_action + diff equivalence + HttpsRuleEntry prior_state omits inline-layer
+    assert extract_explicit_rule_action({"action": "  Accept  "}) == "Accept"
+    assert extract_explicit_rule_action({"action": "   "}) is None
+
+    https_existing = HttpsRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layer_uid="l-https",
+        layer_name="HTTPS Inspection",
+        uid="hr-1",
+        name="Inspect_Web",
+        position=1,
+        action="Inspect",
+        inline_layer_uid="ignored-inline-uid",
+    )
+    diffs, upd_payload = compute_rule_diff({"rule_action": "  Inspect  "}, https_existing, rulebase_type="https")
+    assert diffs == {} and upd_payload == {}
+
+    prior = _build_prior_rule_state(https_existing, rulebase_type="https", layer="HTTPS Inspection", package=None)
+    assert "inline-layer" not in prior
     await db.close()

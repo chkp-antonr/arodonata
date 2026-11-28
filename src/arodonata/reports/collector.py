@@ -23,11 +23,10 @@ import arlogi
 from arodonata.core.errors import (
     ChangeReportInputError,
     ServerIdentityError,
-    is_not_found_error,
     redact_sid,
     sanitize_mapping,
 )
-from arodonata.core.models.common import ApiCallResult, parse_cp_publish_timestamp, utc_now
+from arodonata.core.models.common import parse_cp_publish_timestamp, utc_now
 from arodonata.core.ports import ApiPort, ObjectCachePort, RulebaseCachePort, ServiceCachePort, SyncStatePort
 from arodonata.core.telemetry import span_attrs, traced
 from arodonata.reports._collector_changes import (
@@ -276,61 +275,22 @@ async def _resolve_session_bare_uids(
             continue
 
         uid_lookup_count += 1
-        obj_res: ApiCallResult | None = None
-        last_exc: Exception | None = None
-        used_owned_on_call = owned_ctx.sid is not None
-        try:
-            obj_res = await api.api_call(
+
+        async def _call_show_obj(call_sid: str | None, call_ip: str | None, _uid: str = u) -> Any:
+            return await api.api_call(
                 mgmt_name,
                 "show-object",
-                {"uid": u, "details-level": "standard"},
+                {"uid": _uid, "details-level": "standard"},
                 domain=dom_name or None,
-                sid=owned_ctx.sid,
-                server_ip=owned_ctx.server_ip,
+                sid=call_sid,
+                server_ip=call_ip,
             )
-            if not obj_res.success and used_owned_on_call:
-                if is_not_found_error(obj_res.status_code, obj_res.error_code, obj_res.error_message):
-                    obj_res = await api.api_call(
-                        mgmt_name,
-                        "show-object",
-                        {"uid": u, "details-level": "standard"},
-                        domain=dom_name or None,
-                    )
-                else:
-                    err_owned = redact_sid(
-                        obj_res.error_message or obj_res.error_code or "show-object failed",
-                        known_sids=known_sids,
-                    )
-                    owned_ctx.disable(
-                        message=f"OwnedSession failed on show-object for UID {u} ({err_owned}); retrying read-only.",
-                    )
-                    obj_res = await api.api_call(
-                        mgmt_name,
-                        "show-object",
-                        {"uid": u, "details-level": "standard"},
-                        domain=dom_name or None,
-                    )
-        except ServerIdentityError:
-            raise
-        except Exception as exc:
-            if used_owned_on_call:
-                safe_owned_err = redact_sid(str(exc), known_sids=known_sids)
-                owned_ctx.disable(
-                    message=f"OwnedSession error on show-object for UID {u} ({safe_owned_err}); retrying read-only.",
-                )
-                try:
-                    obj_res = await api.api_call(
-                        mgmt_name,
-                        "show-object",
-                        {"uid": u, "details-level": "standard"},
-                        domain=dom_name or None,
-                    )
-                except ServerIdentityError:
-                    raise
-                except Exception as exc2:
-                    last_exc = exc2
-            else:
-                last_exc = exc
+
+        obj_res, last_exc = await owned_ctx.call_with_readonly_fallback(
+            _call_show_obj,
+            operation_label=f"show-object for UID {u}",
+            retry_readonly_on_not_found=True,
+        )
 
         if last_exc is not None:
             safe_err = redact_sid(str(last_exc), known_sids=known_sids)
@@ -443,69 +403,68 @@ async def collect_change_report(
 
         session_meta: dict[str, Any] | None = preloaded_meta
         if session_meta is None:
-            for attempt_sid, attempt_ip in (
-                ((owned_ctx.sid, owned_ctx.server_ip), (None, None)) if owned_ctx.sid is not None else ((None, None),)
-            ):
-                try:
-                    s_res = await api.api_call(
-                        mgmt_name,
-                        "show-session",
-                        {"uid": s_uid},
+
+            async def _call_show_sess(
+                call_sid: str | None,
+                call_ip: str | None,
+                _m: str = mgmt_name,
+                _s: str = s_uid,
+                _d: str = dom_name,
+            ) -> Any:
+                return await api.api_call(
+                    _m,
+                    "show-session",
+                    {"uid": _s},
+                    domain=_d or None,
+                    sid=call_sid,
+                    server_ip=call_ip,
+                )
+
+            s_res, s_exc = await owned_ctx.call_with_readonly_fallback(
+                _call_show_sess,
+                operation_label=f"show-session for {s_uid}",
+            )
+            if s_exc is not None:
+                safe_err = redact_sid(str(s_exc), known_sids=known_sids)
+                warnings.append(
+                    ReportWarning(
+                        code="session_fetch_failed",
+                        mgmt_name=mgmt_name,
                         domain=dom_name or None,
-                        sid=attempt_sid,
-                        server_ip=attempt_ip,
+                        session_uid=s_uid,
+                        message=f"Error fetching session metadata for {s_uid}: {safe_err}",
                     )
-                    if s_res.success and isinstance(s_res.data, dict):
-                        session_meta = s_res.data
-                        raw_responses.append(
-                            RawResponse(
-                                mgmt_name=mgmt_name,
-                                domain=dom_name or None,
-                                session_uid=s_uid,
-                                command="show-session",
-                                payload={"uid": s_uid},
-                                response=sanitize_mapping(s_res.data, known_sids=known_sids),
-                            )
-                        )
-                        break
-                    err_txt = redact_sid(
-                        s_res.error_message or s_res.error_code or "show-session failed",
-                        known_sids=known_sids,
+                )
+                session_meta = {"uid": s_uid}
+            elif s_res is not None and s_res.success and isinstance(s_res.data, dict):
+                session_meta = s_res.data
+                raw_responses.append(
+                    RawResponse(
+                        mgmt_name=mgmt_name,
+                        domain=dom_name or None,
+                        session_uid=s_uid,
+                        command="show-session",
+                        payload={"uid": s_uid},
+                        response=sanitize_mapping(s_res.data, known_sids=known_sids),
                     )
-                    if attempt_sid is not None:
-                        owned_ctx.disable(
-                            message=f"OwnedSession failed on show-session for {s_uid} ({err_txt}); retrying read-only."
-                        )
-                        continue
-                    warnings.append(
-                        ReportWarning(
-                            code="session_fetch_failed",
-                            mgmt_name=mgmt_name,
-                            domain=dom_name or None,
-                            session_uid=s_uid,
-                            message=f"Failed to fetch session metadata for {s_uid}: {err_txt}",
-                        )
+                )
+            else:
+                err_txt = redact_sid(
+                    (s_res.error_message or s_res.error_code or "show-session failed")
+                    if s_res is not None
+                    else "show-session failed",
+                    known_sids=known_sids,
+                )
+                warnings.append(
+                    ReportWarning(
+                        code="session_fetch_failed",
+                        mgmt_name=mgmt_name,
+                        domain=dom_name or None,
+                        session_uid=s_uid,
+                        message=f"Failed to fetch session metadata for {s_uid}: {err_txt}",
                     )
-                    session_meta = {"uid": s_uid}
-                except ServerIdentityError:
-                    raise
-                except Exception as exc:
-                    safe_err = redact_sid(str(exc), known_sids=known_sids)
-                    if attempt_sid is not None:
-                        owned_ctx.disable(
-                            message=f"OwnedSession error on show-session for {s_uid} ({safe_err}); retrying read-only."
-                        )
-                        continue
-                    warnings.append(
-                        ReportWarning(
-                            code="session_fetch_failed",
-                            mgmt_name=mgmt_name,
-                            domain=dom_name or None,
-                            session_uid=s_uid,
-                            message=f"Error fetching session metadata for {s_uid}: {safe_err}",
-                        )
-                    )
-                    session_meta = {"uid": s_uid}
+                )
+                session_meta = {"uid": s_uid}
         if session_meta is None:
             session_meta = {"uid": s_uid}
         s_meta_dict: dict[str, Any] = session_meta
@@ -513,70 +472,69 @@ async def collect_change_report(
         changes_payload: dict[str, Any] = {"to-session": s_uid, "details-level": "full"}
         ops_list: list[dict[str, Any]] = []
         changes_user_name = ""
-        for attempt_sid, attempt_ip in (
-            ((owned_ctx.sid, owned_ctx.server_ip), (None, None)) if owned_ctx.sid is not None else ((None, None),)
-        ):
-            try:
-                ch_res = await api.api_call(
-                    mgmt_name,
-                    "show-changes",
-                    changes_payload,
+
+        async def _call_show_changes(
+            call_sid: str | None,
+            call_ip: str | None,
+            _m: str = mgmt_name,
+            _pl: dict[str, Any] = changes_payload,
+            _d: str = dom_name,
+        ) -> Any:
+            return await api.api_call(
+                _m,
+                "show-changes",
+                _pl,
+                domain=_d or None,
+                sid=call_sid,
+                server_ip=call_ip,
+                wait_for_task=True,
+            )
+
+        ch_res, ch_exc = await owned_ctx.call_with_readonly_fallback(
+            _call_show_changes,
+            operation_label=f"show-changes for {s_uid}",
+        )
+        if ch_exc is not None:
+            safe_err = redact_sid(str(ch_exc), known_sids=known_sids)
+            warnings.append(
+                ReportWarning(
+                    code="changes_fetch_failed",
+                    mgmt_name=mgmt_name,
                     domain=dom_name or None,
-                    sid=attempt_sid,
-                    server_ip=attempt_ip,
-                    wait_for_task=True,
+                    session_uid=s_uid,
+                    message=f"Error fetching changes for session {s_uid}: {safe_err}",
                 )
-                if ch_res.success and isinstance(ch_res.data, dict):
-                    sanitized_ch_data = sanitize_mapping(ch_res.data, known_sids=known_sids)
-                    raw_responses.append(
-                        RawResponse(
-                            mgmt_name=mgmt_name,
-                            domain=dom_name or None,
-                            session_uid=s_uid,
-                            command="show-changes",
-                            payload=changes_payload,
-                            response=sanitized_ch_data,
-                        )
-                    )
-                    ops_list = _parse_change_containers(sanitized_ch_data, session_uid=s_uid)
-                    changes_user_name = _extract_session_user_from_changes(sanitized_ch_data, session_uid=s_uid)
-                    break
-                err_txt = redact_sid(
-                    ch_res.error_message or ch_res.error_code or "show-changes failed",
-                    known_sids=known_sids,
+            )
+        elif ch_res is not None and ch_res.success and isinstance(ch_res.data, dict):
+            sanitized_ch_data = sanitize_mapping(ch_res.data, known_sids=known_sids)
+            raw_responses.append(
+                RawResponse(
+                    mgmt_name=mgmt_name,
+                    domain=dom_name or None,
+                    session_uid=s_uid,
+                    command="show-changes",
+                    payload=changes_payload,
+                    response=sanitized_ch_data,
                 )
-                if attempt_sid is not None:
-                    owned_ctx.disable(
-                        message=f"OwnedSession failed on show-changes for {s_uid} ({err_txt}); retrying read-only."
-                    )
-                    continue
-                warnings.append(
-                    ReportWarning(
-                        code="changes_fetch_failed",
-                        mgmt_name=mgmt_name,
-                        domain=dom_name or None,
-                        session_uid=s_uid,
-                        message=f"Failed to fetch changes for session {s_uid}: {err_txt}",
-                    )
+            )
+            ops_list = _parse_change_containers(sanitized_ch_data, session_uid=s_uid)
+            changes_user_name = _extract_session_user_from_changes(sanitized_ch_data, session_uid=s_uid)
+        else:
+            err_txt = redact_sid(
+                (ch_res.error_message or ch_res.error_code or "show-changes failed")
+                if ch_res is not None
+                else "show-changes failed",
+                known_sids=known_sids,
+            )
+            warnings.append(
+                ReportWarning(
+                    code="changes_fetch_failed",
+                    mgmt_name=mgmt_name,
+                    domain=dom_name or None,
+                    session_uid=s_uid,
+                    message=f"Failed to fetch changes for session {s_uid}: {err_txt}",
                 )
-            except ServerIdentityError:
-                raise
-            except Exception as exc:
-                safe_err = redact_sid(str(exc), known_sids=known_sids)
-                if attempt_sid is not None:
-                    owned_ctx.disable(
-                        message=f"OwnedSession error on show-changes for {s_uid} ({safe_err}); retrying read-only."
-                    )
-                    continue
-                warnings.append(
-                    ReportWarning(
-                        code="changes_fetch_failed",
-                        mgmt_name=mgmt_name,
-                        domain=dom_name or None,
-                        session_uid=s_uid,
-                        message=f"Error fetching changes for session {s_uid}: {safe_err}",
-                    )
-                )
+            )
 
         session_user_name = redact_sid(
             str(s_meta_dict.get("user-name") or s_meta_dict.get("user") or changes_user_name or ""),

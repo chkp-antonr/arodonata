@@ -1615,6 +1615,20 @@ The `arodonata-aibuilder` skill MUST include verified starter templates under `t
 - **THEN** it SHALL resolve and print a directory containing `SKILL.md` using only the Python standard library and without importing third-party CLI packages
 - **AND** Hatchling wheel builds from `pyproject.toml` SHALL include `arodonata/_aibuilder_skill/SKILL.md`
 
+### Requirement: Symlink-Safe Forced Skill Reinstallation and Mode Switching
+
+**ID**: REQ-AIBUILD-009\
+**Intent**: Allow `arodonata-skill install --force` to refresh an existing symlinked skill installation or switch cleanly between symlink and copy modes without false self-overlap errors.\
+**Non-goals**: Permitting project directories that genuinely reside inside the skill source directory (`REQ-AIBUILD-008`).
+
+The overlap guard in `arodonata-skill install` MUST resolve only the parent directory when an existing destination is already a symlink, so `--force` can safely unlink and reinstall symlinked skill targets or switch between `--mode symlink` and `--mode copy`.
+
+#### Scenario: SCN-AIBUILD-009-1 — Forced reinstall and mode switch succeed on an existing skill symlink
+
+- **GIVEN** a target project where `arodonata-skill install --mode symlink` previously installed `.claude/skills/arodonata-aibuilder` and `.agents/skills/arodonata-aibuilder` as symlinks to the skill source
+- **WHEN** `arodonata-skill install --mode symlink --force` or `arodonata-skill install --mode copy --force` executes
+- **THEN** the overlap guard SHALL NOT raise a self-overlap `ValueError`, SHALL replace the existing symlinks cleanly, and SHALL still reject non-`--force` runs with `FileExistsError`
+
 
 ---
 
@@ -2202,6 +2216,34 @@ SQLite cache initialization MUST resolve `file:` URI paths, reject symlinks, and
 - **WHEN** `refresh_objects`/`refresh_services(mode="smart-fast")` or `resolve_target_domains()` runs
 - **THEN** `smart-fast` sync SHALL paginate `show-changes` (or fall back to atomic full reload when `to < total`) so no sessions are dropped before stamping the new head
 - **AND** subsequent `resolve_target_domains()` calls within 5 seconds of the failure SHALL honor the cooldown without issuing an immediate redundant `mode="force"` retry
+
+### Requirement: Fail-Fast Non-Transient Lock Errors, Bounded Incremental Sync, Cooldown Preservation, and Multi-Domain Queries
+
+**ID**: REQ-CACHE-023\
+**Intent**: Prevent non-transient DB faults from causing 15-minute lock spin-waits, bound smart-fast show-changes polling, honor discovery failure cooldowns after invalidation, and honor domains filters in query_objects.\
+**Non-goals**: Altering distributed lock table DDL (`REQ-CACHE-003`) or smart-fast object-type change detection rules (`REQ-CACHE-005`).
+
+Distributed lock operations MUST re-raise non-transient database errors immediately instead of treating them as lock contention. Per-server domain invalidation MUST still honor the 5-second failure cooldown after a subsequent `show-domains` failure. `smart-fast` incremental sync MUST enforce a bounded `show-changes` page ceiling before falling back to full reload. `query_objects()` MUST apply `domains=[...]` across `aggregate="describe"` and multi-domain list/count queries.
+
+#### Scenario: SCN-CACHE-023-1 — Non-transient lock DB errors fail fast and post-invalidation discovery errors honor cooldown
+
+- **GIVEN** a non-transient database error on `arodonata_distributed_locks` or a failing `show-domains` call immediately following `invalidate_domain(mgmt_name, None)`
+- **WHEN** `LockPort.lock()` runs or subsequent `smart` calls invoke `DomainService` within 5 seconds
+- **THEN** non-transient lock database errors SHALL propagate immediately without spinning for `login_max_wait` or masking sync errors as `skipped_domains`
+- **AND** `DomainListRefreshTracker` SHALL honor the 5-second failure cooldown even while the server was previously invalidated
+
+#### Scenario: SCN-CACHE-023-2 — Smart-fast show-changes pagination enforces a page ceiling and falls back to full reload
+
+- **GIVEN** a warm domain where concurrent publishing of untracked entities produces many `show-changes` pages keeping tracked delta count below `max_incremental_changes`
+- **WHEN** `refresh_objects(..., mode="smart-fast")` or `refresh_services(..., mode="smart-fast")` runs
+- **THEN** incremental sync SHALL abort pagination once the `show-changes` page cap is reached and fall back to an atomic type-scoped full reload
+
+#### Scenario: SCN-CACHE-023-3 — query_objects honors domains filter in describe and when domain_name is also supplied
+
+- **GIVEN** cached inventory across `"Domain1"`, `"Domain2"`, and `"Domain3"`
+- **WHEN** `query_objects()` is called with `domains=["Domain1", "Domain2"]` and `aggregate="describe"`, or with `domain_name="Domain1", domains=["Domain1", "Domain2"]`
+- **THEN** `describe` SHALL evaluate cold-cache state and aggregate totals strictly across `"Domain1"` and `"Domain2"`
+- **AND** list/count queries SHALL return rows from both `"Domain1"` and `"Domain2"` rather than dropping sibling domains
 
 
 ---
@@ -2924,6 +2966,28 @@ Top-level `import arodonata` MUST succeed in base installations lacking the opti
 - **WHEN** the script service or client facade executes the operation
 - **THEN** all script `ApiPort` calls SHALL include the active `WriteSession` `sid` and `server_ip`
 - **AND** `ArodonataClient.publish_staged_session` and `stream_publish_staged_session` SHALL forward `baseline_readable`, `baseline_session_uid`, and `baseline_published_at` without raising `TypeError`
+
+### Requirement: Deterministic Resource Disposal and ExceptionGroup Secret Scrubbing
+
+**ID**: REQ-CLIENT-022\
+**Intent**: Guarantee transport and database disposal when session logouts fail on shutdown and prevent ExceptionGroup sub-exceptions or token fields from leaking secrets.\
+**Non-goals**: Changing OpenTelemetry provider neutrality (`REQ-CLIENT-015`) or session-keepalive intervals (`REQ-SESS-016`).
+
+`ArodonataClient.close()` and underlying client teardown MUST execute `transport.close()` and owned `db.close()` inside `try/finally` blocks while isolating per-server `logout_all()` errors. Exception-chain scrubbing for telemetry MUST recurse into `BaseExceptionGroup.exceptions`, and redaction helpers MUST mask `tokens` / `*_token` / `*_tokens` keys and JSON `"session_id"` / `"passwd"` values.
+
+#### Scenario: SCN-CLIENT-022-1 — Client close disposes transport and database even when logout_all raises
+
+- **GIVEN** an `ArodonataClient` with active sessions across multiple servers where one server raises `ServerIdentityError` or `ValidationError` during `logout_sid()`
+- **WHEN** `await client.close()` (or context-manager exit) runs
+- **THEN** `logout_all()` SHALL attempt best-effort logout for all remaining servers before propagating any `ServerIdentityError`
+- **AND** both the HTTP transport session and owned database engine SHALL be closed deterministically in `finally` blocks
+
+#### Scenario: SCN-CLIENT-022-2 — Telemetry scrubbing recurses into BaseExceptionGroup and redacts extended token and JSON secret patterns
+
+- **GIVEN** an `ExceptionGroup` containing a sub-exception with a raw secret or JSON `"session_id"`/`"passwd"` payload, or a mapping containing `tokens` / `refresh_token`
+- **WHEN** `@traced` telemetry exception scrubbing or `redact_sid()` / `sanitize_mapping()` runs
+- **THEN** nested exceptions inside `BaseExceptionGroup.exceptions` SHALL be scrubbed before OpenTelemetry span recording
+- **AND** `"session_id"`, `"passwd"`, `"tokens"`, and `*_token` / `*_tokens` / `*_api_keys` entries SHALL be masked
 
 
 ---
@@ -3751,6 +3815,53 @@ Virtual rule overlays MUST preserve renamed indices, anchor created rules before
 - **THEN** resolved rule positions SHALL NOT emit `planned:` placeholder UIDs and SHALL record `depends_on` to the anchor rule
 - **AND** rule renames SHALL populate `resolved_name` and preserve planned `target_uid` for `depends_on` / failure-skipping, while chained `{add, remove: ["Any"]}` patches on non-traffic cells SHALL strip `"Any"` from virtual state
 
+### Requirement: Strict Unscoped Staged Owner Isolation and Pre-Takeover Staleness Validation
+
+**ID**: REQ-CPCRUD-021\
+**Intent**: Prevent scoped callers from adopting unscoped empty-owner_key staged sessions and prevent failed stale-plan checks from disconnecting or hijacking active Check Point sessions.\
+**Non-goals**: Changing explicit `allow_foreign=True` administrative override behavior (`REQ-CPCRUD-017`).
+
+Staged-session ownership verification MUST compare `staged_entry.owner_key == caller_owner_key` unconditionally so scoped callers cannot adopt unscoped (`""`) staged entries when `allow_foreign=False`, and direct-SID verification MUST enforce `known_creator_mismatch`. `publish_staged_session(allow_stale=False)` MUST verify baseline presence and domain-head staleness after provenance checks and BEFORE `take-over-session` or `disconnect-active-session` runs.
+
+#### Scenario: SCN-CPCRUD-021-1 — Scoped caller cannot adopt unscoped staged session without allow_foreign=True
+
+- **GIVEN** Caller A stages a session (`no_publish=True, keep_session=True`) without `AuthContext`/`UserContext` (`owner_key=""`)
+- **WHEN** Caller B with a non-empty `AuthContext` or `UserContext` calls `publish_staged_session` or `discard_staged_session` with `allow_foreign=False`
+- **THEN** `Executor` SHALL refuse with `foreign_session_refused` (or `known_creator_mismatch` on direct-SID mismatch) without reusing Caller A's live SID or baseline
+
+#### Scenario: SCN-CPCRUD-021-2 — Stale-plan rejection executes before take-over-session and force_disconnect
+
+- **GIVEN** a staged session whose baseline is missing or whose domain head drifted since staging
+- **WHEN** `publish_staged_session(..., allow_stale=False, force_disconnect=True)` is invoked
+- **THEN** `Executor` SHALL verify provenance first, reject with `stale_plan` before invoking `take-over-session` or disconnecting an active holder, and leave any direct SID intact
+
+### Requirement: Rule Namespace Isolation, Section-Scoped Virtual Rules, Parent-Group Dependencies, and Exact ICMP Matching
+
+**ID**: REQ-CPCRUD-022\
+**Intent**: Eliminate cross-namespace rule/object pollution, intra-plan virtual rule section/layer collisions, missing parent-group dependencies on CREATE, and lossy ICMP code matching.\
+**Non-goals**: Changing Check Point template JSON schema keywords (`REQ-CPCRUD-001`).
+
+CPCRUD MUST isolate rule renames and failures from object/service `name_resolutions` and failed object-name sets. Virtual rules MUST carry `target_key`-scoped UIDs, `section_name`/`section_uid` (with `'top'` anchor support), and scoped `DELETE` keys. CREATE steps MUST resolve `groups` via `name_resolutions` with `depends_on` tracking, and `find_icmp_service()` MUST require exact `(icmp_type, icmp_code)` equality when `icmp_code` is `None`.
+
+#### Scenario: SCN-CPCRUD-022-1 — Rule renames and failures stay isolated from objects and across policy layers
+
+- **GIVEN** a plan with same-named rules across `LayerA` and `LayerB` alongside a network object sharing that name
+- **WHEN** a rule in `LayerB` is renamed or fails while `LayerA` rules and object-referencing rules/groups are planned
+- **THEN** `LayerB`'s rule rename or failure SHALL NOT rewrite or skip object references or cross-layer rule actions, while within-layer `DELETE -> CREATE` retains `depends_on`
+
+#### Scenario: SCN-CPCRUD-022-2 — Section-scoped virtual rules anchor cleanup ordering and CREATE resolves parent groups
+
+- **GIVEN** a plan creating a section cleanup rule and allow rule at `{"bottom": "DMZ"}` (plus `{"top": "DMZ"}`), and a host with `groups=["OldParent"]` after renaming `"OldParent"`
+- **WHEN** `Planner.decide()` generates the execution plan
+- **THEN** the allow rule SHALL anchor `{"above": "<cleanup_rule>"}` and `'top'` virtual rules SHALL stay at the top of `"DMZ"`
+- **AND** CREATE `groups` payloads SHALL resolve `"OldParent"` to its new name and emit `depends_on` / failure propagation for parent groups
+
+#### Scenario: SCN-CPCRUD-022-3 — All-codes ICMP service lookup does not match code-specific ICMP services
+
+- **GIVEN** a domain containing a code-specific ICMP service (e.g., type `3`, code `1`) and no all-codes type `3` service (`icmp_code=None`)
+- **WHEN** a plan declares all-codes `icmp/3` under `on_ip_conflict="reuse"`
+- **THEN** `CPCRUD` SHALL NOT reuse the code-specific service and SHALL plan creation of the all-codes ICMP service
+
 
 ---
 
@@ -4293,6 +4404,27 @@ Shared SQL topology refreshes (`apply_overlay=False`) MUST exclude active `Write
 - **THEN** Phases 1–3 SHALL honor `"*"` annotations and Phase 3 SHALL honor `trust_static_topology=False`
 - **AND** `find_affected_gateways()` SHALL evaluate all tied ECMP live-route interfaces (`eth1` and `eth2`) without alphabetical truncation or false same-prefix self-matches
 
+### Requirement: Broadened Topology SID Scrubbing, Gateway-Wide Annotations, and Strict Bundle Failure Isolation
+
+**ID**: REQ-TOPO-026\
+**Intent**: Prevent bare Global WriteSession or cached RO SID leaks across topology/sync error paths, honor gateway-wide ('*', '*') annotations, and prevent failed VSX bundle tasks from flipping followers to success=True.\
+**Non-goals**: Changing Gaia route parsing rules (`REQ-TOPO-025`) or topology scoring weights (`REQ-TOPO-010`).
+
+Topology and sync error-redaction paths MUST include both cached read-only SIDs and server-wide active `WriteSession` SIDs (including `'Global'`) in `known_sids`. Gateway-wide `('*', '*')` `TopologyAnnotation` records MUST apply `disposition` and IPAM metadata across candidate matching, reconciliation, and IPAM prefix export. Failed VSX `run-script` tasks with `error_code=None` MUST resolve to `"vsx_bundle_run_failed"` so coalesced followers are never flipped to `success=True`.
+
+#### Scenario: SCN-TOPO-026-1 — Server-wide WriteSession and cached RO SIDs are redacted and failed VSX bundles stay failed
+
+- **GIVEN** an active `'Global'` `WriteSession` or cached read-only SID on `"mds1"`, or a failed VSX bundle script task with `error_code=None` containing a per-VS error marker
+- **WHEN** topology refresh, CLI route collection, or `DomainSyncCoordinator` records an error, or `extract_vs_slice_from_bundle()` parses the failed bundle
+- **THEN** bare SIDs SHALL be scrubbed from logs, `GatewayCliResult`, `GatewayRouteCollectionStatus`, `DomainSyncFailedEvent`, and `last_error`
+- **AND** `extract_vs_slice_from_bundle()` SHALL emit `error_code="vsx_bundle_run_failed"` so follower VSs remain `success=False`
+
+#### Scenario: SCN-TOPO-026-2 — Gateway-wide ('*', '*') TopologyAnnotation disposition and IPAM fields take effect
+
+- **GIVEN** a persisted `TopologyAnnotation` for `gw-dr-1` with default `interface_name="*"` and `cidr_or_range="*"`, `disposition="standby_dynamic"` (or `"ignore"`), and `zone`/`site`/`comment` metadata
+- **WHEN** `find_affected_gateways()`, `export_topology_prefixes()`, or `reconcile_gateway_topology()` executes
+- **THEN** the gateway-wide disposition and IPAM fields SHALL apply as fallback whenever no more-specific interface or CIDR annotation matches
+
 
 ---
 
@@ -4783,6 +4915,20 @@ Importing `arodonata.testing` and running `mock_server` MUST succeed in clean wh
 - **THEN** `show-changes` deltas SHALL emit resolved `{uid, name, type}` summaries for `inline-layer`
 - **AND** `_restore_to_baseline()` SHALL inspect `result.error_code` without raising `AttributeError`
 
+### Requirement: Fork-Baseline Staged Change Diffing Under Concurrent Publishes
+
+**ID**: REQ-ITEST-024\
+**Intent**: Ensure the stateful replay emulator's `show-changes` delta for uncommitted staged sessions reflects only that session's own mutations relative to its fork baseline rather than concurrent published changes.\
+**Non-goals**: Altering `handle_publish` rebase semantics (`REQ-ITEST-010`).
+
+When computing `show-changes(to-session=<uid>)` for an uncommitted staged write session in `FileReplayApiMock`, the emulator MUST diff the session's overlay against its captured fork `base_snapshot` (when present) rather than live published `_domain_data`.
+
+#### Scenario: SCN-ITEST-024-1 — Concurrent publish does not fabricate bogus deletions in another staged session's show-changes
+
+- **GIVEN** Session A stages a new host in domain `"Branch"` (capturing `base_snapshot`) and Session B concurrently adds and publishes a different host in `"Branch"`
+- **WHEN** `show-changes(to-session=<session_a_uid>)` is invoked against `FileReplayApiMock`
+- **THEN** the returned delta SHALL report only Session A's added host and SHALL NOT report Session B's concurrently published host as deleted
+
 
 ---
 
@@ -5199,6 +5345,27 @@ MCP `change_report` MUST cap total `session_uids`, charge live quota proportiona
 - **THEN** capacity checks, eviction selection, and slot reservation SHALL execute atomically without `MAX_STORED_PLANS` overflow or `KeyError`
 - **AND** `plan_store` / `last_report_by_caller` SHALL only be written after staging succeeds, and concurrent operations on an in-flight staged key SHALL be rejected
 
+### Requirement: Pre-Validation Quota Enforcement, Global Smart Quota Accounting, Dynamic Rulebase Discovery, and Paginated Live Collections
+
+**ID**: REQ-MCP-020\
+**Intent**: Close MCP live quota bypasses before domain validation and on include_global=True smart calls, enable domain-omitted show_rulebase discovery/sync, and paginate live object/service lookups.\
+**Non-goals**: Changing configured `general_tool_rate_limit_per_minute` or `live_tool_rate_limit_per_minute` defaults (`REQ-MCP-012`).
+
+MCP `list_objects` and `list_services` MUST enforce type caps (`<= 20`) and live fan-out quotas before live domain refresh, and `cache_control` MUST deduplicate domains and roll back quota on `> 50` domains. Smart quota checks MUST include `'Global'` when `include_global=True`. `show_rulebase` MUST resolve domains dynamically when `domain` is omitted, and live `list_objects` / `list_services` MUST paginate via `api_query()` for `names`/`uids` or multi-type queries.
+
+#### Scenario: SCN-MCP-020-1 — Upfront caps precede live domain refresh and include_global=True smart calls charge exhausted live quota
+
+- **GIVEN** a cold DB or a cache where local domains are warm while `'Global'` is cold and `live` quota is exhausted
+- **WHEN** a caller invokes `list_objects` with `> 20` types / `live` quota overflow, `cache_control` with `> 50` domains, or `list_objects(..., include_global=True, cache_mode="smart")`
+- **THEN** `list_objects` SHALL reject before executing live `show-domains`, `cache_control` SHALL roll back pre-charged quota, and `include_global=True` smart calls SHALL enforce `live` quota for cold `'Global'`
+
+#### Scenario: SCN-MCP-020-2 — Domain-omitted show_rulebase resolves real domains and live collections paginate cleanly
+
+- **GIVEN** cached or cold domains on an MDSM or single-domain SmartCenter and a domain with `> 500` objects
+- **WHEN** `show_rulebase()` is called with `domain=None` (catalog or package/layer mode) or `list_objects(..., cache_mode="live")` queries `names`/`uids` or multiple types
+- **THEN** `show_rulebase()` SHALL discover real domains or resolve the target package/layer domain without querying nonexistent `"default"`
+- **AND** live `list_objects` / `list_services` SHALL paginate via `api_query()` so objects past index 500 and multi-type offset pages are returned accurately
+
 
 ---
 
@@ -5442,6 +5609,27 @@ Rulebase and section matching MUST fall back to name comparisons ONLY when the t
 - **WHEN** `fetch_paged_rulebase()` or `RulebaseSource.filter_rulebase()` runs
 - **THEN** `fetch_paged_rulebase()` SHALL create its own traced span with exception SID sanitization rather than mutating parent spans per page
 - **AND** IP/CIDR filtering SHALL match objects using canonical `subnet_mask` and normalized range bounds
+
+### Requirement: UID-Strict Single-Package Layer Resolution and Explicit Global Layer Classification
+
+**ID**: REQ-RULE-012\
+**Intent**: Prevent Global/Local layer name collisions and `Global*`-prefixed local layer names from corrupting single-package rulebase sync and SmartConsole numbering.\
+**Non-goals**: Altering placeholder expansion offsets (`REQ-RULE-003`) or rule pagination limits (`REQ-RULE-005`).
+
+Single-package rulebase collection MUST match embedded package layer metadata by exact UID precedence before falling back to layer name when UIDs do not conflict. Global-layer classification MUST honor explicit `is-global` booleans and explicit non-Global `domain` metadata before applying the `"global*"` name-prefix heuristic.
+
+#### Scenario: SCN-RULE-012-1 — Single-package sync distinguishes Local and Global layers sharing the same name
+
+- **GIVEN** a policy package containing both a Global layer and a Local layer named `"Network"` with distinct UIDs
+- **WHEN** `get_package_rulebase(..., cache_mode="smart")` triggers single-package slice collection
+- **THEN** resolving the Local `"Network"` layer SHALL match its own UID metadata rather than the Global `"Network"` dict
+- **AND** `number_package_rulebase()` SHALL preserve the Local `"Network"` layer as a candidate local domain layer for placeholder expansion
+
+#### Scenario: SCN-RULE-012-2 — Explicit local domain or is-global=False overrides name-prefix heuristic
+
+- **GIVEN** a local layer named `"Global_Internet"` carrying `domain={"name": "Corp", "domain-type": "domain"}` or `is-global=False`
+- **WHEN** rulebase collection classifies the layer
+- **THEN** the layer SHALL be classified as local (`is_global=False`) and included in local package rulebase numbering
 
 
 ---
@@ -5786,6 +5974,28 @@ All login, logout, domain failover, and stale-session cleanup requests for hostn
 - **THEN** `SessionCleaner` SHALL log a scrubbed warning, continue discarding remaining stale sessions on `"mds1"` if `show-sessions` succeeded, and proceed to clean `"mds2"`
 - **AND** `ServerIdentityError` SHALL still propagate immediately without suppression
 
+### Requirement: Pinned HTTP Failover, Explicit-SID Identity Preservation, and Fail-Visible Session Cleanup
+
+**ID**: REQ-SESS-018\
+**Intent**: Close remaining hostname TLS identity bypasses during HTTP-response login failover and explicit-SID API calls, and surface unsuccessful cleanup responses accurately.\
+**Non-goals**: Altering max-sessions eviction thresholds (`REQ-SESS-011`) or read-only SID pool capacities (`REQ-SESS-001`).
+
+HTTP-response domain failover during login MUST resolve switched targets through pinned IP resolution with `tls_identity_host` preserved, and cold-cache hostname detection MUST compare canonicalized hosts. Explicit-SID `api_call(..., server_ip=None)` MUST preserve `tls_identity_host` from the configured or cached target host. `SessionCleaner` MUST log a scrubbed warning and return `False` when `show-sessions` returns `success=False`.
+
+#### Scenario: SCN-SESS-018-1 — HTTP login failover and explicit-SID api_call preserve pinned IP and tls_identity_host
+
+- **GIVEN** a hostname-configured MDS `"mgmt.example.com"` with a hostname-bound TLS pin and an external or failover session SID
+- **WHEN** domain login encounters HTTP `err_domain_not_active` failover to a hostname or `api_call(..., sid=external_sid, server_ip=None)` executes
+- **THEN** the client SHALL resolve and connect to the pinned IP with `tls_identity_host` preserved for TLS verification
+- **AND** cold-cache non-failover login rejections on hostname/IPv6 servers SHALL trigger CMA IP discovery properly
+
+#### Scenario: SCN-SESS-018-2 — Failed show-sessions response returns False with scrubbed warning during cleanup
+
+- **GIVEN** `SessionCleaner.cleanup_server_sessions()` runs against a server returning `ApiCallResult(success=False)` for `show-sessions`
+- **WHEN** startup cleanup or max-sessions recovery evaluates the result
+- **THEN** `cleanup_server_sessions()` SHALL log a SID-scrubbed warning and return `False` instead of silently returning `True`
+- **AND** `LoginCoordinator` max-sessions recovery SHALL NOT issue a futile retry login based on a false `True` cleanup result
+
 
 ---
 
@@ -6030,3 +6240,25 @@ All TLS pin lookups, known-host persistence, connection pooling, target resoluti
 - **WHEN** cumulative response reading exceeds the effective `read_timeout` budget
 - **THEN** the transport SHALL abort reading and raise `ApiTimeoutError(phase="read", request_sent=True)` without automatic resend
 - **AND** the host connection pool entry SHALL be evicted so the slow-trickle stream cannot outlive distributed lock TTLs
+
+### Requirement: Port-Aware TLS Pin Binding, Canonical Discovery Rate Limits, and Bounded Recovery Paging
+
+**ID**: REQ-TRANS-010\
+**Intent**: Ensure non-default management ports honor port-less TLS pins, discovery traffic shares canonical per-IP rate limits, and boundary recovery paging obeys configured ceilings.\
+**Non-goals**: Changing explicit `host:port=fingerprint` parsing precedence (`REQ-TRANS-002`) or default pagination page sizes (`REQ-CONFIG-009`).
+
+Port-less entries in `ARODONATA_TLS_FINGERPRINTS` MUST bind to `settings.mgmt_port` rather than hardcoded port `443`. MDS topology discovery MUST acquire rate-limiter slots on the resolved canonical server IP rather than raw hostnames. Boundary-swap duplicate recovery in `api_query()` MUST enforce `max_query_pages` and `max_query_objects` ceilings.
+
+#### Scenario: SCN-TRANS-010-1 — Port-less TLS pin matches non-default mgmt_port and discovery uses resolved IP rate slot
+
+- **GIVEN** a server configured with `mgmt_port=8443`, hostname `"mgmt.example.com"` resolving to `"10.0.0.50"`, and port-less pin `"10.0.0.50=<LEGIT_FP>"`
+- **WHEN** the client connects to `"10.0.0.50:8443"` and executes MDS domain discovery
+- **THEN** `TrustPolicy` SHALL bind the pin to `"10.0.0.50:8443"` and reject mismatched certificates instead of falling back to TOFU or cross-host pins
+- **AND** MDS discovery SHALL acquire its `RateLimiter` slot under canonical `"10.0.0.50"` rather than `"mgmt.example.com"`
+
+#### Scenario: SCN-TRANS-010-2 — Boundary-swap pagination recovery enforces max_query_pages and max_query_objects
+
+- **GIVEN** `max_query_pages=2` and `max_query_objects=5` during `api_query()` pagination across concurrent modifications
+- **WHEN** page 2 returns a boundary-swap duplicate UID and triggers a boundary recovery window request
+- **THEN** `api_query()` SHALL count the recovery request against `max_query_pages` and check recovered items against `max_query_objects`
+- **AND** exceeding either limit SHALL return `ApiQueryResult(success=False, error_code="paging_limit_exceeded")`

@@ -469,6 +469,7 @@ class ClientInventoryMixin(ClientLifecycleMixin):
         *,
         mgmt_name: str | None = None,
         domain_name: str | None = None,
+        domains: Sequence[str] | None = None,
         include_global: bool = True,
     ) -> dict[str, Any]:
         """Return progressive-disclosure schema and summary counts for cached objects and services."""
@@ -476,6 +477,7 @@ class ClientInventoryMixin(ClientLifecycleMixin):
         return await self._search_service.describe_objects(
             mgmt_name=mgmt_name,
             domain_name=domain_name,
+            domains=domains,
             include_global=include_global,
         )
 

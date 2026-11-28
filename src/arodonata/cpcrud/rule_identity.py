@@ -154,15 +154,23 @@ DEFAULT_RULE_ACTION_BY_TYPE: dict[str, str] = {
 }
 
 
-def resolve_desired_rule_action(spec: Mapping[str, Any], rulebase_type: str = "access") -> str:
-    """Resolve the desired Check Point rule action, defaulting fail-closed per `rulebase_type`."""
+def extract_explicit_rule_action(spec: Mapping[str, Any]) -> str | None:
+    """Extract stripped explicit Check Point rule action (`rule_action` or non-lifecycle `action`), or `None`."""
     raw_act = spec.get("rule_action")
     if raw_act is None and "action" in spec:
         cand = spec["action"]
         if isinstance(cand, str) and cand.lower() not in ("present", "absent", "add", "set", "update", "delete"):
             raw_act = cand
+    if raw_act is None:
+        return None
+    cleaned = str(raw_act).strip()
+    return cleaned or None
+
+
+def resolve_desired_rule_action(spec: Mapping[str, Any], rulebase_type: str = "access") -> str:
+    """Resolve the desired Check Point rule action, defaulting fail-closed per `rulebase_type`."""
     default_act = DEFAULT_RULE_ACTION_BY_TYPE.get(rulebase_type, "Drop")
-    return str(raw_act or default_act).strip()
+    return extract_explicit_rule_action(spec) or default_act
 
 
 def encode_track_for_rulebase(value: Any, rulebase_type: str) -> Any:

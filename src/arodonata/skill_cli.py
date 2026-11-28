@@ -70,7 +70,10 @@ def install_skill(
     destinations = [proj / TARGET_SUBDIRS[key] / SKILL_NAME for key in target_keys]
 
     for dest in destinations:
-        if _paths_overlap(src, dest.resolve(strict=False)):
+        resolved_dest = (
+            (dest.parent.resolve(strict=False) / dest.name) if dest.is_symlink() else dest.resolve(strict=False)
+        )
+        if _paths_overlap(src, resolved_dest):
             raise ValueError(f"Destination {dest} overlaps with skill source directory {src}")
 
     # Validate all targets up front before mutating the project directory.

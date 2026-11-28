@@ -1628,3 +1628,108 @@ async def test_smart_fast_show_changes_pagination_fallback_and_discovery_failure
     assert show_domains_calls == 2
 
     await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-023-2")
+@pytest.mark.asyncio
+async def test_try_incremental_sync_caps_show_changes_pages_and_falls_back() -> None:
+    """SCN-CACHE-023-2: try_incremental_sync bounds show-changes pagination by max_query_pages and falls back."""
+    from arodonata.core.models.objects import CPObject
+    from arodonata.core.services._typed_cache_sync import try_incremental_sync
+    from arodonata.core.services.sync_coordinator import DomainProbeResult
+
+    clock = [datetime(2026, 11, 28, 12, 0, 0)]
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = CoordinatorFakeApi()
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="secret",
+        cache_ttl=3600,
+        max_incremental_changes=500,
+        max_query_pages=2,
+    )
+    dom = DomainInfo(mgmt_name="mds1", uid="d1", name="Corp", active_ip="10.1.0.1", active_mds_ip="10.0.0.1")
+    await cache.upsert_domains([dom])
+    existing_state = DomainSyncState(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        scope="objects",
+        item_type="host",
+        last_published_at=datetime(2026, 10, 23, 12, 0, 0),
+        last_session_uid="sess-1",
+        synced_at=clock[0],
+        status="ok",
+        object_count=0,
+    )
+    await cache.upsert_sync_state(existing_state)
+    api.published_sessions["Corp"] = {
+        "uid": "sess-2",
+        "publish-time": {"iso-8601": "2026-10-23T12:10:00Z"},
+    }
+
+    show_changes_calls = 0
+
+    async def _endless_advancing_changes(
+        mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kwargs: Any
+    ) -> ApiCallResult:
+        nonlocal show_changes_calls
+        if command == "show-changes":
+            show_changes_calls += 1
+            offset = int((payload or {}).get("offset", 0))
+            return ApiCallResult(
+                success=True,
+                data={
+                    "tasks": [
+                        {
+                            "task-details": [
+                                {
+                                    "from": offset + 1,
+                                    "to": offset + 1,
+                                    "total": 100,
+                                    "changes": [{"added-objects": [{"uid": f"h-{offset}", "type": "host"}]}],
+                                }
+                            ]
+                        }
+                    ]
+                },
+            )
+        return await CoordinatorFakeApi.api_call(api, mgmt_name, command, payload, **kwargs)
+
+    api.api_call = _endless_advancing_changes  # type: ignore[method-assign]
+
+    probe = DomainProbeResult(
+        mgmt_name="mds1",
+        domain=dom,
+        stale_types=["host"],
+        fresh_types=[],
+        existing_states={"host": existing_state},
+        remote_published_at=datetime(2026, 10, 23, 12, 10, 0),
+        remote_session_uid="sess-2",
+    )
+
+    async def _noop_emit(_ev: Any) -> None:
+        return None
+
+    async def _get_cached(_m: str, _d: str, _t: list[str]) -> list[CPObject]:
+        return []
+
+    async def _apply_diff(*_args: Any) -> None:
+        return None
+
+    res = await try_incremental_sync(
+        scope="objects",
+        probe=probe,
+        emit=_noop_emit,
+        api=api,
+        settings=settings,
+        now_fn=lambda: clock[0],
+        model_from_cp_dict=CPObject.from_cp_dict,
+        get_cached_by_type=_get_cached,
+        apply_diff_fn=_apply_diff,
+    )
+    assert res is None
+    assert show_changes_calls == 2
+    await db.close()

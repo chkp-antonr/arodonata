@@ -44,7 +44,11 @@ from arodonata.cpcrud._executor_helpers import (
 from arodonata.cpcrud._executor_helpers import (
     _resolve_executor_owner_key as _resolve_executor_owner_key,
 )
-from arodonata.cpcrud._planner_helpers import _extract_group_references, _extract_rule_references
+from arodonata.cpcrud._planner_helpers import (
+    _extract_group_references,
+    _extract_parent_group_references,
+    _extract_rule_references,
+)
 from arodonata.cpcrud.models import (
     ActionResult,
     ApplyReport,
@@ -336,12 +340,14 @@ async def _execute_batch_action(
         and act.name in runtime_failed_names
     ):
         broken_deps.append(act.name)
-    if act.object_type in ("group", "service-group"):
-        grp_refs = _extract_group_references(act.desired_spec)
-        broken_deps.extend(sorted(r for r in grp_refs if r in runtime_failed_names))
-    elif act.object_type.endswith("-rule"):
+    if act.object_type.endswith("-rule"):
         rule_refs = _extract_rule_references(act.desired_spec)
         broken_deps.extend(sorted(r for r in rule_refs if r in runtime_failed_names))
+    else:
+        entity_refs = _extract_parent_group_references(act.desired_spec)
+        if act.object_type in ("group", "service-group"):
+            entity_refs |= _extract_group_references(act.desired_spec)
+        broken_deps.extend(sorted(r for r in entity_refs if r in runtime_failed_names))
 
     if broken_deps:
         dep_err = f"Skipped due to failed dependency at runtime: {', '.join(dict.fromkeys(broken_deps))}"
