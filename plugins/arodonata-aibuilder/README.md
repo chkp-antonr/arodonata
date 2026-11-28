@@ -4,49 +4,36 @@ Multi-agent skill and verified starter bundle for building, securing, and offlin
 
 > New to Python or AI-assisted scripting? Read the step-by-step Check Point administrator walkthrough in [docs/guides/ai-builder-developer-guide.md](../../docs/guides/ai-builder-developer-guide.md).
 
-## Quick Start (Recommended: Project-Local Install)
+## Quick Start (Recommended: Project-Local Install from PyPI)
 
-Install the skill inside a specific automation project so it only activates for Check Point work (no global clutter):
+Install `arodonata` in your automation project and run the bundled pure-Python `arodonata-skill install` CLI (no `arodonata_v2` Git clone, no `npx`, and works with either `uv` or standard `venv` + `pip`):
 
 ```bash
-# 1. Create a project directory (do NOT build scripts inside arodonata_v2 itself)
+# Create a dedicated project directory (do NOT build scripts inside arodonata_v2 itself)
 mkdir -p ~/Code/cp-automation && cd ~/Code/cp-automation
 
-# 2. Link the skill for Claude Code (or use cp -R instead of ln -s for shared Git repos)
-mkdir -p .claude/skills
-ln -s /path/to/arodonata_v2/plugins/arodonata-aibuilder/skills/arodonata-aibuilder \
-  .claude/skills/arodonata-aibuilder
+# Option B (uv project):
+uv init --python 3.13 && uv add arodonata arlogi && uv add --dev pytest pytest-asyncio ruff mypy
+uv run arodonata-skill install
 
-# 3. Also link for Antigravity, Codex CLI, Cursor, or Gemini CLI (optional)
-mkdir -p .agents/skills
-ln -s ../../.claude/skills/arodonata-aibuilder .agents/skills/arodonata-aibuilder
+# Option A (single-file PEP 723 script with uv, no uv init needed):
+uvx --from arodonata arodonata-skill install
+
+# Option C (standard venv + pip, no uv / no npx):
+python3.13 -m venv .venv && .venv/bin/pip install arodonata arlogi pytest pytest-asyncio
+.venv/bin/arodonata-skill install
+# (Or `.venv/bin/python -m arodonata.skill_cli install` on any OS)
 ```
 
-If `.claude/skills/arodonata-aibuilder` is a local symlink rather than a copied folder, add `.claude/skills/` and `.agents/skills/` to your project `.gitignore`.
+By default, `arodonata-skill install` uses `--target both --mode copy`, installing standalone copies into both `.claude/skills/arodonata-aibuilder` (Claude Code) and `.agents/skills/arodonata-aibuilder` (Antigravity, Codex CLI, Cursor, Gemini CLI). Pass `--force` after upgrading `arodonata`, `--target claude|agents` to restrict targets, or `--mode symlink` if you prefer linking into your `.venv` (if using symlinks, add `.claude/skills/` and `.agents/skills/` to `.gitignore`).
 
-## Python Environment Options
+## Python Environment Notes
 
-Pick whichever workflow fits your task:
+- **Single-file PEP 723 script with `uv`**: `uv run --env-file .env my_audit_script.py --dry-run`
+- **Multi-file `uv` project**: `uv run --env-file .env cp-tool ...` and `uv run pytest`
+- **Standard Python `venv` + `pip`**: `set -a && source .env && set +a && .venv/bin/python my_audit_script.py --dry-run`
 
-- **Option A — Single-file PEP 723 script with `uv` (no `uv init` needed)**:
-
-  ```bash
-  uv run --env-file .env my_audit_script.py --dry-run
-  ```
-
-- **Option B — Multi-file `uv` project (CLI + `pytest` suite)**:
-
-  ```bash
-  uv init --python 3.13 && uv add arodonata arlogi && uv add --dev pytest pytest-asyncio ruff mypy
-  ```
-
-- **Option C — Standard Python `venv` + `pip` (without `uv`)**:
-
-  ```bash
-  python3.13 -m venv .venv && .venv/bin/pip install arodonata arlogi pytest pytest-asyncio
-  ```
-
-*(To test unreleased `master_v2` features before a PyPI release, install from your local clone: `uv add --editable /path/to/arodonata_v2` or `.venv/bin/pip install -e /path/to/arodonata_v2`.)*
+*(For contributors testing unreleased `master_v2` changes from a local `arodonata_v2` clone: `uv add --editable /path/to/arodonata_v2` or `.venv/bin/pip install -e /path/to/arodonata_v2`, then run `arodonata-skill install --mode symlink --force`.)*
 
 ## What Is Included
 

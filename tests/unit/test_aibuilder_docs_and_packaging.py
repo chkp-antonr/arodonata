@@ -59,7 +59,7 @@ def _collect_nav_md_paths(node: Any) -> list[str]:
 
 @pytest.mark.spec("SCN-AIBUILD-001-1")
 def test_wheel_and_sdist_exclude_ai_builder_plugins_and_notebooklm() -> None:
-    """Verify wheel targets only `src/arodonata` and sdist excludes `plugins/` and `docs-notebooklm/`."""
+    """Verify wheel bundles `arodonata/_aibuilder_skill` while excluding manifests and `docs-notebooklm/`."""
     pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     hatch_targets = pyproject_data["tool"]["hatch"]["build"]["targets"]
 
@@ -67,10 +67,21 @@ def test_wheel_and_sdist_exclude_ai_builder_plugins_and_notebooklm() -> None:
     assert wheel_cfg["packages"] == ["src/arodonata"]
     wheel_includes = [str(entry).strip("/") for entry in wheel_cfg.get("include", [])]
     assert not any(item.startswith(("plugins", "docs-notebooklm")) for item in wheel_includes)
+    assert wheel_cfg["force-include"] == {
+        "plugins/arodonata-aibuilder/skills/arodonata-aibuilder": "arodonata/_aibuilder_skill"
+    }
 
     sdist_cfg = hatch_targets["sdist"]
     normalized_excludes = {str(entry).strip("/") for entry in sdist_cfg.get("exclude", [])}
     assert {"plugins", "docs-notebooklm", "docs/_html", "openspec", "examples"}.issubset(normalized_excludes)
+    assert sdist_cfg["force-include"] == {
+        "plugins/arodonata-aibuilder/skills/arodonata-aibuilder": (
+            "plugins/arodonata-aibuilder/skills/arodonata-aibuilder"
+        )
+    }
+
+    scripts_cfg = pyproject_data["project"]["scripts"]
+    assert scripts_cfg["arodonata-skill"] == "arodonata.skill_cli:main"
 
 
 @pytest.mark.spec("SCN-AIBUILD-002-1")
@@ -258,7 +269,7 @@ def _collect_hatchling_build_paths(repo_root: Path) -> tuple[list[str], list[str
 
 @pytest.mark.spec("SCN-AIBUILD-001-2")
 def test_built_wheel_and_sdist_exclude_populated_plugins_and_notebooklm() -> None:
-    """Verify real Hatchling wheel and sdist file sets exclude populated `plugins/` and `docs-notebooklm/`."""
+    """Verify Hatchling wheel/sdist bundle skill assets cleanly while excluding plugin manifests and docs-notebooklm."""
     plugin_root = REPO_ROOT / "plugins" / "arodonata-aibuilder"
     assert (plugin_root / "plugin.json").is_file()
     assert (plugin_root / "README.md").is_file()
@@ -268,13 +279,24 @@ def test_built_wheel_and_sdist_exclude_populated_plugins_and_notebooklm() -> Non
 
     assert wheel_files
     assert "arodonata/__init__.py" in wheel_files
+    assert "arodonata/skill_cli.py" in wheel_files
+    assert "arodonata/_aibuilder_skill/SKILL.md" in wheel_files
+    assert "arodonata/_aibuilder_skill/references/sdk-quickref.md" in wheel_files
+    assert "arodonata/_aibuilder_skill/templates/cli_script_pep723.py" in wheel_files
     assert all(path.startswith("arodonata/") or ".dist-info/" in path for path in wheel_files)
-    assert not any(path.startswith(("plugins/", "docs-notebooklm/")) for path in wheel_files)
+    assert not any(path.startswith(("plugins/", "docs-notebooklm/", "openspec/", "examples/")) for path in wheel_files)
+    assert not any(path.endswith(("plugin.json", ".claude-plugin/plugin.json")) for path in wheel_files)
 
     assert sdist_files
     assert "pyproject.toml" in sdist_files
     assert "src/arodonata/__init__.py" in sdist_files
-    assert not any(Path(path).parts[0] in {"plugins", "docs-notebooklm"} for path in sdist_files if Path(path).parts)
+    assert "plugins/arodonata-aibuilder/skills/arodonata-aibuilder/SKILL.md" in sdist_files
+    assert "plugins/arodonata-aibuilder/plugin.json" not in sdist_files
+    assert "plugins/arodonata-aibuilder/.claude-plugin/plugin.json" not in sdist_files
+    assert "plugins/arodonata-aibuilder/README.md" not in sdist_files
+    assert not any(
+        Path(path).parts[0] in {"docs-notebooklm", "openspec", "examples"} for path in sdist_files if Path(path).parts
+    )
 
 
 @pytest.mark.spec("SCN-AIBUILD-004-1")
@@ -529,3 +551,80 @@ def test_scn_aibuild_007_1_replay_docs_and_governance_ports_match_sdk() -> None:
             "RulebaseCachePort",
         ):
             assert port_name in text, f"{doc_name} missing port reference {port_name!r}"
+
+
+@pytest.mark.spec("SCN-AIBUILD-008-1")
+def test_arodonata_skill_install_cli_defaults_both_and_guards_overwrites(tmp_path: Path) -> None:
+    """SCN-AIBUILD-008-1: `arodonata-skill install` populates `.claude/skills` and `.agents/skills` cleanly."""
+    from arodonata.skill_cli import main
+
+    proj = tmp_path / "cp-project"
+    proj.mkdir()
+
+    # 1. Default install -> both targets, copy mode
+    assert main(["install", "--project", str(proj)]) == 0
+    claude_dest = proj / ".claude" / "skills" / "arodonata-aibuilder"
+    agents_dest = proj / ".agents" / "skills" / "arodonata-aibuilder"
+    for dest in (claude_dest, agents_dest):
+        assert dest.is_dir() and not dest.is_symlink()
+        assert (dest / "SKILL.md").is_file()
+        assert (dest / "references" / "sdk-quickref.md").is_file()
+        assert (dest / "templates" / "cli_script_pep723.py").is_file()
+
+    # 2. Second run without --force refuses before mutating existing directories
+    marker = claude_dest / "MARKER.txt"
+    marker.write_text("keep", encoding="utf-8")
+    assert main(["install", "--project", str(proj)]) == 1
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+    # 3. --force updates cleanly
+    assert main(["install", "--project", str(proj), "--force"]) == 0
+    assert not marker.exists()
+
+    # 4. Single-target & symlink overrides work cleanly
+    proj_sym = tmp_path / "cp-symlink"
+    proj_sym.mkdir()
+    assert main(["install", "--project", str(proj_sym), "--target", "claude", "--mode", "symlink"]) == 0
+    sym_claude = proj_sym / ".claude" / "skills" / "arodonata-aibuilder"
+    assert sym_claude.is_symlink()
+    assert (sym_claude / "SKILL.md").is_file()
+    assert not (proj_sym / ".agents").exists()
+
+    proj_agents = tmp_path / "cp-agents"
+    proj_agents.mkdir()
+    assert main(["install", "--project", str(proj_agents), "--target", "agents"]) == 0
+    assert (proj_agents / ".agents" / "skills" / "arodonata-aibuilder" / "SKILL.md").is_file()
+    assert not (proj_agents / ".claude").exists()
+
+
+@pytest.mark.spec("SCN-AIBUILD-008-2")
+def test_arodonata_skill_path_resolves_packaged_and_editable_via_stdlib(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """SCN-AIBUILD-008-2: `resolve_skill_source_dir()` prefers packaged `_aibuilder_skill`, falls back to checkout, and works standalone."""
+    from arodonata.skill_cli import main, resolve_skill_source_dir
+
+    # 1. Editable repo checkout resolution + `path` subcommand
+    repo_src = resolve_skill_source_dir()
+    assert repo_src == REPO_ROOT / "plugins" / "arodonata-aibuilder" / "skills" / "arodonata-aibuilder"
+    assert (repo_src / "SKILL.md").is_file()
+    assert main(["path"]) == 0
+    assert Path(capsys.readouterr().out.strip()) == repo_src
+
+    # 2. Packaged wheel layout preference (`arodonata/_aibuilder_skill/SKILL.md`)
+    fake_pkg = tmp_path / "site-packages" / "arodonata"
+    packaged_skill = fake_pkg / "_aibuilder_skill"
+    packaged_skill.mkdir(parents=True)
+    (packaged_skill / "SKILL.md").write_text("---\nname: arodonata-aibuilder\n---\n", encoding="utf-8")
+    assert resolve_skill_source_dir(package_root=fake_pkg) == packaged_skill.resolve()
+
+    # 3. `python -m arodonata.skill_cli path` runs with stdlib-only environment
+    proc = subprocess.run(
+        [sys.executable, "-m", "arodonata.skill_cli", "path"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert Path(proc.stdout.strip()) == repo_src

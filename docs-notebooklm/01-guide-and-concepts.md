@@ -2367,41 +2367,39 @@ Loading the `arodonata-aibuilder` skill teaches the coding agent three key habit
 
 ## 1. Preparing Your New Project Folder (Project-Local Setup)
 
-Always create a **dedicated folder** for each automation tool outside the `arodonata_v2` repository itself. Linking the skill inside that project (instead of globally across your whole computer) keeps non-Check-Point repositories clean and lets teams pin or copy the exact skill version they want.
+Always create a **dedicated folder** for each automation tool outside the `arodonata_v2` repository itself. Installing `arodonata` into that project (via `uv` or standard `venv` + `pip`) already brings the `arodonata-aibuilder` skill with it—no Git clone of `arodonata_v2`, no Node.js/`npx`, and no global skill clutter required.
 
-### Step 1A — Create the directory and link the skill (Claude Code example)
+### Step 1A — Create the directory and choose your Python environment (`uv` vs. standard `venv`)
 
-Replace `/path/to/arodonata_v2` with the local path where you cloned `arodonata_v2` (for example `/Users/antonr/Code/2026/arodonata_v2`):
+Pick the option that fits your host (corporate jump hosts without `uv` can use Option C with plain Python):
+
+| Option | Best for | Environment setup | How you run scripts & tests |
+| --- | --- | --- | --- |
+| **A. Single-file `uv` (no `uv init`)** | Quick read-only audits, CSV/JSON inventory reports, scheduled one-off scripts | `mkdir -p ~/Code/cp-hotfix-audit && cd ~/Code/cp-hotfix-audit` (dependencies live in the script's `# /// script` PEP 723 header) | `uv run --env-file .env audit.py` |
+| **B. Multi-file `uv` project (`uv init`)** | Tools with CLI subcommands, CPCRUD plans, HTML/Markdown reports, and a `pytest` suite | `mkdir -p ~/Code/cp-hotfix-audit && cd ~/Code/cp-hotfix-audit && uv init --python 3.13 && uv add arodonata arlogi && uv add --dev pytest pytest-asyncio ruff mypy` | `uv run --env-file .env cp-tool ...` and `uv run pytest` |
+| **C. Standard `venv` + `pip` (no `uv`)** | Corporate hosts or air-gapped jump servers with only Python + `pip` | `mkdir -p ~/Code/cp-hotfix-audit && cd ~/Code/cp-hotfix-audit && python3.13 -m venv .venv && .venv/bin/pip install arodonata arlogi pytest pytest-asyncio` | `set -a && source .env && set +a && .venv/bin/python audit.py` and `.venv/bin/pytest` |
+
+### Step 1B — Install the bundled `arodonata-aibuilder` skill into the project
+
+Run the pure-Python `arodonata-skill install` command matching your environment:
 
 ```bash
-mkdir -p ~/Code/cp-hotfix-audit && cd ~/Code/cp-hotfix-audit
+# Option B (uv project):
+uv run arodonata-skill install
 
-# Option 1 (personal workstation): symlink into the project for Claude Code
-mkdir -p .claude/skills
-ln -s /path/to/arodonata_v2/plugins/arodonata-aibuilder/skills/arodonata-aibuilder \
-  .claude/skills/arodonata-aibuilder
+# Option A (PEP 723 single-file script with uvx, no uv init needed):
+uvx --from arodonata arodonata-skill install
 
-# Optional: also expose the same skill to Antigravity / Codex CLI / Cursor / Gemini CLI
-mkdir -p .agents/skills
-ln -s ../../.claude/skills/arodonata-aibuilder .agents/skills/arodonata-aibuilder
+# Option C (standard venv + pip, no uv / no npx):
+.venv/bin/arodonata-skill install
+# Or explicitly via Python module (works on Windows/macOS/Linux):
+.venv/bin/python -m arodonata.skill_cli install
 ```
 
-**When to copy (`cp -R`) instead of symlinking (`ln -s`)?**
+By default, `arodonata-skill install` uses `--target both --mode copy`, placing standalone copies in both `.claude/skills/arodonata-aibuilder` (Claude Code) and `.agents/skills/arodonata-aibuilder` (Antigravity, Codex CLI, Cursor, Gemini CLI):
 
-- Use `ln -s` when working locally on one machine: your script project automatically sees updated `sdk-quickref.md` and quirk notes whenever you pull `arodonata_v2`. Add `.claude/skills/` and `.agents/skills/` to `.gitignore` so personal symlinks are not committed.
-- Use `cp -R /path/to/arodonata_v2/plugins/arodonata-aibuilder/skills/arodonata-aibuilder .claude/skills/arodonata-aibuilder` when pushing the project to a shared team repository so teammates do not need `arodonata_v2` checked out on their laptops.
-
-### Step 1B — Choose your Python environment (`uv` vs. standard `venv`)
-
-Pick the option that fits what you are building:
-
-| Option | Best for | Setup commands | How you run scripts & tests |
-| --- | --- | --- | --- |
-| **A. Single-file `uv` (no `uv init`)** | Quick read-only audits, CSV/JSON inventory reports, scheduled one-off scripts | None! The script itself declares dependencies inside a `# /// script` header (PEP 723). | `uv run --env-file .env audit.py` |
-| **B. Multi-file `uv` project (`uv init`)** | Tools with CLI subcommands, CPCRUD plans, HTML/Markdown reports, and a `pytest` suite | `uv init --python 3.13 && uv add arodonata arlogi && uv add --dev pytest pytest-asyncio ruff mypy` | `uv run --env-file .env cp-tool ...` and `uv run pytest` |
-| **C. Standard `venv` + `pip` (no `uv`)** | Corporate hosts or jump servers where `uv` is not installed | `python3.13 -m venv .venv && .venv/bin/pip install arodonata arlogi pytest pytest-asyncio` | `set -a && source .env && set +a && .venv/bin/python audit.py` and `.venv/bin/pytest` |
-
-> **Note on unreleased `master_v2` features**: Until the next PyPI release publishes recent additions (`Asset` classification fields and Wave 10–12 fixes), point a local test project at your checked-out `arodonata_v2` clone: `uv add --editable /path/to/arodonata_v2` (or `.venv/bin/pip install -e /path/to/arodonata_v2`).
+- **Works everywhere**: copied files survive `.venv` rebuilds, work without symlinks across Windows/macOS/Linux, and can be committed to a team repo without requiring collaborators to have `.venv` or `arodonata_v2` paths matching yours.
+- **Updating after `arodonata` upgrade**: re-run `arodonata-skill install --force` (add `--target claude` or `--target agents` if you only want one directory, or `--mode symlink` if you prefer linking into your `.venv`).
 
 ### Step 1C — Add `.gitignore` before creating `.env`
 
@@ -2416,11 +2414,12 @@ __pycache__/
 *.db
 state/
 logs/
-.claude/skills/
-.agents/skills/
+# Optional: uncomment if you want personal/generated agent skill copies untracked
+# .claude/skills/
+# .agents/skills/
 ```
 
-*(Remove `.claude/skills/` and `.agents/skills/` from `.gitignore` only if you intentionally copied the skill with `cp -R` to share it with your team.)*
+*(Leave `.claude/skills/` and `.agents/skills/` tracked when you want teammates cloning the repo to get the exact pinned `arodonata-aibuilder` skill out of the box.)*
 
 ---
 
@@ -2680,8 +2679,8 @@ Inspect stdout and `./logs/*.jsonl` to confirm formatting, filtering, domain lis
 | `ServerIdentityError` / TLS fingerprint mismatch | Certificate changed or `--port 8443` mock server regenerated an ephemeral cert while `tofu` stored an older one. | For `CheckPointReplayHttpServer`, use `ARODONATA_TLS_TRUST=lab-memory` in `.env.mock`. For real servers, verify the new cert SHA-256 fingerprint out-of-band before updating `tls_known_hosts.json` or `ARODONATA_TLS_FINGERPRINTS`. |
 | `generic_err_object_read_only` | Script tried mutating an object owned by the MDSM `Global` domain. | Filter out `Global` for domain writes (`include_global=False`) or route global changes explicitly. |
 | `CLINFR0771` / Gaia configuration locked | Another admin/session holds the Gaia `clish` config database lock. | Ask the agent to respect `CLINFR0771` (fail safely or `lock database override` only when explicitly authorized) and never run `clish` without `< /dev/null`. |
-| Claude Code doesn't trigger `arodonata-aibuilder` automatically | Skill folder wasn't linked at `.claude/skills/arodonata-aibuilder` inside CWD, or `claude` started outside the project root. | `cd` into your project root, verify `ls .claude/skills/arodonata-aibuilder/SKILL.md`, and start prompts with `"Use the arodonata-aibuilder skill..."`. |
-| Signatures in skill look older than `arodonata_v2` | `arodonata_v2` was updated on disk or references weren't rebuilt. | In `arodonata_v2`, run `uv run python docs/scripts/build_notebooklm_docs.py` (symlinked projects get updates automatically; copied `cp -R` skills need re-copying). |
+| Claude Code doesn't trigger `arodonata-aibuilder` automatically | Skill folder wasn't installed at `.claude/skills/arodonata-aibuilder` inside CWD, or `claude` started outside the project root. | `cd` into your project root, run `arodonata-skill install`, verify `ls .claude/skills/arodonata-aibuilder/SKILL.md`, and start prompts with `"Use the arodonata-aibuilder skill..."`. |
+| Signatures in skill look older than installed `arodonata` | Project skill copy is from an older `arodonata` version. | Run `arodonata-skill install --force` (via `uv run`, `uvx --from arodonata`, or `.venv/bin/arodonata-skill`) to refresh `.claude/skills/` and `.agents/skills/` from the installed wheel. |
 
 
 ---
@@ -2817,6 +2816,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- **ai-builder,cli,packaging**: Bundled `plugins/arodonata-aibuilder/skills/arodonata-aibuilder/` inside the `arodonata` wheel (`arodonata/_aibuilder_skill/`, excluded `docs-notebooklm/` and plugin manifests) and added pure-stdlib `arodonata-skill` (`python -m arodonata.skill_cli`) with `install` (default `--target both --mode copy` for `.claude/skills/` and `.agents/skills/`, `--force` overwrite guard, `--mode symlink`, no `npx`/`uv`/repo clone required) and `path` subcommands (`REQ-AIBUILD-001`, `REQ-AIBUILD-008`).
+
+### Changed
+
+- **ai-builder,docs**: Updated `docs/guides/ai-builder-developer-guide.md`, `plugins/arodonata-aibuilder/README.md`, and `README.md` to make `arodonata-skill install` the primary project-local setup workflow across `uv`, PEP 723/`uvx`, and standard `venv + pip`, and synced `add-bundled-skill-installer` into `openspec/specs/ai-builder/spec.md`.
 
 ## v2.7.0 (2026-11-28)
 
