@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **ai-builder,cli,packaging**: Bundled `plugins/arodonata-aibuilder/skills/arodonata-aibuilder/` inside the `arodonata` wheel (`arodonata/_aibuilder_skill/`, excluded `docs-notebooklm/` and plugin manifests) and added pure-stdlib `arodonata-skill` (`python -m arodonata.skill_cli`) with `install` (default `--target both --mode copy` for `.claude/skills/` and `.agents/skills/`, `--force` overwrite guard, `--mode symlink`, no `npx`/`uv`/repo clone required) and `path` subcommands (`REQ-AIBUILD-001`, `REQ-AIBUILD-008`).
+
+### Changed
+
+- **ai-builder,docs**: Updated `docs/guides/ai-builder-developer-guide.md`, `plugins/arodonata-aibuilder/README.md`, and `README.md` to make `arodonata-skill install` the primary project-local setup workflow across `uv`, PEP 723/`uvx`, and standard `venv + pip`, and synced `add-bundled-skill-installer` into `openspec/specs/ai-builder/spec.md`.
+
 ## v2.7.0 (2026-11-28)
 
 ### Feat

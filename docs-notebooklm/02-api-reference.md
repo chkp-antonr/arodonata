@@ -4,7 +4,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 
 ## Package Map
 
-- **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 1 module(s)
+- **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
 - **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 59 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 29 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
@@ -25,6 +25,28 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 Arodonata v2 — Async-first Python SDK for Check Point Management & MDSM.
 
 _No public classes or functions in this module._
+
+### `arodonata/skill_cli.py`
+
+Pure-stdlib CLI to locate and install the bundled ``arodonata-aibuilder`` skill into a project.
+
+#### Module-Level Functions
+
+##### `def resolve_skill_source_dir(*, package_root: Path | None = None) -> Path`
+
+Resolve the bundled ``arodonata-aibuilder`` skill directory (wheel first, then editable repo checkout).
+
+##### `def install_skill(*, project_dir: Path, target: Literal['both', 'claude', 'agents'] = 'both', mode: Literal['copy', 'symlink'] = 'copy', force: bool = False, source_dir: Path | None = None) -> list[Path]`
+
+Install the bundled ``arodonata-aibuilder`` skill into project-local agent directories.
+
+##### `def build_parser() -> argparse.ArgumentParser`
+
+Construct the CLI argument parser for ``arodonata-skill``.
+
+##### `def main(argv: Sequence[str] | None = None) -> int`
+
+Entry point for ``arodonata-skill`` and ``python -m arodonata.skill_cli``.
 
 
 ---
