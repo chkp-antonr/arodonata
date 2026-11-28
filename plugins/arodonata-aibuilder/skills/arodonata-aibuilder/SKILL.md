@@ -72,7 +72,10 @@ When scaffolding a project or asked to create `.env` (for example, `"create .env
    - Auth mode (`api_key` vs. `username`/`password`);
    - TLS verification mode (`tofu`, `pinned`, or `lab-memory`);
    - Whether persistent SQLite cache (`ARODONATA_DATABASE_URL`) or `cprid_script_mode` (`inline` / `repository`) is needed.
-3. Generate `.env.example`, `.env.mock` (safe `offline-replay-placeholder`), and `.env` (with `chmod 600 .env` on POSIX) containing the filled non-secret settings and **blank or commented secret lines** (`ARODONATA_API_KEY=`, `ARODONATA_PASSWORD=`, `CP_KEY_*=`).
+3. Generate `.env.example`, `.env.mock` (safe `offline-replay-placeholder`), and `.env` (with `chmod 600 .env` on POSIX) following strict syntax & clarity rules:
+   - **Strict `.env` syntax**: Every non-blank line MUST start with `#` (comment) or be a valid `KEY=VALUE` assignment — NEVER use `***`, `;`, `//`, or Markdown bullets/headings inside `.env` files.
+   - **Minimal, mode-specific `.env`**: Include ONLY the variables needed for the operator's chosen mode (for example, omit `ARODONATA_USERNAME`/`ARODONATA_PASSWORD` when API key auth is selected, and omit `ARODONATA_API_KEY` when credential auth is selected) instead of leaving confusing commented-out alternatives, with blank secret lines (`ARODONATA_API_KEY=`, `ARODONATA_PASSWORD=`, `CP_KEY_*=`).
+   - **Zero-warning validation**: After writing `.env`, `.env.example`, and `.env.mock`, verify every non-blank line is `#` or `KEY=VALUE` and that `python-dotenv` parses the file with zero warnings before handing off.
 4. **NEVER ask or offer to let the user paste real API keys, passwords, or private keys into chat.** Always instruct the user to open `.env` locally in their editor to enter secrets on the exact line number(s).
 5. End the `.env` setup reply with a complete **How to Run Against Live / Lab Check Point** block matched to the project's environment (`uv run --env-file .env ...` vs. `set -a && source .env && set +a && .venv/bin/python ...`, or direct `.venv/bin/python ...` when `load_dotenv()` is wired):
    - Safe connection/config check (`--help` and `--dry-run`);
