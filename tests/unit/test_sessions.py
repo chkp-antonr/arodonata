@@ -1975,3 +1975,167 @@ async def test_session_cleaner_resilient_to_transient_show_sessions_and_discard_
         await client._session_cleaner.cleanup_server_sessions("mds1")
 
     await client.close(logout=False)
+
+
+@pytest.mark.spec("SCN-SESS-018-1")
+async def test_http_failover_and_explicit_sid_preserve_pinned_ip_and_tls_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-SESS-018-1: HTTP failover, cold-cache hostname detection, and explicit-SID api_call preserve tls_identity_host."""
+    from arodonata.core.errors import CertificateMismatchError
+
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    der_mds, fp_mds = _make_der("mds")
+    der_cma, fp_cma = _make_der("cma")
+    der_rogue, fp_rogue = _make_der("rogue")
+
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="mds.example.local",
+        api_key="secret",
+        tls_trust="pinned",
+        tls_known_hosts_path=str(tmp_path / "known_failover.json"),
+        tls_fingerprints=f"mds.example.local:443={fp_mds},cma2.example.local:443={fp_cma},10.0.9.99:443={fp_rogue}",
+        database_url="sqlite+aiosqlite:///:memory:",
+    )
+    trust_policy = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "known_failover.json",
+        pinned_fingerprints=settings.tls_fingerprints,
+    )
+    transport = ApiTransport(
+        settings,
+        trust_policy=trust_policy,
+        peer_cert_getter=lambda host, _port: der_cma if host == "10.0.5.20" else der_mds,
+        request_sender=server.sender,
+    )
+    executed_hosts: list[tuple[str, str, str | None]] = []
+    orig_execute = transport.execute
+
+    async def _recording_execute(
+        host: str,
+        command: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        port: int = 443,
+        sid: str | None = None,
+        timeout: float | None = None,
+        tls_identity_host: str | None = None,
+        session_scope: str | None = None,
+    ) -> Any:
+        executed_hosts.append((host, command, tls_identity_host))
+        return await orig_execute(
+            host,
+            command,
+            payload,
+            port=port,
+            sid=sid,
+            timeout=timeout,
+            tls_identity_host=tls_identity_host,
+            session_scope=session_scope,
+        )
+
+    transport.execute = _recording_execute  # type: ignore[method-assign]
+    client = AMgmtClient(
+        settings,
+        transport=transport,
+        trust_policy=trust_policy,
+        monotonic_fn=rig.monotonic,
+        now_fn=rig.now,
+        sleep_fn=rig.sleep,
+    )
+    await client._db.initialize()
+
+    def _dns(host: str, *_a: Any, **_k: Any) -> list[Any]:
+        if host == "mds.example.local":
+            return [(2, 1, 6, "", ("10.0.5.10", 443))]
+        if host == "cma2.example.local":
+            return [(2, 1, 6, "", ("10.0.5.20", 443))]
+        raise OSError(f"Unresolvable {host}")
+
+    monkeypatch.setattr("socket.getaddrinfo", _dns)
+
+    # Cold-cache hostname login gets err_domain_not_active -> MDS resolves Corp active_ip="cma2.example.local"
+    server.handlers.extend(
+        [
+            (400, {"code": "err_domain_not_active", "message": "not active on MDS"}),
+            (200, {"sid": "sys-ro-sid", "uid": "u-sys"}),
+            (
+                200,
+                {
+                    "objects": [
+                        {
+                            "uid": "dom-corp",
+                            "name": "Corp",
+                            "domain-type": "domain",
+                            "servers": [{"ipv4-address": "cma2.example.local", "active": True}],
+                        }
+                    ]
+                },
+            ),
+            (200, {"sid": "corp-ro-sid", "uid": "u-corp"}),
+        ]
+    )
+    sid, resolved_ip = await client.login_coordinator.get_readonly_session("mds1", "Corp")
+    assert sid == "corp-ro-sid"
+    assert resolved_ip == "10.0.5.20"
+    assert client.login_coordinator.get_tls_identity_host("mds1", sid) == "cma2.example.local"
+    assert ("10.0.5.20", "login", "cma2.example.local") in executed_hosts
+
+    # Explicit external SID with server_ip=None preserves tls_identity_host="cma2.example.local"
+    executed_hosts.clear()
+    server.handlers.append((200, {"objects": []}))
+    res = await client.api_call("mds1", "show-hosts", {}, domain="Corp", sid="external-sid-1", server_ip=None)
+    assert res.success is True
+    assert executed_hosts == [("10.0.5.20", "show-hosts", "cma2.example.local")]
+    # Verify wrong cert against pinned identity_host raises CertificateMismatchError
+    with pytest.raises(CertificateMismatchError):
+        trust_policy.verify_der("10.0.5.20", 443, der_rogue, identity_host="cma2.example.local")
+
+    await client.close(logout=False)
+
+
+@pytest.mark.spec("SCN-SESS-018-2")
+async def test_session_cleaner_returns_false_with_warning_when_show_sessions_fails(tmp_path: Path) -> None:
+    """SCN-SESS-018-2: SessionCleaner logs scrubbed warning and returns False on show-sessions success=False."""
+    from arodonata.adapters.checkpoint import target_resolver as tr_mod
+
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    await client._db.initialize()
+
+    warnings: list[str] = []
+    orig_warn = tr_mod.logger.warning
+    tr_mod.logger.warning = lambda msg, **_kw: warnings.append(str(msg))  # type: ignore[method-assign]
+    try:
+        server.handlers.extend(
+            [
+                (200, {"sid": "clean-sid-403", "uid": "u-clean"}),  # cleaner login
+                (403, {"code": "err_forbidden", "message": "Access denied for sid=clean-sid-403"}),  # show-sessions
+                (200, {"message": "OK"}),  # cleaner logout
+            ]
+        )
+        ok = await client._session_cleaner.cleanup_server_sessions("mds1")
+        assert ok is False
+        assert any("show-sessions failed" in w for w in warnings)
+        assert all("clean-sid-403" not in w for w in warnings)
+
+        # LoginCoordinator max-sessions recovery must NOT issue a futile retry login when cleanup returned False
+        server.handlers.extend(
+            [
+                (400, {"code": "generic_err_max_sessions", "message": "Maximum number of sessions"}),  # initial login
+                (200, {"sid": "clean-sid-403-2", "uid": "u-clean-2"}),  # cleaner login
+                (500, {"message": "Internal server error"}),  # show-sessions fails
+                (200, {"message": "OK"}),  # cleaner logout
+            ]
+        )
+        with pytest.raises(AuthenticationError):
+            await client.login_coordinator.create_dedicated_session("mds1", "Corp")
+        login_calls = [c for c in server.calls if c["command"] == "login"]
+        # Only 1 failed login + 2 cleaner logins (from the two cleanup runs), NO retry login!
+        assert len(login_calls) == 3
+    finally:
+        tr_mod.logger.warning = orig_warn  # type: ignore[method-assign]
+        await client.close(logout=False)

@@ -134,20 +134,23 @@ def register_object_tools(
         client = client_getter()
         eff_mgmt = resolve_mgmt_name(client, mgmt_name)
         mode, is_live = _normalize_cache_mode(cache_mode, default="smart")
-        eff_domain = await validate_domain_or_fail(client, eff_mgmt, domain, allow_refresh=(mode != "cache"))
         normalized_types = list(dict.fromkeys(normalizer(t) for t in types if t and t.strip())) if types else None
         if normalized_types and len(normalized_types) > 20:
             rollback_active_quota_if_needed()
             raise ToolFailure(
                 f"list_{scope} supports at most 20 unique types per request (got {len(normalized_types)}).",
                 mgmt_name=eff_mgmt,
-                domain=eff_domain,
+                domain=domain,
             )
 
         if is_live:
             live_types = normalized_types or list(default_types)
             if len(live_types) > 1:
                 consume_live_quota_if_needed(cost=len(live_types))
+        eff_domain = await validate_domain_or_fail(client, eff_mgmt, domain, allow_refresh=(mode != "cache"))
+
+        if is_live:
+            live_types = normalized_types or list(default_types)
             live_envelope = await _fetch_live_collection(
                 client,
                 eff_mgmt=eff_mgmt,
@@ -172,6 +175,7 @@ def register_object_tools(
             scope,
             mode,
             item_types=normalized_types or list(default_types),
+            include_global=include_global,
         )
         rows = await fetcher(
             mgmt_name=eff_mgmt,
@@ -377,7 +381,9 @@ def register_object_tools(
 
         # When filtering by `parent`, load all domain assets first so parent -> member_uids can be resolved
         mode = await _upgrade_uninitialized_cache_mode(client, eff_mgmt, eff_domain, "assets", mode)
-        await _enforce_live_quota_if_sync_required(client, eff_mgmt, eff_domain, "assets", mode)
+        await _enforce_live_quota_if_sync_required(
+            client, eff_mgmt, eff_domain, "assets", mode, include_global=include_global
+        )
         all_assets = await client.get_gateways(
             mgmt_name=eff_mgmt,
             domain=eff_domain,
@@ -466,6 +472,7 @@ def register_object_tools(
                 "objects",
                 upgraded_obj,
                 domains=target_domains,
+                include_global=include_global,
             )
         if want_search_assets:
             upgraded_asset = await _upgrade_uninitialized_cache_mode(
@@ -480,6 +487,7 @@ def register_object_tools(
                 "assets",
                 upgraded_asset,
                 domains=target_domains,
+                include_global=include_global,
             )
         result = await client.search_objects(
             query,
@@ -617,6 +625,7 @@ def register_object_tools(
                     upgraded,
                     domains=domains,
                     item_types=q_types,
+                    include_global=include_global,
                 )
 
         eff_limit = max(1, min(int(limit), 1000))

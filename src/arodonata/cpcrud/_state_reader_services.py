@@ -153,7 +153,7 @@ class _ServiceLookupMixin(_HybridStateReaderBase):
         for s in services:
             if s.icmp_type != icmp_type:
                 continue
-            if icmp_code is not None and s.icmp_code != icmp_code:
+            if s.icmp_code != icmp_code:
                 continue
             matches.append(s)
         return matches

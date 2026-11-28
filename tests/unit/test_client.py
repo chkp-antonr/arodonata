@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -947,3 +948,77 @@ async def test_standalone_mutate_object_discards_without_publish_on_api_failure(
             assert res.error_message == "Bad IP"
         assert "publish" not in seen_cmds
         assert seen_cmds.count("discard") == 3
+
+
+@pytest.mark.spec("SCN-CLIENT-022-1")
+async def test_client_close_disposes_transport_and_db_when_logout_all_raises(tmp_path: Path) -> None:
+    """SCN-CLIENT-022-1: close() isolates per-server logout errors and always closes transport and owned DB."""
+    from arodonata.adapters.checkpoint.client import AMgmtClient
+    from arodonata.core.errors import CertificateMismatchError
+
+    settings = ArodonataSettings(
+        mgmt_names=["mds1", "mds2"],
+        mgmt_servers=["10.0.0.1", "10.0.0.2"],
+        api_keys=["secret-1", "secret-2"],
+        database_url="sqlite+aiosqlite:///:memory:",
+        tls_trust="tofu",
+        tls_known_hosts_path=str(tmp_path / "known.json"),
+    )
+    amgmt = AMgmtClient(settings)
+    await amgmt.initialize(run_startup_cleanup=False)
+
+    amgmt.login_coordinator._active_dedicated_sids[("mds1", "sid-1")] = "10.0.0.1"
+    amgmt.login_coordinator._active_dedicated_sids[("mds2", "sid-2")] = "10.0.0.2"
+
+    logged_out_servers: list[str] = []
+    transport_closed = False
+    db_closed = False
+
+    async def _fake_logout_sid(mgmt_name: str, sid: str, *, server_ip: str | None = None) -> bool:
+        logged_out_servers.append(mgmt_name)
+        if mgmt_name == "mds1":
+            raise CertificateMismatchError("pinned cert mismatch on mds1")
+        return True
+
+    async def _fake_transport_close() -> None:
+        nonlocal transport_closed
+        transport_closed = True
+
+    orig_db_close = amgmt.db.close
+
+    async def _fake_db_close() -> None:
+        nonlocal db_closed
+        db_closed = True
+        await orig_db_close()
+
+    amgmt.login_coordinator.logout_sid = _fake_logout_sid  # type: ignore[method-assign]
+    amgmt.transport.close = _fake_transport_close  # type: ignore[method-assign]
+    amgmt.db.close = _fake_db_close  # type: ignore[method-assign]
+
+    with pytest.raises(CertificateMismatchError):
+        await amgmt.close(logout=True)
+
+    assert sorted(logged_out_servers) == ["mds1", "mds2"]
+    assert transport_closed is True
+    assert db_closed is True
+
+    # ClientLifecycleMixin.close() also disposes owned DB when api.close() raises
+    client = ArodonataClient(settings)
+    await client.initialize(run_startup_cleanup=False)
+    facade_db_closed = False
+    orig_facade_db_close = client._db.close
+
+    async def _facade_db_close() -> None:
+        nonlocal facade_db_closed
+        facade_db_closed = True
+        await orig_facade_db_close()
+
+    async def _failing_api_close(*, logout: bool | None = None) -> None:
+        raise CertificateMismatchError("api close failed")
+
+    client._db.close = _facade_db_close  # type: ignore[method-assign]
+    client._api.close = _failing_api_close  # type: ignore[method-assign]
+
+    with pytest.raises(CertificateMismatchError):
+        await client.close(logout=True)
+    assert facade_db_closed is True

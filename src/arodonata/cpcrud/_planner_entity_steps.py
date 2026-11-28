@@ -43,51 +43,60 @@ class _DomainPlanState:
 
 def _record_action_outcome(act: PlannedAction, state: _DomainPlanState) -> None:
     """Update per-domain failure sets, auto-name resolutions, and dependency indices for `act`."""
+    is_rule_action = act.object_type.endswith("-rule")
     if act.outcome in (Outcome.ERROR, Outcome.SKIPPED_DEPENDENCY):
-        if act.requested_name:
-            state.failed_refs.add(act.requested_name)
-        if act.name:
-            state.failed_refs.add(act.name)
+        if not is_rule_action:
+            if act.requested_name:
+                state.failed_refs.add(act.requested_name)
+            if act.name:
+                state.failed_refs.add(act.name)
         state.failed_ids.add(act.action_id)
         return
 
+    scope_prefix = f"{act.layer or act.package}:" if (act.layer or act.package) else ""
     if act.outcome == Outcome.DELETE:
         deleted_names = {n for n in (act.name, act.resolved_name) if n}
-        for target_map in (state.res_map, state.global_res):
-            for rk in [k for k, v in target_map.items() if k in deleted_names or v in deleted_names]:
-                target_map.pop(rk, None)
+        if not is_rule_action:
+            for target_map in (state.res_map, state.global_res):
+                for rk in [k for k, v in target_map.items() if k in deleted_names or v in deleted_names]:
+                    target_map.pop(rk, None)
         for n in deleted_names:
-            state.ref_action_ids.pop(n, None)
-            state.entity_action_ids[(act.object_type, n)] = act.action_id
+            if not is_rule_action:
+                state.ref_action_ids.pop(n, None)
+            state.entity_action_ids[(act.object_type, f"{scope_prefix}{n}")] = act.action_id
+            if not scope_prefix:
+                state.entity_action_ids[(act.object_type, n)] = act.action_id
         if act.target_uid:
             state.entity_action_ids.pop(("uid", act.target_uid), None)
         return
 
-    if act.resolved_name:
-        state.res_map.pop(act.resolved_name, None)
-        state.global_res.pop(act.resolved_name, None)
-    if act.requested_name and act.resolved_name and act.requested_name != act.resolved_name:
-        state.res_map[act.requested_name] = act.resolved_name
-        state.global_res[act.requested_name] = act.resolved_name
-    if act.outcome == Outcome.UPDATE and act.name and act.resolved_name and act.name != act.resolved_name:
-        state.res_map[act.name] = act.resolved_name
-        state.global_res[act.name] = act.resolved_name
+    if not is_rule_action:
+        if act.resolved_name:
+            state.res_map.pop(act.resolved_name, None)
+            state.global_res.pop(act.resolved_name, None)
+        if act.requested_name and act.resolved_name and act.requested_name != act.resolved_name:
+            state.res_map[act.requested_name] = act.resolved_name
+            state.global_res[act.requested_name] = act.resolved_name
+        if act.outcome == Outcome.UPDATE and act.name and act.resolved_name and act.name != act.resolved_name:
+            state.res_map[act.name] = act.resolved_name
+            state.global_res[act.name] = act.resolved_name
 
     if act.outcome in (Outcome.CREATE, Outcome.UPDATE):
         for ref_key in (act.requested_name, act.resolved_name, act.name):
             if ref_key:
-                state.ref_action_ids[ref_key] = act.action_id
-                state.entity_action_ids[(act.object_type, ref_key)] = act.action_id
-                if act.layer or act.package:
-                    state.entity_action_ids[(act.object_type, f"{act.layer or act.package}:{ref_key}")] = act.action_id
+                if not is_rule_action:
+                    state.ref_action_ids[ref_key] = act.action_id
+                if scope_prefix:
+                    state.entity_action_ids[(act.object_type, f"{scope_prefix}{ref_key}")] = act.action_id
+                else:
+                    state.entity_action_ids[(act.object_type, ref_key)] = act.action_id
         if act.target_uid:
             state.entity_action_ids[("uid", act.target_uid)] = act.action_id
         if act.outcome == Outcome.CREATE and act.name:
-            state.entity_action_ids[("uid", f"planned:{act.object_type}:{act.name}")] = act.action_id
-            if act.layer or act.package:
-                state.entity_action_ids[("uid", f"planned:{act.object_type}:{act.layer or act.package}:{act.name}")] = (
-                    act.action_id
-                )
+            if scope_prefix:
+                state.entity_action_ids[("uid", f"planned:{act.object_type}:{scope_prefix}{act.name}")] = act.action_id
+            else:
+                state.entity_action_ids[("uid", f"planned:{act.object_type}:{act.name}")] = act.action_id
 
 
 async def _find_active_where_used_refs(
@@ -384,7 +393,7 @@ async def plan_object_step(
                     ),
                 )
 
-        add_payload = _build_add_object_payload(obj_type, target_create_name, spec)
+        add_payload = _build_add_object_payload(obj_type, target_create_name, spec, name_resolutions=res_map)
         add_payload.update(extra_create_flags)
         return _plan_create_entity(
             action_id=action_id,
@@ -532,7 +541,7 @@ async def plan_service_step(
                         res_map[req_name] = act_auto.resolved_name or existing_auto.name
                     return act_auto
 
-        add_payload = _build_add_service_payload(svc_type, target_create_name, spec)
+        add_payload = _build_add_service_payload(svc_type, target_create_name, spec, name_resolutions=res_map)
         add_payload.update(extra_flags)
         return _plan_create_entity(
             action_id=action_id,

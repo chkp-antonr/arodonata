@@ -180,3 +180,33 @@ async def test_task_based_query_commands_paged_through_task_waiter() -> None:
     assert res.success is True
     assert res.total == 3
     assert [o["uid"] for o in res.objects] == ["unused-1", "unused-2", "unused-3"]
+
+
+@pytest.mark.spec("SCN-TRANS-010-2")
+async def test_boundary_recovery_enforces_max_pages_and_max_objects() -> None:
+    """SCN-TRANS-010-2: Boundary-swap recovery counts against max_query_pages and max_query_objects."""
+
+    async def dup_page_caller(payload: dict[str, Any]) -> ApiCallResult:
+        offset = int(payload["offset"])
+        if offset == 0 and int(payload["limit"]) == 4:
+            return ApiCallResult(
+                success=True,
+                data={"objects": [{"uid": f"u{i}"} for i in range(1, 5)], "from": 1, "to": 4, "total": 6},
+            )
+        if offset == 4 and int(payload["limit"]) == 4:
+            return ApiCallResult(
+                success=True,
+                data={"objects": [{"uid": "u4"}, {"uid": "u5"}], "from": 5, "to": 6, "total": 6},
+            )
+        return ApiCallResult(
+            success=True,
+            data={"objects": [{"uid": f"u{i}"} for i in range(1, 7)], "from": 1, "to": 6, "total": 6},
+        )
+
+    res_pages = await paginate_objects("show-hosts", dup_page_caller, limit=4, max_pages=2, max_objects=10)
+    assert res_pages.success is False
+    assert res_pages.code == "paging_limit_exceeded"
+
+    res_objs = await paginate_objects("show-hosts", dup_page_caller, limit=4, max_pages=5, max_objects=5)
+    assert res_objs.success is False
+    assert res_objs.code == "paging_limit_exceeded"

@@ -289,6 +289,7 @@ class Executor:
         force_disconnect: bool = False,
         expected_session_name: str | None = None,
         allow_foreign: bool = False,
+        pre_takeover_check: Callable[[], Awaitable[ApiCallResult | None]] | None = None,
     ) -> tuple[str | None, str | None, ApiCallResult]:
         """Adopt ownership of `session_uid` via direct SID reuse or verified `take-over-session`."""
         return await adopt_staged_session(
@@ -304,6 +305,7 @@ class Executor:
             force_disconnect=force_disconnect,
             expected_session_name=expected_session_name,
             allow_foreign=allow_foreign,
+            pre_takeover_check=pre_takeover_check,
         )
 
     async def _stream_publish_staged_session_with_box(
@@ -336,6 +338,75 @@ class Executor:
             details={"session_uid": session_uid},
         )
 
+        caller_owner_key = _resolve_executor_owner_key(auth or get_auth_context(), user or get_user_context())
+        raw_staged_entry = self._staged_sessions.get((mgmt_name, dom_key, session_uid))
+        staged_entry = (
+            None
+            if raw_staged_entry is not None and raw_staged_entry.owner_key != caller_owner_key
+            else raw_staged_entry
+        )
+        has_explicit_baseline = (
+            baseline_readable is not None or baseline_session_uid is not None or baseline_published_at is not None
+        )
+        if has_explicit_baseline:
+            eff_baseline: tuple[bool, str | None, datetime | None] | None = (
+                bool(baseline_readable)
+                if baseline_readable is not None
+                else bool(baseline_session_uid or baseline_published_at),
+                baseline_session_uid,
+                baseline_published_at,
+            )
+        elif staged_entry is not None:
+            eff_baseline = (
+                staged_entry.baseline_readable,
+                staged_entry.baseline_session_uid,
+                staged_entry.baseline_published_at,
+            )
+        else:
+            eff_baseline = None
+
+        async def _check_pre_takeover_staleness() -> ApiCallResult | None:
+            if allow_stale:
+                return None
+            if eff_baseline is None:
+                return ApiCallResult(
+                    success=False,
+                    status_code=409,
+                    error_message=(
+                        f"Refusing to publish staged session {session_uid}: "
+                        "no verified pre-apply domain head baseline is available "
+                        "(pass allow_stale=True or an explicit baseline stamp)."
+                    ),
+                    error_code="stale_plan",
+                )
+            from arodonata.cpcrud.models import DomainStamp
+
+            b_readable, b_session_uid, b_published_at = eff_baseline
+            head_check = self._check_domain_head or self._check_current_domain_head
+            head_readable, curr_uid, curr_pub, head_err = await head_check(mgmt_name, domain or "")
+            baseline_stamp = DomainStamp(
+                mgmt_name=mgmt_name,
+                domain_name=dom_key,
+                readable=b_readable,
+                last_session_uid=b_session_uid,
+                last_published_at=b_published_at,
+                captured_at=self._now(),
+            )
+            if _is_domain_head_stale(baseline_stamp, curr_uid, curr_pub, head_readable):
+                check_known_sids = [s for s in (sid, staged_entry.sid if staged_entry else None) if s]
+                safe_head_err = redact_sid(head_err, known_sids=check_known_sids) if head_err else None
+                if not b_readable:
+                    stale_reason = safe_head_err or "pre-apply domain head baseline was unreadable"
+                else:
+                    stale_reason = safe_head_err or f"published head drifted to {curr_uid or curr_pub}"
+                return ApiCallResult(
+                    success=False,
+                    status_code=409,
+                    error_message=f"Refusing to publish stale staged session {session_uid}: {stale_reason}",
+                    error_code="stale_plan",
+                )
+            return None
+
         active_sid, active_ip, take_res = await self._adopt_staged_session(
             mgmt_name,
             domain,
@@ -347,6 +418,7 @@ class Executor:
             force_disconnect=force_disconnect,
             expected_session_name=expected_session_name,
             allow_foreign=allow_foreign,
+            pre_takeover_check=_check_pre_takeover_staleness,
         )
         if not take_res.success or active_sid is None:
             err_msg = take_res.error_message or take_res.error_code or "take-over-session failed"
@@ -374,78 +446,8 @@ class Executor:
             return
 
         known_sids = [s for s in (sid, active_sid) if s]
-        caller_owner_key = _resolve_executor_owner_key(auth or get_auth_context(), user or get_user_context())
-        raw_staged_entry = self._staged_sessions.get((mgmt_name, dom_key, session_uid))
-        staged_entry = (
-            None
-            if raw_staged_entry is not None
-            and bool(raw_staged_entry.owner_key)
-            and raw_staged_entry.owner_key != caller_owner_key
-            else raw_staged_entry
-        )
-        has_explicit_baseline = (
-            baseline_readable is not None or baseline_session_uid is not None or baseline_published_at is not None
-        )
-        if has_explicit_baseline:
-            eff_baseline: tuple[bool, str | None, datetime | None] | None = (
-                bool(baseline_readable)
-                if baseline_readable is not None
-                else bool(baseline_session_uid or baseline_published_at),
-                baseline_session_uid,
-                baseline_published_at,
-            )
-        elif staged_entry is not None:
-            eff_baseline = (
-                staged_entry.baseline_readable,
-                staged_entry.baseline_session_uid,
-                staged_entry.baseline_published_at,
-            )
-        else:
-            eff_baseline = None
 
         async def _do_publish() -> ApiCallResult:
-            is_stale = False
-            stale_reason = ""
-            head_check = self._check_domain_head or self._check_current_domain_head
-            if not allow_stale:
-                if eff_baseline is None:
-                    return ApiCallResult(
-                        success=False,
-                        status_code=409,
-                        error_message=(
-                            f"Refusing to publish staged session {session_uid}: "
-                            "no verified pre-apply domain head baseline is available "
-                            "(pass allow_stale=True or an explicit baseline stamp)."
-                        ),
-                        error_code="stale_plan",
-                    )
-                from arodonata.cpcrud.models import DomainStamp
-
-                b_readable, b_session_uid, b_published_at = eff_baseline
-                head_readable, curr_uid, curr_pub, head_err = await head_check(mgmt_name, domain or "")
-                baseline_stamp = DomainStamp(
-                    mgmt_name=mgmt_name,
-                    domain_name=dom_key,
-                    readable=b_readable,
-                    last_session_uid=b_session_uid,
-                    last_published_at=b_published_at,
-                    captured_at=self._now(),
-                )
-                if _is_domain_head_stale(baseline_stamp, curr_uid, curr_pub, head_readable):
-                    is_stale = True
-                    safe_head_err = redact_sid(head_err, known_sids=known_sids) if head_err else None
-                    if not b_readable:
-                        stale_reason = safe_head_err or "pre-apply domain head baseline was unreadable"
-                    else:
-                        stale_reason = safe_head_err or f"published head drifted to {curr_uid or curr_pub}"
-
-            if is_stale:
-                return ApiCallResult(
-                    success=False,
-                    status_code=409,
-                    error_message=f"Refusing to publish stale staged session {session_uid}: {stale_reason}",
-                    error_code="stale_plan",
-                )
             return await self._api.api_call(
                 mgmt_name,
                 "publish",

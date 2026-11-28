@@ -412,6 +412,7 @@ async def test_staged_session_takeover_publish_discard_expired_sid_fallback_and_
         "mds1",
         "Corp",
         session_uid="staged-sess-uid-both-fail",
+        allow_stale=True,
     )
     assert both_fail_res.success is False
     assert "take-over-session failed" in (both_fail_res.error_message or "")
@@ -1447,4 +1448,201 @@ async def test_staged_adoption_refuses_foreign_owner_key_and_known_creator_misma
         )
         assert takeover_refused.success is False
         assert takeover_refused.error_code == "foreign_session_refused"
+        assert not any(cmd == "take-over-session" for cmd, _ in api_calls)
+
+
+@pytest.mark.spec("SCN-CPCRUD-021-1")
+@pytest.mark.asyncio
+async def test_staged_unconditional_owner_key_and_direct_sid_creator_verification() -> None:
+    """SCN-CPCRUD-021-1: Unconditional owner_key comparison and direct SID creator username check refuse foreign callers."""
+    from arodonata.core.context import AuthContext, UserContext, auth_context, user_context
+    from arodonata.cpcrud.executor import Executor
+    from arodonata.cpcrud.models import StagedSessionInfo
+
+    api_calls: list[tuple[str, str | None]] = []
+
+    class _DirectSidApi(ExecutorFakeApi):
+        async def api_call(
+            self,
+            mgmt_name: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            domain: str | None = None,
+            sid: str | None = None,
+            server_ip: str | None = None,
+            **_kwargs: Any,
+        ) -> ApiCallResult:
+            api_calls.append((command, sid))
+            if command == "show-session" and sid == "direct-sid-admin-a":
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "uid": "suid-direct-a",
+                        "name": "arodonata-cpcrud-direct",
+                        "application": "WEB_API",
+                        "user-name": "admin-a",
+                        "state": "open",
+                    },
+                )
+            return await super().api_call(
+                mgmt_name, command, payload, domain=domain, sid=sid, server_ip=server_ip, **_kwargs
+            )
+
+    api = _DirectSidApi()
+    ex = Executor(
+        api=api,
+        check_domain_head=lambda _m, _d: _const_head("sess-head-1", datetime(2026, 11, 24, 12, 0, 0)),
+    )
+    user_b = UserContext(client_id="CLIENT_B", user_id="admin-b")
+
+    # 1. Empty owner_key staged entry is STILL refused for non-empty caller_owner_key
+    ex._staged_sessions[("mds1", "Corp", "suid-empty-owner")] = StagedSessionInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        sid="sid-internal",
+        server_ip="10.0.0.1",
+        session_uid="suid-empty-owner",
+        owner_key="",
+        baseline_readable=True,
+        baseline_session_uid="sess-head-1",
+        baseline_published_at=datetime(2026, 11, 24, 12, 0, 0),
+    )
+    with auth_context(AuthContext(api_key="tok-b", username="admin-b")), user_context(user=user_b):
+        res_empty = await ex.discard_staged_session("mds1", "Corp", session_uid="suid-empty-owner", allow_foreign=False)
+        assert res_empty.success is False
+        assert res_empty.error_code == "foreign_session_refused"
+        assert api_calls == []
+
+    # 2. Direct caller-supplied SID with differing creator username is refused before publish/takeover
+    with auth_context(AuthContext(api_key="tok-b", username="admin-b")), user_context(user=user_b):
+        res_direct = await ex.publish_staged_session(
+            "mds1",
+            "Corp",
+            session_uid="suid-direct-a",
+            sid="direct-sid-admin-a",
+            server_ip="10.0.0.1",
+            allow_foreign=False,
+            allow_stale=True,
+        )
+        assert res_direct.success is False
+        assert res_direct.error_code == "foreign_session_refused"
+        assert ("publish", "direct-sid-admin-a") not in api_calls
+        assert not any(cmd == "take-over-session" for cmd, _ in api_calls)
+
+
+@pytest.mark.spec("SCN-CPCRUD-021-2")
+@pytest.mark.asyncio
+async def test_pre_takeover_staleness_prevents_takeover_and_preserves_403_precedence() -> None:
+    """SCN-CPCRUD-021-2: Stale or missing baseline refuses publish BEFORE take-over-session, preserving 403 precedence."""
+    from arodonata.core.context import AuthContext, UserContext, auth_context, user_context
+    from arodonata.cpcrud.executor import Executor
+    from arodonata.cpcrud.models import StagedSessionInfo
+
+    api_calls: list[tuple[str, str | None]] = []
+
+    class _TrackingApi(ExecutorFakeApi):
+        async def api_call(
+            self,
+            mgmt_name: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            domain: str | None = None,
+            sid: str | None = None,
+            server_ip: str | None = None,
+            **_kwargs: Any,
+        ) -> ApiCallResult:
+            api_calls.append((command, sid))
+            if command == "show-session" and not payload and sid != "direct-sid-own":
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={"uid": "helper-uid", "user-name": "admin-a", "state": "open"},
+                )
+            if command == "show-session" and (payload or {}).get("uid") in ("suid-stale", "suid-foreign"):
+                uid_val = (payload or {}).get("uid")
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "uid": uid_val,
+                        "name": "arodonata-cpcrud-s" if uid_val == "suid-stale" else "other-tool-session",
+                        "application": "WEB_API" if uid_val == "suid-stale" else "SmartConsole",
+                        "user-name": "admin-a",
+                        "state": "open",
+                    },
+                )
+            if command == "show-session" and sid == "direct-sid-own":
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "uid": "suid-stale",
+                        "name": "arodonata-cpcrud-s",
+                        "application": "WEB_API",
+                        "user-name": "admin-a",
+                        "state": "open",
+                    },
+                )
+            return await super().api_call(
+                mgmt_name, command, payload, domain=domain, sid=sid, server_ip=server_ip, **_kwargs
+            )
+
+    api = _TrackingApi()
+    ex = Executor(
+        api=api,
+        check_domain_head=lambda _m, _d: _const_head("sess-head-new", datetime(2026, 11, 24, 13, 0, 0)),
+    )
+    user_a = UserContext(client_id="CLIENT_A", user_id="admin-a")
+
+    # 1. Stale fresh takeover path: 409 stale_plan returned WITHOUT calling take-over-session
+    with auth_context(AuthContext(api_key="tok-a", username="admin-a")), user_context(user=user_a):
+        stale_res = await ex.publish_staged_session(
+            "mds1",
+            "Corp",
+            session_uid="suid-stale",
+            baseline_readable=True,
+            baseline_session_uid="sess-head-old",
+            baseline_published_at=datetime(2026, 11, 24, 11, 0, 0),
+            allow_stale=False,
+        )
+        assert stale_res.success is False
+        assert stale_res.error_code == "stale_plan"
+        assert not any(cmd == "take-over-session" for cmd, _ in api_calls)
+        assert not any(cmd == "publish" for cmd, _ in api_calls)
+
+    # 2. Stale direct SID path: 409 stale_plan returned WITHOUT calling publish
+    api_calls.clear()
+    with auth_context(AuthContext(api_key="tok-a", username="admin-a")), user_context(user=user_a):
+        direct_stale = await ex.publish_staged_session(
+            "mds1",
+            "Corp",
+            session_uid="suid-stale",
+            sid="direct-sid-own",
+            server_ip="10.0.0.1",
+            baseline_readable=True,
+            baseline_session_uid="sess-head-old",
+            allow_stale=False,
+        )
+        assert direct_stale.success is False
+        assert direct_stale.error_code == "stale_plan"
+        assert not any(cmd == "publish" for cmd, _ in api_calls)
+
+    # 3. Foreign session WITHOUT baseline: 403 foreign_session_refused precedes 409 stale_plan
+    api_calls.clear()
+    ex._staged_sessions[("mds1", "Corp", "suid-foreign")] = StagedSessionInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        sid="sid-owner-other",
+        server_ip="10.0.0.1",
+        session_uid="suid-foreign",
+        owner_key="owner-other",
+        baseline_readable=False,
+    )
+    with auth_context(AuthContext(api_key="tok-a", username="admin-a")), user_context(user=user_a):
+        res_403 = await ex.publish_staged_session("mds1", "Corp", session_uid="suid-foreign", allow_stale=False)
+        assert res_403.success is False
+        assert res_403.error_code == "foreign_session_refused"
         assert not any(cmd == "take-over-session" for cmd, _ in api_calls)

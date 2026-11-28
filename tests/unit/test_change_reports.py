@@ -3120,3 +3120,73 @@ def test_render_options_and_renderers_redact_secrets_and_parse_decomposed() -> N
     assert filtered == 0
     assert len(rules) == 1 and rules[0].uid == "r-1" and rules[0].layer_name == "Network"
     assert len(objs) == 1 and objs[0].uid == "h-1" and objs[0].name == "web-01"
+
+
+@pytest.mark.spec("SCN-RULE-012-2")
+@pytest.mark.asyncio
+async def test_report_owned_session_fallback_consolidation_and_redaction() -> None:
+    """SCN-RULE-012-2: _OwnedSessionContext.call_with_readonly_fallback preserves not-found state and emits one scrubbed warning on failure."""
+    from arodonata.core.errors import REDACTED_PLACEHOLDER
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.reports._collector_changes import _OwnedSessionContext
+    from arodonata.reports.models import OwnedSession, ReportWarning
+
+    warnings: list[ReportWarning] = []
+    ctx = _OwnedSessionContext(
+        owned=OwnedSession(sid="owned-sid-secret-1", mgmt_name="mds1", domain="Corp", server_ip="10.0.0.1"),
+        mgmt_name="mds1",
+        dom_name="Corp",
+        s_uid="sess-1",
+        warnings=warnings,
+    )
+
+    # 1. 404 / not-found on owned show-object retries read-only WITHOUT disabling OwnedSession
+    calls: list[str | None] = []
+
+    async def _not_found_then_ok(sid: str | None, _ip: str | None) -> ApiCallResult:
+        calls.append(sid)
+        if sid is not None:
+            return ApiCallResult(success=False, status_code=404, error_code="generic_err_object_not_found")
+        return ApiCallResult(success=True, status_code=200, data={"name": "GlobalObj"})
+
+    res, exc = await ctx.call_with_readonly_fallback(
+        _not_found_then_ok,
+        operation_label="show-object for UID u1",
+        retry_readonly_on_not_found=True,
+    )
+    assert exc is None and res is not None and res.success
+    assert calls == ["owned-sid-secret-1", None]
+    assert ctx.sid == "owned-sid-secret-1"
+    assert warnings == []
+
+    # 2. Non-404 failure disables OwnedSession once, scrubs SID, and succeeds read-only
+    calls.clear()
+
+    async def _owned_denied_then_ok(sid: str | None, _ip: str | None) -> ApiCallResult:
+        calls.append(sid)
+        if sid is not None:
+            return ApiCallResult(
+                success=False,
+                status_code=403,
+                error_code="generic_err_no_permissions",
+                error_message="denied for owned-sid-secret-1",
+            )
+        return ApiCallResult(success=True, status_code=200, data={"uid": "sess-1"})
+
+    res2, exc2 = await ctx.call_with_readonly_fallback(
+        _owned_denied_then_ok,
+        operation_label="show-session for sess-1",
+    )
+    assert exc2 is None and res2 is not None and res2.success
+    assert calls == ["owned-sid-secret-1", None]
+    assert ctx.sid is None
+    assert len(warnings) == 1
+    assert warnings[0].code == "owned_session_error"
+    assert "owned-sid-secret-1" not in warnings[0].message
+    assert REDACTED_PLACEHOLDER in warnings[0].message
+
+    # 3. Subsequent call uses read-only directly without duplicate warning
+    calls.clear()
+    await ctx.call_with_readonly_fallback(_owned_denied_then_ok, operation_label="show-changes for sess-1")
+    assert calls == [None]
+    assert len(warnings) == 1

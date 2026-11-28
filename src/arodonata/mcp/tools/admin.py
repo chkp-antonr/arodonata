@@ -131,9 +131,12 @@ def register_admin_tools(
             )
 
         clean_domain_pre = domain.strip() if domain and domain.strip() else None
-        raw_domains = [d.strip() for d in domains if d and d.strip()] if domains is not None else None
+        raw_domains = (
+            list(dict.fromkeys(d.strip() for d in domains if d and d.strip())) if domains is not None else None
+        )
         pre_target_domains = raw_domains if domains is not None else ([clean_domain_pre] if clean_domain_pre else None)
         if pre_target_domains and len(pre_target_domains) > 50:
+            rollback_active_quota_if_needed()
             raise ToolFailure(
                 "cache_control(action='refresh') supports at most 50 explicit domains per call.",
                 mgmt_name=eff_mgmt,

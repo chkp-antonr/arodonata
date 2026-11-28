@@ -45,6 +45,7 @@ from arodonata.cpcrud._planner_helpers import (
     _build_prior_service_state,
     _extract_add_url_list,
     _extract_group_references,
+    _extract_parent_group_references,
     _extract_rule_references,
     _make_error_action,
     _normalize_verb,
@@ -340,7 +341,7 @@ class Planner:
                                 if scope_prefix
                                 else None
                             )
-                            or entity_action_ids.get((act.object_type, anchor_ref))
+                            or (entity_action_ids.get((act.object_type, anchor_ref)) if not scope_prefix else None)
                             or entity_action_ids.get(("uid", anchor_ref))
                         )
                         if anchor_aid and anchor_aid != act.action_id and anchor_aid not in inferred_deps:
@@ -460,10 +461,13 @@ class Planner:
                 broken_deps = [d for d in explicit_deps if d in failed_ids or d in failed_refs]
                 step_refs: set[str] = set()
                 if kind == "group":
-                    step_refs = _extract_group_references(step_spec)
+                    step_refs = _extract_group_references(step_spec) | _extract_parent_group_references(step_spec)
                     broken_deps.extend(sorted(r for r in step_refs if r in failed_refs))
                 elif kind == "rule":
                     step_refs = _extract_rule_references(step_spec)
+                    broken_deps.extend(sorted(r for r in step_refs if r in failed_refs))
+                else:
+                    step_refs = _extract_parent_group_references(step_spec)
                     broken_deps.extend(sorted(r for r in step_refs if r in failed_refs))
 
                 ref_action_ids = dom_state.ref_action_ids

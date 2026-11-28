@@ -151,6 +151,7 @@ class ApiTransport:
             mode=self._settings.tls_trust,
             known_hosts_path=self._settings.tls_known_hosts_path,
             pinned_fingerprints=self._settings.tls_fingerprints,
+            default_port=self._settings.mgmt_port,
         )
         self._pool = connection_pool or VerifiedConnectionPool(
             max_idle_seconds=KEEPALIVE_IDLE_LIMIT_SECONDS,

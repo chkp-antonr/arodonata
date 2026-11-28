@@ -2,29 +2,37 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Protocol
 
-from arodonata.core.context import get_write_session
 from arodonata.core.errors import ServerIdentityError, redact_sid
 from arodonata.core.models.assets import Asset
+from arodonata.core.models.common import CacheMode
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.rulebase import DomainRulebaseSnapshot, extract_policy_packages
 from arodonata.core.models.sentinels import ANY_RULE_TOKENS, ORIGINAL_NAT_TOKENS, POLICY_TARGETS_TOKENS
 from arodonata.core.models.topology import LIVE_ROUTE_SOURCES, GatewayTopologyEntry
-from arodonata.core.ports import RulebaseCachePort, RulebaseRefreshPort, SyncStatePort
-from arodonata.core.primitives import MAX_IPV4_INT
+from arodonata.core.ports import ApiPort, RulebaseCachePort, RulebaseRefreshPort, SyncStatePort
+from arodonata.core.primitives import MAX_IPV4_INT, is_uuid
+from arodonata.core.services.sync.probe import collect_known_sids
 from arodonata.core.services.topology._shared import (
     _ExpandedPolicyRule,
     _NormalizedInterface,
     _ResolvedEndpointInterval,
+    _TopologyServiceCachePort,
     logger,
 )
 from arodonata.core.services.topology.normalizer import (
     _extract_policy_candidates_from_raw,
     _extract_timestamp_posix,
     _normalize_gateway_interfaces,
+)
+from arodonata.core.services.topology.objects import (
+    _index_objects,
+    _load_domain_scoped_objects,
+    _resolve_topology_objects_on_demand,
 )
 from arodonata.core.services.topology.scoring import _resolve_endpoint_intervals
 
@@ -70,8 +78,7 @@ async def _load_domain_package_snapshot(
     except ServerIdentityError:
         raise
     except Exception as exc:
-        active_ws = get_write_session(mgmt_name=mgmt_name, domain_name=domain_name)
-        known_sids = [active_ws.sid] if active_ws is not None and active_ws.sid else None
+        known_sids = await collect_known_sids(cache, mgmt_name) or None
         logger.debug(
             f"Lightweight package refresh skipped during topology extraction on {mgmt_name}:{domain_name}: "
             f"{redact_sid(str(exc), known_sids=known_sids)}",
@@ -574,3 +581,129 @@ def _is_one_arm_or_incomplete_topology_gateway(
         if ("routing" in mode_lower or not mode_lower or "not defined" in mode_lower) and not has_routes:
             return True
     return False
+
+
+class _DomainRulebaseContext:
+    """Bounded per-domain cache of object indexes, rulebase snapshots, and expanded policy rules."""
+
+    def __init__(
+        self,
+        *,
+        cache: _TopologyServiceCachePort,
+        rulebase_refresh: RulebaseRefreshPort | None,
+        assets_by_dom: Mapping[tuple[str, str], list[Asset]],
+        global_obj_cache: dict[str, list[CPObject]],
+        global_obj_lock: asyncio.Lock | None = None,
+        api: ApiPort | None = None,
+        cache_mode: CacheMode = "cache",
+        cache_ttl: float | None = None,
+    ) -> None:
+        self._cache = cache
+        self._rulebase_refresh = rulebase_refresh
+        self._assets_by_dom = assets_by_dom
+        self._global_obj_cache = global_obj_cache
+        self._global_obj_lock = global_obj_lock or asyncio.Lock()
+        self._api = api
+        self._cache_mode: CacheMode = cache_mode
+        self._cache_ttl = cache_ttl
+        self._active_dom_key: tuple[str, str] | None = None
+        self._indexed_objs_by_dom: dict[tuple[str, str], tuple[dict[str, CPObject], dict[str, CPObject]]] = {}
+        self._snapshots_by_dom: dict[tuple[str, str], DomainRulebaseSnapshot] = {}
+        self._expanded_rules_by_dom: dict[tuple[str, str], list[_ExpandedPolicyRule]] = {}
+        self.resolved_endpoints_by_dom: dict[
+            tuple[str, str],
+            tuple[list[_ResolvedEndpointInterval], list[_ResolvedEndpointInterval]],
+        ] = {}
+
+    def activate_domain(self, mgmt_name: str, domain_name: str) -> tuple[str, str]:
+        """Evict cached state from previous domains so peak memory stays bounded to one domain."""
+        dom_key = (mgmt_name, domain_name)
+        if self._active_dom_key != dom_key:
+            self._indexed_objs_by_dom.clear()
+            self._snapshots_by_dom.clear()
+            self._expanded_rules_by_dom.clear()
+            self.resolved_endpoints_by_dom.clear()
+            self._active_dom_key = dom_key
+        return dom_key
+
+    async def get_domain_index(
+        self,
+        mgmt_name: str,
+        domain_name: str,
+        *,
+        seed_terms: Sequence[str] | None = None,
+    ) -> tuple[dict[str, CPObject], dict[str, CPObject]]:
+        """Load and index domain-scoped + global objects, optionally hydrating missing seed refs on demand."""
+        dom_key = self.activate_domain(mgmt_name, domain_name)
+        if dom_key not in self._indexed_objs_by_dom:
+            scoped_objs = await _load_domain_scoped_objects(
+                self._cache,
+                mgmt_name,
+                domain_name,
+                global_cache=self._global_obj_cache,
+                global_lock=self._global_obj_lock,
+            )
+            if seed_terms and self._api is not None and self._cache_mode != "cache":
+                scoped_objs = await _resolve_topology_objects_on_demand(
+                    self._api,
+                    self._cache,
+                    mgmt_name,
+                    domain_name,
+                    seed_refs=[(t if is_uuid(t) else None, t) for t in seed_terms],
+                    existing_objects=scoped_objs,
+                    force_refresh=(self._cache_mode == "force"),
+                    global_cache=self._global_obj_cache,
+                    global_lock=self._global_obj_lock,
+                )
+            self._indexed_objs_by_dom[dom_key] = _index_objects(scoped_objs, domain_name=domain_name)
+        return self._indexed_objs_by_dom[dom_key]
+
+    async def get_domain_snapshot(
+        self,
+        mgmt_name: str,
+        domain_name: str,
+        *,
+        hydrate_packages: bool = False,
+    ) -> DomainRulebaseSnapshot:
+        """Load the cached rulebase snapshot for `(mgmt_name, domain_name)`."""
+        dom_key = self.activate_domain(mgmt_name, domain_name)
+        if dom_key not in self._snapshots_by_dom:
+            dom_snap = await self._cache.get_domain_rulebase(mgmt_name, domain_name)
+            if hydrate_packages and self._cache_mode != "cache" and not dom_snap.package_layers:
+                pkg_snap = await _load_domain_package_snapshot(
+                    self._cache,
+                    self._rulebase_refresh,
+                    mgmt_name,
+                    domain_name,
+                    allow_refresh=True,
+                    cache_ttl=self._cache_ttl,
+                )
+                if pkg_snap.package_layers:
+                    dom_snap = dom_snap.model_copy(update={"package_layers": pkg_snap.package_layers})
+            self._snapshots_by_dom[dom_key] = dom_snap
+        return self._snapshots_by_dom[dom_key]
+
+    async def get_expanded_rules(
+        self,
+        mgmt_name: str,
+        domain_name: str,
+        *,
+        dom_snapshot: DomainRulebaseSnapshot | None = None,
+        for_reconciliation: bool = False,
+    ) -> list[_ExpandedPolicyRule]:
+        """Return cached or freshly expanded access/NAT policy rules for `(mgmt_name, domain_name)`."""
+        dom_key = self.activate_domain(mgmt_name, domain_name)
+        if dom_key not in self._expanded_rules_by_dom:
+            snap = dom_snapshot or await self.get_domain_snapshot(mgmt_name, domain_name)
+            if not snap.access_rules and not snap.nat_rules:
+                self._expanded_rules_by_dom[dom_key] = []
+            else:
+                obj_by_uid, obj_by_name = await self.get_domain_index(mgmt_name, domain_name)
+                self._expanded_rules_by_dom[dom_key] = _expand_domain_policy_rules(
+                    snap,
+                    domain_assets=self._assets_by_dom.get(dom_key, []),
+                    obj_by_uid=obj_by_uid,
+                    obj_by_name=obj_by_name,
+                    for_reconciliation=for_reconciliation,
+                )
+        return self._expanded_rules_by_dom[dom_key]

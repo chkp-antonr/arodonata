@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 
-from arodonata.core.context import get_write_session, shielded_best_effort
+from arodonata.core.context import shielded_best_effort
 from arodonata.core.errors import (
     AuthenticationError,
     RepositoryScriptError,
@@ -22,6 +22,7 @@ from arodonata.core.models.scripts import CpridScriptMode
 from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
 from arodonata.core.ports import ApiPort, GatewayCliCallable, GatewayCliPort
 from arodonata.core.services.script_service import ScriptRepositoryService
+from arodonata.core.services.sync.probe import collect_active_write_sids
 from arodonata.core.services.topology._shared import RepositoryScriptArgsCallable
 from arodonata.core.services.topology.route_parsers import decode_cprid_task_output, extract_vs_slice_from_bundle
 from arodonata.core.services.topology.route_scripts import (
@@ -179,6 +180,31 @@ async def _execute_ssh_gateway_cli(
     return None, None
 
 
+def _make_cprid_error_result(
+    exc: BaseException | str,
+    *,
+    ssh_error: str | None,
+    known_sids: Sequence[str] | None,
+    error_code: str | None = None,
+    cprid_prefix: str = "",
+    scrub_exc_for_stderr: bool = False,
+) -> GatewayCliResult:
+    """Build a scrubbed failure `GatewayCliResult` for a `cprid` execution exception."""
+    known = list(known_sids) if known_sids else None
+    raw_msg = str(exc)
+    detail = _scrub_known_sids(raw_msg, known) if scrub_exc_for_stderr or cprid_prefix else raw_msg
+    err_msg = _format_cli_error(ssh_error, detail, cprid_prefix=cprid_prefix, known_sids=known)
+    return GatewayCliResult(
+        success=False,
+        stdout="",
+        stderr=detail if scrub_exc_for_stderr else err_msg,
+        exit_code=1,
+        executor="cprid",
+        error_code=error_code,
+        error_message=err_msg,
+    )
+
+
 async def _run_inline_cprid(
     target: GatewayCliTarget,
     script: str,
@@ -194,10 +220,7 @@ async def _run_inline_cprid(
         "script": script,
         "targets": [target.node_uid or target.node_name],
     }
-    used_sids: list[str] = []
-    active_ws = get_write_session(mgmt_name=target.mgmt_name, domain_name=target.domain_name)
-    if active_ws is not None and active_ws.sid:
-        used_sids.append(active_ws.sid)
+    used_sids = collect_active_write_sids(target.mgmt_name)
     try:
         try:
             res = await api.api_call(
@@ -211,7 +234,7 @@ async def _run_inline_cprid(
         except SessionStateError:
             if cprid_session_getter is not None:
                 ded_sid, ded_ip = await cprid_session_getter(target.mgmt_name, target.domain_name)
-                if ded_sid:
+                if ded_sid and ded_sid not in used_sids:
                     used_sids.append(ded_sid)
                 res = await api.api_call(
                     target.mgmt_name,
@@ -229,7 +252,7 @@ async def _run_inline_cprid(
                     domain=target.domain_name,
                     session_name="arodonata-route-collect",
                 )
-                if ded_sid:
+                if ded_sid and ded_sid not in used_sids:
                     used_sids.append(ded_sid)
                 try:
                     res = await api.api_call(
@@ -250,26 +273,19 @@ async def _run_inline_cprid(
         known = used_sids or None
         exc_msg = _scrub_known_sids(str(exc), known)
         session_err_code = "repository_script_permission_denied" if is_script_permission_error(None, exc_msg) else None
-        err_msg = _format_cli_error(ssh_error, exc_msg, cprid_prefix="run-script failed: ", known_sids=known)
-        return GatewayCliResult(
-            success=False,
-            stdout="",
-            stderr=err_msg,
-            exit_code=1,
-            executor="cprid",
+        return _make_cprid_error_result(
+            exc_msg,
+            ssh_error=ssh_error,
+            known_sids=known,
             error_code=session_err_code,
-            error_message=err_msg,
+            cprid_prefix="run-script failed: ",
         )
     except Exception as exc:
-        known = used_sids or None
-        err_msg = _format_cli_error(ssh_error, str(exc), cprid_prefix="run-script failed: ", known_sids=known)
-        return GatewayCliResult(
-            success=False,
-            stdout="",
-            stderr=err_msg,
-            exit_code=1,
-            executor="cprid",
-            error_message=err_msg,
+        return _make_cprid_error_result(
+            exc,
+            ssh_error=ssh_error,
+            known_sids=used_sids or None,
+            cprid_prefix="run-script failed: ",
         )
 
     ok_decode, stdout_str, stderr_str = decode_cprid_task_output(res.data)
@@ -319,31 +335,20 @@ async def _run_repository_cprid(
 ) -> GatewayCliResult:
     """Execute pre-approved repository `run-script` via `ScriptRepositoryService`."""
     eff_service = script_service or ScriptRepositoryService(api=api)
+    used_sids = collect_active_write_sids(target.mgmt_name)
     try:
         args_val = repository_script_args_fn(target, max_routes) if repository_script_args_fn is not None else None
     except ServerIdentityError:
         raise
     except Exception as exc:
-        err_msg = _format_cli_error(ssh_error, str(exc))
-        return GatewayCliResult(
-            success=False,
-            stdout="",
-            stderr=err_msg,
-            exit_code=1,
-            executor="cprid",
-            error_message=err_msg,
-        )
+        return _make_cprid_error_result(exc, ssh_error=ssh_error, known_sids=used_sids or None)
 
-    used_sids: list[str] = []
-    active_ws = get_write_session(mgmt_name=target.mgmt_name, domain_name=target.domain_name)
-    if active_ws is not None and active_ws.sid:
-        used_sids.append(active_ws.sid)
     session_getter_wrapped: Callable[[str, str | None], Awaitable[tuple[str, str]]] | None = None
     if cprid_session_getter is not None:
 
         async def _wrapped_getter(m_name: str, d_name: str | None) -> tuple[str, str]:
             sid_val, ip_val = await cprid_session_getter(m_name, d_name or target.domain_name)
-            if sid_val:
+            if sid_val and sid_val not in used_sids:
                 used_sids.append(sid_val)
             return sid_val, ip_val
 
@@ -362,68 +367,46 @@ async def _run_repository_cprid(
     except ServerIdentityError:
         raise
     except RepositoryScriptNotFoundError as exc:
-        known = used_sids or None
-        exc_msg = _scrub_known_sids(str(exc), known)
-        err_msg = _format_cli_error(ssh_error, exc_msg, known_sids=known)
-        return GatewayCliResult(
-            success=False,
-            stdout="",
-            stderr=exc_msg,
-            exit_code=1,
-            executor="cprid",
+        return _make_cprid_error_result(
+            exc,
+            ssh_error=ssh_error,
+            known_sids=used_sids or None,
             error_code="repository_script_not_found",
-            error_message=err_msg,
+            scrub_exc_for_stderr=True,
         )
     except RepositoryScriptPermissionError as exc:
-        known = used_sids or None
-        exc_msg = _scrub_known_sids(str(exc), known)
-        err_msg = _format_cli_error(ssh_error, exc_msg, known_sids=known)
-        return GatewayCliResult(
-            success=False,
-            stdout="",
-            stderr=exc_msg,
-            exit_code=1,
-            executor="cprid",
+        return _make_cprid_error_result(
+            exc,
+            ssh_error=ssh_error,
+            known_sids=used_sids or None,
             error_code="repository_script_permission_denied",
-            error_message=err_msg,
+            scrub_exc_for_stderr=True,
         )
     except RepositoryScriptUnsupportedError as exc:
-        known = used_sids or None
-        exc_msg = _scrub_known_sids(str(exc), known)
-        err_msg = _format_cli_error(ssh_error, exc_msg, known_sids=known)
-        return GatewayCliResult(
-            success=False,
-            stdout="",
-            stderr=exc_msg,
-            exit_code=1,
-            executor="cprid",
+        return _make_cprid_error_result(
+            exc,
+            ssh_error=ssh_error,
+            known_sids=used_sids or None,
             error_code="repository_script_unsupported",
-            error_message=err_msg,
+            scrub_exc_for_stderr=True,
         )
     except RepositoryScriptError as exc:
         known = used_sids or None
         exc_msg = _scrub_known_sids(str(exc), known)
-        err_msg = _format_cli_error(ssh_error, exc_msg, known_sids=known)
         err_code = "repository_script_unsupported" if is_unsupported_script_command_error(None, exc_msg) else None
-        return GatewayCliResult(
-            success=False,
-            stdout="",
-            stderr=exc_msg,
-            exit_code=1,
-            executor="cprid",
+        return _make_cprid_error_result(
+            exc,
+            ssh_error=ssh_error,
+            known_sids=known,
             error_code=err_code,
-            error_message=err_msg,
+            scrub_exc_for_stderr=True,
         )
     except Exception as exc:
-        known = used_sids or None
-        err_msg = _format_cli_error(ssh_error, str(exc), cprid_prefix="run-script failed: ", known_sids=known)
-        return GatewayCliResult(
-            success=False,
-            stdout="",
-            stderr=err_msg,
-            exit_code=1,
-            executor="cprid",
-            error_message=err_msg,
+        return _make_cprid_error_result(
+            exc,
+            ssh_error=ssh_error,
+            known_sids=used_sids or None,
+            cprid_prefix="run-script failed: ",
         )
 
     known = used_sids or None

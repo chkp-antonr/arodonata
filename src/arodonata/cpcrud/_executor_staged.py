@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from arodonata.core.context import (
@@ -29,6 +30,7 @@ async def _verify_direct_sid(
     candidate_sid: str,
     candidate_ip: str | None,
     expected_name_clean: str | None,
+    current_user: str = "",
     allow_foreign: bool,
 ) -> tuple[str | None, str | None, ApiCallResult] | None:
     """Verify whether `candidate_sid` already points to an open, eligible `session_uid`."""
@@ -57,11 +59,29 @@ async def _verify_direct_sid(
                             error_message=f"Staged session {session_uid} is already {s_state or 'published'}.",
                         ),
                     )
-                if expected_name_clean is not None and not allow_foreign:
-                    v_name = (
-                        str(verify_res.data.get("name") or verify_res.data.get("session-name") or "").strip().lower()
-                    )
-                    if v_name != expected_name_clean:
+                if not allow_foreign:
+                    if expected_name_clean is not None:
+                        v_name = (
+                            str(verify_res.data.get("name") or verify_res.data.get("session-name") or "")
+                            .strip()
+                            .lower()
+                        )
+                        if v_name != expected_name_clean:
+                            return (
+                                None,
+                                None,
+                                ApiCallResult(
+                                    success=False,
+                                    status_code=403,
+                                    error_code="foreign_session_refused",
+                                    error_message=(
+                                        f"Refusing to adopt session {session_uid}: session name {v_name!r} "
+                                        f"does not match expected_session_name {expected_name_clean!r}."
+                                    ),
+                                ),
+                            )
+                    s_user = str(verify_res.data.get("user-name") or verify_res.data.get("user") or "").strip().lower()
+                    if current_user and s_user and current_user != s_user:
                         return (
                             None,
                             None,
@@ -70,8 +90,8 @@ async def _verify_direct_sid(
                                 status_code=403,
                                 error_code="foreign_session_refused",
                                 error_message=(
-                                    f"Refusing to adopt session {session_uid}: session name {v_name!r} "
-                                    f"does not match expected_session_name {expected_name_clean!r}."
+                                    f"Refusing to adopt foreign session {session_uid}: "
+                                    f"session user {s_user!r} does not match current_user {current_user!r}."
                                 ),
                             ),
                         )
@@ -311,17 +331,19 @@ async def adopt_staged_session(
     force_disconnect: bool = False,
     expected_session_name: str | None = None,
     allow_foreign: bool = False,
+    pre_takeover_check: Callable[[], Awaitable[ApiCallResult | None]] | None = None,
 ) -> tuple[str | None, str | None, ApiCallResult]:
     """Adopt ownership of `session_uid` via direct SID reuse or verified `take-over-session`."""
     resolved_auth = auth or get_auth_context()
     resolved_user = user or get_user_context()
     caller_owner_key = _resolve_executor_owner_key(resolved_auth, resolved_user)
+    current_user = (
+        resolved_auth.username.strip().lower() if resolved_auth is not None and resolved_auth.username else ""
+    )
     dom_key = normalize_domain_key(domain)
     staged_entry = staged_registry.get((mgmt_name, dom_key, session_uid))
 
-    staged_owner_mismatch = (
-        staged_entry is not None and bool(staged_entry.owner_key) and staged_entry.owner_key != caller_owner_key
-    )
+    staged_owner_mismatch = staged_entry is not None and staged_entry.owner_key != caller_owner_key
     if staged_owner_mismatch and not allow_foreign:
         return (
             None,
@@ -352,9 +374,14 @@ async def adopt_staged_session(
             candidate_sid=candidate_sid,
             candidate_ip=candidate_ip,
             expected_name_clean=expected_name_clean,
+            current_user=current_user,
             allow_foreign=allow_foreign,
         )
         if direct_outcome is not None:
+            if direct_outcome[2].success and pre_takeover_check is not None:
+                pre_failure = await pre_takeover_check()
+                if pre_failure is not None:
+                    return None, None, pre_failure
             return direct_outcome
 
     try:
@@ -397,6 +424,11 @@ async def adopt_staged_session(
         )
         if failure_res is not None:
             return None, None, failure_res
+
+        if pre_takeover_check is not None:
+            pre_failure = await pre_takeover_check()
+            if pre_failure is not None:
+                return None, None, pre_failure
 
         adopt_sid, adopt_ip, adopt_res = await _takeover_or_switch_session(
             api,

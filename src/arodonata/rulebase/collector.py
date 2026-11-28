@@ -55,14 +55,18 @@ def _has_nat_policy(pkg: dict[str, Any]) -> bool:
 
 def _is_global_layer(raw_layer: dict[str, Any], domain_name: str) -> bool:
     """Determine whether a layer dict belongs to the `Global` domain."""
-    if domain_name == "Global" or bool(raw_layer.get("is-global") or raw_layer.get("is_global")):
+    if domain_name == "Global":
         return True
+    for flag_key in ("is-global", "is_global"):
+        val = raw_layer.get(flag_key)
+        if isinstance(val, bool):
+            return val
     dom_meta = raw_layer.get("domain")
     if isinstance(dom_meta, dict):
         d_type = str(dom_meta.get("domain-type") or dom_meta.get("type") or "").lower()
         d_name = str(dom_meta.get("name") or "")
-        if "global" in d_type or d_name == "Global":
-            return True
+        if d_type or d_name:
+            return "global" in d_type or d_name == "Global"
     return str(raw_layer.get("name") or "").lower().startswith("global")
 
 
@@ -200,11 +204,16 @@ def _find_layer_dict_in_package_raw(
         "threat": "threat-layers",
         "nat": "nat-policy",
     }
-    for item in _extract_ordered_layers_from_package(pkg_raw, field_map.get(rulebase_type, "")):
-        i_uid = str(item.get("uid") or "")
-        i_name = str(item.get("name") or "")
-        if (layer_uid and i_uid == layer_uid) or (layer_name and i_name == layer_name):
-            return dict(item)
+    items = _extract_ordered_layers_from_package(pkg_raw, field_map.get(rulebase_type, ""))
+    if layer_uid:
+        for item in items:
+            if str(item.get("uid") or "") == layer_uid:
+                return dict(item)
+    if layer_name:
+        for item in items:
+            i_uid = str(item.get("uid") or "")
+            if (not layer_uid or not i_uid) and str(item.get("name") or "") == layer_name:
+                return dict(item)
     return {"uid": layer_uid, "name": layer_name}
 
 

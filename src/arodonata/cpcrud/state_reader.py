@@ -136,6 +136,14 @@ class HybridStateReader(_ObjectLookupMixin, _ServiceLookupMixin):
                             insert_idx = last_i
                         else:
                             insert_idx = last_i + 1
+                elif "top" in anchor:
+                    sec_target = str(anchor["top"])
+                    sec_indices = [
+                        i
+                        for i, r in enumerate(merged_rules)
+                        if r.section_name == sec_target or r.section_uid == sec_target
+                    ]
+                    insert_idx = sec_indices[0] if sec_indices else 0
             elif isinstance(anchor, str) and anchor.strip().lower() == "top":
                 insert_idx = 0
 

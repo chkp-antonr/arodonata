@@ -255,3 +255,34 @@ def test_overlay_recursively_strips_nested_sensitive_keys_and_sids() -> None:
     assert "nested_psk_secret" not in repr(stored)
     assert "nested_hdr_sid" not in repr(stored)
     assert "resp_bare_sid" not in repr(stored)
+
+
+@pytest.mark.spec("SCN-CLIENT-022-2")
+async def test_telemetry_scrubs_exception_group_and_extended_secret_keys() -> None:
+    """SCN-CLIENT-022-2: _sanitize_exception_chain recurses into BaseExceptionGroup and redacts token/passwd keys."""
+    assert is_sensitive_key("tokens")
+    assert is_sensitive_key("refresh_token")
+    assert is_sensitive_key("mcp_tokens")
+    assert is_sensitive_key("client_api_keys")
+
+    scrubbed_json = redact_sid('{"session_id": "sess_tok_12345", "passwd": "secret_pw_999"}')
+    assert "sess_tok_12345" not in scrubbed_json
+    assert "secret_pw_999" not in scrubbed_json
+
+    cleaned = sanitize_mapping({"tokens": ["tok-1"], "refresh_token": "ref-secret"})
+    assert cleaned["tokens"] == REDACTED_PLACEHOLDER
+    assert cleaned["refresh_token"] == REDACTED_PLACEHOLDER
+
+    @traced
+    async def failing_group() -> None:
+        sub1 = RuntimeError('sub1 {"session_id": "eg_secret_sid_111"}')
+        sub2 = ValueError('sub2 {"passwd": "eg_secret_pw_222"}')
+        raise ExceptionGroup("sync batch failed", [sub1, sub2])
+
+    with pytest.raises(ExceptionGroup) as eg_info:
+        await failing_group()
+    excs = eg_info.value.exceptions
+    assert "eg_secret_sid_111" not in str(excs[0])
+    assert "eg_secret_pw_222" not in str(excs[1])
+    assert REDACTED_PLACEHOLDER in str(excs[0])
+    assert REDACTED_PLACEHOLDER in str(excs[1])

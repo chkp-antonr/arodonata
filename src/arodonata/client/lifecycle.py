@@ -49,18 +49,16 @@ class ClientLifecycleMixin(ClientBase):
     @traced
     async def close(self, *, logout: bool | None = None) -> None:
         """Cancel running background warm-up tasks immediately, drain startup cleanup, close transport, and dispose owned engine."""
-        # 1. Cancel any running background warm-up tasks immediately
-        await self._warmup.cancel_all()
-
-        # 2. Determine automatic logout policy: True if client auto-created in-memory DB, False if persistent DB or external engine
+        # 1. Determine automatic logout policy: True if client auto-created in-memory DB, False if persistent DB or external engine
         is_ephemeral_db = self._owns_engine and self._db.is_in_memory
         should_logout = is_ephemeral_db if logout is None else bool(logout)
 
-        # 3. Close AMgmtClient / ApiPort (drains startup cleanup tasks & logs out according to policy)
-        await self._api.close(logout=should_logout)
-
-        # 4. Dispose SQLAlchemy engine only if owned (`self._db.close()` checks `owns_engine`)
-        await self._db.close()
+        # 2. Cancel warm-up tasks & close AMgmtClient / ApiPort, ensuring owned DB engine is always disposed
+        try:
+            await self._warmup.cancel_all()
+            await self._api.close(logout=should_logout)
+        finally:
+            await self._db.close()
 
     # ------------------------------------------------------------------
     # Raw API Transport Delegation (`ApiPort`)

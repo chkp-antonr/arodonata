@@ -290,6 +290,12 @@ async def _run_single_pagination_pass(
         # If a duplicate UID occurred on this page (boundary swap of equal-named objects),
         # re-read a small window (up to 10 objects on each side of the boundary) in a single request.
         if boundary_duplicates_detected and offset > initial_offset:
+            if pages_fetched >= max_pages:
+                raise _PaginationLimitExceededError(
+                    f"Pagination exceeded max_query_pages={max_pages} during boundary recovery for {command!r}.",
+                    total=expected_total or 0,
+                )
+            pages_fetched += 1
             win_offset = max(initial_offset, offset - BOUNDARY_WINDOW_RADIUS)
             win_limit = BOUNDARY_WINDOW_RADIUS * 2
             win_payload = dict(base_payload)
@@ -320,6 +326,11 @@ async def _run_single_pagination_pass(
                 if w_uid not in seen_uids:
                     seen_uids.add(w_uid)
                     collected.append(w_item)
+                    if len(collected) > max_objects:
+                        raise _PaginationLimitExceededError(
+                            f"Pagination exceeded max_query_objects={max_objects} for {command!r}.",
+                            total=expected_total or 0,
+                        )
 
         effective_to = int(raw_to) if raw_to is not None else expected_to
         if effective_to <= offset:

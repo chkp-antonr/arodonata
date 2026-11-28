@@ -380,6 +380,7 @@ def build_validated_trust_policy(
         mode=core_settings.tls_trust,
         known_hosts_path=core_settings.tls_known_hosts_path,
         pinned_fingerprints=core_settings.tls_fingerprints,
+        default_port=core_settings.mgmt_port,
         lab_env=lab_env,
     )
     entries = trust_policy.trust_store.load()

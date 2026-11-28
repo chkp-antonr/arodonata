@@ -5,7 +5,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 ## Package Map
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
-- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 59 module(s)
+- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 63 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 29 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 23 module(s)
@@ -2882,6 +2882,30 @@ _No public classes or functions in this module._
 
 ### `arodonata/core/services/script_service.py`
 
+Backward-compatible re-export shim for ``arodonata.core.services.scripts``.
+
+_No public classes or functions in this module._
+
+### `arodonata/core/services/scripts/__init__.py`
+
+Modular Check Point Script Repository management and execution package.
+
+_No public classes or functions in this module._
+
+### `arodonata/core/services/scripts/errors.py`
+
+Error classification, SID scrubbing, and session-exception mapping for repository scripts.
+
+_No public classes or functions in this module._
+
+### `arodonata/core/services/scripts/execution.py`
+
+Session invocation and `run-script` task decoding helpers for repository scripts.
+
+_No public classes or functions in this module._
+
+### `arodonata/core/services/scripts/service.py`
+
 Application-agnostic Check Point Script Repository management and execution service.
 
 #### class `ScriptRepositoryService`
@@ -2897,21 +2921,21 @@ _No docstring._
 ###### `async def get_repository_script(self, mgmt_name: str, script_name_or_uid: str, *, domain: str | None = None, details_level: str = 'full') -> RepositoryScript`
 
 ```python
-@traced
+@traced(module=_SCRIPT_TRACE_MODULE)
 ```
 Fetch a single repository script by name or UID (`show-repository-script`).
 
 ###### `async def list_repository_scripts(self, mgmt_name: str, *, domain: str | None = None, details_level: str = 'full', limit: int = 300) -> list[RepositoryScript]`
 
 ```python
-@traced
+@traced(module=_SCRIPT_TRACE_MODULE)
 ```
 List repository scripts in `domain` (`show-repository-scripts`).
 
 ###### `async def check_repository_script(self, mgmt_name: str, script_name_or_uid: str, *, domain: str | None = None, expected_body: str | None = None) -> RepositoryScriptStatus`
 
 ```python
-@traced
+@traced(module=_SCRIPT_TRACE_MODULE)
 ```
 Check whether a repository script exists and matches `expected_body` strictly read-only.
 
@@ -2922,21 +2946,21 @@ Callers MUST inspect `error_code` before treating `exists=False` as absence of t
 ###### `async def ensure_repository_script(self, mgmt_name: str, script_name: str, script_body: str, *, domain: str | None = None, comments: str | None = None, color: str | None = None, tags: Sequence[str] | None = None) -> EnsureRepositoryScriptResult`
 
 ```python
-@traced
+@traced(module=_SCRIPT_TRACE_MODULE)
 ```
 Idempotently ensure `script_name` exists with `script_body`, avoiding writes when already matching.
 
 ###### `async def delete_repository_script(self, mgmt_name: str, script_name_or_uid: str, *, domain: str | None = None) -> bool`
 
 ```python
-@traced
+@traced(module=_SCRIPT_TRACE_MODULE)
 ```
 Delete a repository script from `domain` (`delete-repository-script`).
 
 ###### `async def run_repository_script(self, mgmt_name: str, script_name_or_uid: str, targets: Sequence[str] | str, *, domain: str | None = None, args: Sequence[str] | str | None = None, comments: str | None = None, timeout: float | None = None, script_timeout: int | None = None, sid: str | None = None, server_ip: str | None = None, session_getter: Callable[[str, str | None], Awaitable[tuple[str, str]]] | None = None) -> RepositoryScriptExecutionOutcome`
 
 ```python
-@traced
+@traced(module=_SCRIPT_TRACE_MODULE)
 ```
 Execute a pre-approved repository script via Check Point `run-script` (`script-type="repository"`).
 
@@ -2974,7 +2998,7 @@ Structured cross-domain object/service/asset filtering, aggregation, and cache-s
 
 Normalize `types` filters and compute `(requested_types, want_objects, want_services, want_assets)`.
 
-##### `async def describe_objects_impl(svc: Any, *, mgmt_name: str | None = None, domain_name: str | None = None, include_global: bool = True) -> dict[str, Any]`
+##### `async def describe_objects_impl(svc: Any, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, include_global: bool = True) -> dict[str, Any]`
 
 Return progressive-disclosure schema and summary counts for cached objects, services, and assets.
 
@@ -3050,7 +3074,7 @@ Return direct (and optionally recursive) member `CPObject`, `CPService`, or chil
 ```
 Find a single `CPObject`, `CPService`, or `Asset` by exact `uid`, `name`, or composite ID.
 
-###### `async def describe_objects(self, *, mgmt_name: str | None = None, domain_name: str | None = None, include_global: bool = True) -> dict[str, Any]`
+###### `async def describe_objects(self, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, include_global: bool = True) -> dict[str, Any]`
 
 ```python
 @traced(module=_SEARCH_TRACE_MODULE)
@@ -3271,9 +3295,13 @@ Domain staleness probing, session cleanliness verification, and discovery helper
 
 #### Module-Level Functions
 
-##### `async def collect_known_sids(cache: SidCachePort, mgmt_name: str | None = None) -> list[str]`
+##### `def collect_active_write_sids(mgmt_name: str | None = None, *, extra_sids: Sequence[str] | None = None) -> list[str]`
 
-Collect active cached SIDs from `arodonata_sid_cache` for strict error redaction (`W22`).
+Collect active management-server `WriteSession` SIDs and caller-supplied SIDs for redaction.
+
+##### `async def collect_known_sids(cache: SidCachePort | object | None, mgmt_name: str | None = None, *, extra_sids: Sequence[str] | None = None) -> list[str]`
+
+Collect active cached SIDs, server-scoped write SIDs, and extra SIDs for strict error redaction (`W22`).
 
 ##### `async def resolve_target_domains(*, settings: ArodonataSettings, cache: _SyncCoordinatorCachePort, domain_service: DomainService, now_fn: Callable[[], datetime], mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, include_global: bool = False, mode: CacheMode = 'smart') -> list[DomainInfo]`
 
@@ -4411,6 +4439,10 @@ Resolve `ServerEndpointConfig` for `mgmt_name` from `ArodonataSettings`.
 
 Resolve `(server_ip, active_mds_ip, port)` for `(mgmt_name, domain)`.
 
+###### `async def resolve_pinned_target(self, mgmt_name: str, domain: str | None = None, *, explicit_server_ip: str | None = None, sid: str | None = None, cached_entry: SIDCacheEntry | None = None) -> PinnedTarget`
+
+Resolve pinned target IP, MDS rate-limit IP, port, TLS identity host, and default-endpoint flag.
+
 ###### `async def resolve_credentials(self, mgmt_name: str, domain: str | None = None, *, explicit_auth: AuthContext | None = None) -> AuthContext`
 
 Resolve authentication credentials from explicit override, `contextvars`, `AuthProvider`, or static settings.
@@ -4524,6 +4556,22 @@ Re-query MDS for the domain's active IP and return `(active_ip, active_mds_ip)` 
 
 Combined domain + SID cache port required by target/topology resolution.
 
+#### class `PinnedTarget`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Resolved canonical target IP, MDS rate-limit IP, port, and hostname-pin identity.
+
+##### Fields / Class Variables
+
+```python
+target_ip: str
+mds_ip: str
+port: int
+tls_identity_host: str | None = None
+used_default_endpoint: bool = False
+```
 ### `arodonata/adapters/checkpoint/task_waiter.py`
 
 Self-managed asynchronous Check Point server task polling (`TaskWaiter`).
@@ -4708,7 +4756,7 @@ Enforces Check Point server TLS certificate fingerprint verification (`pinned`, 
 
 ##### Methods
 
-###### `def __init__(self, mode: TlsTrustMode = 'tofu', *, trust_store: TrustStore | None = None, known_hosts_path: str | Path = DEFAULT_TLS_KNOWN_HOSTS_PATH, pinned_fingerprints: str | dict[str, str] | None = None, lab_env: str | None = None) -> None`
+###### `def __init__(self, mode: TlsTrustMode = 'tofu', *, trust_store: TrustStore | None = None, known_hosts_path: str | Path = DEFAULT_TLS_KNOWN_HOSTS_PATH, pinned_fingerprints: str | dict[str, str] | None = None, default_port: int = 443, lab_env: str | None = None) -> None`
 
 _No docstring._
 
@@ -6370,7 +6418,7 @@ Staged session verification, provenance checking, and adoption (`arodonata.cpcru
 
 #### Module-Level Functions
 
-##### `async def adopt_staged_session(*, api: ApiPort, staged_registry: OrderedDict[tuple[str, str, str], StagedSessionInfo], mgmt_name: str, domain: str | None, session_uid: str, sid: str | None = None, server_ip: str | None = None, auth: AuthContext | None = None, user: UserContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False) -> tuple[str | None, str | None, ApiCallResult]`
+##### `async def adopt_staged_session(*, api: ApiPort, staged_registry: OrderedDict[tuple[str, str, str], StagedSessionInfo], mgmt_name: str, domain: str | None, session_uid: str, sid: str | None = None, server_ip: str | None = None, auth: AuthContext | None = None, user: UserContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False, pre_takeover_check: Callable[[], Awaitable[ApiCallResult | None]] | None = None) -> tuple[str | None, str | None, ApiCallResult]`
 
 Adopt ownership of `session_uid` via direct SID reuse or verified `take-over-session`.
 
@@ -6982,6 +7030,10 @@ Resolve `requested_position` into the Check Point API `position` payload value.
 - When `requested_position` is `{"bottom": "<section_name_or_uid>"}` and the last rule in that
   section is a cleanup rule, returns `{"above": "<cleanup_rule_uid_or_name>"}`.
 
+##### `def infer_rule_section_metadata(resolved_pos: Any, sections: Sequence[RulebaseSectionEntry] | None, rules: Sequence[RuleEntryUnion]) -> tuple[str | None, str | None]`
+
+Infer `(section_uid, section_name)` for a newly planned rule from `resolved_pos`.
+
 ### `arodonata/cpcrud/rule_identity.py`
 
 Rule identity matching and Check Point NAT sentinel normalization (`src/arodonata/cpcrud/rule_identity.py`).
@@ -7020,6 +7072,10 @@ Dereference UIDs/dicts in a rule list cell via `eff_obj_dict`, preserving order 
 ##### `def normalize_nat_traffic_ref(value: Any, *, is_translated: bool, obj_dict: Mapping[str, Mapping[str, Any]] | None = None, name_resolutions: Mapping[str, str] | None = None) -> str`
 
 Normalize a single NAT rule traffic reference (`original-*` or `translated-*`).
+
+##### `def extract_explicit_rule_action(spec: Mapping[str, Any]) -> str | None`
+
+Extract stripped explicit Check Point rule action (`rule_action` or non-lifecycle `action`), or `None`.
 
 ##### `def resolve_desired_rule_action(spec: Mapping[str, Any], rulebase_type: str = 'access') -> str`
 
@@ -8547,7 +8603,7 @@ Return a single `CPObject` by `(mgmt_name, domain, uid)`, respecting any active 
 ```
 Search cached objects across comma-separated terms and resolve parent groups up to `max_depth`.
 
-###### `async def describe_objects(self, *, mgmt_name: str | None = None, domain_name: str | None = None, include_global: bool = True) -> dict[str, Any]`
+###### `async def describe_objects(self, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, include_global: bool = True) -> dict[str, Any]`
 
 ```python
 @traced

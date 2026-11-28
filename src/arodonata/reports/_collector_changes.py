@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 
-from arodonata.core.errors import sanitize_mapping
-from arodonata.core.models.common import parse_cp_publish_timestamp, to_naive_utc
+from arodonata.core.errors import ServerIdentityError, is_not_found_error, redact_sid, sanitize_mapping
+from arodonata.core.models.common import ApiCallResult, parse_cp_publish_timestamp, to_naive_utc
 from arodonata.reports._collector_diffs import (
     RULE_OBJECT_TYPES,
     _build_object_summary_fields,
@@ -82,6 +83,57 @@ class _OwnedSessionContext:
                 message=message,
             )
         )
+
+    async def call_with_readonly_fallback(
+        self,
+        call_fn: Callable[[str | None, str | None], Awaitable[ApiCallResult]],
+        *,
+        operation_label: str,
+        retry_readonly_on_not_found: bool = False,
+    ) -> tuple[ApiCallResult | None, Exception | None]:
+        """Run `call_fn(sid, server_ip)` trying active `OwnedSession` first with single-warning read-only fallback."""
+        used_owned = self.sid is not None
+        if not used_owned:
+            try:
+                return await call_fn(None, None), None
+            except ServerIdentityError:
+                raise
+            except Exception as exc:
+                return None, exc
+
+        try:
+            res = await call_fn(self.sid, self.server_ip)
+            if res.success:
+                return res, None
+            if retry_readonly_on_not_found and is_not_found_error(res.status_code, res.error_code, res.error_message):
+                try:
+                    return await call_fn(None, None), None
+                except ServerIdentityError:
+                    raise
+                except Exception as ro_exc:
+                    return None, ro_exc
+            err_owned = redact_sid(
+                res.error_message or res.error_code or f"{operation_label} failed",
+                known_sids=self.known_sids,
+            )
+            self.disable(message=f"OwnedSession failed on {operation_label} ({err_owned}); retrying read-only.")
+            try:
+                return await call_fn(None, None), None
+            except ServerIdentityError:
+                raise
+            except Exception as ro_exc:
+                return None, ro_exc
+        except ServerIdentityError:
+            raise
+        except Exception as exc:
+            safe_owned_err = redact_sid(str(exc), known_sids=self.known_sids)
+            self.disable(message=f"OwnedSession error on {operation_label} ({safe_owned_err}); retrying read-only.")
+            try:
+                return await call_fn(None, None), None
+            except ServerIdentityError:
+                raise
+            except Exception as ro_exc:
+                return None, ro_exc
 
 
 def _extract_session_user_from_changes(

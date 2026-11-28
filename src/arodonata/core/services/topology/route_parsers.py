@@ -195,12 +195,6 @@ def extract_vs_slice_from_bundle(
                     "may be outdated or failed to detect VSX."
                 ),
             )
-        if (
-            base_result is not None
-            and not base_result.success
-            and base_result.error_code not in ("vs_context_error", "vs_not_found_in_bundle")
-        ):
-            return base_result
         return GatewayCliResult(success=True, stdout=stdout, executor=executor)
 
     if VSX_BUNDLE_END_MARKER not in stdout:
@@ -249,7 +243,9 @@ def extract_vs_slice_from_bundle(
         and base_result.error_code not in ("vs_context_error", "vs_not_found_in_bundle")
     ):
         err_code = (
-            base_result.error_code or (matched and matched.error and "vs_context_error") or "vsx_bundle_run_failed"
+            base_result.error_code
+            if base_result.error_code
+            else ("vs_context_error" if matched is not None and bool(matched.error) else "vsx_bundle_run_failed")
         )
         err_msg = base_result.error_message or (matched.error if matched else "") or "Underlying run-script task failed"
         return GatewayCliResult(

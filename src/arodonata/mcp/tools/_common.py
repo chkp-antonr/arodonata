@@ -407,10 +407,40 @@ async def _fetch_live_collection(
     combined_raw: list[dict[str, Any]] = []
     for t_name in live_types:
         live_cmd, extra_payload = command_resolver(t_name)
+        if has_identity_filter or len(live_types) > 1:
+            query_payload: dict[str, Any] = dict(extra_payload)
+            if filter_text:
+                query_payload["filter"] = filter_text
+            q_res = await client.api_query(
+                eff_mgmt,
+                live_cmd,
+                domain=eff_domain,
+                details_level=details_level,
+                payload=query_payload,
+                limit=500,
+            )
+            if not q_res.success:
+                raise ToolFailure(
+                    f"{live_cmd} failed on {eff_mgmt!r} ({eff_domain or 'default'}): {q_res.error_message or 'API error'}",
+                    mgmt_name=eff_mgmt,
+                    domain=eff_domain,
+                )
+            objs_raw = list(q_res.objects)
+            if has_identity_filter:
+                objs_raw = [
+                    o
+                    for o in objs_raw
+                    if isinstance(o, dict)
+                    and (not clean_names or str(o.get("name") or "") in clean_names)
+                    and (not clean_uids or str(o.get("uid") or "") in clean_uids)
+                ]
+            combined_raw.extend(objs_raw)
+            continue
+
         payload: dict[str, Any] = {
             **extra_payload,
-            "limit": 500 if has_identity_filter else max(1, min(limit, 500)),
-            "offset": 0 if (has_identity_filter or len(live_types) > 1) else max(0, offset),
+            "limit": max(1, min(limit, 500)),
+            "offset": max(0, offset),
             "details-level": details_level,
         }
         if filter_text:
@@ -423,26 +453,16 @@ async def _fetch_live_collection(
                 domain=eff_domain,
             )
         objs_raw = res.data.get("objects", []) if isinstance(res.data.get("objects"), list) else []
-        if has_identity_filter:
-            objs_raw = [
-                o
-                for o in objs_raw
-                if isinstance(o, dict)
-                and (not clean_names or str(o.get("name") or "") in clean_names)
-                and (not clean_uids or str(o.get("uid") or "") in clean_uids)
-            ]
-        elif len(live_types) == 1:
-            return {
-                "from": res.data.get("from", (offset + 1) if objs_raw else 0),
-                "to": res.data.get("to", offset + len(objs_raw)),
-                "total": res.data.get("total", len(objs_raw)),
-                "source": "live",
-                "cache_age_seconds": None,
-                "mgmt_name": eff_mgmt,
-                "domain": eff_domain,
-                "objects": objs_raw,
-            }
-        combined_raw.extend(objs_raw)
+        return {
+            "from": res.data.get("from", (offset + 1) if objs_raw else 0),
+            "to": res.data.get("to", offset + len(objs_raw)),
+            "total": res.data.get("total", len(objs_raw)),
+            "source": "live",
+            "cache_age_seconds": None,
+            "mgmt_name": eff_mgmt,
+            "domain": eff_domain,
+            "objects": objs_raw,
+        }
 
     return _build_page_envelope(
         combined_raw,

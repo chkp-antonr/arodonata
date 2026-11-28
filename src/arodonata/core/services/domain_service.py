@@ -151,11 +151,11 @@ class DomainListRefreshTracker:
             return True
         if not has_cached_domains:
             return True
-        if mgmt_name in self._invalidated_servers:
-            return True
         last_failed = self._last_failed_at.get(mgmt_name)
         if last_failed is not None and 0.0 <= (self._now() - last_failed).total_seconds() <= 5.0:
             return False
+        if mgmt_name in self._invalidated_servers:
+            return True
 
         eff_ttl = float(ttl_override) if ttl_override is not None else self._ttl_seconds
         ref_time_raw = self._last_refreshed_at.get(mgmt_name) or persisted_synced_at

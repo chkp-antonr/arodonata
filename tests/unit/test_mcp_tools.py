@@ -3198,43 +3198,41 @@ async def test_scn_mcp_019_2_live_filters_full_assets_and_probe_miss_refresh() -
         assert observed_asset_details == ["full"]
 
         # 3. Live list_objects and list_services honor names and uids filters
-        orig_call = fake_api.api_call
+        orig_query2 = fake_api.api_query
 
-        async def _filter_api(
+        async def _filter_query(
             mgmt_name: str,
             command: str,
-            payload: dict[str, Any] | None = None,
+            *,
+            domain: str | None = None,
+            details_level: str = "standard",
             **kw: Any,
         ) -> Any:
             if command == "show-hosts":
-                from arodonata.core.models.common import ApiCallResult
+                from arodonata.core.models.common import ApiQueryResult
 
-                return ApiCallResult(
+                return ApiQueryResult(
                     success=True,
-                    data={
-                        "total": 2,
-                        "objects": [
-                            {"uid": "h-u1", "name": "HostOne", "type": "host", "ipv4-address": "10.0.0.1"},
-                            {"uid": "h-u2", "name": "HostTwo", "type": "host", "ipv4-address": "10.0.0.2"},
-                        ],
-                    },
+                    objects=[
+                        {"uid": "h-u1", "name": "HostOne", "type": "host", "ipv4-address": "10.0.0.1"},
+                        {"uid": "h-u2", "name": "HostTwo", "type": "host", "ipv4-address": "10.0.0.2"},
+                    ],
+                    total=2,
                 )
             if command == "show-services-tcp":
-                from arodonata.core.models.common import ApiCallResult
+                from arodonata.core.models.common import ApiQueryResult
 
-                return ApiCallResult(
+                return ApiQueryResult(
                     success=True,
-                    data={
-                        "total": 2,
-                        "objects": [
-                            {"uid": "s-u1", "name": "TCP_1", "type": "service-tcp", "port": "81"},
-                            {"uid": "s-u2", "name": "TCP_2", "type": "service-tcp", "port": "82"},
-                        ],
-                    },
+                    objects=[
+                        {"uid": "s-u1", "name": "TCP_1", "type": "service-tcp", "port": "81"},
+                        {"uid": "s-u2", "name": "TCP_2", "type": "service-tcp", "port": "82"},
+                    ],
+                    total=2,
                 )
-            return await orig_call(mgmt_name, command, payload, **kw)
+            return await orig_query2(mgmt_name, command, domain=domain, details_level=details_level, **kw)
 
-        fake_api.api_call = _filter_api  # type: ignore[method-assign]
+        fake_api.api_query = _filter_query  # type: ignore[method-assign]
         obj_res = _parse_tool_json(
             await server.call_tool(
                 "list_objects",
@@ -3337,3 +3335,86 @@ async def test_scn_mcp_019_3_staged_store_lock_and_inflight_guard(
             release.set()
             r1 = await t1
             assert r1.is_error is False
+
+
+@pytest.mark.spec("SCN-MCP-020-2")
+@pytest.mark.asyncio
+async def test_mcp_show_rulebase_dynamic_domain_and_paginated_live_collection() -> None:
+    """SCN-MCP-020-2: show_rulebase resolves domain dynamically (no 'default') and _fetch_live_collection paginates >500 items."""
+    from arodonata.core.models.domains import DomainInfo
+    from arodonata.core.models.rulebase import DomainRulebaseSnapshot, RulebaseLayerEntry, RulebasePackageLayerEntry
+
+    fake_api = MCPFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    orig_query = fake_api.api_query
+    query_limits: list[int] = []
+
+    big_hosts = [
+        {"uid": f"uid-h-{i}", "name": f"Host_{i:04d}", "type": "host", "ipv4-address": f"10.1.{i // 256}.{i % 256}"}
+        for i in range(600)
+    ]
+
+    async def _paged_query(
+        mgmt_name: str,
+        command: str,
+        *,
+        domain: str | None = None,
+        details_level: str = "standard",
+        limit: int = 500,
+        **kw: Any,
+    ) -> Any:
+        if command == "show-hosts":
+            query_limits.append(limit)
+            return ApiQueryResult(success=True, objects=big_hosts, total=len(big_hosts))
+        return await orig_query(mgmt_name, command, domain=domain, details_level=details_level, limit=limit, **kw)
+
+    fake_api.api_query = _paged_query  # type: ignore[method-assign]
+
+    async with ArodonataClient(settings, api=fake_api) as client:
+        await client.cache.upsert_domains([DomainInfo(id="mds1:RealDom", mgmt_name="mds1", uid="dr-1", name="RealDom")])
+        await client.cache.replace_domain_rulebase(
+            DomainRulebaseSnapshot(
+                mgmt_name="mds1",
+                domain_name="RealDom",
+                package_layers=[
+                    RulebasePackageLayerEntry(
+                        mgmt_name="mds1",
+                        domain_name="RealDom",
+                        package_uid="pkg-real",
+                        package_name="Corp_Pkg",
+                        rulebase_type="access",
+                        layer_uid="l-real",
+                        layer_name="Network",
+                        position=1,
+                    )
+                ],
+                layers=[
+                    RulebaseLayerEntry(
+                        mgmt_name="mds1", domain_name="RealDom", uid="l-real", name="Network", rulebase_type="access"
+                    )
+                ],
+            )
+        )
+        server = create_mcp_server(client, auth_mode="host")
+
+        # 1. show_rulebase without `domain` resolves "RealDom" dynamically (never "default")
+        cat = _parse_tool_json(await server.call_tool("show_rulebase", {"mgmt_name": "mds1", "cache_mode": "cache"}))
+        assert cat["mode"] == "catalog"
+        assert cat["domain"] == "RealDom"
+        assert [p["name"] for p in cat["packages"]] == ["Corp_Pkg"]
+
+        # 2. Live list_objects with names filter finds item at offset >= 500 via paginated api_query
+        res_paged = _parse_tool_json(
+            await server.call_tool(
+                "list_objects",
+                {
+                    "mgmt_name": "mds1",
+                    "domain": "RealDom",
+                    "types": ["host"],
+                    "names": ["Host_0555"],
+                    "cache_mode": "live",
+                },
+            )
+        )
+        assert res_paged["total"] == 1
+        assert res_paged["objects"][0]["name"] == "Host_0555"

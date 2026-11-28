@@ -644,7 +644,7 @@ def build_sdk_quickref() -> str:
     domain_fields = _extract_class_fields("core/models/domains.py", "DomainInfo")
     domain_helpers = _extract_module_func_sigs("core/models/domains.py", ("parse_domain_entry", "parse_domain_dict"))
 
-    script_sigs = _extract_class_method_sigs("core/services/script_service.py", "ScriptRepositoryService")
+    script_sigs = _extract_class_method_sigs("core/services/scripts/service.py", "ScriptRepositoryService")
     cpcrud_sigs = _extract_class_method_sigs("cpcrud/service.py", "CPCRUDService")
     apiref_sigs = _extract_class_method_sigs("api_reference/engine.py", "ApiReferenceEngine")
     apiref_funcs = _extract_module_func_sigs(

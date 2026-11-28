@@ -902,3 +902,44 @@ async def test_collector_fails_closed_on_paging_inconsistent_and_non_rbac_errors
     snap_empty = await collect_domain_rulebase_snapshot(api_empty, "mds1", "Corp")  # type: ignore[arg-type]
     assert snap_empty.package_layers == []
     assert api_empty.api_calls == []
+
+
+@pytest.mark.spec("SCN-RULE-012-1")
+def test_rulebase_uid_strict_layer_lookup_and_explicit_global_metadata() -> None:
+    """SCN-RULE-012-1: Exact UID precedes name in _find_layer_dict_in_package_raw and explicit global/domain overrides prefix."""
+    from arodonata.rulebase.collector import _find_layer_dict_in_package_raw, _is_global_layer
+
+    pkg_raw = {
+        "uid": "pkg-1",
+        "name": "Standard",
+        "access-layers": [
+            {"uid": "uid-dup-first", "name": "SharedNet", "is-global": True},
+            {"uid": "uid-local-second", "name": "SharedNet", "is-global": False},
+        ],
+    }
+    found = _find_layer_dict_in_package_raw(pkg_raw, "access", "uid-local-second", "SharedNet")
+    assert found["uid"] == "uid-local-second"
+    assert found["is-global"] is False
+
+    # Non-matching non-empty UID must not fall back to another item sharing the same name
+    not_found = _find_layer_dict_in_package_raw(pkg_raw, "access", "uid-unknown", "SharedNet")
+    assert not_found == {"uid": "uid-unknown", "name": "SharedNet"}
+
+    # Name fallback still works when package entry omits uid
+    no_uid_pkg = {"access-layers": [{"name": "LegacyLayer", "domain": {"name": "Corp"}}]}
+    legacy = _find_layer_dict_in_package_raw(no_uid_pkg, "access", "uid-1", "LegacyLayer")
+    assert legacy["name"] == "LegacyLayer"
+
+    # Explicit is-global / domain metadata takes precedence over "Global*" name prefix
+    assert _is_global_layer({"name": "Global-Corp-Network", "is-global": False}, "Corp") is False
+    assert _is_global_layer({"name": "Global-Corp-Network", "is_global": False}, "Corp") is False
+    assert (
+        _is_global_layer(
+            {"name": "Global-Corp-Network", "domain": {"name": "Corp", "domain-type": "domain"}},
+            "Corp",
+        )
+        is False
+    )
+    assert _is_global_layer({"name": "Local-Layer", "is-global": True}, "Corp") is True
+    assert _is_global_layer({"name": "Global Layer"}, "Corp") is True
+    assert _is_global_layer({"name": "AnyName"}, "Global") is True

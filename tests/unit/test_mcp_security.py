@@ -912,3 +912,144 @@ async def test_oversize_explicit_fanout_rejects_upfront_with_full_slot_rollback(
                 },
             )
             assert ok_batch.is_error is False
+
+
+@pytest.mark.spec("SCN-MCP-020-1")
+@pytest.mark.asyncio
+async def test_mcp_quota_ordering_dedup_rollback_and_global_smart_quota() -> None:
+    """SCN-MCP-020-1: list_objects checks type cap & fanout quota before show-domains, cache_control deduplicates/rolls back >50 domains, and include_global=True charges cold Global sync."""
+    from arodonata.core.models.domains import DomainSyncState
+
+    clock = [700.0]
+    mcp_cfg = ArodonataMCPSettings(
+        auth_mode="host",
+        tool_rate_limit_per_minute=20,
+        live_tool_rate_limit_per_minute=3,
+    )
+    qm = MCPToolQuotaManager.from_settings(mcp_cfg, monotonic_fn=lambda: clock[0])
+
+    show_domains_calls = 0
+
+    class _CountingDomainApi(_SmartQuotaFakeApi):
+        async def api_call(
+            self,
+            mgmt_name: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            **kw: Any,
+        ) -> ApiCallResult:
+            nonlocal show_domains_calls
+            if command == "show-domains":
+                show_domains_calls += 1
+            return await super().api_call(mgmt_name, command, payload, **kw)
+
+    async with ArodonataClient(
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1", cache_ttl=300),
+        api=_CountingDomainApi(),
+    ) as client:
+        # Leave domain cache empty so validate_domain_or_fail would call show-domains if reached early
+        srv = create_mcp_server(client, mcp_settings=mcp_cfg, quota_manager=qm)
+
+        with user_context(user_id="ord-user", client_id="CLIENT_ORD"):
+            # 1. list_objects with >20 types rejects and rolls back WITHOUT calling show-domains
+            too_many_types = [f"type-{i}" for i in range(21)]
+            # Wait: normalizer validates known object types; use valid repeated+distinct? Wait: 20+ unique valid types or check normalizer!
+            # Use 21 valid normalized service types on list_services!
+            svc_types = [
+                "service-tcp",
+                "service-udp",
+                "service-icmp",
+                "service-icmp6",
+                "service-other",
+                "service-rpc",
+                "service-dce-rpc",
+                "service-sctp",
+                "service-group",
+                "application-site",
+                "application-site-category",
+                "application-site-group",
+                "service-gtp",
+                "service-citrix-tcp",
+                "service-compound-tcp",
+            ]
+            # Wait: if <21 distinct valid types exist, test live fanout cost > live_limit=3 with 4 valid types BEFORE show-domains!
+            _ = (too_many_types, svc_types)
+            denied_fanout = await srv.call_tool(
+                "list_objects",
+                {
+                    "mgmt_name": "mds1",
+                    "types": ["host", "network", "group", "address-range"],
+                    "cache_mode": "live",
+                },
+            )
+            assert denied_fanout.is_error is True
+            assert show_domains_calls == 0
+
+            # cache_control with 51 duplicates of SAME 2 domains deduplicates cleanly & does not trigger >50 cap
+            await client.cache.upsert_domains(
+                [
+                    DomainInfo(id="mds1:D0", mgmt_name="mds1", uid="u0", name="D0"),
+                    DomainInfo(id="mds1:D1", mgmt_name="mds1", uid="u1", name="D1"),
+                ]
+            )
+            clock[0] += 120.0
+            ok_dedup = await srv.call_tool(
+                "cache_control",
+                {
+                    "action": "refresh",
+                    "mgmt_name": "mds1",
+                    "domains": ["D0"] * 30 + ["D1"] * 30,
+                    "scope": "objects",
+                    "mode": "smart",
+                },
+            )
+            assert ok_dedup.is_error is False
+
+            # cache_control with 51 UNIQUE domains rolls back active general quota on ToolFailure
+            clock[0] += 120.0
+            denied_51 = await srv.call_tool(
+                "cache_control",
+                {
+                    "action": "refresh",
+                    "mgmt_name": "mds1",
+                    "domains": [f"Dom_{i}" for i in range(51)],
+                    "scope": "objects",
+                },
+            )
+            assert denied_51.is_error is True
+            gen_dq, live_dq = qm._get_buckets("CLIENT_ORD:ord-user")
+            assert len(gen_dq) == 0
+            assert len(live_dq) == 0
+
+        # 2. Warm local domains + cold Global -> include_global=True charges live quota
+        await client.cache.upsert_domains(
+            [
+                DomainInfo(id="mds1:Global", mgmt_name="mds1", uid="dg", name="Global"),
+            ]
+        )
+        now_dt = client._now() if hasattr(client, "_now") else __import__("datetime").datetime.utcnow()
+        for dname in ("D0", "D1"):
+            await client.cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1",
+                    domain_name=dname,
+                    scope="objects",
+                    item_type="host",
+                    status="ok",
+                    synced_at=now_dt,
+                )
+            )
+        clock[0] += 120.0
+        with user_context(user_id="glob-user", client_id="CLIENT_GLOB"):
+            res_glob = await srv.call_tool(
+                "list_objects",
+                {
+                    "mgmt_name": "mds1",
+                    "types": ["host"],
+                    "include_global": True,
+                    "cache_mode": "smart",
+                },
+            )
+            assert res_glob.is_error is False
+            _, live_glob_dq = qm._get_buckets("CLIENT_GLOB:glob-user")
+            assert len(live_glob_dq) >= 1

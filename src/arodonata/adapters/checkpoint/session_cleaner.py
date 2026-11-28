@@ -6,7 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 from arodonata.adapters.checkpoint.rate_limiter import RateLimiter
-from arodonata.adapters.checkpoint.target_resolver import logger, resolve_tls_identity_host
+from arodonata.adapters.checkpoint.target_resolver import logger
 from arodonata.adapters.checkpoint.transport import ApiTransport
 from arodonata.core.config import ArodonataSettings
 from arodonata.core.context import AuthContext, get_auth_context, normalize_domain_key
@@ -171,13 +171,17 @@ class SessionCleaner:
 
         try:
             try:
-                pinned_ip, mds_ip, port = await self._login_coordinator.resolve_target_ips(
+                pinned = await self._login_coordinator.resolve_pinned_target(
                     mgmt_name,
                     domain,
                     explicit_server_ip=server_ip,
+                    sid=sid,
                 )
-                tls_identity_host = resolve_tls_identity_host(server_ip, pinned_ip) or (
-                    self._login_coordinator.get_tls_identity_host(mgmt_name, sid)
+                pinned_ip, mds_ip, port, tls_identity_host = (
+                    pinned.target_ip,
+                    pinned.mds_ip,
+                    pinned.port,
+                    pinned.tls_identity_host,
                 )
                 async with self._rate_limiter.slot(mds_ip):
                     res = await self._transport.execute(
@@ -276,8 +280,16 @@ class SessionCleaner:
                                     cached_entry.domain_name,
                                     auth_identity=cached_entry.auth_identity,
                                 )
+                return True
 
-            return True
+            err_text = redact_sid(res.error_message or f"HTTP {res.status_code}", (sid,))
+            logger.warning(
+                f"Session cleanup aborted on '{mgmt_name}:{dom_key}': show-sessions failed ({err_text}).",
+                mgmt_name=mgmt_name,
+                domain=dom_key,
+                error_code=res.error_code,
+            )
+            return False
         finally:
             await asyncio.shield(self._login_coordinator.logout_sid(mgmt_name, sid, server_ip=server_ip))
 

@@ -184,11 +184,12 @@ def _record_runtime_failure(
     runtime_failed_names: set[str],
     runtime_failed_ids: set[str],
 ) -> None:
-    """Record failed action IDs and object names so downstream steps skip dependent mutations."""
-    if act.requested_name:
-        runtime_failed_names.add(act.requested_name)
-    if act.name:
-        runtime_failed_names.add(act.name)
+    """Record failed action IDs and entity names so downstream steps skip dependent mutations."""
+    if not act.object_type.endswith("-rule"):
+        if act.requested_name:
+            runtime_failed_names.add(act.requested_name)
+        if act.name:
+            runtime_failed_names.add(act.name)
     runtime_failed_ids.add(act.action_id)
 
 

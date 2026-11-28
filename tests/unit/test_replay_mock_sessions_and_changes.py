@@ -1168,3 +1168,60 @@ async def test_emulator_show_changes_resolves_inline_layer_and_session_guard_err
     )
     with pytest.raises(RuntimeError, match="code=err_internal"):
         await guard_mod._restore_to_baseline(other_err, "mds", {"Branch": {"uid": "base-uid", "name": "base"}})
+
+
+@pytest.mark.spec("SCN-ITEST-024-1")
+@pytest.mark.asyncio
+async def test_replay_mock_show_changes_diffs_against_ws_base_snapshot() -> None:
+    """SCN-ITEST-024-1: handle_show_changes diffs an open session against ws.base_snapshot rather than later published server state."""
+    api = FileReplayApiMock()
+
+    sid_a, _ = await api.create_dedicated_session("mds", "Branch", session_name="session-a")
+    sess_a_res = await api.api_call("mds", "show-session", {}, domain="Branch", sid=sid_a)
+    assert sess_a_res.success
+    sess_a_uid = str(sess_a_res.data["uid"])
+
+    # Writer B opens a concurrent session, adds an unrelated host, and publishes it to Branch
+    sid_b, _ = await api.create_dedicated_session("mds", "Branch", session_name="session-b")
+    assert (
+        await api.api_call(
+            "mds",
+            "add-host",
+            {"name": "Published_By_B", "ipv4-address": "10.220.2.20"},
+            domain="Branch",
+            sid=sid_b,
+        )
+    ).success
+    assert (await api.api_call("mds", "publish", {}, domain="Branch", sid=sid_b)).success
+    await api.logout_sid("mds", sid_b)
+
+    # Writer A adds its own host after B published
+    assert (
+        await api.api_call(
+            "mds",
+            "add-host",
+            {"name": "Staged_By_A", "ipv4-address": "10.220.1.10"},
+            domain="Branch",
+            sid=sid_a,
+        )
+    ).success
+
+    ch_res = await api.api_call(
+        "mds",
+        "show-changes",
+        {"to-session": sess_a_uid, "details-level": "full"},
+        domain="Branch",
+        wait_for_task=True,
+    )
+    assert ch_res.success
+    added_names: list[str] = []
+    for task in ch_res.data.get("tasks", []):
+        for det in task.get("task-details", []):
+            for ch in det.get("changes", []):
+                for obj in ch.get("added-objects", []):
+                    if isinstance(obj, dict) and obj.get("name"):
+                        added_names.append(str(obj["name"]))
+
+    assert "Staged_By_A" in added_names
+    assert "Published_By_B" not in added_names
+    await api.logout_sid("mds", sid_a)

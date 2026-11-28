@@ -195,6 +195,24 @@ def _extract_group_references(spec: Mapping[str, Any]) -> set[str]:
     return refs
 
 
+def _extract_parent_group_references(spec: Mapping[str, Any]) -> set[str]:
+    """Collect parent group names referenced by `spec['groups']` (list or `{add, remove}` dict)."""
+    refs: set[str] = set()
+    groups = spec.get("groups")
+    if isinstance(groups, list):
+        for g in groups:
+            if isinstance(g, str) and g.strip():
+                refs.add(g.strip())
+    elif isinstance(groups, Mapping):
+        for k in ("add", "remove"):
+            sub = groups.get(k)
+            if isinstance(sub, list):
+                for g in sub:
+                    if isinstance(g, str) and g.strip():
+                        refs.add(g.strip())
+    return refs
+
+
 def _extract_prior_members(existing_members: Sequence[str], raw_data: Mapping[str, Any] | None) -> list[str]:
     """Extract readable member names (or UIDs) from `raw_data['members']` or `existing_members`."""
     return _resolve_existing_member_names(existing_members, raw_data)
@@ -390,11 +408,6 @@ def _build_prior_rule_state(
                 state["site-category"] = sc_list
             if rule.certificate:
                 state["certificate"] = rule.certificate
-            if rule.inline_layer_uid:
-                inline_ref = rule.inline_layer_uid
-                if inline_ref in eff_obj_dict:
-                    inline_ref = str(eff_obj_dict[inline_ref].get("name") or inline_ref)
-                state["inline-layer"] = inline_ref
         elif isinstance(rule, ThreatRuleEntry):
             ps_list = deref_rule_list(rule.protected_scope, raw_exist.get("protected-scope"), eff_obj_dict)
             if ps_list:
@@ -414,7 +427,12 @@ def _extract_add_url_list(spec: Mapping[str, Any]) -> list[str]:
     return []
 
 
-def _append_common_create_metadata(payload: dict[str, Any], spec: Mapping[str, Any]) -> None:
+def _append_common_create_metadata(
+    payload: dict[str, Any],
+    spec: Mapping[str, Any],
+    *,
+    name_resolutions: Mapping[str, str] | None = None,
+) -> None:
     """Populate common metadata and flags (`comments`, `color`, `tags`, `groups`, `ignore-warnings`, `set-if-exists`)."""
     if "comments" in spec and spec["comments"] is not None:
         payload["comments"] = str(spec["comments"])
@@ -423,7 +441,7 @@ def _append_common_create_metadata(payload: dict[str, Any], spec: Mapping[str, A
     if "tags" in spec and isinstance(spec["tags"], list):
         payload["tags"] = [str(t) for t in spec["tags"]]
     if "groups" in spec and isinstance(spec["groups"], list):
-        payload["groups"] = [str(g) for g in spec["groups"]]
+        payload["groups"] = [resolve_member_reference(str(g), name_resolutions) for g in spec["groups"]]
     ig_warn = spec.get("ignore_warnings") if "ignore_warnings" in spec else spec.get("ignore-warnings")
     if isinstance(ig_warn, bool):
         payload["ignore-warnings"] = ig_warn
@@ -436,6 +454,8 @@ def _build_add_object_payload(
     obj_type: str,
     name: str,
     spec: Mapping[str, Any],
+    *,
+    name_resolutions: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"name": name}
     if obj_type == "host":
@@ -496,7 +516,7 @@ def _build_add_object_payload(
     nat_s = spec.get("nat_settings") if "nat_settings" in spec else spec.get("nat-settings")
     if isinstance(nat_s, dict):
         payload["nat-settings"] = dict(nat_s)
-    _append_common_create_metadata(payload, spec)
+    _append_common_create_metadata(payload, spec, name_resolutions=name_resolutions)
     return payload
 
 
@@ -504,6 +524,8 @@ def _build_add_service_payload(
     svc_type: str,
     name: str,
     spec: Mapping[str, Any],
+    *,
+    name_resolutions: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"name": name}
     if spec.get("port") is not None:
@@ -525,7 +547,7 @@ def _build_add_service_payload(
     mfa = spec.get("match_for_any") if "match_for_any" in spec else spec.get("match-for-any")
     if isinstance(mfa, bool):
         payload["match-for-any"] = mfa
-    _append_common_create_metadata(payload, spec)
+    _append_common_create_metadata(payload, spec, name_resolutions=name_resolutions)
     return payload
 
 
@@ -542,7 +564,7 @@ def _build_add_group_payload(
     elif isinstance(raw_members, dict):
         adds = raw_members.get("add") or []
         payload["members"] = [resolve_member_reference(str(m), name_resolutions) for m in adds]
-    _append_common_create_metadata(payload, spec)
+    _append_common_create_metadata(payload, spec, name_resolutions=name_resolutions)
     return payload
 
 

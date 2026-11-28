@@ -548,6 +548,7 @@ class TrustPolicy:
         trust_store: TrustStore | None = None,
         known_hosts_path: str | Path = DEFAULT_TLS_KNOWN_HOSTS_PATH,
         pinned_fingerprints: str | dict[str, str] | None = None,
+        default_port: int = 443,
         lab_env: str | None = None,
     ) -> None:
         if mode not in ("pinned", "tofu", "lab-memory"):
@@ -568,7 +569,7 @@ class TrustPolicy:
         raw_pins = (
             pinned_fingerprints if pinned_fingerprints is not None else os.environ.get("ARODONATA_TLS_FINGERPRINTS", "")
         )
-        self._pinned = parse_tls_fingerprints(raw_pins)
+        self._pinned = parse_tls_fingerprints(raw_pins, default_port=default_port)
         self._ssl_context: PolicyBoundSSLContext | None = None
 
     @property

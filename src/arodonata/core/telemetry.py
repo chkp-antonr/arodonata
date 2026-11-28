@@ -159,6 +159,9 @@ def _sanitize_exception_chain(exc: BaseException, seen: set[int] | None = None) 
         with contextlib.suppress(Exception):
             exc.message = redact_sid(exc.message)
 
+    if isinstance(exc, BaseExceptionGroup):
+        for sub_exc in exc.exceptions:
+            _sanitize_exception_chain(sub_exc, seen)
     if exc.__cause__ is not None:
         _sanitize_exception_chain(exc.__cause__, seen)
     if exc.__context__ is not None:

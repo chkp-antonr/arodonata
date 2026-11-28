@@ -337,9 +337,6 @@ async def _stream_targeted_gateway_refresh(
             raise
         except Exception as exc:
             known_sid_list = await coordinator._collect_known_sids(dom.mgmt_name)
-            active_ws = get_write_session(mgmt_name=dom.mgmt_name)
-            if active_ws is not None and active_ws.sid and active_ws.sid not in known_sid_list:
-                known_sid_list.append(active_ws.sid)
             err_str = redact_sid(str(exc), known_sids=known_sid_list or None)
             failed_domains[dom_label] = err_str
             logger.warning(

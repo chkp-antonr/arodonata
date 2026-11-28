@@ -10,7 +10,6 @@ from arodonata.core.config import TopologyConfidenceWeights
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import CacheMode
 from arodonata.core.models.objects import CPObject
-from arodonata.core.models.rulebase import DomainRulebaseSnapshot
 from arodonata.core.models.scripts import CpridScriptMode
 from arodonata.core.models.topology import (
     LIVE_ROUTE_SOURCES,
@@ -27,7 +26,6 @@ from arodonata.core.primitives import MAX_IPV4_INT
 from arodonata.core.services.topology._shared import (
     RepositoryScriptArgsCallable,
     _CollectRoutesFn,
-    _ExpandedPolicyRule,
     _matches_gateway_filter,
     _normalize_gateway_filter_tokens,
     _NormalizedInterface,
@@ -37,9 +35,8 @@ from arodonata.core.services.topology._shared import (
 )
 from arodonata.core.services.topology.diagnostics import get_topology_diagnostics
 from arodonata.core.services.topology.normalizer import _normalize_gateway_interfaces
-from arodonata.core.services.topology.objects import _index_objects, _load_domain_scoped_objects
 from arodonata.core.services.topology.policy_rules import (
-    _expand_domain_policy_rules,
+    _DomainRulebaseContext,
     _filter_rules_for_gateway,
     _resolve_gateway_policy_metadata,
 )
@@ -364,8 +361,7 @@ async def _reconcile_policy_against_topology(
     ann_by_if_cidr: dict[tuple[str, str], TopologyAnnotation],
     ann_by_if_wildcard: dict[str, TopologyAnnotation],
     assets_by_dom: dict[tuple[str, str], list[Asset]],
-    global_obj_cache: dict[str, list[CPObject]],
-    state: dict[str, Any],
+    ctx: _DomainRulebaseContext,
 ) -> list[TopologyDiscrepancy]:
     """Phase 4: Flag gateway-targeted rules whose explicit networks overlap zero internal intervals."""
     eff_gw_entries, _, _, _, _, _ = _build_effective_gateway_entries(
@@ -377,45 +373,14 @@ async def _reconcile_policy_against_topology(
     if not effective_internal:
         return []
 
-    indexed_objs_by_dom: dict[tuple[str, str], tuple[dict[str, CPObject], dict[str, CPObject]]] = state[
-        "indexed_objs_by_dom"
-    ]
-    snapshots_by_dom: dict[tuple[str, str], DomainRulebaseSnapshot] = state["snapshots_by_dom"]
-    expanded_rules_by_dom: dict[tuple[str, str], list[_ExpandedPolicyRule]] = state["expanded_rules_by_dom"]
-
-    dom_key = (gw_asset.mgmt_name, gw_asset.domain_name)
-    if state["active_dom_key"] != dom_key:
-        indexed_objs_by_dom.clear()
-        snapshots_by_dom.clear()
-        expanded_rules_by_dom.clear()
-        state["active_dom_key"] = dom_key
-
-    if dom_key not in snapshots_by_dom:
-        snapshots_by_dom[dom_key] = await cache.get_domain_rulebase(
-            gw_asset.mgmt_name,
-            gw_asset.domain_name,
-        )
-    dom_snapshot = snapshots_by_dom[dom_key]
-    if dom_key not in expanded_rules_by_dom:
-        if not dom_snapshot.access_rules and not dom_snapshot.nat_rules:
-            expanded_rules_by_dom[dom_key] = []
-        else:
-            if dom_key not in indexed_objs_by_dom:
-                scoped_objs = await _load_domain_scoped_objects(
-                    cache,
-                    gw_asset.mgmt_name,
-                    gw_asset.domain_name,
-                    global_cache=global_obj_cache,
-                )
-                indexed_objs_by_dom[dom_key] = _index_objects(scoped_objs, domain_name=gw_asset.domain_name)
-            obj_by_uid, obj_by_name = indexed_objs_by_dom[dom_key]
-            expanded_rules_by_dom[dom_key] = _expand_domain_policy_rules(
-                dom_snapshot,
-                domain_assets=assets_by_dom.get(dom_key, []),
-                obj_by_uid=obj_by_uid,
-                obj_by_name=obj_by_name,
-                for_reconciliation=True,
-            )
+    dom_key = ctx.activate_domain(gw_asset.mgmt_name, gw_asset.domain_name)
+    dom_snapshot = await ctx.get_domain_snapshot(gw_asset.mgmt_name, gw_asset.domain_name)
+    expanded_rules = await ctx.get_expanded_rules(
+        gw_asset.mgmt_name,
+        gw_asset.domain_name,
+        dom_snapshot=dom_snapshot,
+        for_reconciliation=True,
+    )
 
     inst_pol, pkg_names, _ = await _resolve_gateway_policy_metadata(
         cache,
@@ -429,7 +394,7 @@ async def _reconcile_policy_against_topology(
         snapshot=dom_snapshot,
     )
     targeted_rules = _filter_rules_for_gateway(
-        expanded_rules_by_dom[dom_key],
+        expanded_rules,
         gateway_uid=gw_asset.uid,
         gateway_name=gw_asset.name,
         gateway_id=gw_asset.id,
@@ -456,11 +421,7 @@ async def _reconcile_policy_against_topology(
         src_cidrs = ", ".join(dict.fromkeys(ep.cidr_or_range for ep in rule.source_intervals)) or "Any"
         dst_cidrs = ", ".join(dict.fromkeys(ep.cidr_or_range for ep in rule.destination_intervals)) or "Any"
         cidr_summary = f"{src_cidrs} -> {dst_cidrs}"
-        ann_match = (
-            ann_by_if_cidr.get(("policy", cidr_summary))
-            or ann_by_if_cidr.get(("*", cidr_summary))
-            or ann_by_if_wildcard.get("policy")
-        )
+        ann_match = _lookup_topology_annotation("policy", cidr_summary, ann_by_if_cidr, ann_by_if_wildcard)
         disp = ann_match.disposition if ann_match else None
         suppressed = disp in ("confirmed", "standby_dynamic", "ignore")
         discrepancies.append(
@@ -555,12 +516,12 @@ async def reconcile_gateway_topology(
     assets_by_dom: dict[tuple[str, str], list[Asset]] = defaultdict(list)
     for a in all_assets:
         assets_by_dom[(a.mgmt_name, a.domain_name)].append(a)
-    policy_state: dict[str, Any] = {
-        "active_dom_key": None,
-        "indexed_objs_by_dom": {},
-        "snapshots_by_dom": {},
-        "expanded_rules_by_dom": {},
-    }
+    policy_ctx = _DomainRulebaseContext(
+        cache=cache,
+        rulebase_refresh=rulebase_refresh,
+        assets_by_dom=assets_by_dom,
+        global_obj_cache=global_obj_cache,
+    )
 
     gw_tokens = set(_normalize_gateway_filter_tokens(gateways))
     policy_gateways = [
@@ -655,8 +616,7 @@ async def reconcile_gateway_topology(
                     ann_by_if_cidr=ann_by_if_cidr,
                     ann_by_if_wildcard=ann_by_if_wildcard,
                     assets_by_dom=assets_by_dom,
-                    global_obj_cache=global_obj_cache,
-                    state=policy_state,
+                    ctx=policy_ctx,
                 )
             )
 

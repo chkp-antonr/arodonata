@@ -10,16 +10,18 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any
 
+from arlogi import get_logger
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from arodonata.adapters.storage.database import DatabaseManager
 from arodonata.adapters.storage.tables import DistributedLockRecord, _ensure_utc
-from arodonata.core.errors import LockAcquisitionError
+from arodonata.core.errors import LockAcquisitionError, redact_sid
 from arodonata.core.models.common import to_naive_utc, utc_now
 from arodonata.core.telemetry import span_attrs, traced
 
+logger = get_logger(__name__)
 _MAX_TRANSIENT_RETRIES = 3
 
 
@@ -129,10 +131,12 @@ class SqlLockAdapter:
                     return False
                 except (OperationalError, DBAPIError) as exc:
                     await session.rollback()
-                    if _is_transient_db_error(exc) and attempt + 1 < _MAX_TRANSIENT_RETRIES:
-                        await asyncio.sleep(0.02 * (attempt + 1))
-                        continue
-                    return False
+                    if _is_transient_db_error(exc):
+                        if attempt + 1 < _MAX_TRANSIENT_RETRIES:
+                            await asyncio.sleep(0.02 * (attempt + 1))
+                            continue
+                        return False
+                    raise
         return False
 
     @traced
@@ -198,10 +202,12 @@ class SqlLockAdapter:
                     return renewed
                 except (OperationalError, DBAPIError) as exc:
                     await session.rollback()
-                    if _is_transient_db_error(exc) and attempt + 1 < _MAX_TRANSIENT_RETRIES:
-                        await asyncio.sleep(0.02 * (attempt + 1))
-                        continue
-                    return False
+                    if _is_transient_db_error(exc):
+                        if attempt + 1 < _MAX_TRANSIENT_RETRIES:
+                            await asyncio.sleep(0.02 * (attempt + 1))
+                            continue
+                        return False
+                    raise
         return False
 
     @traced
@@ -230,10 +236,12 @@ class SqlLockAdapter:
                     return released
                 except (OperationalError, DBAPIError) as exc:
                     await session.rollback()
-                    if _is_transient_db_error(exc) and attempt + 1 < _MAX_TRANSIENT_RETRIES:
-                        await asyncio.sleep(0.02 * (attempt + 1))
-                        continue
-                    return False
+                    if _is_transient_db_error(exc):
+                        if attempt + 1 < _MAX_TRANSIENT_RETRIES:
+                            await asyncio.sleep(0.02 * (attempt + 1))
+                            continue
+                        return False
+                    raise
         return False
 
     @asynccontextmanager
@@ -257,10 +265,23 @@ class SqlLockAdapter:
         )
         if not acquired:
             raise LockAcquisitionError(f"Could not acquire distributed lock {lock_key!r} (owner={resolved_owner!r}).")
+        body_err: BaseException | None = None
         try:
             yield resolved_owner
+        except BaseException as exc:
+            body_err = exc
+            raise
         finally:
-            await asyncio.shield(self.release(lock_key, owner_id=resolved_owner))
+            try:
+                await asyncio.shield(self.release(lock_key, owner_id=resolved_owner))
+            except BaseException as rel_exc:
+                if body_err is not None:
+                    logger.warning(
+                        f"Distributed lock release failed after body exception for {lock_key!r}: "
+                        f"{redact_sid(str(rel_exc))}"
+                    )
+                else:
+                    raise
 
 
 DatabaseLockManager = SqlLockAdapter

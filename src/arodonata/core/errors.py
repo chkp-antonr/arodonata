@@ -11,7 +11,7 @@ REDACTED_PLACEHOLDER = "***REDACTED***"
 # Patterns matching Check Point SIDs or secret fields in JSON/text payloads and headers
 _SID_HEADER_RE = re.compile(r"(?i)(x-chkp-sid\s*[:=]\s*['\"]?)([A-Za-z0-9_\-+/=]{8,})(['\"]?)")
 _SID_JSON_RE = re.compile(
-    r"""(?i)(['"]?(?:sid|session-id|api-key|api_key|password|secret|token)['"]?\s*:\s*['"])([^'"]+)(['"])"""
+    r"""(?i)(['"]?(?:sid|session[-_]id|api[-_]key|password|passwd|secret|token)['"]?\s*:\s*['"])([^'"]+)(['"])"""
 )
 _BEARER_RE = re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)([^\s,'\";]+)")
 _KV_EQUALS_QUOTED_RE = re.compile(
@@ -38,6 +38,7 @@ SENSITIVE_FIELD_NAMES: frozenset[str] = frozenset(
         "shared_secret",
         "secret",
         "token",
+        "tokens",
         "access_token",
         "bearer_token",
         "authorization",
@@ -50,7 +51,9 @@ def is_sensitive_key(key: str) -> bool:
     normalized = key.strip().lower().replace("-", "_")
     if normalized.startswith("arodonata."):
         normalized = normalized.removeprefix("arodonata.")
-    return normalized in SENSITIVE_FIELD_NAMES or normalized.endswith(("_sid", "_password", "_api_key", "_secret"))
+    return normalized in SENSITIVE_FIELD_NAMES or normalized.endswith(
+        ("_sid", "_password", "_api_key", "_api_keys", "_secret", "_token", "_tokens")
+    )
 
 
 def redact_secret(value: str | None) -> str:
