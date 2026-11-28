@@ -5,11 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## v2.7.4 (2026-11-28)
 
 ### Changed
 
-- **ai-builder,docs,skill**: Added plain-language SQLite caching guidance (`:memory:` vs. persistent `./state/arodonata_cache.db` + `--cache-mode smart|cache|live`) to `docs/guides/ai-builder-developer-guide.md`, and required coding agents in `SKILL.md` and `cli-architecture-and-arlogi.md` to clarify caching strategy explicitly and display it in the `SPEC.md` Review Gate summary.
+- **ai-builder,docs,skill**: Added plain-language SQLite caching guidance (`:memory:` vs. persistent `./state/arodonata_cache.db` + `--cache-mode smart|cache|live`) to `docs/guides/ai-builder-developer-guide.md`, and required coding agents in `SKILL.md` and `cli-architecture-and-arlogi.md` to clarify caching strategy explicitly and display it in the `SPEC.md` Review Gate summary. (#118)
 
 ## v2.7.3 (2026-11-28)
 
