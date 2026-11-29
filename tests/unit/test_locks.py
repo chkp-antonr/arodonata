@@ -151,3 +151,56 @@ async def test_lock_adapter_reraises_non_transient_errors_and_preserves_body_exc
                 raise ValueError("body boom")
     finally:
         await db.close()
+
+
+async def test_lock_adapter_properties_dialect_retries_and_wait_timeout() -> None:
+    """Cover `default_owner_id`, `_is_transient_db_error`, dialect UTC clock, transient retry exhaustion, and `wait_timeout` contention."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from sqlalchemy.exc import IntegrityError
+
+    from arodonata.adapters.storage.lock_adapter import _is_transient_db_error
+    from arodonata.core.errors import LockAcquisitionError
+
+    assert _is_transient_db_error(IntegrityError("INS", {}, Exception("unique"))) is False
+    assert _is_transient_db_error(RuntimeError("not dbapi")) is False
+
+    db = DatabaseManager(engine=None)
+    await db.initialize()
+    try:
+        mgr = DatabaseLockManager(db, default_owner_id="w-prop")
+        assert mgr.default_owner_id == "w-prop"
+
+        # wait_timeout contention raises LockAcquisitionError when lock stays held
+        assert await mgr.acquire("lock:contend", ttl_seconds=60.0, owner_id="w1") is True
+        with pytest.raises(LockAcquisitionError, match="Could not acquire"):
+            async with mgr.lock("lock:contend", ttl_seconds=60.0, owner_id="w2", wait_timeout=0.03, poll_interval=0.01):
+                pass
+        assert await mgr.release("lock:contend", owner_id="w1") is True
+
+        # Transient error exhaustion in acquire / renew / release returns False
+        with patch.object(
+            AsyncSession,
+            "execute",
+            side_effect=OperationalError("SQL", {}, Exception("database is locked")),
+        ):
+            assert await mgr.acquire("lock:exhaust", ttl_seconds=5.0, owner_id="w1") is False
+            assert await mgr.renew("lock:exhaust", ttl_seconds=5.0, owner_id="w1") is False
+            assert await mgr.release("lock:exhaust", owner_id="w1") is False
+
+        # _get_db_utc_now postgresql dialect and unknown dialect fallback
+        fake_session = MagicMock(spec=AsyncSession)
+        fake_res = MagicMock()
+        pg_dt = datetime(2026, 10, 25, 12, 30, 0)
+        fake_res.scalar_one.return_value = pg_dt
+        fake_session.execute = AsyncMock(return_value=fake_res)
+
+        with patch.object(db.engine.dialect, "name", "postgresql"):
+            assert await mgr._get_db_utc_now(fake_session) == pg_dt
+            fake_res.scalar_one.return_value = None
+            assert isinstance(await mgr._get_db_utc_now(fake_session), datetime)
+
+        with patch.object(db.engine.dialect, "name", "mysql"):
+            assert isinstance(await mgr._get_db_utc_now(fake_session), datetime)
+    finally:
+        await db.close()

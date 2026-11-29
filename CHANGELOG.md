@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **testing,coverage**: Added branch-coverage configuration (`[tool.coverage.run]` / `[tool.coverage.report]` with `branch = true` and `fail_under = 90`), `scripts/check_branch_coverage.py` pure branch-coverage gate CLI, and expanded unit test suites across core, adapters, storage, CPCRUD, rulebase, topology, reports, search, API reference, and MCP modules.
+
+### Changed
+
+- **cpcrud**: Extracted `CPCRUDService._run_ensure_initialized()` in `src/arodonata/cpcrud/service.py` to deduplicate initialization hook handling across planner, apply, streaming, and staged-session entry points.
+
+### Fixed
+
+- **integration-tests**: Updated the `throttled_once` transport mock in `tests/integration/b3/test_throttling.py` to accept and forward `session_scope` and `tls_identity_host` keyword arguments.
+
 ## v2.7.4 (2026-11-28)
 
 ### Changed

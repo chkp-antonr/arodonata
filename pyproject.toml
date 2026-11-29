@@ -174,3 +174,25 @@ module = [
     "arlogi.*",
 ]
 ignore_missing_imports = true
+
+[tool.coverage.run]
+source = ["src/arodonata"]
+branch = true
+concurrency = ["greenlet", "thread"]
+omit = [
+    "src/arodonata/testing/*",
+    "src/arodonata/**/__main__.py",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 90
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "@overload",
+    "if __name__ == .__main__.:",
+    "raise NotImplementedError",
+    "pragma: no cover",
+    "^\\s*\\.\\.\\.\\s*$",
+]
