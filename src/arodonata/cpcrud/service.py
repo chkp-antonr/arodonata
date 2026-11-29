@@ -86,6 +86,12 @@ class CPCRUDService:
         """Return the `ApplyReport` from the most recent `apply` or `stream_apply` run."""
         return self._executor.last_report
 
+    async def _run_ensure_initialized(self) -> None:
+        if self._ensure_initialized is not None:
+            res = self._ensure_initialized()
+            if hasattr(res, "__await__"):
+                await res
+
     @traced
     def validate(
         self,
@@ -120,10 +126,7 @@ class CPCRUDService:
             if schema_errs:
                 raise ValidationError(f"CPCRUD template failed schema validation: {'; '.join(schema_errs)}")
 
-        if self._ensure_initialized is not None:
-            res = self._ensure_initialized()
-            if hasattr(res, "__await__"):
-                await res
+        await self._run_ensure_initialized()
 
         span_attrs(validate_schema=validate_schema)
         return await self._planner.decide(
@@ -148,10 +151,7 @@ class CPCRUDService:
         session_description: str | None = None,
     ) -> ApplyReport:
         """Execute `plan` in an isolated `WriteSession` per domain and return `ApplyReport`."""
-        if self._ensure_initialized is not None:
-            res = self._ensure_initialized()
-            if hasattr(res, "__await__"):
-                await res
+        await self._run_ensure_initialized()
 
         return await self._executor.apply(
             plan,
@@ -179,10 +179,7 @@ class CPCRUDService:
         session_description: str | None = None,
     ) -> AsyncIterator[CPCRUDEvent]:
         """Execute `plan` in an isolated `WriteSession` per domain and stream `CPCRUDEvent` items."""
-        if self._ensure_initialized is not None:
-            res = self._ensure_initialized()
-            if hasattr(res, "__await__"):
-                await res
+        await self._run_ensure_initialized()
 
         async for ev in self._executor.stream_apply(
             plan,
@@ -216,10 +213,7 @@ class CPCRUDService:
         **options: Unpack[StagedSessionPublishOptions],
     ) -> ApiCallResult:
         """Adopt `session_uid`, publish it, log out, and invalidate the domain cache."""
-        if self._ensure_initialized is not None:
-            res = self._ensure_initialized()
-            if hasattr(res, "__await__"):
-                await res
+        await self._run_ensure_initialized()
 
         return await self._executor.publish_staged_session(
             mgmt_name,
@@ -237,10 +231,7 @@ class CPCRUDService:
         **options: Unpack[StagedSessionPublishOptions],
     ) -> AsyncIterator[CPCRUDEvent]:
         """Adopt `session_uid`, publish it while streaming `CPCRUDEvent` items, log out, and invalidate the domain cache."""
-        if self._ensure_initialized is not None:
-            res = self._ensure_initialized()
-            if hasattr(res, "__await__"):
-                await res
+        await self._run_ensure_initialized()
 
         async for ev in self._executor.stream_publish_staged_session(
             mgmt_name,
@@ -264,10 +255,7 @@ class CPCRUDService:
         **options: Unpack[StagedSessionDiscardOptions],
     ) -> ApiCallResult:
         """Adopt `session_uid`, discard uncommitted changes, and log out."""
-        if self._ensure_initialized is not None:
-            res = self._ensure_initialized()
-            if hasattr(res, "__await__"):
-                await res
+        await self._run_ensure_initialized()
 
         return await self._executor.discard_staged_session(
             mgmt_name,

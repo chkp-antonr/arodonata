@@ -1022,3 +1022,87 @@ async def test_client_close_disposes_transport_and_db_when_logout_all_raises(tmp
     with pytest.raises(CertificateMismatchError):
         await client.close(logout=True)
     assert facade_db_closed is True
+
+
+async def test_warmup_coordinator_service_merge_failure_and_eviction() -> None:
+    """Cover `CacheWarmupCoordinator` `_resolve_mgmt_key`, `include_services` merge, partial/total failure, and eviction."""
+    from datetime import datetime
+    from unittest.mock import patch
+
+    from arodonata.client.warmup import CacheWarmupCoordinator
+    from arodonata.core.models.domains import RefreshOutcome
+
+    settings_multi = ArodonataSettings(
+        mgmt_names=["mds1", "mds2"],
+        mgmt_servers=["10.0.0.1", "10.0.0.2"],
+        api_keys=["secret1", "secret2"],
+    )
+
+    async def _noop_init() -> None:
+        return None
+
+    coord = CacheWarmupCoordinator(
+        settings=settings_multi,
+        now_fn=lambda: datetime(2026, 11, 28, 12, 0, 0),
+        ensure_initialized=_noop_init,
+    )
+    assert coord._resolve_mgmt_key(None) == "*"
+
+    async def _obj_ok(**_kw: Any) -> RefreshOutcome:
+        return RefreshOutcome(
+            scope="objects",
+            refreshed_domains=["Corp"],
+            skipped_domains=["Skip1"],
+            failed_domains={"Bad": "sid=abc123"},
+            total_items=10,
+        )
+
+    async def _svc_ok(**_kw: Any) -> RefreshOutcome:
+        return RefreshOutcome(
+            scope="services",
+            refreshed_domains=["Corp", "DMZ"],
+            skipped_domains=["Skip2"],
+            failed_domains={"SvcFail": "err"},
+            total_items=5,
+        )
+
+    t1 = coord.start_object_cache_warmup(
+        mgmt_name="mds1",
+        domains=["Corp", "DMZ"],
+        include_services=True,
+        refresh_objects_fn=_obj_ok,
+        refresh_services_fn=_svc_ok,
+    )
+    out1 = await t1
+    assert out1.refreshed_domains == ["Corp", "DMZ"]
+    assert out1.skipped_domains == ["Skip1", "Skip2"]
+    assert out1.total_items == 15
+    assert coord.get_warmup_status("mds1")[0].status == "completed"
+
+    # Total failure (no refreshed domains) logs warning and sets status="failed"
+    async def _all_fail(**_kw: Any) -> RefreshOutcome:
+        return RefreshOutcome(scope="objects", refreshed_domains=[], failed_domains={"Corp": "boom"})
+
+    with patch("arodonata.client.warmup.logger.warning") as warn_mock:
+        out2 = await coord.start_object_cache_warmup(
+            mgmt_name="mds2",
+            domains=["Corp"],
+            refresh_objects_fn=_all_fail,
+            refresh_services_fn=_svc_ok,
+        )
+    assert out2.failed_domains == {"Corp": "boom"}
+    assert coord.get_warmup_status("mds2")[0].status == "failed"
+    warn_mock.assert_called_once()
+
+    # Eviction cap keeps <= 128 completed status entries
+    async def _obj_clean(**_kw: Any) -> RefreshOutcome:
+        return RefreshOutcome(scope="objects", refreshed_domains=["D"])
+
+    for idx in range(132):
+        await coord.start_object_cache_warmup(
+            mgmt_name="mds1",
+            domains=[f"D{idx}"],
+            refresh_objects_fn=_obj_clean,
+            refresh_services_fn=_svc_ok,
+        )
+    assert len(coord.get_warmup_status()) <= 128

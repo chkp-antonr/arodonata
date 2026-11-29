@@ -299,6 +299,127 @@ async def test_rate_limiter_and_login_gate_canonical_ipv6_keys() -> None:
     assert canonicalize_host(" [2001:0DB8::1] ") == "2001:db8::1"
     assert canonicalize_host("MGMT.EXAMPLE.COM") == "mgmt.example.com"
 
+
+async def test_rate_limiter_properties_timeout_cancellation_and_db_fallback() -> None:
+    """Cover properties, zero-remaining deadline, cancellation while waiting, DB slot scan/timeout, and LoginGate cooldown inside lock."""
+    from contextlib import asynccontextmanager
+
+    from arodonata.core.errors import RateLimitTimeoutError
+
+    clock = [100.0]
+
+    async def fake_sleep(sec: float) -> None:
+        clock[0] += sec
+
+    limiter = RateLimiter(concurrent_limit=1, slot_timeout=1.5, monotonic_fn=lambda: clock[0], sleep_fn=fake_sleep)
+    assert limiter.concurrent_limit == 1
+    assert limiter.slot_timeout == 1.5
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold() -> None:
+        async with limiter.slot("10.0.0.10", timeout=2.0):
+            entered.set()
+            await release.wait()
+
+    t_hold = asyncio.create_task(hold())
+    await entered.wait()
+
+    # Zero-budget deadline raises RateLimitTimeoutError immediately
+    with pytest.raises(RateLimitTimeoutError):
+        async with limiter.slot("10.0.0.10", timeout=0.0):
+            pass
+
+    # Cancelled waiter cleanly removes itself from queue
+    async def wait_and_cancel() -> None:
+        async with limiter.slot("10.0.0.10", timeout=5.0):
+            pass
+
+    t_wait = asyncio.create_task(wait_and_cancel())
+    await asyncio.sleep(0.01)
+    t_wait.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_wait
+
+    release.set()
+    await t_hold
+
+    # DB slot acquisition scanning fallback slot & timing out when all slots busy
+    acquired_keys: list[str] = []
+
+    class BusySlot0LockPort:
+        def __init__(self, *, allow_slot1: bool) -> None:
+            self.allow_slot1 = allow_slot1
+
+        async def acquire(self, lock_key: str, **_kw: Any) -> bool:
+            if self.allow_slot1 and lock_key.endswith(":1"):
+                acquired_keys.append(lock_key)
+                return True
+            return False
+
+        async def release(self, _lock_key: str, **_kw: Any) -> bool:
+            return True
+
+    db_lim = RateLimiter(
+        concurrent_limit=2,
+        lock_port=BusySlot0LockPort(allow_slot1=True),  # type: ignore[arg-type]
+        monotonic_fn=lambda: clock[0],
+        sleep_fn=fake_sleep,
+    )
+    async with db_lim.slot("10.0.0.11", timeout=1.0):
+        pass
+    assert acquired_keys == ["rate_slot:10.0.0.11:1"]
+
+    db_busy = RateLimiter(
+        concurrent_limit=2,
+        lock_port=BusySlot0LockPort(allow_slot1=False),  # type: ignore[arg-type]
+        monotonic_fn=lambda: clock[0],
+        sleep_fn=fake_sleep,
+    )
+    with pytest.raises(RateLimitTimeoutError):
+        async with db_busy.slot("10.0.0.11", timeout=0.03):
+            pass
+
+    # Distributed LoginGate honors cooldown discovered after acquiring distributed lock
+    class SimpleLockPort:
+        @asynccontextmanager
+        async def lock(self, _lock_key: str, **_kw: Any):  # type: ignore[no-untyped-def]
+            gate.record_cooldown("10.0.0.12", 0.02)
+            yield "owner-1"
+
+    sleeps: list[float] = []
+
+    async def gate_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock[0] += sec
+
+    gate = LoginGate(
+        min_login_interval=0.05,
+        lock_port=SimpleLockPort(),  # type: ignore[arg-type]
+        monotonic_fn=lambda: clock[0],
+        sleep_fn=gate_sleep,
+    )
+    async with gate.acquire("10.0.0.12", wait_timeout=1.0):
+        pass
+    assert any(abs(s - 0.02) < 1e-6 for s in sleeps)
+
+    # Cooldown exceeding deadline inside lock raises AuthenticationError
+    class LongCooldownLockPort:
+        @asynccontextmanager
+        async def lock(self, _lock_key: str, **_kw: Any):  # type: ignore[no-untyped-def]
+            gate2.record_cooldown("10.0.0.13", 30.0)
+            yield "owner-2"
+
+    gate2 = LoginGate(
+        lock_port=LongCooldownLockPort(),  # type: ignore[arg-type]
+        monotonic_fn=lambda: clock[0],
+        sleep_fn=gate_sleep,
+    )
+    with pytest.raises(AuthenticationError, match="exceeds remaining wait_timeout"):
+        async with gate2.acquire("10.0.0.13", wait_timeout=1.0):
+            pass
+
     rl = RateLimiter(concurrent_limit=1, slot_timeout=0.2)
     async with rl.slot("2001:0db8::1"):
         with pytest.raises(RateLimitTimeoutError):

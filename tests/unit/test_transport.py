@@ -1083,3 +1083,172 @@ async def test_slow_trickle_response_fails_closed_at_cumulative_read_timeout(
             await transport.close()
     finally:
         await runner.cleanup()
+
+
+async def test_connector_and_transport_error_and_peercert_fallback_branches(tmp_path: Path) -> None:
+    """Cover `connector.py` peer-cert extraction/errors/release and `transport.py` sender failure branches."""
+    from unittest.mock import MagicMock
+
+    from arodonata.adapters.checkpoint.connector import (
+        extract_peer_der_cert,
+        verify_transport_peer_certificate,
+    )
+    from arodonata.core.errors import ServerIdentityError, TrustStoreError
+
+    assert extract_peer_der_cert(None) is None
+
+    fake_tr = MagicMock()
+    fake_ssl = MagicMock()
+    fake_ssl.getpeercert.return_value = "not-bytes"
+
+    def _extra_peercert(key: str) -> Any:
+        if key == "ssl_object":
+            return fake_ssl
+        if key == "peercert":
+            return b"fallback-der"
+        return None
+
+    fake_tr.get_extra_info.side_effect = _extra_peercert
+    assert extract_peer_der_cert(fake_tr) == b"fallback-der"
+
+    fake_tr_bad = MagicMock()
+    fake_tr_bad.get_extra_info.side_effect = lambda _k: None
+    assert extract_peer_der_cert(fake_tr_bad) is None
+
+    bad_policy = MagicMock()
+    bad_policy.verify_der.side_effect = RuntimeError("corrupt der parser")
+    with pytest.raises(TrustStoreError, match="Unexpected error verifying TLS"):
+        verify_transport_peer_certificate(fake_tr, host="10.0.0.1", port=443, trust_policy=bad_policy)
+    fake_tr.close.assert_called_once()
+
+    with pytest.raises(ConfigurationError, match="TrustPolicy"):
+        FingerprintTCPConnector(trust_policy="bad", connection_pool=VerifiedConnectionPool())  # type: ignore[arg-type]
+
+    der, fp = _make_der("sender-branches")
+    pool = VerifiedConnectionPool()
+    policy = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "known-sender.json",
+        pinned_fingerprints=f"10.0.0.1:443={fp}",
+    )
+
+    connector = FingerprintTCPConnector(trust_policy=policy, connection_pool=pool)
+    try:
+        connector._closed = True
+        connector._release(MagicMock(), MagicMock(), should_close=True)
+    finally:
+        connector._closed = False
+        await connector.close()
+
+    # Transport with request_sender: connect TimeoutError, connect OSError, post-send errors, redirect, max_bytes
+    async def _timeout_cert(_h: str, _p: int) -> bytes:
+        raise TimeoutError("cert handshake timeout")
+
+    t_conn_to = ApiTransport(
+        settings=ArodonataSettings(tls_trust="pinned"),
+        trust_policy=policy,
+        peer_cert_getter=_timeout_cert,
+        request_sender=lambda **_kw: asyncio.sleep(0, result=(RawHttpResponse(200, b"{}"), None)),
+    )
+    with pytest.raises(ApiTimeoutError) as exc_to:
+        await t_conn_to.execute("10.0.0.1", "show-hosts")
+    assert exc_to.value.phase == "connect" and exc_to.value.request_sent is False
+
+    def _oserr_cert(_h: str, _p: int) -> bytes:
+        raise OSError("connection refused")
+
+    t_conn_os = ApiTransport(
+        settings=ArodonataSettings(tls_trust="pinned"),
+        trust_policy=policy,
+        peer_cert_getter=_oserr_cert,
+        request_sender=lambda **_kw: asyncio.sleep(0, result=(RawHttpResponse(200, b"{}"), None)),
+    )
+    with pytest.raises(TransportError) as exc_os:
+        await t_conn_os.execute("10.0.0.1", "show-hosts")
+    assert exc_os.value.phase == "connect" and exc_os.value.request_sent is False
+
+    import time
+
+    for exc_factory, exp_type in [
+        (lambda: ConnectionResetError("reset"), TransportError),
+        (lambda: TimeoutError("read stalled"), ApiTimeoutError),
+        (lambda: OSError("generic io"), TransportError),
+        (lambda: ServerIdentityError("bad fp"), ServerIdentityError),
+    ]:
+        pooled_entry = PooledSocketEntry(
+            host="10.0.0.1",
+            port=443,
+            fingerprint=fp,
+            protocol=MagicMock(),
+            last_used_at=time.monotonic(),
+        )
+        p2 = VerifiedConnectionPool()
+        p2.release_after_command(pooled_entry, "show-hosts", should_close=False)
+
+        async def _fail_sender(*_a: Any, _f: Any = exc_factory, **_kw: Any) -> Any:
+            raise _f()
+
+        t_post = ApiTransport(
+            settings=ArodonataSettings(tls_trust="pinned"),
+            trust_policy=policy,
+            connection_pool=p2,
+            peer_cert_getter=lambda _h, _p: der,
+            request_sender=_fail_sender,
+        )
+        with pytest.raises(exp_type):
+            await t_post.execute("10.0.0.1", "show-hosts")
+
+    # Redirect and max_response_bytes in request_sender path
+    t_redir = ApiTransport(
+        settings=ArodonataSettings(tls_trust="pinned", max_response_bytes=1024),
+        trust_policy=policy,
+        peer_cert_getter=lambda _h, _p: der,
+        request_sender=lambda **_kw: asyncio.sleep(0, result=(RawHttpResponse(302, b"{}"), None)),
+    )
+    with pytest.raises(TransportError, match="Redirects are forbidden"):
+        await t_redir.execute("10.0.0.1", "show-hosts")
+
+    t_big = ApiTransport(
+        settings=ArodonataSettings(tls_trust="pinned", max_response_bytes=1024),
+        trust_policy=policy,
+        peer_cert_getter=lambda _h, _p: der,
+        request_sender=lambda **_kw: asyncio.sleep(0, result=(RawHttpResponse(200, b"x" * 2048), None)),
+    )
+    with pytest.raises(TransportError, match="exceeded max_response_bytes"):
+        await t_big.execute("10.0.0.1", "show-hosts")
+
+    # Pooled entry with wrong identity_host fails verification before sending
+    class _OpenProto:
+        closed = False
+
+        def is_closing(self) -> bool:
+            return self.closed
+
+        def close(self) -> None:
+            self.closed = True
+
+    p_mismatch = VerifiedConnectionPool()
+    bad_proto = _OpenProto()
+    bad_pooled = PooledSocketEntry(
+        host="10.0.0.1",
+        port=443,
+        fingerprint=fp,
+        protocol=bad_proto,
+        last_used_at=time.monotonic(),
+    )
+    p_mismatch.release_after_command(bad_pooled, "show-hosts", should_close=False)
+    policy_id = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "known-id.json",
+        pinned_fingerprints=f"10.0.0.1:443={fp},rogue.example.com:443={'aa:' * 31}aa",
+    )
+    t_id_fail = ApiTransport(
+        settings=ArodonataSettings(tls_trust="pinned"),
+        trust_policy=policy_id,
+        connection_pool=p_mismatch,
+        peer_cert_getter=lambda _h, _p: der,
+        request_sender=lambda **_kw: asyncio.sleep(0, result=(RawHttpResponse(200, b"{}"), None)),
+    )
+    with pytest.raises(ServerIdentityError):
+        await t_id_fail.execute("10.0.0.1", "show-hosts", tls_identity_host="rogue.example.com")
+    assert bad_proto.closed is True

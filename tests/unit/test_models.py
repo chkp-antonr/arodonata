@@ -104,3 +104,55 @@ def test_zero_mask_length_preserved_across_cpobject_and_topology_normalizer() ->
     norm_if = _normalize_interface({"name": "eth0", "ipv4-address": "0.0.0.0", "ipv4-mask-length": 0})
     assert norm_if is not None
     assert norm_if.mask_length == 0
+
+
+def test_sentinel_normalizers_cover_all_input_shapes() -> None:
+    """Verify `normalize_nat_original_sentinel` and `normalize_any_sentinel` across dicts, strings, obj_dict, and non-strings."""
+    from arodonata.core.models.sentinels import (
+        NAT_ANY_OBJECT_UID,
+        NAT_ORIGINAL_OBJECT_UID,
+        normalize_any_sentinel,
+        normalize_nat_original_sentinel,
+    )
+
+    obj_dict = {
+        "u-orig": {"uid": "u-orig", "name": "Original"},
+        "u-any": {"uid": "u-any", "name": "Any"},
+        "u-host": {"uid": "u-host", "name": "h-web"},
+        "u-blank": {"uid": "u-blank", "name": ""},
+    }
+
+    assert normalize_nat_original_sentinel(None, obj_dict) == "Original"
+    assert normalize_nat_original_sentinel("", obj_dict) == "Original"
+    assert normalize_nat_original_sentinel({"uid": NAT_ORIGINAL_OBJECT_UID}, obj_dict) == "Original"
+    assert normalize_nat_original_sentinel({"name": "original"}, obj_dict) == "Original"
+    assert normalize_nat_original_sentinel({"uid": "u-host", "name": "h-direct"}, obj_dict) == "h-direct"
+    assert normalize_nat_original_sentinel({"uid": "u-orig"}, obj_dict) == "Original"
+    assert normalize_nat_original_sentinel({"uid": "u-host"}, obj_dict) == "h-web"
+    assert normalize_nat_original_sentinel({"uid": "u-blank"}, obj_dict) == "u-blank"
+    assert normalize_nat_original_sentinel({}, obj_dict) == "Original"
+    assert normalize_nat_original_sentinel("u-orig", obj_dict) == "Original"
+    assert normalize_nat_original_sentinel("u-host", obj_dict) == "h-web"
+    assert normalize_nat_original_sentinel("u-blank", obj_dict) == "u-blank"
+    assert normalize_nat_original_sentinel("literal-host", obj_dict) == "literal-host"
+    assert normalize_nat_original_sentinel(42, obj_dict) == "42"
+
+    assert normalize_any_sentinel(None, obj_dict) == "Any"
+    assert normalize_any_sentinel("", obj_dict) == "Any"
+    assert normalize_any_sentinel({"uid": NAT_ANY_OBJECT_UID}, obj_dict) == "Any"
+    assert normalize_any_sentinel({"name": "any"}, obj_dict) == "Any"
+    assert normalize_any_sentinel({"uid": NAT_ORIGINAL_OBJECT_UID}, obj_dict) == "Original"
+    assert normalize_any_sentinel({"name": "original"}, obj_dict) == "Original"
+    assert normalize_any_sentinel({"uid": "u-host", "name": "h-direct"}, obj_dict) == "h-direct"
+    assert normalize_any_sentinel({"uid": "u-any"}, obj_dict) == "Any"
+    assert normalize_any_sentinel({"uid": "u-orig"}, obj_dict) == "Original"
+    assert normalize_any_sentinel({"uid": "u-orig"}, {"u-orig": {"uid": "u-orig", "name": "h-real"}}) == "h-real"
+    assert normalize_any_sentinel({"uid": "u-blank"}, obj_dict) == "u-blank"
+    assert normalize_any_sentinel({}, obj_dict) == "Any"
+    assert normalize_any_sentinel("original", obj_dict) == "Original"
+    assert normalize_any_sentinel("u-any", obj_dict) == "Any"
+    assert normalize_any_sentinel("u-orig", obj_dict) == "Original"
+    assert normalize_any_sentinel("u-host", obj_dict) == "h-web"
+    assert normalize_any_sentinel("u-blank", obj_dict) == "u-blank"
+    assert normalize_any_sentinel("literal-host", obj_dict) == "literal-host"
+    assert normalize_any_sentinel(123, obj_dict) == "123"

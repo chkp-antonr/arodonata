@@ -81,6 +81,8 @@ async def test_throttle_error_code_is_retried_not_fatal(
             port: int = 443,
             sid: str | None = None,
             timeout: float | None = None,
+            session_scope: str | None = None,
+            tls_identity_host: str | None = None,
         ) -> ApiCallResult:
             nonlocal throttle_count
             if command == "login":
@@ -98,7 +100,16 @@ async def test_throttle_error_code_is_retried_not_fatal(
                     status_code=200,
                     data={"sid": captured_sid, "uid": "mock-sess-uid"},
                 )
-            return await orig_execute(server_ip, command, payload, port=port, sid=sid, timeout=timeout)
+            return await orig_execute(
+                server_ip,
+                command,
+                payload,
+                port=port,
+                sid=sid,
+                timeout=timeout,
+                session_scope=session_scope,
+                tls_identity_host=tls_identity_host,
+            )
 
         await client.cache.evict_sid(mgmt_name, "System Data")
         with patch.object(client.amgmt.transport, "execute", side_effect=throttled_once):
