@@ -4,6 +4,7 @@
 # Usage:
 #   ./pytest.sh                  fast unit tests (default)
 #   ./pytest.sh unit             fast unit tests
+#   ./pytest.sh cov              unit + spec tests with coverage + 85% pure branch gate
 #   ./pytest.sh int-1            integration bucket 1: auth, sessions, read/search, rate limit
 #   ./pytest.sh int-2            integration bucket 2: cache build + CPCRUD engine
 #   ./pytest.sh int-3            integration bucket 3: publish, revert, throttling (~100s)
@@ -49,6 +50,11 @@ case "$mode" in
     shift || true
     exec uv run pytest -v tests/unit "$@"
     ;;
+  cov)
+    shift || true
+    uv run pytest --cov --cov-report=json "$@" || exit $?
+    exec uv run python scripts/check_branch_coverage.py --json coverage.json
+    ;;
   int-1|int-2|int-3|int-4|int-5|int-6|int-7)
     n="${mode#int-}"
     shift
@@ -92,7 +98,7 @@ case "$mode" in
     ;;
   *)
     echo "Unknown mode: $mode" >&2
-    echo "Valid: unit | int-1 .. int-7 | int-full" >&2
+    echo "Valid: unit | cov | int-1 .. int-7 | int-full" >&2
     exit 2
     ;;
 esac
