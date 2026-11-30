@@ -46,7 +46,7 @@ class BranchCoverageReport:
 
 
 def evaluate_branch_coverage(
-    data: dict[str, object],
+    data: object,
     *,
     min_branch_pct: float = 85.0,
     min_file_branch_pct: float | None = None,
@@ -54,8 +54,10 @@ def evaluate_branch_coverage(
     top_n: int = 15,
 ) -> BranchCoverageReport:
     """Evaluate a parsed `coverage.py` JSON dictionary against branch thresholds."""
+    if not isinstance(data, dict):
+        raise ValueError("Invalid coverage JSON payload: top-level value must be a JSON object.")
     raw_files = data.get("files")
-    if not isinstance(data, dict) or not isinstance(raw_files, dict):
+    if not isinstance(raw_files, dict):
         raise ValueError("Invalid coverage JSON payload: missing 'files' object.")
 
     file_stats: list[FileBranchStats] = []
@@ -124,10 +126,11 @@ def evaluate_branch_coverage(
 
 def format_report(report: BranchCoverageReport) -> str:
     """Format a human-readable summary of pure branch coverage."""
+    cmp_op = ">=" if report.branch_pct >= report.min_branch_pct else "<"
     lines = [
         (
             f"Branch coverage: {report.covered_branches}/{report.num_branches} "
-            f"({report.branch_pct:.2f}% >= {report.min_branch_pct:.2f}% required) | "
+            f"({report.branch_pct:.2f}% {cmp_op} {report.min_branch_pct:.2f}% required) | "
             f"Statements: {report.covered_statements}/{report.num_statements} | "
             f"Combined: {report.combined_pct:.2f}%"
         )
@@ -170,14 +173,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: Coverage JSON file not found: {args.json}", file=sys.stderr)
         return 2
 
-    payload = json.loads(args.json.read_text(encoding="utf-8"))
-    report = evaluate_branch_coverage(
-        payload,
-        min_branch_pct=args.min_branch,
-        min_file_branch_pct=args.min_file_branch,
-        min_file_branches=args.min_file_branches,
-        top_n=args.top,
-    )
+    try:
+        payload = json.loads(args.json.read_text(encoding="utf-8"))
+        report = evaluate_branch_coverage(
+            payload,
+            min_branch_pct=args.min_branch,
+            min_file_branch_pct=args.min_file_branch,
+            min_file_branches=args.min_file_branches,
+            top_n=args.top,
+        )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"ERROR: Failed to read or parse coverage JSON {args.json}: {exc}", file=sys.stderr)
+        return 2
     print(format_report(report))
     return 0 if report.passed else 1
 

@@ -79,8 +79,11 @@ npx markdownlint-cli "**/*.md" --ignore node_modules --ignore .venv --fix
 # Type checking
 uv run mypy src
 
-# Tests
+# Tests & branch-coverage gate (90% combined floor + 85% pure branch floor)
 uv run pytest
+uv run pytest --cov --cov-report=json
+uv run python scripts/check_branch_coverage.py --json coverage.json
+# Or via helper script: ./pytest.sh cov
 
 # OpenSpec schema, specification, and traceability validation
 openspec schema validate arodonata

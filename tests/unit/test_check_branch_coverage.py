@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -71,3 +73,26 @@ def test_evaluate_branch_coverage_pass_and_fail(tmp_path: Path) -> None:
     assert cbc.main(["--json", str(cov_json), "--min-branch", "70"]) == 0
     assert cbc.main(["--json", str(cov_json), "--min-branch", "85"]) == 1
     assert cbc.main(["--json", str(tmp_path / "missing.json")]) == 2
+    assert "73.81% < 85.00% required" in cbc.format_report(rep_fail)
+    assert "73.81% >= 70.00% required" in cbc.format_report(rep_pass)
+
+
+def test_evaluate_and_main_handle_malformed_inputs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(ValueError, match="top-level value must be a JSON object"):
+        cbc.evaluate_branch_coverage([])
+
+    with pytest.raises(ValueError, match="missing 'files' object"):
+        cbc.evaluate_branch_coverage({"files": []})
+
+    list_json = tmp_path / "list.json"
+    list_json.write_text("[]", encoding="utf-8")
+    assert cbc.main(["--json", str(list_json)]) == 2
+    assert "ERROR: Failed to read or parse coverage JSON" in capsys.readouterr().err
+
+    broken_json = tmp_path / "broken.json"
+    broken_json.write_text("{not valid json", encoding="utf-8")
+    assert cbc.main(["--json", str(broken_json)]) == 2
+    assert "ERROR: Failed to read or parse coverage JSON" in capsys.readouterr().err
+
+    assert cbc.main(["--json", str(tmp_path)]) == 2
+    assert "ERROR: Failed to read or parse coverage JSON" in capsys.readouterr().err

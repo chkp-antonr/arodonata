@@ -187,6 +187,7 @@ omit = [
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
+# Combined statements+branches floor (pure branch >= 85% enforced by scripts/check_branch_coverage.py)
 fail_under = 90
 exclude_also = [
     "if TYPE_CHECKING:",

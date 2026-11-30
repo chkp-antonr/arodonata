@@ -22,6 +22,7 @@ from arodonata.core.models.rulebase import (
     DomainRulebaseSnapshot,
     HttpsRuleEntry,
     NatRuleEntry,
+    RulebasePackageLayerEntry,
     ThreatRuleEntry,
 )
 from arodonata.core.ports import ApiCallResult
@@ -370,11 +371,19 @@ async def test_topology_normalizer_policy_rules_and_extractor_branches() -> None
     snap_with_pkgs = snap.model_copy(
         update={
             "package_layers": [
-                # type: ignore[list-item]
+                RulebasePackageLayerEntry(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    package_uid="pkg-1",
+                    package_name="PolMember",
+                    rulebase_type="access",
+                    layer_uid="layer-1",
+                    layer_name="Network",
+                    position=0,
+                )
             ]
         }
     )
-    assert snap_with_pkgs is not None
     # Explicit resolution matching member candidate & empty package list
     m1 = Asset(
         mgmt_name="mds1",
@@ -385,7 +394,7 @@ async def test_topology_normalizer_policy_rules_and_extractor_branches() -> None
         parent_uid="gw-1",
         raw_data={"policy": "PolMember"},
     )
-    pol, pkgs, _ = await _resolve_gateway_policy_metadata(
+    pol, pkgs, layers = await _resolve_gateway_policy_metadata(
         MagicMock(),
         MagicMock(),
         "mds1",
@@ -396,7 +405,19 @@ async def test_topology_normalizer_policy_rules_and_extractor_branches() -> None
         all_assets=[a1, m1],
         snapshot=snap,
     )
-    assert pol == "PolMember" and pkgs == ["PolMember"]
+    assert pol == "PolMember" and pkgs == ["PolMember"] and layers == []
+    pol_pkg, pkgs_pkg, layers_pkg = await _resolve_gateway_policy_metadata(
+        MagicMock(),
+        MagicMock(),
+        "mds1",
+        "Corp",
+        asset=a1,
+        gateway_uid="gw-1",
+        gateway_name="GW1",
+        all_assets=[a1, m1],
+        snapshot=snap_with_pkgs,
+    )
+    assert pol_pkg == "PolMember" and pkgs_pkg == ["PolMember"] and layers_pkg == ["Network"]
 
     # extractor helpers
     cache = MagicMock()
