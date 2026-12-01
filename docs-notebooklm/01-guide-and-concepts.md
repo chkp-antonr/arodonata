@@ -1,6 +1,6 @@
 # Arodonata v2 — Concepts, Architecture & User Guide
 
-This document is the consolidated narrative guide to **Arodonata v2 (`2.7.4`)**: hexagonal architecture, the 17 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
+This document is the consolidated narrative guide to **Arodonata v2 (`2.7.5`)**: hexagonal architecture, the 17 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
 
 
 ---
@@ -2917,7 +2917,7 @@ Operational rules and field-proven edge cases for building Check Point automatio
 
 ---
 
-## Project Changelog (v2.7.4)
+## Project Changelog (v2.7.5)
 
 *(source: `docs/CHANGELOG.md`)*
 
@@ -2928,7 +2928,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## v2.7.5 (2026-12-01)
+
+### Feat
+
+- **cpcrud**: harden dns-domain reuse, Global fallback, and CustomName:Value shorthand (#126)
+- **sync,transport,sessions**: harden multi-domain bulk sync resilience and add application-site search (#124)
+
+### Fix
+
+- **sessions,mcp,specs**: heal legacy poisoned MDS IP on refresh, add application-site traceability, and log retry backlog (#125)
+- **wave-15**: remediate deep-audit findings DA-001..DA-026 across CI, sessions, sync, rulebase, CPCRUD, and MCP (#123)
+- **coverage**: wire pytest.sh cov gate, harden check_branch_coverage, and clean up tests (#122)
+- **wave-14**: remediate deep-audit findings DA-001..DA-035 and CHAIN-01..CHAIN-09 (#120)
 
 ### Added
 
