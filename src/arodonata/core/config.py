@@ -499,6 +499,18 @@ class ArodonataSettings(BaseSettings):
         gt=0,
         validation_alias=AliasChoices("ARODONATA_RATE_LIMIT_SLOT_TIMEOUT"),
     )
+    readonly_transport_retries: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        validation_alias=AliasChoices("ARODONATA_READONLY_TRANSPORT_RETRIES"),
+    )
+    sync_lock_wait_timeout: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=600.0,
+        validation_alias=AliasChoices("ARODONATA_SYNC_LOCK_WAIT_TIMEOUT"),
+    )
 
     # Session, concurrency, and rate limiting
     session_timeout: int = Field(

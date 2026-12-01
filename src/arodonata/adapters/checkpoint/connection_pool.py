@@ -167,17 +167,18 @@ class VerifiedConnectionPool:
         command: str,
         *,
         session_scope: str | None = None,
+        force_fresh: bool = False,
     ) -> PooledSocketEntry | None:
         """Acquire a pooled verified connection for `(host, port, scope)` if eligible.
 
-        Always evicts expired connections first. For non-pooled commands, closes idle sockets
-        before returning `None` so a fresh TLS-verified connection is established cleanly.
+        Always evicts expired connections first. For non-pooled commands or when `force_fresh=True`,
+        closes idle sockets before returning `None` so a fresh TLS-verified connection is established cleanly.
         """
         norm_host = canonicalize_pool_host(host)
         target_port = int(port)
         self.evict_expired(norm_host, target_port)
         scope = session_scope or ""
-        if not is_poolable_command(command, session_scope=scope or None):
+        if force_fresh or not is_poolable_command(command, session_scope=scope or None):
             if scope:
                 self.close_scope(norm_host, target_port, scope)
             self.close_scope(norm_host, target_port, "")
@@ -294,12 +295,13 @@ class VerifiedConnectionPool:
 
 @dataclass(frozen=True)
 class _TransportPoolContext:
-    """Per-request command, session scope, optional TLS identity host, and connect callback."""
+    """Per-request command, session scope, optional TLS identity host, connect callback, and fresh-socket flag."""
 
     command: str
     session_scope: str = ""
     tls_identity_host: str | None = None
     on_connected: Callable[[], None] | None = None
+    force_fresh: bool = False
 
 
 _transport_pool_ctx: ContextVar[_TransportPoolContext | None] = ContextVar(

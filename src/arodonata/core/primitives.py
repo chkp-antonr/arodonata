@@ -35,6 +35,15 @@ def is_readonly_command(command: str) -> bool:
     return clean.startswith("show-") or clean in READONLY_EXACT_COMMANDS
 
 
+def is_retryable_readonly_command(command: str) -> bool:
+    """Return `True` only for strictly idempotent read-only `show-*` commands safe to retry on truncated reads."""
+    try:
+        clean = validate_command_name(command)
+    except ValidationError:
+        return False
+    return clean.startswith("show-")
+
+
 def validate_command_name(command: str) -> str:
     """Validate and normalize a Check Point Web API command name against `^[a-z0-9]+(-[a-z0-9]+)*$`."""
     if not isinstance(command, str):
@@ -297,6 +306,7 @@ __all__ = [
     "format_composite_id",
     "format_host_attr_for_url",
     "is_readonly_command",
+    "is_retryable_readonly_command",
     "is_uuid",
     "mask_to_prefix_len",
     "normalize_str_sequence",

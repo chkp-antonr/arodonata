@@ -74,7 +74,7 @@ from arodonata.core.errors import (
     redact_sid,
 )
 from arodonata.core.models.common import ApiCallResult, utc_now
-from arodonata.core.models.domains import DomainInfo, SIDCacheEntry
+from arodonata.core.models.domains import DomainInfo, SIDCacheEntry, resolve_domain_mds_host
 from arodonata.core.ports import AuthProvider, DomainCachePort, SidCachePort
 from arodonata.core.primitives import canonicalize_host
 from arodonata.core.telemetry import span_attrs, traced
@@ -211,7 +211,7 @@ class LoginCoordinator:
             cached_dom = await self._cache.get_domain(mgmt_name, dom_key)
             if cached_dom is not None:
                 raw_target = cached_dom.active_ip or endpoint.host
-                raw_mds = cached_dom.active_mds_ip or raw_target or endpoint.host
+                raw_mds = resolve_domain_mds_host(cached_dom, endpoint.host)
 
         return await resolve_default_target_ips(raw_target, raw_mds, endpoint.port)
 
@@ -246,7 +246,7 @@ class LoginCoordinator:
                     if cached_dom.active_ip:
                         raw_target = cached_dom.active_ip
                         used_default_endpoint = canonicalize_host(raw_target) == canonicalize_host(endpoint.host)
-                    raw_mds = cached_dom.active_mds_ip or raw_target or endpoint.host
+                    raw_mds = resolve_domain_mds_host(cached_dom, endpoint.host)
             target_ip, mds_ip, port = await resolve_default_target_ips(raw_target, raw_mds, endpoint.port)
             tls_identity_host = resolve_tls_identity_host(raw_target, target_ip)
 
@@ -491,6 +491,7 @@ class LoginCoordinator:
     ) -> tuple[str, str, str | None, str | None]:
         """Authenticate under `LoginGate` and return `(sid, target_ip, session_uid, tls_identity_host)`."""
         dom_key = normalize_domain_key(domain)
+        endpoint = self.get_server_endpoint(mgmt_name)
         pinned = prevalidated_target or await self.resolve_pinned_target(
             mgmt_name,
             domain,
@@ -555,6 +556,7 @@ class LoginCoordinator:
                         require_change=True,
                         reason="switched after transport error",
                         refresh_domain_fn=self.refresh_domain_active_ip,
+                        default_mds_ip=endpoint.host,
                     )
                     if switched is not None:
                         switched_target, _switched_mds = switched
@@ -661,6 +663,7 @@ class LoginCoordinator:
                     require_change=False,
                     reason="resolved",
                     refresh_domain_fn=self.refresh_domain_active_ip,
+                    default_mds_ip=endpoint.host,
                 )
                 if switched is not None:
                     switched_target, _switched_mds = switched

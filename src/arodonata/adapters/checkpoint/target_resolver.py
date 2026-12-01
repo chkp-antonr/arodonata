@@ -21,7 +21,7 @@ from arodonata.core.config import ArodonataSettings, ServerEndpointConfig
 from arodonata.core.context import SYSTEM_DOMAIN_KEY, normalize_domain_key
 from arodonata.core.errors import ServerIdentityError, ValidationError
 from arodonata.core.models.common import ApiCallResult
-from arodonata.core.models.domains import DomainInfo
+from arodonata.core.models.domains import DomainInfo, resolve_domain_mds_host
 from arodonata.core.ports import DomainCachePort, SidCachePort
 from arodonata.core.primitives import canonicalize_host
 from arodonata.core.services._domain_discovery import discover_mds_domains, fetch_global_domain_entry
@@ -100,9 +100,7 @@ def resolve_active_mds_ip_for_target(
             ip for ip in (dom.active_ip, dom.active_mds_ip, *dom.standby_ips) if isinstance(ip, str) and ip.strip()
         ]
         if any(_canonicalize_host(ip) == canonical_target for ip in dom_ips):
-            if dom.active_mds_ip and dom.active_mds_ip.strip():
-                return dom.active_mds_ip.strip()
-            break
+            return resolve_domain_mds_host(dom, default_mds_ip)
     return default_mds_ip
 
 
@@ -238,6 +236,7 @@ async def fetch_domain_topology_from_mds(
             _exec_mds_cmd,
             default_host=None,
             mds_ip_by_name=discovery.mds_ip_by_name,
+            mds_ip_by_domain=discovery.mds_ip_by_domain,
             require_uid=True,
             fallback_uid=False,
         )
@@ -245,7 +244,7 @@ async def fetch_domain_topology_from_mds(
             if not g_info.active_ip:
                 g_info.active_ip = endpoint.host
             if not g_info.active_mds_ip:
-                g_info.active_mds_ip = g_info.active_ip
+                g_info.active_mds_ip = endpoint.host
             parsed_domains.append(g_info)
             matched = g_info
 
@@ -379,6 +378,7 @@ async def resolve_failover_domain_ip(
     require_change: bool,
     reason: str,
     refresh_domain_fn: Callable[[str, str], Awaitable[DomainInfo | None]],
+    default_mds_ip: str | None = None,
 ) -> tuple[str, str] | None:
     """Re-query MDS for the domain's active IP and return `(active_ip, active_mds_ip)` if usable."""
     refreshed = await refresh_domain_fn(mgmt_name, dom_key)
@@ -387,6 +387,7 @@ async def resolve_failover_domain_ip(
     cleaned_target = canonicalize_host(target_ip)
     if require_change and canonicalize_host(refreshed.active_ip) == cleaned_target:
         return None
+    resolved_mds = resolve_domain_mds_host(refreshed, default_mds_ip or refreshed.active_ip)
     if canonicalize_host(refreshed.active_ip) != cleaned_target:
         logger.debug(
             f"Domain '{mgmt_name}:{dom_key}' active server {reason}: "
@@ -395,9 +396,9 @@ async def resolve_failover_domain_ip(
             domain=dom_key,
             old_ip=target_ip,
             active_ip=refreshed.active_ip,
-            active_mds_ip=refreshed.active_mds_ip or refreshed.active_ip,
+            active_mds_ip=resolved_mds,
         )
-    return refreshed.active_ip, refreshed.active_mds_ip or refreshed.active_ip
+    return refreshed.active_ip, resolved_mds
 
 
 __all__ = [

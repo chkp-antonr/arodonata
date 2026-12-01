@@ -1821,3 +1821,275 @@ async def test_sync_heartbeat_aborts_handler_on_lock_loss_or_db_error() -> None:
         st = await cache.get_sync_state("mds1", "Corp", "objects", "host")
         assert st is not None and st.status == "failed"
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-025-2", "SCN-CACHE-025-3", "SCN-CACHE-025-4")
+@pytest.mark.asyncio
+async def test_cross_worker_lock_diagnostics_non_blocking_wait_coalesce_and_reentrant_skip() -> None:
+    """SCN-CACHE-025-2/3/4: Post-lock Started ordering, holder diagnostics, permit-free cross-worker wait/coalesce, and re-entrant skip."""
+    from arodonata.core.events import DomainSyncStartedEvent
+
+    now = datetime(2026, 12, 1, 14, 0, 0)
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db, default_owner_id="worker-B")
+    holder_lock = SqlLockAdapter(db, default_owner_id="worker-A")
+    api = CoordinatorFakeApi()
+
+    api.published_sessions["DomLocked"] = {
+        "uid": "sess-locked-v1",
+        "publish-time": {"iso-8601": "2026-12-01T13:55:00Z"},
+    }
+    api.published_sessions["DomFree"] = {
+        "uid": "sess-free-v1",
+        "publish-time": {"iso-8601": "2026-12-01T13:55:00Z"},
+    }
+    pub_dt = datetime(2026, 12, 1, 13, 55, 0)
+
+    await cache.upsert_domains(
+        [
+            DomainInfo(mgmt_name="mds1", uid="d-l", name="DomLocked", active_ip="10.1.0.1", active_mds_ip="10.0.0.1"),
+            DomainInfo(mgmt_name="mds1", uid="d-f", name="DomFree", active_ip="10.1.0.2", active_mds_ip="10.0.0.1"),
+        ]
+    )
+
+    # 1. SCN-CACHE-025-2: Default sync_lock_wait_timeout=0.0 skips immediately WITHOUT emitting DomainSyncStartedEvent
+    settings_imm = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        concurrent_limit=2,
+        domain_sync_concurrency=1,
+        cache_ttl=0,
+        sync_lock_wait_timeout=0.0,
+    )
+    ds_imm = DomainService(settings=settings_imm, api=api, cache=cache, lock_port=lock_port, now_fn=lambda: now)
+    ds_imm.tracker.mark_refreshed("mds1", now)
+    coord_imm = DomainSyncCoordinator(
+        settings=settings_imm, api=api, cache=cache, lock_port=lock_port, domain_service=ds_imm, now_fn=lambda: now
+    )
+
+    assert await holder_lock.acquire("sync:mds1:DomLocked:objects", ttl_seconds=120.0, owner_id="worker-A") is True
+    events_imm: list[SyncProgressEvent] = []
+    async for ev in coord_imm.stream_ensure(
+        scope="objects",
+        item_types=["host"],
+        handler=lambda _p, _e: asyncio.sleep(0, result=1),
+        mgmt_name="mds1",
+        domains=["DomLocked"],
+        mode="smart",
+    ):
+        events_imm.append(ev)
+
+    assert not any(isinstance(e, DomainSyncStartedEvent) for e in events_imm)
+    assert not any(isinstance(e, DomainSyncFailedEvent) for e in events_imm)
+    skip_evs = [e for e in events_imm if isinstance(e, DomainSyncSkippedEvent)]
+    assert len(skip_evs) == 1
+    assert "worker-A" in skip_evs[0].message
+    assert skip_evs[0].details.get("reason") == "lock_held"
+    assert skip_evs[0].details.get("holder_owner_id") == "worker-A"
+    assert "holder_expires_at" in skip_evs[0].details
+    assert skip_evs[0].details.get("requester_owner_id") is not None
+
+    # 2. SCN-CACHE-025-3 (Case A): sync_lock_wait_timeout > 0 releases MDS permit (domain_sync_concurrency=1)
+    #    so DomFree syncs immediately, and DomLocked coalesces cross-worker once worker-A commits fresh state!
+    settings_wait = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        concurrent_limit=2,
+        domain_sync_concurrency=1,
+        cache_ttl=0,
+        sync_lock_wait_timeout=1.5,
+    )
+    ds_wait = DomainService(settings=settings_wait, api=api, cache=cache, lock_port=lock_port, now_fn=lambda: now)
+    ds_wait.tracker.mark_refreshed("mds1", now)
+    coord_wait = DomainSyncCoordinator(
+        settings=settings_wait, api=api, cache=cache, lock_port=lock_port, domain_service=ds_wait, now_fn=lambda: now
+    )
+
+    dom_free_done = asyncio.Event()
+    locked_hit_contention = asyncio.Event()
+    handler_calls: list[str] = []
+
+    orig_lock_method = lock_port.lock
+
+    def _spying_lock(lock_key: str, **kw: Any) -> Any:
+        cm = orig_lock_method(lock_key, **kw)
+        if lock_key == "sync:mds1:DomLocked:objects":
+            from contextlib import asynccontextmanager as _acm
+
+            @_acm
+            async def _wrapped() -> Any:
+                try:
+                    async with cm as owner:
+                        yield owner
+                except Exception:
+                    locked_hit_contention.set()
+                    raise
+
+            return _wrapped()
+        return cm
+
+    lock_port.lock = _spying_lock  # type: ignore[method-assign]
+
+    async def _handler_wait(probe: DomainProbeResult, _emit: Any) -> int:
+        handler_calls.append(probe.domain.name)
+        if probe.domain.name == "DomFree":
+            dom_free_done.set()
+        return 5
+
+    async def _worker_a_finish_after_dom_free() -> None:
+        # Wait until DomLocked has hit lock contention AND DomFree has executed on the released MDS permit!
+        await asyncio.wait_for(locked_hit_contention.wait(), timeout=1.0)
+        await asyncio.wait_for(dom_free_done.wait(), timeout=1.0)
+        await cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="DomLocked",
+                scope="objects",
+                item_type="host",
+                last_published_at=pub_dt,
+                last_session_uid="sess-locked-v1",
+                synced_at=now,
+                status="ok",
+                object_count=10,
+            )
+        )
+        await holder_lock.release("sync:mds1:DomLocked:objects", owner_id="worker-A")
+
+    bg_a = asyncio.create_task(_worker_a_finish_after_dom_free())
+    events_wait: list[SyncProgressEvent] = []
+    try:
+        async for ev in coord_wait.stream_ensure(
+            scope="objects",
+            item_types=["host"],
+            handler=_handler_wait,
+            mgmt_name="mds1",
+            domains=["DomLocked", "DomFree"],
+            mode="smart",
+        ):
+            events_wait.append(ev)
+        await bg_a
+    finally:
+        lock_port.lock = orig_lock_method  # type: ignore[method-assign]
+
+    assert handler_calls == ["DomFree"]  # DomLocked coalesced cross-worker without re-running handler!
+    locked_skips = [e for e in events_wait if isinstance(e, DomainSyncSkippedEvent) and e.domain == "DomLocked"]
+    assert len(locked_skips) == 1
+    assert locked_skips[0].details.get("reason") == "coalesced_cross_worker"
+
+    # 3. SCN-CACHE-025-3 (Case B): Lock clears in force mode -> worker-B re-acquires MDS permit & lock and syncs
+    assert await holder_lock.acquire("sync:mds1:DomLocked:objects", ttl_seconds=120.0, owner_id="worker-A") is True
+
+    async def _release_soon() -> None:
+        await asyncio.sleep(0.08)
+        await holder_lock.release("sync:mds1:DomLocked:objects", owner_id="worker-A")
+
+    bg_rel = asyncio.create_task(_release_soon())
+    force_calls: list[str] = []
+
+    async def _force_handler(probe: DomainProbeResult, _emit: Any) -> int:
+        force_calls.append(probe.domain.name)
+        return 7
+
+    force_out = await coord_wait.ensure(
+        scope="objects",
+        item_types=["host"],
+        handler=_force_handler,
+        mgmt_name="mds1",
+        domains=["DomLocked"],
+        mode="force",
+    )
+    await bg_rel
+    assert force_calls == ["DomLocked"]
+    assert force_out.refreshed_domains == ["mds1:DomLocked"]
+
+    # 4. SCN-CACHE-025-3 (Case C): Timeout expires while lock remains held -> skips cleanly with holder diagnostics
+    settings_short = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        concurrent_limit=2,
+        domain_sync_concurrency=1,
+        cache_ttl=0,
+        sync_lock_wait_timeout=0.12,
+    )
+    ds_short = DomainService(settings=settings_short, api=api, cache=cache, lock_port=lock_port, now_fn=lambda: now)
+    ds_short.tracker.mark_refreshed("mds1", now)
+    coord_short = DomainSyncCoordinator(
+        settings=settings_short, api=api, cache=cache, lock_port=lock_port, domain_service=ds_short, now_fn=lambda: now
+    )
+    assert await holder_lock.acquire("sync:mds1:DomLocked:objects", ttl_seconds=120.0, owner_id="worker-A") is True
+    timeout_evs: list[SyncProgressEvent] = []
+    async for ev in coord_short.stream_ensure(
+        scope="objects",
+        item_types=["host"],
+        handler=lambda _p, _e: asyncio.sleep(0, result=1),
+        mgmt_name="mds1",
+        domains=["DomLocked"],
+        mode="force",
+    ):
+        timeout_evs.append(ev)
+    t_skips = [e for e in timeout_evs if isinstance(e, DomainSyncSkippedEvent) and e.domain == "DomLocked"]
+    assert len(t_skips) == 1
+    assert t_skips[0].details.get("reason") == "lock_held"
+    assert t_skips[0].details.get("holder_owner_id") == "worker-A"
+    assert not any(isinstance(e, DomainSyncFailedEvent) for e in timeout_evs)
+
+    # 5. SCN-CACHE-025-4: Re-entrant coordinator call skips immediately even when sync_lock_wait_timeout > 0
+    inner_elapsed: list[float] = []
+
+    async def _outer_handler(_probe: DomainProbeResult, _emit: Any) -> int:
+        import time as _time
+
+        t0 = _time.monotonic()
+        inner_out = await coord_wait.ensure(
+            scope="objects",
+            item_types=["host"],
+            handler=lambda _p, _e: asyncio.sleep(0, result=1),
+            mgmt_name="mds1",
+            domains=["DomLocked"],
+            mode="force",
+        )
+        inner_elapsed.append(_time.monotonic() - t0)
+        assert inner_out.skipped_domains == ["mds1:DomLocked"]
+        return 1
+
+    outer_out = await coord_wait.ensure(
+        scope="assets",
+        item_types=["*"],
+        handler=_outer_handler,
+        mgmt_name="mds1",
+        domains=["DomFree"],
+        mode="force",
+    )
+    assert outer_out.refreshed_domains == ["mds1:DomFree"]
+    assert inner_elapsed and inner_elapsed[0] < 0.3  # Did NOT block for 1.5s sync_lock_wait_timeout!
+
+    await holder_lock.release("sync:mds1:DomLocked:objects", owner_id="worker-A")
+    await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-025-2")
+def test_format_lock_skip_details_normalizes_aware_holder_expires_at() -> None:
+    """`_format_lock_skip_details` normalizes timezone-aware `holder_expires_at` to canonical UTC `Z` without `+00:00Z`."""
+    from datetime import timedelta, timezone
+
+    from arodonata.core.errors import LockAcquisitionError
+
+    aware_exp = datetime(2026, 12, 1, 13, 30, 0, tzinfo=timezone(timedelta(hours=3)))
+    exc = LockAcquisitionError(
+        "lock held",
+        lock_key="sync:mds1:DomA:objects",
+        holder_owner_id="worker-A",
+        holder_expires_at=aware_exp,
+        requester_owner_id="worker-B",
+    )
+    details = DomainSyncCoordinator._format_lock_skip_details(exc, reason="lock_held", waited_seconds=0.5)
+    assert details["holder_expires_at"] == "2026-12-01T10:30:00Z"
+    assert "+00:00" not in details["holder_expires_at"]
+    assert details["holder_owner_id"] == "worker-A"
+    assert details["requester_owner_id"] == "worker-B"
+    assert details["waited_seconds"] == 0.5

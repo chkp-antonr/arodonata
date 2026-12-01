@@ -35,6 +35,8 @@ Arodonata v2 uses `ArodonataSettings` (`src/arodonata/core/config.py`) built on 
 | `login_timeout` | `ARODONATA_LOGIN_TIMEOUT` | `float` | `120.0` | Timeout budget for `login` requests in seconds |
 | `task_timeout` | `ARODONATA_TASK_TIMEOUT` | `float` | `900.0` | Maximum polling duration (`TaskWaiter`) for async tasks (`publish`, `show-changes`, `revert-to-revision`) |
 | `rate_limit_slot_timeout` | `ARODONATA_RATE_LIMIT_SLOT_TIMEOUT` | `float` | `90.0` | Maximum wait time to acquire a per-MDS-member concurrency slot |
+| `readonly_transport_retries` | `ARODONATA_READONLY_TRANSPORT_RETRIES` | `int` (`0..5`) | `2` | Bounded fresh-socket retries for strictly read-only `show-*` commands on truncated/disconnected response reads (`0` disables) |
+| `sync_lock_wait_timeout` | `ARODONATA_SYNC_LOCK_WAIT_TIMEOUT` | `float` (`0.0..600.0`) | `0.0` | Optional wait/coalesce budget (seconds) outside per-MDS semaphores when another worker holds a domain sync lock (`0.0` skips immediately) |
 | `session_timeout` | `ARODONATA_SESSION_TIMEOUT` | `int` | `600` | Check Point server-side `session-timeout` requested on `login` (seconds) |
 | `session_expire_seconds` | `ARODONATA_SESSION_EXPIRE_SECONDS` | `int` | `540` | Local TTL in `arodonata_sid_cache` before proactive keepalive/re-login |
 | `concurrent_limit` | `ARODONATA_CONCURRENT_LIMIT` | `int` (`1..20`) | `4` | Max concurrent API requests per MDS member IP (`domain_sync_concurrency = max(1, concurrent_limit - 1)`) |

@@ -387,3 +387,36 @@ def test_nested_pydantic_models_serialize_settings_without_exposing_secrets() ->
         assert secret not in core_cred.model_dump_json()
         assert secret not in core_keys.model_dump_json()
         assert secret not in mcp.model_dump_json()
+
+
+@pytest.mark.spec("SCN-CONFIG-012-1", "SCN-CONFIG-012-2")
+def test_readonly_transport_retries_and_sync_lock_wait_timeout_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-CONFIG-012-1 / SCN-CONFIG-012-2: Resilience defaults, env/kwarg precedence, and range validation."""
+    from pydantic import ValidationError as PydanticValidationError
+
+    monkeypatch.delenv("ARODONATA_READONLY_TRANSPORT_RETRIES", raising=False)
+    monkeypatch.delenv("ARODONATA_SYNC_LOCK_WAIT_TIMEOUT", raising=False)
+
+    defaults = ArodonataSettings()
+    assert defaults.readonly_transport_retries == 2
+    assert defaults.sync_lock_wait_timeout == 0.0
+
+    monkeypatch.setenv("ARODONATA_READONLY_TRANSPORT_RETRIES", "3")
+    monkeypatch.setenv("ARODONATA_SYNC_LOCK_WAIT_TIMEOUT", "30.0")
+    from_env = ArodonataSettings()
+    assert from_env.readonly_transport_retries == 3
+    assert from_env.sync_lock_wait_timeout == 30.0
+
+    from_kwargs = ArodonataSettings(readonly_transport_retries=0, sync_lock_wait_timeout=15.5)
+    assert from_kwargs.readonly_transport_retries == 0
+    assert from_kwargs.sync_lock_wait_timeout == 15.5
+
+    for bad_retries in (-1, 6):
+        with pytest.raises(PydanticValidationError):
+            ArodonataSettings(readonly_transport_retries=bad_retries)
+
+    for bad_wait in (-0.1, 600.1):
+        with pytest.raises(PydanticValidationError):
+            ArodonataSettings(sync_lock_wait_timeout=bad_wait)

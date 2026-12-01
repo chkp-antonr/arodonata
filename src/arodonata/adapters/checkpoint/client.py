@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+import arlogi
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from arodonata.adapters.checkpoint.pager import DEFAULT_PAGE_LIMIT, paginate_objects
@@ -64,17 +66,24 @@ from arodonata.core.errors import (
     ServerIdentityError,
     SessionStateError,
     TransportError,
+    redact_sid,
 )
 from arodonata.core.models.common import ApiCallResult, ApiQueryResult, utc_now
 from arodonata.core.ports import AuthProvider, CachePort, LockPort
 from arodonata.core.primitives import (
     READONLY_EXACT_COMMANDS as READONLY_EXACT_COMMANDS,
 )
-from arodonata.core.primitives import canonicalize_host, validate_command_name
+from arodonata.core.primitives import (
+    canonicalize_host,
+    is_retryable_readonly_command,
+    validate_command_name,
+)
 from arodonata.core.primitives import (
     is_readonly_command as is_readonly_command,
 )
 from arodonata.core.telemetry import span_attrs, traced
+
+logger = arlogi.get_logger(__name__)
 
 # Backward-compatible private alias (canonical implementation lives in `arodonata.core.context`).
 _update_overlay_from_command = update_overlay_from_command
@@ -204,6 +213,7 @@ class AMgmtClient:
             rate_limiter=self._rate_limiter,
         )
         self._login_coordinator.bind_session_cleaner(self._session_cleaner)
+        self._sleep = sleep_fn
         self._on_domain_invalidated = on_domain_invalidated
         self._invalidated_domains: set[tuple[str, str]] = set()
 
@@ -387,6 +397,8 @@ class AMgmtClient:
         payload: dict[str, Any] | None,
         ctx: _ResolvedCallSession,
         call_budget: float,
+        *,
+        force_fresh_connection: bool = False,
     ) -> ApiCallResult:
         """Execute one transport call under the target MDS rate-limiter slot."""
         exec_kwargs: dict[str, Any] = {
@@ -398,6 +410,8 @@ class AMgmtClient:
             exec_kwargs["session_scope"] = ctx.session_scope
         if ctx.tls_identity_host is not None:
             exec_kwargs["tls_identity_host"] = ctx.tls_identity_host
+        if force_fresh_connection:
+            exec_kwargs["force_fresh_connection"] = True
         async with self._rate_limiter.slot(ctx.mds_ip):
             return await self._transport.execute(
                 ctx.target_ip,
@@ -405,6 +419,52 @@ class AMgmtClient:
                 payload,
                 **exec_kwargs,
             )
+
+    async def _execute_with_readonly_retry(
+        self,
+        mgmt_name: str,
+        dom_key: str,
+        clean_cmd: str,
+        payload: dict[str, Any] | None,
+        ctx: _ResolvedCallSession,
+        call_budget: float,
+    ) -> ApiCallResult:
+        """Execute transport call with bounded same-target fresh-socket retries for strictly read-only `show-*`."""
+        max_retries = self._settings.readonly_transport_retries if is_retryable_readonly_command(clean_cmd) else 0
+        attempt = 0
+        while True:
+            try:
+                return await self._execute_transport_call(
+                    clean_cmd,
+                    payload,
+                    ctx,
+                    call_budget,
+                    force_fresh_connection=(attempt > 0),
+                )
+            except TransportError as exc:
+                if (
+                    attempt >= max_retries
+                    or not exc.retryable_readonly_read
+                    or isinstance(exc, (ApiTimeoutError, RateLimitTimeoutError))
+                ):
+                    raise
+                backoff = 0.25 * (2**attempt) + random.uniform(0.0, 0.25)
+                attempt += 1
+                known_sids = (ctx.active_sid,) if ctx.active_sid else None
+                safe_err = redact_sid(str(exc), known_sids=known_sids)
+                logger.warning(
+                    f"Read-only command '{clean_cmd}' on '{mgmt_name}:{dom_key}' ({ctx.target_ip}) "
+                    f"hit truncated/disconnected response ({safe_err}); retrying on fresh connection "
+                    f"(attempt {attempt}/{max_retries}) in {backoff:.2f}s.",
+                    mgmt_name=mgmt_name,
+                    domain=dom_key,
+                    command=clean_cmd,
+                    target_ip=ctx.target_ip,
+                    retry_attempt=attempt,
+                    max_retries=max_retries,
+                    backoff_seconds=round(backoff, 3),
+                )
+                await self._sleep(backoff)
 
     async def _retry_domain_failover(
         self,
@@ -571,7 +631,7 @@ class AMgmtClient:
         )
 
         try:
-            res = await self._execute_transport_call(clean_cmd, payload, ctx, call_budget)
+            res = await self._execute_with_readonly_retry(mgmt_name, dom_key, clean_cmd, payload, ctx, call_budget)
         except (ServerIdentityError, RateLimitTimeoutError):
             raise
         except (ApiTimeoutError, TransportError) as exc:

@@ -785,3 +785,377 @@ async def test_hostname_tls_pin_preserved_across_keepalive_sweep_logout_all_and_
     finally:
         presented["der"] = expected_der
         await client.close(logout=False)
+
+
+@pytest.mark.spec("SCN-SESS-020-1")
+async def test_hardened_active_mds_ip_resolution_across_r80_to_r82_shapes() -> None:
+    """SCN-SESS-020-1: show-domains and show-mdss resolve active_mds_ip across all R80.40-R82 shapes."""
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.core.models.domains import parse_domain_entry
+    from arodonata.core.services._domain_discovery import discover_mds_domains
+
+    mdss_levels: list[str] = []
+
+    async def _exec(cmd: str, payload: dict[str, Any]) -> ApiCallResult:
+        if cmd == "show-domains":
+            return ApiCallResult(
+                success=True,
+                data={
+                    "objects": [
+                        # 1. Dict with name only (no ipv4-address) + log server listed before mgmt server
+                        {
+                            "uid": "d-1",
+                            "name": "APAC-01",
+                            "servers": [
+                                {"type": "log server", "ip-address": "10.198.33.200", "active": True},
+                                {
+                                    "type": "management server",
+                                    "ip-address": "10.198.33.141",
+                                    "active": True,
+                                    "multi-domain-server": {"name": "MDS-PRIMARY", "uid": "uid-mds-1"},
+                                },
+                            ],
+                        },
+                        # 2. Dict with uid only (no name or IP)
+                        {
+                            "uid": "d-2",
+                            "name": "APAC-02",
+                            "servers": [
+                                {
+                                    "ipv4-address": "10.198.33.142",
+                                    "active": True,
+                                    "multi-domain-server": {"uid": "uid-mds-2"},
+                                }
+                            ],
+                        },
+                        # 3. String IP literal directly (no lookup needed)
+                        {
+                            "uid": "d-3",
+                            "name": "EMEA-01",
+                            "servers": [
+                                {
+                                    "ipv4-address": "10.198.33.143",
+                                    "active": True,
+                                    "multi-domain-server": "10.198.33.12",
+                                }
+                            ],
+                        },
+                        # 4. Dict-shaped servers + omitted multi-domain-server resolved via show-mdss domains[]
+                        {
+                            "uid": "d-4",
+                            "name": "AMER-01",
+                            "servers": {
+                                "domain-management-server": [
+                                    {"ipv4-address": "10.198.33.144", "active": True},
+                                ],
+                                "domain-log-server": [],
+                            },
+                        },
+                        # 5. Case-insensitive MDS name string + flat multi-domain-server-ip fallback
+                        {
+                            "uid": "d-5",
+                            "name": "AMER-02",
+                            "servers": [
+                                {
+                                    "ipv4-address": "10.198.33.145",
+                                    "active": False,
+                                    "multi-domain-server": "mds-primary",
+                                }
+                            ],
+                        },
+                    ]
+                },
+            )
+        if cmd == "show-mdss":
+            lvl = str(payload.get("details-level") or "")
+            mdss_levels.append(lvl)
+            if lvl == "full":
+                return ApiCallResult(
+                    success=False, status_code=403, error_code="err_forbidden", error_message="forbidden"
+                )
+            return ApiCallResult(
+                success=True,
+                data={
+                    "objects": [
+                        {
+                            "uid": "uid-mds-1",
+                            "name": "MDS-PRIMARY",
+                            "ip-address": "10.198.33.10",
+                            "domains": [{"uid": "d-4", "name": "AMER-01"}],
+                        },
+                        {
+                            "uid": "uid-mds-2",
+                            "name": "MDS-SECONDARY",
+                            "ipv4-address": "10.198.33.11",
+                            "domains": [],
+                        },
+                    ]
+                },
+            )
+        return ApiCallResult(success=False)
+
+    disc = await discover_mds_domains("DEFRNRAPFWMGMT1", _exec, existing_domains=[], default_host="10.198.33.99")
+    assert mdss_levels == ["full", "standard"]
+    by_name = {d.name: d for d in disc.domains}
+    assert by_name["APAC-01"].active_ip == "10.198.33.141"
+    assert by_name["APAC-01"].active_mds_ip == "10.198.33.10"
+    assert by_name["APAC-02"].active_ip == "10.198.33.142"
+    assert by_name["APAC-02"].active_mds_ip == "10.198.33.11"
+    assert by_name["EMEA-01"].active_ip == "10.198.33.143"
+    assert by_name["EMEA-01"].active_mds_ip == "10.198.33.12"
+    assert by_name["AMER-01"].active_ip == "10.198.33.144"
+    assert by_name["AMER-01"].active_mds_ip == "10.198.33.10"
+    assert by_name["AMER-02"].active_ip == "10.198.33.145"
+    assert by_name["AMER-02"].active_mds_ip == "10.198.33.10"
+
+    # Without default_host and without MDS metadata, active_mds_ip stays None (never falls back to active_ip)
+    unresolved = parse_domain_entry(
+        "mds1",
+        {"uid": "u-x", "name": "NoMds", "servers": [{"ipv4-address": "10.1.2.3", "active": True}]},
+        default_host=None,
+    )
+    assert unresolved.active_ip == "10.1.2.3"
+    assert unresolved.active_mds_ip is None
+
+
+@pytest.mark.spec("SCN-SESS-020-2", "SCN-SESS-020-3")
+async def test_unresolved_mds_ip_falls_back_to_endpoint_host_and_preserves_per_mds_cap(
+    tmp_path: Path,
+) -> None:
+    """SCN-SESS-020-2/3: Unresolved MDS IP (and legacy poisoned cache rows) group under endpoint.host; multi-MDS stays parallel."""
+    from arodonata.adapters.storage import SqlCacheAdapter
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.core.models.domains import parse_domain_entry, resolve_domain_mds_host
+    from arodonata.core.services import DomainService, DomainSyncCoordinator
+
+    db = DatabaseManager(engine=None)
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    settings = ArodonataSettings(
+        mgmt_name="DEFRNRAPFWMGMT1",
+        mgmt_ip="10.198.33.10",
+        api_key="k",
+        concurrent_limit=4,  # default domain_sync_concurrency == 2
+    )
+
+    class _FakeApi:
+        async def api_call(self, _m: str, cmd: str, _p: Any = None, **kw: Any) -> ApiCallResult:
+            if cmd == "show-last-published-session":
+                return ApiCallResult(success=True, data={"uid": f"s-{kw.get('domain')}"})
+            if cmd == "show-session":
+                return ApiCallResult(success=True, data={"locks": 0, "changes": 0})
+            return ApiCallResult(success=True, data={})
+
+    api = _FakeApi()
+    domain_service = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)  # type: ignore[arg-type]
+    domain_service.tracker.mark_refreshed("DEFRNRAPFWMGMT1")
+
+    # 1. Seed 9 domains: mix of newly parsed (unresolved -> default_host) and legacy poisoned rows (active_mds_ip == active_ip)
+    seeded: list[DomainInfo] = []
+    for idx in range(1, 10):
+        cma_ip = f"10.198.33.{140 + idx}"
+        if idx <= 5:
+            dom = parse_domain_entry(
+                "DEFRNRAPFWMGMT1",
+                {
+                    "uid": f"d-{idx}",
+                    "name": f"DOM-{idx:02d}",
+                    "servers": [{"ipv4-address": cma_ip, "active": True, "multi-domain-server": {"name": "UNKNOWN"}}],
+                },
+                default_host="10.198.33.10",
+            )
+            assert dom.active_ip == cma_ip
+            assert dom.active_mds_ip == "10.198.33.10"
+        else:
+            # Simulate legacy poisoned cache row persisted before upgrade
+            dom = DomainInfo(
+                mgmt_name="DEFRNRAPFWMGMT1",
+                uid=f"d-{idx}",
+                name=f"DOM-{idx:02d}",
+                active_ip=cma_ip,
+                active_mds_ip=cma_ip,
+                servers=[{"ipv4-address": cma_ip, "active": True, "multi-domain-server": {"name": "DEFRNRAPFWMGMT1"}}],
+            )
+            assert resolve_domain_mds_host(dom, "10.198.33.10") == "10.198.33.10"
+        seeded.append(dom)
+    await cache.upsert_domains(seeded)
+
+    # Verify LoginCoordinator also resolves all 9 domains to mds_ip == 10.198.33.10 (RateLimiter / LoginGate grouping)
+    rig = _FakeTimeRig()
+    amgmt = AMgmtClient(
+        settings=settings,
+        db_manager=db,
+        cache=cache,
+        lock_port=lock_port,
+        trust_policy=TrustPolicy(mode="tofu", known_hosts_path=tmp_path / "known-mds.json"),
+        monotonic_fn=rig.monotonic,
+        now_fn=rig.now,
+        sleep_fn=rig.sleep,
+    )
+    for dom in seeded:
+        pinned = await amgmt.login_coordinator.resolve_pinned_target("DEFRNRAPFWMGMT1", dom.name)
+        assert pinned.target_ip == dom.active_ip
+        assert pinned.mds_ip == "10.198.33.10"
+
+    # Verify DomainSyncCoordinator caps concurrency strictly at 2 across all 9 domains (NEVER 9!)
+    coord = DomainSyncCoordinator(
+        settings=settings,
+        api=api,  # type: ignore[arg-type]
+        cache=cache,
+        lock_port=lock_port,
+        domain_service=domain_service,
+    )
+    active_now = 0
+    max_active = 0
+
+    async def _handler(_probe: Any, _emit: Any) -> int:
+        nonlocal active_now, max_active
+        active_now += 1
+        max_active = max(max_active, active_now)
+        await asyncio.sleep(0.02)
+        active_now -= 1
+        return 1
+
+    outcome = await coord.ensure(
+        scope="objects",
+        item_types=["host"],
+        handler=_handler,
+        mgmt_name="DEFRNRAPFWMGMT1",
+        mode="force",
+    )
+    assert len(outcome.refreshed_domains) == 9
+    assert max_active == 2
+
+    # 2. SCN-SESS-020-3: Distinct resolved MDS member IPs retain parallel per-MDS-member concurrency
+    multi_domains = [
+        DomainInfo(
+            mgmt_name="DEFRNRAPFWMGMT1", uid="m1-a", name="M1-A", active_ip="10.1.1.1", active_mds_ip="10.10.0.1"
+        ),
+        DomainInfo(
+            mgmt_name="DEFRNRAPFWMGMT1", uid="m1-b", name="M1-B", active_ip="10.1.1.2", active_mds_ip="10.10.0.1"
+        ),
+        DomainInfo(
+            mgmt_name="DEFRNRAPFWMGMT1", uid="m2-a", name="M2-A", active_ip="10.1.2.1", active_mds_ip="10.10.0.2"
+        ),
+        DomainInfo(
+            mgmt_name="DEFRNRAPFWMGMT1", uid="m2-b", name="M2-B", active_ip="10.1.2.2", active_mds_ip="10.10.0.2"
+        ),
+    ]
+    await cache.upsert_domains(multi_domains)
+    for dom in multi_domains:
+        pinned = await amgmt.login_coordinator.resolve_pinned_target("DEFRNRAPFWMGMT1", dom.name)
+        assert pinned.mds_ip == dom.active_mds_ip
+
+    per_mds_active: dict[str, int] = {"10.10.0.1": 0, "10.10.0.2": 0}
+    per_mds_max: dict[str, int] = {"10.10.0.1": 0, "10.10.0.2": 0}
+    global_active = 0
+    global_max = 0
+
+    async def _multi_handler(probe: Any, _emit: Any) -> int:
+        nonlocal global_active, global_max
+        mk = probe.domain.active_mds_ip
+        per_mds_active[mk] += 1
+        global_active += 1
+        per_mds_max[mk] = max(per_mds_max[mk], per_mds_active[mk])
+        global_max = max(global_max, global_active)
+        await asyncio.sleep(0.03)
+        per_mds_active[mk] -= 1
+        global_active -= 1
+        return 1
+
+    multi_out = await coord.ensure(
+        scope="objects",
+        item_types=["host"],
+        handler=_multi_handler,
+        mgmt_name="DEFRNRAPFWMGMT1",
+        domains=["M1-A", "M1-B", "M2-A", "M2-B"],
+        mode="force",
+    )
+    assert len(multi_out.refreshed_domains) == 4
+    assert per_mds_max["10.10.0.1"] <= 2
+    assert per_mds_max["10.10.0.2"] <= 2
+    assert global_max >= 3
+
+    await amgmt.close(logout=False)
+    await db.close()
+
+
+@pytest.mark.spec("SCN-SESS-020-1")
+@pytest.mark.asyncio
+async def test_global_domain_resolves_mds_ip_from_show_mdss_domains_back_mapping() -> None:
+    """Global domain inherits `mds_ip_by_domain` from `show-mdss` `domains[]` when `show-global-domain` lacks inline MDS IP."""
+    from arodonata.adapters.storage import DatabaseManager, SqlCacheAdapter, SqlLockAdapter
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.core.services.domain_service import DomainService
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+
+    class _GlobalBackMapApi:
+        async def api_call(
+            self,
+            _mgmt: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            **_kw: Any,
+        ) -> ApiCallResult:
+            if command == "show-domains":
+                return ApiCallResult(
+                    success=True,
+                    data={
+                        "total": 2,
+                        "objects": [
+                            {
+                                "uid": "dom-a",
+                                "name": "DomA",
+                                "type": "domain",
+                                "servers": [{"ipv4-address": "10.0.1.11", "active": True}],
+                            },
+                            {
+                                "uid": "dom-b",
+                                "name": "DomB",
+                                "type": "domain",
+                                "servers": [{"ipv4-address": "10.0.1.12", "active": True}],
+                            },
+                        ],
+                    },
+                )
+            if command == "show-mdss":
+                return ApiCallResult(
+                    success=True,
+                    data={
+                        "objects": [
+                            {
+                                "uid": "mds-u-2",
+                                "name": "mds-secondary",
+                                "ipv4-address": "10.0.0.2",
+                                "domains": [
+                                    {"name": "Global", "uid": "dom-global"},
+                                    {"name": "DomA", "uid": "dom-a"},
+                                ],
+                            }
+                        ]
+                    },
+                )
+            if command == "show-global-domain":
+                return ApiCallResult(
+                    success=True,
+                    data={"uid": "dom-global", "name": "Global", "type": "global-domain", "servers": []},
+                )
+            return ApiCallResult(
+                success=False,
+                error_code="err_unexpected",
+                error_message=f"unexpected {command} {payload}",
+            )
+
+    ds = DomainService(settings=settings, api=_GlobalBackMapApi(), cache=cache, lock_port=lock_port)  # type: ignore[arg-type]
+    domains = await ds.get_domains("mds1", cache_mode="force", include_global=True)
+    by_name = {d.name: d for d in domains}
+    assert by_name["DomA"].active_mds_ip == "10.0.0.2"
+    assert by_name["Global"].active_mds_ip == "10.0.0.2"
+    assert by_name["DomB"].active_mds_ip == "10.0.0.1"
+    await db.close()

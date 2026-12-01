@@ -72,12 +72,13 @@ def verify_transport_peer_certificate(
 
 @dataclass
 class _ProtoTrackEntry:
-    """Tracks per-protocol TLS fingerprint, last command, session scope, and request count."""
+    """Tracks per-protocol TLS fingerprint, last command, session scope, request count, and fresh-socket flag."""
 
     fingerprint: str
     command: str = ""
     pool_scope: str = ""
     request_count: int = 1
+    force_fresh: bool = False
 
 
 class FingerprintTCPConnector(aiohttp.TCPConnector):
@@ -157,6 +158,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
         )
         session_scope = call_ctx.session_scope if call_ctx is not None else ""
         identity_host = call_ctx.tls_identity_host if call_ctx is not None else None
+        force_fresh = call_ctx.force_fresh if call_ctx is not None else False
         host = req.url.raw_host or req.host
         port = req.port or 443
         key: ConnectionKey = req.connection_key
@@ -167,6 +169,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
             port,
             command,
             session_scope=session_scope or None,
+            force_fresh=force_fresh,
         )
         if pooled is not None and isinstance(pooled.protocol, ResponseHandler):
             if identity_host is not None:
@@ -212,6 +215,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
                 command=command,
                 pool_scope=session_scope,
                 request_count=req_count,
+                force_fresh=force_fresh,
             )
         if call_ctx is not None and call_ctx.on_connected is not None:
             call_ctx.on_connected()
@@ -232,6 +236,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
         command = state.command if state is not None else ""
         pool_scope = state.pool_scope if state is not None else ""
         req_count = state.request_count if state is not None else 1
+        force_fresh = state.force_fresh if state is not None else False
         entry = PooledSocketEntry(
             host=key.host,
             port=key.port or 443,
@@ -245,6 +250,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
             should_close
             or self._force_close
             or protocol.should_close
+            or force_fresh
             or not is_poolable_command(command, session_scope=pool_scope or None)
         ):
             entry.close()

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -13,6 +13,10 @@ from arodonata.core.errors import ServerIdentityError, redact_sid
 from arodonata.core.models.common import ApiCallResult, utc_now
 from arodonata.core.models.domains import (
     DomainInfo,
+    _extract_server_ip,
+    _extract_server_mds_ip,
+    _is_log_only_server,
+    _normalize_servers_list,
     is_rbac_or_details_level_rejected,
     parse_domain_entry,
 )
@@ -57,28 +61,74 @@ class MdsDiscoveryResult:
     saw_objects_list: bool
     domains: list[DomainInfo]
     mds_ip_by_name: dict[str, str]
+    mds_ip_by_domain: dict[str, str] = field(default_factory=dict)
+
+
+def _raw_domains_need_mds_lookup(raw_objs: Sequence[Any]) -> bool:
+    """Return `True` if any domain's active/primary server lacks an inline MDS IP and benefits from `show-mdss`."""
+    multi_domain = len(raw_objs) > 1
+    for raw in raw_objs:
+        if not isinstance(raw, dict):
+            continue
+        servers = _normalize_servers_list(raw.get("servers"))
+        if not servers:
+            continue
+        mgmt_servers = [s for s in servers if not _is_log_only_server(s)]
+        candidates = mgmt_servers or servers
+        primary_srv = next((s for s in candidates if bool(s.get("active"))), candidates[0])
+        if _extract_server_mds_ip(primary_srv, {}) is not None:
+            continue
+        if primary_srv.get("multi-domain-server") is not None:
+            return True
+        if multi_domain and _extract_server_ip(primary_srv) is not None:
+            return True
+    return False
 
 
 async def fetch_mds_ip_map(
     execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]],
     *,
     on_mds_ip: Callable[[str], None] | None = None,
+    domain_mds_out: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Query `show-mdss` on the system domain to map MDS member names to IP addresses."""
+    """Query `show-mdss` on the system domain (with `standard` RBAC fallback) to map MDS names/UIDs/domains to IPs."""
     try:
         res = await execute_cmd("show-mdss", {"details-level": "full", "limit": 500})
+        if not res.success and is_rbac_or_details_level_rejected(res):
+            res = await execute_cmd("show-mdss", {"details-level": "standard", "limit": 500})
         if res.success and isinstance(res.data.get("objects"), list):
             result: dict[str, str] = {}
             for obj in res.data["objects"]:
                 if not isinstance(obj, dict):
                     continue
                 m_name = obj.get("name")
+                m_uid = obj.get("uid")
                 m_ip = obj.get("ipv4-address") or obj.get("ip-address") or obj.get("ipv6-address") or obj.get("ip")
-                if isinstance(m_ip, str) and m_ip:
+                if isinstance(m_ip, str) and m_ip.strip():
+                    clean_ip = m_ip.strip()
                     if on_mds_ip is not None:
-                        on_mds_ip(m_ip)
-                    if isinstance(m_name, str) and m_name:
-                        result[m_name] = m_ip
+                        on_mds_ip(clean_ip)
+                    if isinstance(m_name, str) and m_name.strip():
+                        clean_name = m_name.strip()
+                        result[clean_name] = clean_ip
+                        result.setdefault(clean_name.lower(), clean_ip)
+                    if isinstance(m_uid, str) and m_uid.strip():
+                        result[m_uid.strip()] = clean_ip
+                    if domain_mds_out is not None and isinstance(obj.get("domains"), list):
+                        for dom_ref in obj["domains"]:
+                            if isinstance(dom_ref, str) and dom_ref.strip():
+                                d_key = dom_ref.strip()
+                                domain_mds_out[d_key] = clean_ip
+                                domain_mds_out.setdefault(d_key.lower(), clean_ip)
+                            elif isinstance(dom_ref, dict):
+                                d_name = dom_ref.get("name")
+                                d_uid = dom_ref.get("uid")
+                                if isinstance(d_name, str) and d_name.strip():
+                                    clean_dn = d_name.strip()
+                                    domain_mds_out[clean_dn] = clean_ip
+                                    domain_mds_out.setdefault(clean_dn.lower(), clean_ip)
+                                if isinstance(d_uid, str) and d_uid.strip():
+                                    domain_mds_out[d_uid.strip()] = clean_ip
             return result
     except ServerIdentityError:
         raise
@@ -93,6 +143,7 @@ async def fetch_global_domain_entry(
     *,
     default_host: str | None = None,
     mds_ip_by_name: dict[str, str] | None = None,
+    mds_ip_by_domain: dict[str, str] | None = None,
     now_fn: Callable[[], datetime] = utc_now,
     require_uid: bool = True,
     fallback_uid: bool = False,
@@ -109,6 +160,7 @@ async def fetch_global_domain_entry(
                 raw,
                 default_host=default_host,
                 mds_ip_by_name=mds_ip_by_name,
+                mds_ip_by_domain=mds_ip_by_domain,
                 now_fn=now_fn,
                 fallback_uid=fallback_uid,
             )
@@ -206,6 +258,7 @@ async def discover_mds_domains(
 
     discovered: list[DomainInfo] = []
     mds_ip_by_name: dict[str, str] = {}
+    mds_ip_by_domain: dict[str, str] = {}
     saw_objects_list = False
 
     if res.success:
@@ -271,31 +324,52 @@ async def discover_mds_domains(
             raw_objs.extend(next_objs)
             page_offset += len(next_objs)
 
-        needs_mdss = need_mdss_for_global or any(
-            isinstance(srv.get("multi-domain-server"), str)
-            for raw in raw_objs
-            if isinstance(raw, dict) and isinstance(raw.get("servers"), list)
-            for srv in raw["servers"]
-            if isinstance(srv, dict)
-        )
+        needs_mdss = need_mdss_for_global or _raw_domains_need_mds_lookup(raw_objs)
         if needs_mdss:
-            mds_ip_by_name = await fetch_mds_ip_map(execute_cmd, on_mds_ip=on_mds_ip)
+            mds_ip_by_name = await fetch_mds_ip_map(
+                execute_cmd,
+                on_mds_ip=on_mds_ip,
+                domain_mds_out=mds_ip_by_domain,
+            )
 
         parse_default_host = default_host if use_default_host_on_parse else None
+        fallback_mds_count = 0
         for raw in raw_objs:
             if isinstance(raw, dict) and raw.get("name"):
+                dom_no_default = parse_domain_entry(
+                    mgmt_name,
+                    raw,
+                    default_host=None,
+                    mds_ip_by_name=mds_ip_by_name,
+                    mds_ip_by_domain=mds_ip_by_domain,
+                    now_fn=now_fn,
+                    fallback_uid=fallback_uid,
+                )
+                resolved_mds_directly = dom_no_default.active_mds_ip is not None
                 dom = parse_domain_entry(
                     mgmt_name,
                     raw,
                     default_host=parse_default_host,
                     mds_ip_by_name=mds_ip_by_name,
+                    mds_ip_by_domain=mds_ip_by_domain,
                     now_fn=now_fn,
                     fallback_uid=fallback_uid,
                 )
                 dom = _preserve_cached_cma_fields(dom, existing_by_name.get(dom.name))
                 if not use_default_host_on_parse and not dom.active_mds_ip and default_host:
                     dom.active_mds_ip = default_host
+                if not resolved_mds_directly and dom.servers and default_host:
+                    fallback_mds_count += 1
                 discovered.append(dom)
+
+        if fallback_mds_count > 0 and default_host:
+            log.debug(
+                f"MDS IP was not present in show-domains/show-mdss for {fallback_mds_count} domain(s) on "
+                f"'{mgmt_name}'; grouping under configured endpoint host '{default_host}' instead of per-CMA IPs.",
+                mgmt_name=mgmt_name,
+                fallback_host=default_host,
+                fallback_domain_count=fallback_mds_count,
+            )
 
     return MdsDiscoveryResult(
         res=res,
@@ -304,4 +378,5 @@ async def discover_mds_domains(
         saw_objects_list=saw_objects_list,
         domains=discovered,
         mds_ip_by_name=mds_ip_by_name,
+        mds_ip_by_domain=mds_ip_by_domain,
     )

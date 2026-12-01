@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
+from datetime import datetime
 from typing import Any, Literal
 
 REDACTED_PLACEHOLDER = "***REDACTED***"
@@ -222,11 +223,13 @@ class TransportError(ArodonataError):
         *,
         phase: TransportPhase = "post-send",
         request_sent: bool | None = None,
+        retryable_readonly_read: bool = False,
         known_sids: Iterable[str] | None = None,
     ) -> None:
         super().__init__(message, known_sids=known_sids)
         self.phase: TransportPhase = phase
         self.request_sent: bool = (phase != "connect") if request_sent is None else bool(request_sent)
+        self.retryable_readonly_read: bool = bool(retryable_readonly_read)
 
 
 class ApiTimeoutError(TransportError, TimeoutError):
@@ -291,6 +294,22 @@ class CacheError(ArodonataError):
 
 class LockAcquisitionError(CacheError):
     """Raised when a distributed database lock cannot be acquired within the timeout."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        lock_key: str | None = None,
+        requester_owner_id: str | None = None,
+        holder_owner_id: str | None = None,
+        holder_expires_at: datetime | None = None,
+        known_sids: Iterable[str] | None = None,
+    ) -> None:
+        super().__init__(message, known_sids=known_sids)
+        self.lock_key = lock_key
+        self.requester_owner_id = requester_owner_id
+        self.holder_owner_id = holder_owner_id
+        self.holder_expires_at = holder_expires_at
 
 
 class DomainNotFoundError(ArodonataError):

@@ -204,3 +204,88 @@ async def test_lock_adapter_properties_dialect_retries_and_wait_timeout() -> Non
             assert isinstance(await mgr._get_db_utc_now(fake_session), datetime)
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-025-1")
+async def test_lock_acquisition_error_reports_actual_holder_and_expires_at() -> None:
+    """SCN-CACHE-025-1: LockAcquisitionError reports actual holder owner_id & expires_at alongside requester."""
+    from sqlalchemy.exc import IntegrityError
+
+    from arodonata.core.errors import LockAcquisitionError
+
+    db = DatabaseManager(engine=None)
+    await db.initialize()
+    try:
+        fixed_now = datetime(2026, 12, 1, 12, 0, 0)
+
+        async def _fake_db_now(_session: AsyncSession) -> datetime:
+            return fixed_now
+
+        holder_mgr = DatabaseLockManager(db, default_owner_id="worker-holder-A", db_now_fn=_fake_db_now)
+        req_mgr = DatabaseLockManager(db, default_owner_id="worker-requester-B", db_now_fn=_fake_db_now)
+
+        key = "sync:mds1:AMER-04:objects"
+        assert await holder_mgr.acquire(key, ttl_seconds=120.0, owner_id="worker-holder-A") is True
+        expected_exp = fixed_now + timedelta(seconds=120.0)
+
+        # 1. Active-row contention path
+        with pytest.raises(LockAcquisitionError) as exc_info:
+            async with req_mgr.lock(key, ttl_seconds=60.0, owner_id="worker-requester-B"):
+                pass
+        err = exc_info.value
+        assert err.lock_key == key
+        assert err.holder_owner_id == "worker-holder-A"
+        assert err.holder_expires_at == expected_exp
+        assert err.requester_owner_id == "worker-requester-B"
+        assert "held by owner='worker-holder-A'" in str(err)
+        assert "expires_at=2026-12-01T12:02:00Z" in str(err)
+        assert "requester='worker-requester-B'" in str(err)
+
+        # 2. IntegrityError insert-race path still resolves winning holder from DB
+        orig_commit = AsyncSession.commit
+
+        async def _raise_integrity(self_sess: AsyncSession) -> None:
+            raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
+
+        with patch.object(AsyncSession, "commit", _raise_integrity):
+            # Force path past existing-row check by testing IntegrityError directly on a fresh lock row inserted by holder
+            # Simulate select returning None once before commit raises IntegrityError
+            orig_exec = AsyncSession.execute
+            calls = 0
+
+            async def _race_exec(self_sess: AsyncSession, stmt: object, *args: object, **kwargs: object) -> object:
+                nonlocal calls
+                calls += 1
+                res = await orig_exec(self_sess, stmt, *args, **kwargs)  # type: ignore[arg-type]
+                if calls == 2:
+
+                    class _Empty:
+                        def scalar_one_or_none(self) -> None:
+                            return None
+
+                    return _Empty()
+                return res
+
+            with patch.object(AsyncSession, "execute", _race_exec):
+                acquired, h_owner, h_exp = await req_mgr._try_acquire_once_detailed(
+                    key, ttl_seconds=60.0, owner_id="worker-race-C"
+                )
+            assert acquired is False
+            assert h_owner == "worker-holder-A"
+            assert h_exp == expected_exp
+        assert orig_commit is not None
+
+        # 3. Monkeypatched acquire() falls back to _inspect_lock_holder()
+        async def _patched_acquire(*_args: object, **_kwargs: object) -> bool:
+            return False
+
+        req_mgr.acquire = _patched_acquire  # type: ignore[method-assign]
+        with pytest.raises(LockAcquisitionError) as patched_exc:
+            async with req_mgr.lock(key, ttl_seconds=60.0, owner_id="worker-patched-D"):
+                pass
+        assert patched_exc.value.holder_owner_id == "worker-holder-A"
+        assert patched_exc.value.requester_owner_id == "worker-patched-D"
+
+        assert await holder_mgr.release(key, owner_id="worker-holder-A") is True
+    finally:
+        await db.close()

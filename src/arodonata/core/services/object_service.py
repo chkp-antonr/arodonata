@@ -67,6 +67,8 @@ OBJECT_TYPE_TO_SHOW_COMMAND: dict[str, str] = {
     "gsn-handover-group": "show-gsn-handover-groups",
     "network-feed": "show-network-feeds",
     "application-site": "show-application-sites",
+    "application-site-category": "show-application-site-categories",
+    "application-site-group": "show-application-site-groups",
 }
 
 

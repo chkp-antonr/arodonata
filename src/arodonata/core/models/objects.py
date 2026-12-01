@@ -80,12 +80,17 @@ class CPObject(BaseModel):
     primary_category: str | None = Field(
         default=None, validation_alias=AliasChoices("primary_category", "primary-category")
     )
+    additional_categories: list[str] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("additional_categories", "additional-categories"),
+    )
     url_list: list[str] = Field(default_factory=list, validation_alias=AliasChoices("url_list", "url-list"))
     urls_defined_as_regular_expression: bool | None = Field(
         default=None,
         validation_alias=AliasChoices("urls_defined_as_regular_expression", "urls-defined-as-regular-expression"),
     )
     description: str = ""
+    groups: list[str] = Field(default_factory=list)
     members: list[str] = Field(default_factory=list)
     comments: str = ""
     color: str | None = None
@@ -129,6 +134,12 @@ class CPObject(BaseModel):
         if raw_mask4 == "":
             raw_mask4 = None
 
+        raw_additional_cats = (
+            data.get("additional-categories") if "additional-categories" in data else data.get("additional_categories")
+        )
+        additional_categories = _extract_tag_names(raw_additional_cats)
+        groups = _extract_tag_names(data.get("groups"))
+
         return cls(
             id=format_composite_id(mgmt_name, domain_name, uid),
             object_id=format_composite_id(mgmt_name, domain_name, name),
@@ -148,9 +159,11 @@ class CPObject(BaseModel):
             fqdn=fqdn,
             is_sub_domain=data.get("is-sub-domain") if "is-sub-domain" in data else data.get("is_sub_domain"),
             primary_category=data.get("primary-category") or data.get("primary_category"),
+            additional_categories=additional_categories,
             url_list=url_list,
             urls_defined_as_regular_expression=bool(raw_regex) if raw_regex is not None else None,
             description=str(data.get("description") or ""),
+            groups=groups,
             members=_extract_member_uids(data.get("members")),
             comments=str(data.get("comments") or ""),
             color=data.get("color"),
