@@ -1651,6 +1651,7 @@ Controls what happens when an object with the requested `name` already exists wi
 | Value | Behavior |
 | --- | --- |
 | `update` (default) | Plans `Outcome.UPDATE` (`set-<type>`) with a field-level diff |
+| `reuse` | Plans `Outcome.REUSE` on the existing object without modifying it (including inherited `Global` objects referenced from a local domain) |
 | `error` | Plans `Outcome.ERROR` and skips dependent groups/rules (`Outcome.SKIPPED_DEPENDENCY`) |
 
 ### `on_ip_conflict`
@@ -1662,6 +1663,23 @@ Controls what happens when no object has the requested `name`, but another objec
 | `reuse` (default) | Plans `Outcome.REUSE` and maps `requested_name -> resolved_name` in `Plan.name_resolutions` so downstream groups and rules reference the existing object |
 | `create_new` | Plans `Outcome.CREATE` using convention-compliant `NamingPrefixes` (`Host_<ip>`, `Net_<subnet>_<mask>`, `IPR_<first>-<last>`, `TCP_<port>`, `UDP_<port>`) |
 | `error` | Plans `Outcome.ERROR` and skips dependent actions |
+
+## Shorthand Expressions (`arodonata.cpcrud.expressions`)
+
+`arodonata.cpcrud.expressions` converts concise operator strings into normalized CPCRUD object, service, and group dictionaries using `NamingPrefixes` or explicit `<CustomName>:<Value>` overrides:
+
+| Expression | Resolved Type | Resulting Name | Notes |
+| --- | --- | --- | --- |
+| `10.1.1.1` / `10.1.1.0/24` / `10.1.1.1-9` | `host` / `network` / `address-range` | Generated from `NamingPrefixes` | Standard auto-named network objects |
+| `MyHost:10.1.1.1` | `host` | `MyHost` | Explicit custom-named host (`<CustomName>:<Value>`) |
+| `MyNet:10.1.1.0/24` | `network` | `MyNet` | Explicit custom-named network |
+| `MyRange:192.168.1.1-3` | `address-range` | `MyRange` | Explicit custom-named range (`192.168.1.1`–`192.168.1.3`) |
+| `MySite:*example.com` | `application-site` | `MySite` | Explicit custom-named regex Application/Site |
+| `MyHTTPS:tcp/8443` / `MyPing:icmp/8/0` | `service-tcp` / `service-icmp` | `MyHTTPS` / `MyPing` | Explicit custom-named service (`tcp_8443` also supported) |
+| `AppGrp(MyRange:192.168.1.1-3, Existing_Host, .baidu.com)` | `group` | `AppGrp` | `expand_group_expression()` expands inline custom-named/shorthand dependencies and preserves existing object references |
+
+- **Collision guards**: IPv6 literals (`2001:db8::1`), protocol tokens (`tcp:443`, `udp:53`, `icmp:8`, `icmp:8:0`), URLs (`https://...`), and colon-containing existing object references (whose right-hand side is not a valid IP/CIDR/range/wildcard/service expression) are never misparsed as `<CustomName>:<Value>`.
+- **Value-first reuse**: Custom-named expressions still honor `on_ip_conflict="reuse"` during planning — if another object already owns the exact IP, subnet, range, port, or URL list, the planner reuses that existing object.
 
 ## Staleness Protection & Execution Options
 
