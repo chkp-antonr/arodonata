@@ -1159,3 +1159,75 @@ async def test_global_domain_resolves_mds_ip_from_show_mdss_domains_back_mapping
     assert by_name["Global"].active_mds_ip == "10.0.0.2"
     assert by_name["DomB"].active_mds_ip == "10.0.0.1"
     await db.close()
+
+
+@pytest.mark.spec("SCN-SESS-020-2")
+def test_preserve_cached_cma_fields_and_mcp_serialize_heal_legacy_poisoned_mds_ip() -> None:
+    """`_preserve_cached_cma_fields` and MCP `_serialize_domain` discard poisoned `active_mds_ip == active_ip`."""
+    from arodonata.core.services._domain_discovery import _preserve_cached_cma_fields
+    from arodonata.mcp.tools._common import _serialize_domain
+
+    # 1. Legacy poisoned cached row (servers present without inline MDS IP) heals to default_host on standard refresh
+    poisoned_with_servers = DomainInfo(
+        mgmt_name="mds1",
+        uid="dom-1",
+        name="APAC-01",
+        active_ip="10.198.33.141",
+        active_mds_ip="10.198.33.141",
+        servers=[{"ipv4-address": "10.198.33.141", "active": True}],
+    )
+    standard_dom = DomainInfo(
+        mgmt_name="mds1",
+        uid="dom-1",
+        name="APAC-01",
+        active_ip="10.198.33.10",
+        active_mds_ip="10.198.33.10",
+        servers=[],
+    )
+    healed = _preserve_cached_cma_fields(standard_dom, poisoned_with_servers, default_host="10.198.33.10")
+    assert healed.active_ip == "10.198.33.141"
+    assert healed.active_mds_ip == "10.198.33.10"
+
+    # 2. Server-less legacy poisoned cached row also heals to default_host
+    poisoned_serverless = DomainInfo(
+        mgmt_name="mds1",
+        uid="dom-2",
+        name="APAC-02",
+        active_ip="10.198.33.142",
+        active_mds_ip="10.198.33.142",
+        servers=[],
+    )
+    healed_serverless = _preserve_cached_cma_fields(standard_dom, poisoned_serverless, default_host="10.198.33.10")
+    assert healed_serverless.active_ip == "10.198.33.142"
+    assert healed_serverless.active_mds_ip == "10.198.33.10"
+
+    # 3. Legitimate cached secondary MDS IP is preserved on standard refresh; fresh direct MDS IP wins when prefer_new_mds=True
+    legit_cached = DomainInfo(
+        mgmt_name="mds1",
+        uid="dom-3",
+        name="EMEA-01",
+        active_ip="10.198.33.143",
+        active_mds_ip="10.10.0.2",
+        servers=[{"ipv4-address": "10.198.33.143", "active": True}],
+    )
+    preserved = _preserve_cached_cma_fields(standard_dom, legit_cached, default_host="10.198.33.10")
+    assert preserved.active_mds_ip == "10.10.0.2"
+
+    fresh_dom = DomainInfo(
+        mgmt_name="mds1",
+        uid="dom-3",
+        name="EMEA-01",
+        active_ip="10.198.33.10",
+        active_mds_ip="10.10.0.3",
+        servers=[],
+    )
+    preferred = _preserve_cached_cma_fields(fresh_dom, legit_cached, default_host="10.198.33.10", prefer_new_mds=True)
+    assert preferred.active_mds_ip == "10.10.0.3"
+
+    # 4. MCP _serialize_domain normalizes poisoned cached active_mds_ip when default_host is provided
+    mcp_healed = _serialize_domain(poisoned_with_servers, details_level="standard", default_host="10.198.33.10")
+    assert mcp_healed["active_ip"] == "10.198.33.141"
+    assert mcp_healed["active_mds_ip"] == "10.198.33.10"
+
+    mcp_legit = _serialize_domain(legit_cached, details_level="standard", default_host="10.198.33.10")
+    assert mcp_legit["active_mds_ip"] == "10.10.0.2"

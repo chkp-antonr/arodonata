@@ -19,7 +19,9 @@ from arodonata.core.models.domains import (
     _normalize_servers_list,
     is_rbac_or_details_level_rejected,
     parse_domain_entry,
+    resolve_domain_mds_host,
 )
+from arodonata.core.primitives import canonicalize_host
 
 logger = arlogi.get_logger(__name__)
 
@@ -178,13 +180,40 @@ async def fetch_global_domain_entry(
     return None
 
 
-def _preserve_cached_cma_fields(dom: DomainInfo, prev_dom: DomainInfo | None) -> DomainInfo:
-    """Preserve cached CMA active/standby IPs when `details-level=standard` returns no `servers`."""
+def _preserve_cached_cma_fields(
+    dom: DomainInfo,
+    prev_dom: DomainInfo | None,
+    *,
+    default_host: str | None = None,
+    prefer_new_mds: bool = False,
+) -> DomainInfo:
+    """Preserve cached CMA active/standby IPs when `details-level=standard` returns no `servers`.
+
+    Never re-persists a legacy poisoned `prev_dom.active_mds_ip == prev_dom.active_ip` over a valid
+    fallback or freshly resolved MDS IP.
+    """
     if not dom.servers and prev_dom is not None and (prev_dom.servers or prev_dom.active_ip):
+        if prefer_new_mds and dom.active_mds_ip:
+            eff_mds_ip: str | None = dom.active_mds_ip
+        else:
+            fallback = (default_host or dom.active_mds_ip or "").strip()
+            if fallback:
+                candidate_mds = resolve_domain_mds_host(prev_dom, fallback)
+                if (
+                    not prev_dom.servers
+                    and not prev_dom.is_global
+                    and prev_dom.active_ip
+                    and canonicalize_host(candidate_mds) == canonicalize_host(prev_dom.active_ip)
+                    and canonicalize_host(candidate_mds) != canonicalize_host(fallback)
+                ):
+                    candidate_mds = fallback
+                eff_mds_ip = candidate_mds or dom.active_mds_ip
+            else:
+                eff_mds_ip = prev_dom.active_mds_ip or dom.active_mds_ip
         return dom.model_copy(
             update={
                 "active_ip": prev_dom.active_ip or dom.active_ip,
-                "active_mds_ip": prev_dom.active_mds_ip or dom.active_mds_ip,
+                "active_mds_ip": eff_mds_ip,
                 "standby_ips": list(prev_dom.standby_ips) if prev_dom.standby_ips else dom.standby_ips,
                 "servers": list(prev_dom.servers) if prev_dom.servers else dom.servers,
             }
@@ -355,7 +384,12 @@ async def discover_mds_domains(
                     now_fn=now_fn,
                     fallback_uid=fallback_uid,
                 )
-                dom = _preserve_cached_cma_fields(dom, existing_by_name.get(dom.name))
+                dom = _preserve_cached_cma_fields(
+                    dom,
+                    existing_by_name.get(dom.name),
+                    default_host=default_host,
+                    prefer_new_mds=resolved_mds_directly,
+                )
                 if not use_default_host_on_parse and not dom.active_mds_ip and default_host:
                     dom.active_mds_ip = default_host
                 if not resolved_mds_directly and dom.servers and default_host:

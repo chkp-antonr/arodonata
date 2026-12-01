@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from arodonata.adapters.storage.cache.mappers import _cp_object_to_row, _record_to_cp_object
 from arodonata.adapters.storage.tables import CPObjectRecord
 from arodonata.core.models.common import (
@@ -19,6 +21,7 @@ from arodonata.core.services.search.terms import (
 )
 
 
+@pytest.mark.spec("SCN-CACHE-013-4")
 def test_default_object_types_aliases_and_show_commands() -> None:
     assert "application-site" in DEFAULT_OBJECT_TYPES
     assert "application-site-category" in DEFAULT_OBJECT_TYPES
@@ -47,6 +50,7 @@ def test_default_object_types_aliases_and_show_commands() -> None:
     ]
 
 
+@pytest.mark.spec("SCN-CACHE-013-4")
 def test_cp_object_round_trip_hydrates_categories_urls_and_groups() -> None:
     raw = {
         "uid": "site-win-1",
@@ -79,6 +83,7 @@ def test_cp_object_round_trip_hydrates_categories_urls_and_groups() -> None:
     assert restored.groups == ["AppSiteGrp_OS"]
 
 
+@pytest.mark.spec("SCN-CACHE-013-4")
 def test_matches_classified_term_handles_raw_and_unescaped_urls_and_categories() -> None:
     assert unescape_cp_regex_url(r"\.windowsupdate\.com") == ".windowsupdate.com"
     assert unescape_cp_regex_url(r"\/windows\.com") == "/windows.com"
@@ -113,6 +118,7 @@ def test_matches_classified_term_handles_raw_and_unescaped_urls_and_categories()
     assert matches_classified_term(site, classify_search_term("patch hosts"), exact_match=True) is False
 
 
+@pytest.mark.spec("SCN-CACHE-013-4")
 def test_resolve_group_memberships_traverses_site_groups_and_categories() -> None:
     site = CPObject.from_cp_dict(
         "mds1",

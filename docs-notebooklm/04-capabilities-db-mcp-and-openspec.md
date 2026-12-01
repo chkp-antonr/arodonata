@@ -2005,7 +2005,7 @@ Shared `arodonata_rulebase_*` cache tables SHALL be written exclusively under `D
 **Intent**: Search cached objects, assets, and active write overlays cleanly across IP, CIDR, range, wildcard, and exact selectors with parent group chains.\
 **Non-goals**: Cross-domain ambiguity errors when looking up a single named container (`REQ-CACHE-014`).
 
-`SearchService.search_objects()` SHALL classify comma-separated search terms (IPv4, CIDR, address range, wildcard, UID, composite ID, or name), support `exact_match: bool = False`, query cached objects with active `WriteSession` `contextvars` overlays across target servers/domains, and resolve parent group memberships up to `max_depth` (default 2) into `SearchResult` with dual UID and composite group links.
+`SearchService.search_objects()` SHALL classify comma-separated search terms (IPv4, CIDR, address range, wildcard, UID, composite ID, or name), support `exact_match: bool = False` across cached objects (including `application-site`, `application-site-category`, and `application-site-group` URLs, categories, and descriptions) with active `WriteSession` overlays, and resolve parent group/category memberships up to `max_depth` (default 2) into `SearchResult`.
 
 #### Scenario: SCN-CACHE-013-1 — Search resolves direct matches and containing groups with human-readable composite IDs
 
@@ -2025,6 +2025,13 @@ Shared `arodonata_rulebase_*` cache tables SHALL be written exclusively under `D
 - **WHEN** `await client.search_objects(query, types=["host", "network", "gateway"], cache_mode="smart")` is called
 - **THEN** `ObjectService` SHALL strip asset/service types (`"gateway"`, etc.) before calling Check Point `show-*` object endpoints so `arodonata_objects` refreshes without `"Requested API type: not found"`
 - **AND** `SearchService.search_objects()` SHALL refresh and match gateway/cluster/VSX assets (primary `ipv4_address` and interface IPs) from `arodonata_assets`
+
+#### Scenario: SCN-CACHE-013-4 — Application-site types sync, hydrate categories/URLs, match raw and regex-unescaped terms, and traverse category/site-group memberships
+
+- **GIVEN** cached `application-site`, `application-site-category`, and `application-site-group` objects with `primary_category`, `additional_categories`, `description`, and regex-escaped `url_list` entries (e.g., `\.windowsupdate\.com`)
+- **WHEN** `DEFAULT_OBJECT_TYPES` / `normalize_object_type()` / `resolve_object_query_command()` resolve application-site types, `CPObject` round-trips through SQLite/PostgreSQL cache mappers, and `matches_classified_term()` / `resolve_group_memberships()` run
+- **THEN** aliases (`app-site`, `site-category`, `app-site-group`) SHALL map to `show-application-sites`, `show-application-site-categories`, and `show-application-site-groups`, and cache round-trip SHALL preserve `primary_category`, `additional_categories`, `url_list`, `urls_defined_as_regular_expression`, `description`, and `groups`
+- **AND** search matching SHALL match raw and regex-unescaped URLs and categories (exact, wildcard, substring) plus `description` (wildcard/substring only), and membership resolution SHALL traverse both `application-site-category` and `application-site-group` parent edges
 
 ### Requirement: Cross-Domain Group Member Resolution with Ambiguity Detection
 
@@ -6224,7 +6231,7 @@ HTTP-response domain failover during login MUST resolve switched targets through
 
 - **GIVEN** Check Point `show-domains` responses where `servers[]` carries `multi-domain-server` as a dict with `ipv4-address`/`ip-address`, a dict with only `name` or `uid`, a string MDS name or UID, a string IP literal, a `multi-domain-server-ip` field, dict-shaped `servers`, log-server alongside management-server entries, or omitted `multi-domain-server` paired with `show-mdss` (`full` or RBAC-fallback `standard`)
 - **WHEN** `DomainService` or `AMgmtClient` discovers and parses MDS domains
-- **THEN** discovery SHALL invoke `show-mdss` whenever any domain server lacks an inline MDS IP (falling back to `details-level="standard"` if `full` is RBAC-rejected), match by name (exact/case-insensitive), UID, or `show-mdss` `domains` membership, and prefer management servers over log servers
+- **THEN** discovery SHALL invoke `show-mdss` whenever a multi-domain response or a server declaring `multi-domain-server` lacks an inline MDS IP (skipping unnecessary `show-mdss` calls for single-object responses without `multi-domain-server`, and falling back to `details-level="standard"` if `full` is RBAC-rejected), match by name (exact/case-insensitive), UID, or `show-mdss` `domains` membership, and prefer management servers over log servers
 - **AND** each `DomainInfo.active_mds_ip` SHALL resolve to the hosting MDS member IP rather than the domain's per-CMA `active_ip`
 
 #### Scenario: SCN-SESS-020-2 — Unresolved MDS IP falls back to configured endpoint host and preserves per-MDS concurrency cap
