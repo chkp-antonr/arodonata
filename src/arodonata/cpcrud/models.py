@@ -13,7 +13,7 @@ from arodonata.core.context import AuthContext, UserContext
 from arodonata.core.errors import REDACTED_PLACEHOLDER, redact_sid, sanitize_mapping
 from arodonata.core.models.common import to_naive_utc, utc_now
 
-NameConflictPolicy = Literal["update", "error"]
+NameConflictPolicy = Literal["update", "reuse", "error"]
 IpConflictPolicy = Literal["reuse", "create_new", "error"]
 
 

@@ -577,3 +577,64 @@ def test_differ_preserves_zero_protocol_and_dereferences_access_inline_layer() -
     )
     assert "inline-layer" in diffs_clear
     assert payload_clear["inline-layer"] == ""
+
+
+@pytest.mark.spec("SCN-CPCRUD-024-1")
+def test_compute_object_diff_dns_domain_none_is_sub_domain_produces_no_spurious_diff() -> None:
+    """`dns-domain` with `existing.is_sub_domain is None` emits no false `is-sub-domain` diff."""
+    existing_none = CPObject(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="dd-none",
+        name=".baidu.com",
+        type="dns-domain",
+        is_sub_domain=None,
+    )
+    diffs_none_t, payload_none_t = compute_object_diff(
+        {"type": "dns-domain", "name": ".baidu.com", "is_sub_domain": True},
+        existing_none,
+    )
+    assert diffs_none_t == {}
+    assert payload_none_t == {}
+
+    diffs_none_f, payload_none_f = compute_object_diff(
+        {"type": "dns-domain", "name": ".baidu.com", "is-sub-domain": False},
+        existing_none,
+    )
+    assert diffs_none_f == {}
+    assert payload_none_f == {}
+
+    # Explicit boolean False -> True still produces an accurate diff
+    existing_false = CPObject(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="dd-false",
+        name=".baidu.com",
+        type="dns-domain",
+        is_sub_domain=False,
+    )
+    diffs_false, payload_false = compute_object_diff(
+        {"type": "dns-domain", "name": ".baidu.com", "is_sub_domain": True},
+        existing_false,
+    )
+    assert "is-sub-domain" in diffs_false
+    assert diffs_false["is-sub-domain"].old_value is False
+    assert diffs_false["is-sub-domain"].new_value is True
+    assert payload_false == {"is-sub-domain": True}
+
+    # Raw-data boolean fallback is respected when model field is None
+    existing_raw_false = CPObject(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="dd-raw",
+        name=".baidu.com",
+        type="dns-domain",
+        is_sub_domain=None,
+        raw_data={"is-sub-domain": False},
+    )
+    diffs_raw, payload_raw = compute_object_diff(
+        {"type": "dns-domain", "name": ".baidu.com", "is_sub_domain": True},
+        existing_raw_false,
+    )
+    assert "is-sub-domain" in diffs_raw
+    assert payload_raw == {"is-sub-domain": True}

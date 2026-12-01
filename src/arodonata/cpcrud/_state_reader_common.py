@@ -6,12 +6,11 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
 from arodonata.core.errors import ServerIdentityError, ValidationError
-from arodonata.core.models.common import SyncScope
+from arodonata.core.models.common import SyncScope, parse_cp_publish_timestamp
 from arodonata.core.models.domains import DomainSyncState as DomainSyncState
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
 from arodonata.core.ports import ApiPort, ObjectCachePort, ServiceCachePort, SyncStatePort
-from arodonata.core.primitives import mask_to_prefix_len
 from arodonata.cpcrud._state_reader_constants import (
     OBJECT_ITEM_TYPES as OBJECT_ITEM_TYPES,
 )
@@ -28,6 +27,17 @@ from arodonata.cpcrud._state_reader_constants import (
     StateLookupError as StateLookupError,
 )
 from arodonata.cpcrud._state_reader_constants import (
+    _apply_fetched_entity_overlay as _apply_fetched_entity_overlay,
+)
+from arodonata.cpcrud._state_reader_constants import (
+    _apply_live_entity_overlay,
+    _is_local_mdsm_domain,
+    _match_cached_names,
+    _merge_entity_overlay,
+    _record_virtual_entity,
+    _record_virtual_entity_delete,
+)
+from arodonata.cpcrud._state_reader_constants import (
     _is_command_not_recognized as _is_command_not_recognized,
 )
 from arodonata.cpcrud._state_reader_constants import (
@@ -42,61 +52,11 @@ from arodonata.cpcrud._state_reader_constants import (
 from arodonata.cpcrud._state_reader_constants import (
     normalize_app_site_url_key as normalize_app_site_url_key,
 )
+from arodonata.cpcrud._state_reader_constants import (
+    normalize_mask_length as normalize_mask_length,
+)
 from arodonata.cpcrud.models import DomainStamp as DomainStamp
 from arodonata.rulebase.pager import PagedRulebaseResult
-
-
-def normalize_mask_length(
-    mask_length: int | float | str | None,
-    subnet_mask: str | None = None,
-    *,
-    strict: bool = False,
-) -> int | None:
-    """Normalize a mask length or dotted-quad subnet mask into an integer prefix length (0..32).
-
-    When `strict=True`, explicitly supplied invalid `mask_length` or `subnet_mask` values raise
-    `ValidationError` instead of silently returning `None`.
-    """
-    if mask_length is not None:
-        parsed = mask_to_prefix_len(mask_length)
-        if parsed is not None:
-            return parsed
-        if strict:
-            raise ValidationError(
-                f"Invalid IPv4 mask_length4 value {mask_length!r}: expected prefix length 0..32 or contiguous netmask."
-            )
-    if subnet_mask is not None and str(subnet_mask).strip():
-        parsed_sub = mask_to_prefix_len(subnet_mask, allow_prefix_int=False)
-        if parsed_sub is not None:
-            return parsed_sub
-        if strict:
-            raise ValidationError(
-                f"Invalid IPv4 subnet_mask value {subnet_mask!r}: expected contiguous dotted-quad netmask."
-            )
-    return None
-
-
-def _apply_fetched_entity_overlay[T: (CPObject, CPService)](
-    entity_type: str,
-    fetched: T | None,
-    del_set: set[str],
-    virt_map: dict[str, T],
-) -> T | None:
-    """Reconcile a fetched cache/API entity against intra-plan virtual updates and deletions."""
-    if fetched is None:
-        return None
-    if fetched.uid and f"uid:{fetched.uid}" in del_set:
-        return None
-    if fetched.uid:
-        uid_override = virt_map.get(f"uid:{fetched.uid}")
-        if uid_override is not None:
-            return uid_override
-    if f"name:{entity_type}:{fetched.name}" in del_set:
-        return None
-    name_override = virt_map.get(f"name:{entity_type}:{fetched.name}")
-    if name_override is not None:
-        return name_override
-    return fetched
 
 
 class _StateReaderCachePort(ObjectCachePort, ServiceCachePort, SyncStatePort, Protocol):
@@ -176,23 +136,58 @@ class _HybridStateReaderBase:
         self._slice_fresh_memo[memo_key] = fresh
         return fresh
 
+    async def _probe_global_domain_stamp(self, mgmt_name: str) -> DomainStamp:
+        """Lazily read `show-last-published-session` for `(mgmt_name, 'Global')` internal to this reader."""
+        try:
+            res = await self._api.api_call(mgmt_name, "show-last-published-session", {}, domain="Global")
+        except ServerIdentityError:
+            raise
+        except Exception as exc:
+            return DomainStamp(mgmt_name=mgmt_name, domain_name="Global", readable=False, error=str(exc))
+        if not res.success:
+            err_msg = res.error_message or res.error_code or f"HTTP {res.status_code}"
+            return DomainStamp(mgmt_name=mgmt_name, domain_name="Global", readable=False, error=err_msg)
+        data = res.data if isinstance(res.data, dict) else {}
+        pub_at = parse_cp_publish_timestamp(data.get("publish-time") or data.get("last-modify-time"))
+        uid_raw = data.get("uid")
+        session_uid = str(uid_raw).strip() if isinstance(uid_raw, str) and uid_raw.strip() else None
+        return DomainStamp(
+            mgmt_name=mgmt_name,
+            domain_name="Global",
+            last_session_uid=session_uid,
+            last_published_at=pub_at,
+            readable=True,
+        )
+
+    async def _is_global_slice_cache_fresh(self, mgmt_name: str, scope: SyncScope, item_type: str) -> bool:
+        """Check whether `Global` cache slice is fresh, lazily probing `Global` head only when synced."""
+        memo_key = (mgmt_name, "Global", scope, item_type)
+        if memo_key in self._slice_fresh_memo:
+            return self._slice_fresh_memo[memo_key]
+        try:
+            sync_state = await self._cache.get_sync_state(mgmt_name, "Global", scope, item_type)
+        except Exception as exc:
+            raise StateLookupError(
+                f"Failed to read domain_sync_state for {mgmt_name}:Global ({scope}/{item_type}): {exc}"
+            ) from exc
+        if sync_state is None or sync_state.status != "ok":
+            self._slice_fresh_memo[memo_key] = False
+            return False
+        stamp = self.get_domain_stamp(mgmt_name, "Global")
+        if stamp is None:
+            stamp = await self._probe_global_domain_stamp(mgmt_name)
+            self._stamps[stamp.key] = stamp
+        fresh = stamp.readable and _sync_state_matches_stamp(sync_state, stamp)
+        self._slice_fresh_memo[memo_key] = fresh
+        return fresh
+
     # ------------------------------------------------------------------
     # Intra-plan Virtual Overlay Recording
     # ------------------------------------------------------------------
 
     def record_virtual_object(self, obj: CPObject, *, previous_name: str | None = None) -> None:
         """Record an object planned for creation or update within the current `plan()` run."""
-        dom_key = (obj.mgmt_name, obj.domain_name)
-        bucket = self._virtual_objects.setdefault(dom_key, {})
-        deleted = self._deleted_objects.setdefault(dom_key, set())
-        if previous_name and previous_name != obj.name:
-            deleted.add(f"name:{obj.type}:{previous_name}")
-            bucket.pop(f"name:{obj.type}:{previous_name}", None)
-        bucket[f"name:{obj.type}:{obj.name}"] = obj
-        if obj.uid:
-            bucket[f"uid:{obj.uid}"] = obj
-            deleted.discard(f"uid:{obj.uid}")
-        deleted.discard(f"name:{obj.type}:{obj.name}")
+        _record_virtual_entity(self._virtual_objects, self._deleted_objects, obj, previous_name=previous_name)
 
     def record_virtual_object_delete(
         self,
@@ -204,29 +199,19 @@ class _HybridStateReaderBase:
         uid: str | None = None,
     ) -> None:
         """Record an object planned for deletion within the current `plan()` run."""
-        dom_key = (mgmt_name, domain_name)
-        bucket = self._virtual_objects.setdefault(dom_key, {})
-        deleted = self._deleted_objects.setdefault(dom_key, set())
-        if name:
-            deleted.add(f"name:{obj_type}:{name}")
-            bucket.pop(f"name:{obj_type}:{name}", None)
-        if uid:
-            deleted.add(f"uid:{uid}")
-            bucket.pop(f"uid:{uid}", None)
+        _record_virtual_entity_delete(
+            self._virtual_objects,
+            self._deleted_objects,
+            mgmt_name,
+            domain_name,
+            entity_type=obj_type,
+            name=name,
+            uid=uid,
+        )
 
     def record_virtual_service(self, svc: CPService, *, previous_name: str | None = None) -> None:
         """Record a service planned for creation or update within the current `plan()` run."""
-        dom_key = (svc.mgmt_name, svc.domain_name)
-        bucket = self._virtual_services.setdefault(dom_key, {})
-        deleted = self._deleted_services.setdefault(dom_key, set())
-        if previous_name and previous_name != svc.name:
-            deleted.add(f"name:{svc.type}:{previous_name}")
-            bucket.pop(f"name:{svc.type}:{previous_name}", None)
-        bucket[f"name:{svc.type}:{svc.name}"] = svc
-        if svc.uid:
-            bucket[f"uid:{svc.uid}"] = svc
-            deleted.discard(f"uid:{svc.uid}")
-        deleted.discard(f"name:{svc.type}:{svc.name}")
+        _record_virtual_entity(self._virtual_services, self._deleted_services, svc, previous_name=previous_name)
 
     def record_virtual_service_delete(
         self,
@@ -238,15 +223,15 @@ class _HybridStateReaderBase:
         uid: str | None = None,
     ) -> None:
         """Record a service planned for deletion within the current `plan()` run."""
-        dom_key = (mgmt_name, domain_name)
-        bucket = self._virtual_services.setdefault(dom_key, {})
-        deleted = self._deleted_services.setdefault(dom_key, set())
-        if name:
-            deleted.add(f"name:{svc_type}:{name}")
-            bucket.pop(f"name:{svc_type}:{name}", None)
-        if uid:
-            deleted.add(f"uid:{uid}")
-            bucket.pop(f"uid:{uid}", None)
+        _record_virtual_entity_delete(
+            self._virtual_services,
+            self._deleted_services,
+            mgmt_name,
+            domain_name,
+            entity_type=svc_type,
+            name=name,
+            uid=uid,
+        )
 
     def record_virtual_rule(
         self,
@@ -338,28 +323,7 @@ class _HybridStateReaderBase:
         virt_map: dict[str, T],
     ) -> list[T]:
         """Merge intra-plan virtual creations, updates, and deletions onto `base_list`."""
-        result: list[T] = []
-        seen_names: set[str] = set()
-        for item in base_list:
-            if (item.uid and f"uid:{item.uid}" in del_set) or f"name:{entity_type}:{item.name}" in del_set:
-                continue
-            override = (virt_map.get(f"uid:{item.uid}") if item.uid else None) or virt_map.get(
-                f"name:{entity_type}:{item.name}"
-            )
-            if override is not None:
-                if override.name not in seen_names:
-                    result.append(override)
-                    seen_names.add(override.name)
-            elif item.name not in seen_names:
-                result.append(item)
-                seen_names.add(item.name)
-
-        for key, virt_item in virt_map.items():
-            if key.startswith(f"name:{entity_type}:") and virt_item.name not in seen_names:
-                result.append(virt_item)
-                seen_names.add(virt_item.name)
-
-        return result
+        return _merge_entity_overlay(entity_type, base_list, del_set, virt_map)
 
     def _merge_object_overlay(
         self,
@@ -478,6 +442,7 @@ class _HybridStateReaderBase:
         deleted_store: dict[tuple[str, str], set[str]],
         virtual_store: dict[tuple[str, str], dict[str, T]],
         cache_fetch_by_names: Callable[[list[str]], Awaitable[Sequence[T]]],
+        global_cache_fetch_by_names: Callable[[list[str]], Awaitable[Sequence[T]]] | None = None,
         parser: Callable[[dict[str, Any]], T],
         allow_dot_domain_fallback: bool = False,
     ) -> T | None:
@@ -494,28 +459,38 @@ class _HybridStateReaderBase:
             return virt
 
         dot_fallback = allow_dot_domain_fallback and entity_type == "dns-domain" and not name.startswith(".")
+        lookup_names = [name, f".{name}"] if dot_fallback else [name]
+        global_dom_key = (mgmt_name, "Global")
+        global_del_set = deleted_store.get(global_dom_key, set())
+        global_virt_map = virtual_store.get(global_dom_key, {})
+
         if await self.is_slice_cache_fresh(mgmt_name, domain_name, scope, entity_type):
-            lookup_names = [name, f".{name}"] if dot_fallback else [name]
             try:
                 items = await cache_fetch_by_names(lookup_names)
             except Exception as exc:
                 raise StateLookupError(
                     f"Cache lookup failed for {entity_type} {name!r} in {mgmt_name}:{domain_name}: {exc}"
                 ) from exc
+            matched = _match_cached_names(entity_type, name, lookup_names, items, del_set, virt_map)
+            if matched is not None:
+                return matched
+            if not _is_local_mdsm_domain(domain_name) or global_cache_fetch_by_names is None:
+                return None
+
             for target_name in lookup_names:
-                if target_name != name:
-                    if f"name:dns-domain:{target_name}" in del_set:
-                        return None
-                    if (dot_virt := virt_map.get(f"name:dns-domain:{target_name}")) is not None:
-                        return dot_virt
-                for item in items:
-                    if (
-                        item.name == target_name
-                        and (resolved := _apply_fetched_entity_overlay(entity_type, item, del_set, virt_map))
-                        is not None
-                    ):
-                        return resolved
-            return None
+                if f"name:{entity_type}:{target_name}" in global_del_set:
+                    return None
+                if (g_virt := global_virt_map.get(f"name:{entity_type}:{target_name}")) is not None:
+                    return g_virt
+
+            if await self._is_global_slice_cache_fresh(mgmt_name, scope, entity_type):
+                try:
+                    g_items = await global_cache_fetch_by_names(lookup_names)
+                except Exception as exc:
+                    raise StateLookupError(
+                        f"Cache lookup failed for {entity_type} {name!r} in {mgmt_name}:Global: {exc}"
+                    ) from exc
+                return _match_cached_names(entity_type, name, lookup_names, g_items, global_del_set, global_virt_map)
 
         raw = await self._live_single_lookup(mgmt_name, domain_name, entity_type, {"name": name}, f"{name!r}")
         if raw is None and dot_fallback:
@@ -526,7 +501,11 @@ class _HybridStateReaderBase:
             if dot_virt is not None:
                 return dot_virt
             raw = await self._live_single_lookup(mgmt_name, domain_name, entity_type, {"name": dot_name}, f".{name!r}")
-        return _apply_fetched_entity_overlay(entity_type, parser(raw), del_set, virt_map) if raw is not None else None
+        if raw is None:
+            return None
+        return _apply_live_entity_overlay(
+            entity_type, domain_name, parser(raw), del_set, virt_map, global_del_set, global_virt_map
+        )
 
     async def _get_entity_by_uid[T: (CPObject, CPService)](
         self,
@@ -541,6 +520,7 @@ class _HybridStateReaderBase:
         deleted_store: dict[tuple[str, str], set[str]],
         virtual_store: dict[tuple[str, str], dict[str, T]],
         cache_fetch_by_uid: Callable[[], Awaitable[T | None]],
+        global_cache_fetch_by_uid: Callable[[], Awaitable[T | None]] | None = None,
         parser: Callable[[dict[str, Any]], T],
     ) -> T | None:
         """Shared cache-first + live API + overlay UID lookup for objects and services."""
@@ -555,6 +535,10 @@ class _HybridStateReaderBase:
         if virt is not None:
             return virt
 
+        global_dom_key = (mgmt_name, "Global")
+        global_del_set = deleted_store.get(global_dom_key, set())
+        global_virt_map = virtual_store.get(global_dom_key, {})
+
         if await self.is_slice_cache_fresh(mgmt_name, domain_name, scope, entity_type):
             try:
                 item = await cache_fetch_by_uid()
@@ -564,10 +548,31 @@ class _HybridStateReaderBase:
                 ) from exc
             if item is not None and item.type == entity_type:
                 return _apply_fetched_entity_overlay(entity_type, item, del_set, virt_map)
-            return None
+            if not _is_local_mdsm_domain(domain_name) or global_cache_fetch_by_uid is None:
+                return None
+
+            if f"uid:{uid}" in global_del_set:
+                return None
+            if (g_virt := global_virt_map.get(f"uid:{uid}")) is not None and g_virt.type == entity_type:
+                return g_virt
+
+            if await self._is_global_slice_cache_fresh(mgmt_name, scope, entity_type):
+                try:
+                    g_item = await global_cache_fetch_by_uid()
+                except Exception as exc:
+                    raise StateLookupError(
+                        f"Cache UID lookup failed for {entity_type} {uid!r} in {mgmt_name}:Global: {exc}"
+                    ) from exc
+                if g_item is not None and g_item.type == entity_type:
+                    return _apply_fetched_entity_overlay(entity_type, g_item, global_del_set, global_virt_map)
+                return None
 
         raw = await self._live_single_lookup(mgmt_name, domain_name, entity_type, {"uid": uid}, f"{uid!r}")
-        return _apply_fetched_entity_overlay(entity_type, parser(raw), del_set, virt_map) if raw is not None else None
+        if raw is None:
+            return None
+        return _apply_live_entity_overlay(
+            entity_type, domain_name, parser(raw), del_set, virt_map, global_del_set, global_virt_map
+        )
 
     async def _candidates_for_entity_value_lookup[T: (CPObject, CPService)](
         self,

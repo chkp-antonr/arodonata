@@ -344,10 +344,19 @@ def compute_object_diff(
         _diff_address_range(desired, existing, diffs, update_payload)
     elif obj_type == "dns-domain":
         req_sub_dom = desired.get("is_sub_domain") if "is_sub_domain" in desired else desired.get("is-sub-domain")
-        if isinstance(req_sub_dom, bool) and req_sub_dom != bool(existing.is_sub_domain):
+        exist_sub_dom = existing.is_sub_domain
+        if exist_sub_dom is None and isinstance(existing.raw_data, Mapping):
+            raw_sub = (
+                existing.raw_data.get("is-sub-domain")
+                if "is-sub-domain" in existing.raw_data
+                else existing.raw_data.get("is_sub_domain")
+            )
+            if isinstance(raw_sub, bool):
+                exist_sub_dom = raw_sub
+        if isinstance(req_sub_dom, bool) and exist_sub_dom is not None and req_sub_dom != exist_sub_dom:
             diffs["is-sub-domain"] = FieldChange(
                 field="is-sub-domain",
-                old_value=existing.is_sub_domain,
+                old_value=exist_sub_dom,
                 new_value=req_sub_dom,
             )
             update_payload["is-sub-domain"] = req_sub_dom

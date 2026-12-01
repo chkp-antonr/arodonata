@@ -16,6 +16,21 @@ from arodonata.cpcrud.models import NamingPrefixes
 
 _DOMAIN_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _PARENS_EXPR_RE = re.compile(r"^([^(]+)\((.*)\)$")
+_RESERVED_CUSTOM_NAME_KEYWORDS: frozenset[str] = frozenset({"tcp", "udp", "icmp"})
+_INVALID_CUSTOM_NAME_CHARS: frozenset[str] = frozenset({"/", "*", "(", ")", ":"})
+_CUSTOM_NAME_OBJECT_TYPES: frozenset[str] = frozenset({"host", "network", "address-range", "application-site"})
+
+
+def _validate_custom_name(raw_name: str, *, raw_expr: str) -> str:
+    """Validate the `<CustomName>` prefix in `<CustomName>:<Value>` shorthand expressions."""
+    if (
+        not raw_name
+        or raw_name.startswith(".")
+        or any(ch.isspace() or ch in _INVALID_CUSTOM_NAME_CHARS for ch in raw_name)
+        or raw_name.lower() in _RESERVED_CUSTOM_NAME_KEYWORDS
+    ):
+        raise ValidationError(f"Invalid custom name {raw_name!r} in shorthand expression {raw_expr!r}.")
+    return raw_name
 
 
 def _validate_domain_name(domain: str, *, raw_expr: str) -> str:
@@ -187,20 +202,13 @@ def _validate_port_spec(raw_port: str, *, raw_expr: str) -> str:
     raise ValidationError(f"Invalid port specification {raw_port!r} in {raw_expr!r}.")
 
 
-def parse_service_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]:
-    """Parse TCP, UDP, or ICMP shorthand service expressions into CPCRUD `ServiceOperation` dicts."""
-    if not isinstance(expr, str):
-        raise ValidationError(f"Service expression must be a string, got {type(expr).__name__}.")
-    eff = prefixes or NamingPrefixes()
-    clean = expr.strip()
-    if not clean:
-        raise ValidationError("Service expression cannot be empty.")
-
+def _parse_service_value(clean: str, *, eff: NamingPrefixes, raw_expr: str) -> dict[str, Any] | None:
+    """Parse standard TCP, UDP, or ICMP shorthand service values without `<CustomName>:` prefix."""
     # tcp/443, tcp:443, udp/53, udp:53, tcp/8080-8090
     proto_port = re.fullmatch(r"(tcp|udp)[/:](\d+(?:-\d+)?)", clean, flags=re.IGNORECASE)
     if proto_port is not None:
         proto = proto_port.group(1).lower()
-        port_str = _validate_port_spec(proto_port.group(2), raw_expr=expr)
+        port_str = _validate_port_spec(proto_port.group(2), raw_expr=raw_expr)
         if proto == "tcp":
             return {"type": "service-tcp", "name": eff.format_tcp(port_str), "port": port_str}
         return {"type": "service-udp", "name": eff.format_udp(port_str), "port": port_str}
@@ -208,24 +216,30 @@ def parse_service_expression(expr: str, *, prefixes: NamingPrefixes | None = Non
     # 443/tcp, 53/udp, 8080-8090/tcp
     port_proto = re.fullmatch(r"(\d+(?:-\d+)?)/(tcp|udp)", clean, flags=re.IGNORECASE)
     if port_proto is not None:
-        port_str = _validate_port_spec(port_proto.group(1), raw_expr=expr)
+        port_str = _validate_port_spec(port_proto.group(1), raw_expr=raw_expr)
         proto = port_proto.group(2).lower()
         if proto == "tcp":
             return {"type": "service-tcp", "name": eff.format_tcp(port_str), "port": port_str}
         return {"type": "service-udp", "name": eff.format_udp(port_str), "port": port_str}
 
-    # Named TCP_<port> / UDP_<port> or custom prefix
+    # Named TCP_<port> / tcp_<port> / UDP_<port> / udp_<port> or custom prefix
     for prefix in sorted({p for p in (eff.tcp, "TCP_") if p}, key=len, reverse=True):
         if clean.startswith(prefix):
-            port_str = _validate_port_spec(clean[len(prefix) :], raw_expr=expr)
+            port_str = _validate_port_spec(clean[len(prefix) :], raw_expr=raw_expr)
             return {"type": "service-tcp", "name": eff.format_tcp(port_str), "port": port_str}
+    if clean.lower().startswith("tcp_"):
+        port_str = _validate_port_spec(clean[4:], raw_expr=raw_expr)
+        return {"type": "service-tcp", "name": eff.format_tcp(port_str), "port": port_str}
 
     for prefix in sorted({p for p in (eff.udp, "UDP_") if p}, key=len, reverse=True):
         if clean.startswith(prefix):
-            port_str = _validate_port_spec(clean[len(prefix) :], raw_expr=expr)
+            port_str = _validate_port_spec(clean[len(prefix) :], raw_expr=raw_expr)
             return {"type": "service-udp", "name": eff.format_udp(port_str), "port": port_str}
+    if clean.lower().startswith("udp_"):
+        port_str = _validate_port_spec(clean[4:], raw_expr=raw_expr)
+        return {"type": "service-udp", "name": eff.format_udp(port_str), "port": port_str}
 
-    # ICMP: icmp/8, icmp/8/0, icmp:8, icmp:8:0, ICMP_8, ICMP_8_0
+    # ICMP: icmp/8, icmp/8/0, icmp:8, icmp:8:0, ICMP_8, icmp_8, ICMP_8_0, icmp_8_0
     icmp_match = re.fullmatch(r"icmp[/:](\d+)(?:[/:](\d+))?", clean, flags=re.IGNORECASE)
     if icmp_match is None:
         for prefix in sorted({p for p in (eff.icmp, "ICMP_") if p}, key=len, reverse=True):
@@ -233,15 +247,19 @@ def parse_service_expression(expr: str, *, prefixes: NamingPrefixes | None = Non
                 icmp_match = re.fullmatch(r"(\d+)(?:_(\d+))?", clean[len(prefix) :])
                 if icmp_match is not None:
                     break
-                raise ValidationError(f"Invalid ICMP service expression {expr!r}.")
+                raise ValidationError(f"Invalid ICMP service expression {raw_expr!r}.")
+    if icmp_match is None and clean.lower().startswith("icmp_"):
+        icmp_match = re.fullmatch(r"(\d+)(?:_(\d+))?", clean[5:])
+        if icmp_match is None:
+            raise ValidationError(f"Invalid ICMP service expression {raw_expr!r}.")
 
     if icmp_match is not None:
         icmp_type = int(icmp_match.group(1))
         icmp_code = int(icmp_match.group(2)) if icmp_match.group(2) is not None else None
         if not (0 <= icmp_type <= 255):
-            raise ValidationError(f"ICMP type {icmp_type} out of range 0..255 in {expr!r}.")
+            raise ValidationError(f"ICMP type {icmp_type} out of range 0..255 in {raw_expr!r}.")
         if icmp_code is not None and not (0 <= icmp_code <= 255):
-            raise ValidationError(f"ICMP code {icmp_code} out of range 0..255 in {expr!r}.")
+            raise ValidationError(f"ICMP code {icmp_code} out of range 0..255 in {raw_expr!r}.")
         spec: dict[str, Any] = {
             "type": "service-icmp",
             "name": eff.format_icmp(icmp_type, icmp_code),
@@ -250,6 +268,31 @@ def parse_service_expression(expr: str, *, prefixes: NamingPrefixes | None = Non
         if icmp_code is not None:
             spec["icmp-code"] = icmp_code
         return spec
+
+    return None
+
+
+def parse_service_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]:
+    """Parse TCP, UDP, or ICMP shorthand service expressions (including `<CustomName>:<Value>`) into CPCRUD dicts."""
+    if not isinstance(expr, str):
+        raise ValidationError(f"Service expression must be a string, got {type(expr).__name__}.")
+    eff = prefixes or NamingPrefixes()
+    clean = expr.strip()
+    if not clean:
+        raise ValidationError("Service expression cannot be empty.")
+
+    parsed = _parse_service_value(clean, eff=eff, raw_expr=expr)
+    if parsed is not None:
+        return parsed
+
+    if ":" in clean and "://" not in clean:
+        custom_name, raw_value = clean.split(":", 1)
+        _validate_custom_name(custom_name, raw_expr=expr)
+        if not raw_value or raw_value != raw_value.strip():
+            raise ValidationError(f"Invalid custom-named service value in {expr!r}.")
+        custom_parsed = _parse_service_value(raw_value, eff=eff, raw_expr=expr)
+        if custom_parsed is not None:
+            return {**custom_parsed, "name": custom_name}
 
     raise ValidationError(f"Unrecognized CPCRUD service expression: {expr!r}.")
 
@@ -387,24 +430,25 @@ def parse_group_expression(expr: str, *, prefixes: NamingPrefixes | None = None)
     return group_spec
 
 
-def parse_object_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]:
-    """Parse a shorthand host, CIDR, range, `.domain`, wildcard app-site, or inline group expression."""
-    if not isinstance(expr, str):
-        raise ValidationError(f"Object expression must be a string, got {type(expr).__name__}.")
-    eff = prefixes or NamingPrefixes()
-    clean = expr.strip()
-    if not clean:
-        raise ValidationError("Object expression cannot be empty.")
-
+def _parse_object_expression_inner(
+    clean: str,
+    *,
+    eff: NamingPrefixes,
+    raw_expr: str,
+    allow_custom_name: bool,
+) -> dict[str, Any]:
+    """Internal object shorthand parser supporting non-recursive `<CustomName>:<Value>` resolution."""
     # 1. Wildcard application-site (`*domain` / `*.domain`)
     if clean.startswith("*"):
         return parse_app_site_expression(clean, prefixes=eff)
 
     # 2. Parenthesized expression (`SiteName(*d1, *.d2)` vs `GroupName(m1, m2)`)
     if "(" in clean or ")" in clean:
+        if not allow_custom_name:
+            raise ValidationError(f"Invalid custom-named value in shorthand expression {raw_expr!r}.")
         match = _PARENS_EXPR_RE.fullmatch(clean)
         if match is None:
-            raise ValidationError(f"Malformed parenthesized expression {expr!r}.")
+            raise ValidationError(f"Malformed parenthesized expression {raw_expr!r}.")
         raw_name = match.group(1).strip()
         raw_args = match.group(2).strip()
         arg_tokens = _split_top_level_csv(raw_args) if raw_args else []
@@ -414,19 +458,50 @@ def parse_object_expression(expr: str, *, prefixes: NamingPrefixes | None = None
 
     # 3. Leading-dot DNS domain (`.abc.com`)
     if clean.startswith("."):
-        _validate_domain_name(clean[1:], raw_expr=expr)
+        _validate_domain_name(clean[1:], raw_expr=raw_expr)
         return {
             "type": "dns-domain",
             "name": clean,
             "is_sub_domain": True,
         }
 
-    # 4. Network CIDR (`10.1.1.0/24`) or prefixed network (`Net_10.1.1.0_24`)
+    # 4. Explicit `<CustomName>:<Value>` shorthand (guarded against IPv6 literals and URLs)
+    if allow_custom_name and ":" in clean and "://" not in clean:
+        ipv6_probe = clean
+        for h_prefix in sorted({p for p in (eff.host, "Host_") if p}, key=len, reverse=True):
+            if ipv6_probe.startswith(h_prefix):
+                ipv6_probe = ipv6_probe[len(h_prefix) :]
+                break
+        is_bare_ip = False
+        try:
+            ipaddress.ip_address(ipv6_probe)
+            is_bare_ip = True
+        except ValueError:
+            is_bare_ip = False
+
+        if not is_bare_ip:
+            custom_name, raw_value = clean.split(":", 1)
+            _validate_custom_name(custom_name, raw_expr=raw_expr)
+            if not raw_value or raw_value != raw_value.strip():
+                raise ValidationError(f"Invalid custom-named value in shorthand expression {raw_expr!r}.")
+            parsed = _parse_object_expression_inner(
+                raw_value,
+                eff=eff,
+                raw_expr=raw_expr,
+                allow_custom_name=False,
+            )
+            if parsed.get("type") not in _CUSTOM_NAME_OBJECT_TYPES:
+                raise ValidationError(
+                    f"Custom-name shorthand is not supported for {parsed.get('type')!r} in {raw_expr!r}."
+                )
+            return {**parsed, "name": custom_name}
+
+    # 5. Network CIDR (`10.1.1.0/24`) or prefixed network (`Net_10.1.1.0_24`)
     if "/" in clean:
         try:
             net = ipaddress.IPv4Network(clean, strict=True)
         except ValueError as exc:
-            raise ValidationError(f"Invalid IPv4 network CIDR expression {expr!r}: {exc}") from exc
+            raise ValidationError(f"Invalid IPv4 network CIDR expression {raw_expr!r}: {exc}") from exc
         subnet_str = str(net.network_address)
         return {
             "type": "network",
@@ -441,11 +516,11 @@ def parse_object_expression(expr: str, *, prefixes: NamingPrefixes | None = None
             net_body = clean[len(n_prefix) :]
             net_match = re.fullmatch(r"(\d{1,3}(?:\.\d{1,3}){3})_(\d{1,2})", net_body)
             if net_match is None:
-                raise ValidationError(f"Invalid prefixed network expression {expr!r}.")
+                raise ValidationError(f"Invalid prefixed network expression {raw_expr!r}.")
             try:
                 net = ipaddress.IPv4Network(f"{net_match.group(1)}/{net_match.group(2)}", strict=True)
             except ValueError as exc:
-                raise ValidationError(f"Invalid IPv4 network expression {expr!r}: {exc}") from exc
+                raise ValidationError(f"Invalid IPv4 network expression {raw_expr!r}: {exc}") from exc
             subnet_str = str(net.network_address)
             return {
                 "type": "network",
@@ -454,7 +529,7 @@ def parse_object_expression(expr: str, *, prefixes: NamingPrefixes | None = None
                 "mask-length4": net.prefixlen,
             }
 
-    # 5. Address range (`10.1.1.1-9`, `10.1.1.1-10.1.1.9`, `Range_10.1.1.1_9`, `IPR_10.1.1.1-10.1.1.9`)
+    # 6. Address range (`10.1.1.1-9`, `10.1.1.1-10.1.1.9`, `Range_10.1.1.1_9`, `IPR_10.1.1.1-10.1.1.9`)
     range_prefixes = tuple(p for p in (eff.address_range, "Range_", "IPR_") if p)
     seps = sorted({s for s in ("-", "_", eff.range_separator) if s}, key=len, reverse=True)
     sep_pattern = "|".join(re.escape(s) for s in seps)
@@ -467,7 +542,7 @@ def parse_object_expression(expr: str, *, prefixes: NamingPrefixes | None = None
             "ipv4-address-last": last_ip,
         }
 
-    # 6. Host (`10.1.1.1`, `Host_10.1.1.1`, IPv6)
+    # 7. Host (`10.1.1.1`, `Host_10.1.1.1`, IPv6)
     host_body = clean
     host_prefixes = sorted({p for p in (eff.host, "Host_") if p}, key=len, reverse=True)
     for h_prefix in host_prefixes:
@@ -479,7 +554,7 @@ def parse_object_expression(expr: str, *, prefixes: NamingPrefixes | None = None
     try:
         addr = ipaddress.ip_address(ip_candidate)
     except ValueError as exc:
-        raise ValidationError(f"Unrecognized CPCRUD object expression {expr!r}.") from exc
+        raise ValidationError(f"Unrecognized CPCRUD object expression {raw_expr!r}.") from exc
 
     ip_str = str(addr)
     if addr.version == 4:
@@ -493,6 +568,17 @@ def parse_object_expression(expr: str, *, prefixes: NamingPrefixes | None = None
         "name": eff.format_host(ip_str),
         "ipv6-address": ip_str,
     }
+
+
+def parse_object_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]:
+    """Parse a shorthand host, CIDR, range, `.domain`, wildcard app-site, `<CustomName>:<Value>`, or inline group expression."""
+    if not isinstance(expr, str):
+        raise ValidationError(f"Object expression must be a string, got {type(expr).__name__}.")
+    eff = prefixes or NamingPrefixes()
+    clean = expr.strip()
+    if not clean:
+        raise ValidationError("Object expression cannot be empty.")
+    return _parse_object_expression_inner(clean, eff=eff, raw_expr=expr, allow_custom_name=True)
 
 
 __all__ = [

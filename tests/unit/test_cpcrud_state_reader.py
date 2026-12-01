@@ -551,3 +551,183 @@ async def test_unified_state_reader_exact_service_name_and_shared_staged_inverse
     inv_tpl = build_inverse_template(inv_plan)
     assert inv_tpl["objects"][0]["ipv4-address"] == "10.0.0.1"
     assert inv_tpl["objects"][0]["color"] == "green"
+
+
+@pytest.mark.spec("SCN-CPCRUD-025-1")
+@pytest.mark.asyncio
+async def test_hybrid_state_reader_fresh_local_cache_falls_back_to_global_cache_and_live() -> None:
+    """Fresh local MDSM cache resolves inherited Global entities via fresh Global cache or live lookup fallback."""
+    from arodonata.core.context import SYSTEM_DOMAIN_KEY
+
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        pub_at = datetime(2026, 10, 24, 8, 0, 0)
+
+        class _GlobalAwareApi(ReaderFakeApi):
+            async def api_call(
+                self,
+                mgmt_name: str,
+                command: str,
+                payload: dict[str, Any] | None = None,
+                *,
+                domain: str | None = None,
+                sid: str | None = None,
+                server_ip: str | None = None,
+                wait_for_task: bool = True,
+                timeout: float | None = None,
+            ) -> ApiCallResult:
+                self.calls.append((mgmt_name, command, payload, domain))
+                if command == "show-dns-domain" and payload and payload.get("name") == ".live-global.com":
+                    return ApiCallResult(
+                        success=True,
+                        data={
+                            "uid": "dd-live-global",
+                            "name": ".live-global.com",
+                            "type": "dns-domain",
+                            "is-sub-domain": False,
+                            "domain": {"name": "Global"},
+                        },
+                    )
+                return ApiCallResult(
+                    success=False,
+                    status_code=404,
+                    error_code="generic_err_object_not_found",
+                    error_message="Not found",
+                )
+
+        api = _GlobalAwareApi()
+
+        # Seed local Corp (fresh) + Global (fresh) caches
+        await cache.upsert_objects(
+            [
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="dd-local-override",
+                    name=".override.com",
+                    type="dns-domain",
+                    is_sub_domain=True,
+                ),
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Global",
+                    original_domain="Global",
+                    uid="dd-global-override",
+                    name=".override.com",
+                    type="dns-domain",
+                    is_sub_domain=False,
+                ),
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Global",
+                    original_domain="Global",
+                    uid="dd-global-baidu",
+                    name=".baidu.com",
+                    type="dns-domain",
+                    is_sub_domain=False,
+                ),
+            ]
+        )
+        await cache.upsert_services(
+            [
+                CPService(
+                    mgmt_name="mds1",
+                    domain_name="Global",
+                    original_domain="Global",
+                    uid="svc-global-443",
+                    name="Global_HTTPS",
+                    type="service-tcp",
+                    port="443",
+                )
+            ]
+        )
+        for dom_name in ("Corp", "Global", SYSTEM_DOMAIN_KEY):
+            await cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1",
+                    domain_name=dom_name,
+                    scope="objects",
+                    item_type="dns-domain",
+                    last_session_uid="sess-1",
+                    last_published_at=pub_at,
+                    status="ok",
+                )
+            )
+        for dom_name in ("Corp", "Global"):
+            await cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1",
+                    domain_name=dom_name,
+                    scope="services",
+                    item_type="service-tcp",
+                    last_session_uid="sess-1",
+                    last_published_at=pub_at,
+                    status="ok",
+                )
+            )
+
+        stamps = {
+            "mds1:Corp": DomainStamp(
+                mgmt_name="mds1", domain_name="Corp", last_session_uid="sess-1", last_published_at=pub_at, readable=True
+            ),
+            "mds1:Global": DomainStamp(
+                mgmt_name="mds1",
+                domain_name="Global",
+                last_session_uid="sess-1",
+                last_published_at=pub_at,
+                readable=True,
+            ),
+            f"mds1:{SYSTEM_DOMAIN_KEY}": DomainStamp(
+                mgmt_name="mds1",
+                domain_name=SYSTEM_DOMAIN_KEY,
+                last_session_uid="sess-1",
+                last_published_at=pub_at,
+                readable=True,
+            ),
+        }
+        reader = HybridStateReader(api=api, cache=cache, domain_stamps=stamps)
+
+        # 1. Local wins over Global when both exist
+        local_win = await reader.get_object_by_name("mds1", "Corp", "dns-domain", ".override.com")
+        assert local_win is not None and local_win.uid == "dd-local-override"
+
+        # 2. Local cache miss falls back to fresh Global cache with zero live API calls
+        global_hit = await reader.get_object_by_name("mds1", "Corp", "dns-domain", ".baidu.com")
+        assert global_hit is not None
+        assert global_hit.uid == "dd-global-baidu"
+        assert global_hit.original_domain == "Global"
+
+        global_uid_hit = await reader.get_object_by_uid("mds1", "Corp", "dns-domain", "dd-global-baidu")
+        assert global_uid_hit is not None and global_uid_hit.name == ".baidu.com"
+
+        global_svc_hit = await reader.get_service_by_name("mds1", "Corp", "service-tcp", "Global_HTTPS")
+        assert global_svc_hit is not None and global_svc_hit.original_domain == "Global"
+
+        # 3. Absent from both fresh local and fresh Global caches -> None with zero live API calls
+        assert await reader.get_object_by_name("mds1", "Corp", "dns-domain", ".does-not-exist.com") is None
+        # 4. SMS (System Data) fresh cache miss does not probe Global or live API
+        assert await reader.get_object_by_name("mds1", SYSTEM_DOMAIN_KEY, "dns-domain", ".baidu.com") is None
+        assert api.calls == []
+
+        # 5. When Global cache is stale/unsynced, fresh local cache miss falls back to live local-domain lookup
+        await cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Global",
+                scope="objects",
+                item_type="dns-domain",
+                last_session_uid="sess-stale",
+                last_published_at=pub_at,
+                status="ok",
+            )
+        )
+        reader_stale_global = HybridStateReader(api=api, cache=cache, domain_stamps=stamps)
+        live_global = await reader_stale_global.get_object_by_name("mds1", "Corp", "dns-domain", ".live-global.com")
+        assert live_global is not None
+        assert live_global.uid == "dd-live-global"
+        assert live_global.original_domain == "Global"
+        assert any(cmd == "show-dns-domain" and dom == "Corp" for _, cmd, _, dom in api.calls)
+    finally:
+        await db.close()

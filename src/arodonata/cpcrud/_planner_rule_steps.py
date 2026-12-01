@@ -361,26 +361,13 @@ def _plan_existing_rule_update(
             desired_spec=spec,
             error=str(exc),
         )
-    if not diffs:
-        return PlannedAction(
-            action_id=action_id,
-            mgmt_name=mgmt_name,
-            domain_name=domain_name,
-            operation=verb,
-            object_type=rule_type,
-            name=existing.name or display_name,
-            target_uid=eff_target_uid,
-            layer=layer,
-            package=package,
-            outcome=Outcome.UNCHANGED,
-            prior_state=prior_state,
-            desired_spec=dict(spec),
-            message=f"{rule_type} {existing.name or existing.uid!r} is unchanged.",
-        )
-    if policy.on_name_conflict == "error":
-        err_msg = (
-            f"Rule conflict on {rule_type} {existing.name or existing.uid!r}: "
-            f"differs on [{', '.join(sorted(diffs.keys()))}] and on_name_conflict='error'."
+    if not diffs or (verb != "set" and policy.on_name_conflict == "reuse"):
+        is_reuse = bool(diffs)
+        msg = (
+            f"Reuse existing {rule_type} {existing.name or existing.uid!r} without overwriting "
+            f"[{', '.join(sorted(diffs.keys()))}] (on_name_conflict='reuse')."
+            if is_reuse
+            else f"{rule_type} {existing.name or existing.uid!r} is unchanged."
         )
         return PlannedAction(
             action_id=action_id,
@@ -392,12 +379,30 @@ def _plan_existing_rule_update(
             target_uid=eff_target_uid,
             layer=layer,
             package=package,
-            outcome=Outcome.ERROR,
+            outcome=Outcome.REUSE if is_reuse else Outcome.UNCHANGED,
             diffs=diffs,
             prior_state=prior_state,
             desired_spec=dict(spec),
-            message=err_msg,
-            error=err_msg,
+            message=msg,
+        )
+    if policy.on_name_conflict == "error":
+        return _make_error_action(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation=verb,
+            object_type=rule_type,
+            name=existing.name or display_name,
+            target_uid=eff_target_uid,
+            layer=layer,
+            package=package,
+            diffs=diffs,
+            prior_state=prior_state,
+            desired_spec=spec,
+            error=(
+                f"Rule conflict on {rule_type} {existing.name or existing.uid!r}: "
+                f"differs on [{', '.join(sorted(diffs.keys()))}] and on_name_conflict='error'."
+            ),
         )
 
     if is_planned_rule and not existing.name:

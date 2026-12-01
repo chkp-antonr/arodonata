@@ -476,3 +476,69 @@ def test_validate_template_rejects_blank_whitespace_and_duplicate_operation_ids(
         }
     )
     assert any("duplicate operation id" in e for e in errs_dup)
+
+
+@pytest.mark.spec("SCN-CPCRUD-024-3")
+def test_validate_template_accepts_on_name_conflict_reuse_at_all_levels() -> None:
+    """`validate_template` accepts `on_name_conflict='reuse'` at root, conflict_policy, target, and operation levels."""
+    root_tpl: dict[str, Any] = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Corp",
+        "on_name_conflict": "reuse",
+        "conflict_policy": {"on_name_conflict": "reuse", "on_ip_conflict": "reuse"},
+        "objects": [
+            {"type": "dns-domain", "name": ".baidu.com", "is_sub_domain": True, "on_name_conflict": "reuse"},
+        ],
+        "services": [
+            {"type": "service-tcp", "name": "TCP_8443", "port": "8443", "on_name_conflict": "reuse"},
+        ],
+        "groups": [
+            {"type": "group", "name": "AllowedDomains", "members": [".baidu.com"], "on_name_conflict": "reuse"},
+        ],
+        "rules": [
+            {
+                "type": "access-rule",
+                "layer": "Network",
+                "name": "Allow Baidu",
+                "source": ["Any"],
+                "destination": ["AllowedDomains"],
+                "service": ["TCP_8443"],
+                "rule_action": "Accept",
+                "on_name_conflict": "reuse",
+            }
+        ],
+    }
+    assert validate_template(root_tpl) == []
+
+    target_tpl: dict[str, Any] = {
+        "version": 1,
+        "targets": [
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_name_conflict": "reuse",
+                "conflict_policy": {"on_name_conflict": "reuse"},
+                "operations": [
+                    {
+                        "operation": "present",
+                        "type": "dns-domain",
+                        "name": ".baidu.com",
+                        "is_sub_domain": True,
+                        "on_name_conflict": "reuse",
+                    }
+                ],
+            }
+        ],
+    }
+    assert validate_template(target_tpl) == []
+
+    bad_tpl: dict[str, Any] = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Corp",
+        "on_name_conflict": "ignore",
+        "objects": [{"type": "dns-domain", "name": ".baidu.com", "is_sub_domain": True}],
+    }
+    bad_errs = validate_template(bad_tpl)
+    assert any("on_name_conflict" in err for err in bad_errs)
