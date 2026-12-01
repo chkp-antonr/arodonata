@@ -245,6 +245,11 @@ class LoginGate:
         self._next_allowed_at: dict[str, float] = defaultdict(float)
         self._owner_prefix = f"lg-{uuid.uuid4().hex[:8]}"
 
+    @property
+    def gate_lock_ttl(self) -> float:
+        """Distributed lock TTL in seconds for serialized login gating."""
+        return self._gate_lock_ttl
+
     def record_cooldown(self, mds_ip: str, cooldown_seconds: float, *, principal: str | None = None) -> None:
         """Record a shared throttle or backoff cooldown window for `mds_ip` (`W4`)."""
         raw_ip = (mds_ip or "").strip()
@@ -312,38 +317,43 @@ class LoginGate:
                 return
 
             lock_key = f"login_gate:{target_ip}"
-            lock_cm = self._lock_port.lock(
-                lock_key,
-                ttl_seconds=self._gate_lock_ttl,
-                owner_id=f"{self._owner_prefix}:{uuid.uuid4().hex[:8]}",
-                wait_timeout=remaining,
-            )
-            try:
-                await lock_cm.__aenter__()
-            except LockAcquisitionError as exc:
-                raise AuthenticationError(
-                    f"Timed out after {budget}s waiting for distributed LoginGate on MDS member {target_ip!r}: {exc}"
-                ) from exc
-            try:
+            while True:
+                remaining = max(0.01, deadline - self._monotonic())
+                lock_cm = self._lock_port.lock(
+                    lock_key,
+                    ttl_seconds=self._gate_lock_ttl,
+                    owner_id=f"{self._owner_prefix}:{uuid.uuid4().hex[:8]}",
+                    wait_timeout=remaining,
+                )
+                try:
+                    await lock_cm.__aenter__()
+                except LockAcquisitionError as exc:
+                    raise AuthenticationError(
+                        f"Timed out after {budget}s waiting for distributed LoginGate on MDS member {target_ip!r}: {exc}"
+                    ) from exc
                 cooldown_wait = self._next_allowed_at[target_ip] - self._monotonic()
                 if cooldown_wait > 0:
+                    await lock_cm.__aexit__(None, None, None)
                     if self._monotonic() + cooldown_wait > deadline:
                         raise AuthenticationError(
                             f"LoginGate cooldown ({cooldown_wait:.1f}s) on MDS member {target_ip!r} "
                             f"exceeds remaining wait_timeout."
                         )
                     await self._sleep(cooldown_wait)
-                if self._min_login_interval > 0:
-                    self._next_allowed_at[target_ip] = max(
-                        self._next_allowed_at[target_ip],
-                        self._monotonic() + self._min_login_interval,
-                    )
-                yield target_ip
-            except BaseException as exc:
-                if not await lock_cm.__aexit__(type(exc), exc, exc.__traceback__):
-                    raise
-            else:
-                await lock_cm.__aexit__(None, None, None)
+                    continue
+                try:
+                    if self._min_login_interval > 0:
+                        self._next_allowed_at[target_ip] = max(
+                            self._next_allowed_at[target_ip],
+                            self._monotonic() + self._min_login_interval,
+                        )
+                    yield target_ip
+                except BaseException as exc:
+                    if not await lock_cm.__aexit__(type(exc), exc, exc.__traceback__):
+                        raise
+                else:
+                    await lock_cm.__aexit__(None, None, None)
+                return
         finally:
             local_lock.release()
 

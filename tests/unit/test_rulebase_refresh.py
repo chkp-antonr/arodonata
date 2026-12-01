@@ -943,3 +943,42 @@ def test_rulebase_uid_strict_layer_lookup_and_explicit_global_metadata() -> None
     assert _is_global_layer({"name": "Local-Layer", "is-global": True}, "Corp") is True
     assert _is_global_layer({"name": "Global Layer"}, "Corp") is True
     assert _is_global_layer({"name": "AnyName"}, "Global") is True
+
+
+@pytest.mark.spec("SCN-RULE-013-3")
+@pytest.mark.asyncio
+async def test_refresh_package_rulebase_missing_package_fails_closed_without_status_ok_row() -> None:
+    """SCN-RULE-013-3: Nonexistent package refresh returns failed outcome and never stamps status='ok' raw-input row."""
+    db = DatabaseManager(engine="sqlite+aiosqlite:///:memory:")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    api = RulebaseRefreshFakeApi()
+    ds = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+    ds.tracker.mark_refreshed("mds1")
+    await cache.upsert_domains(
+        [DomainInfo(mgmt_name="mds1", uid="d-corp", name="Corp", active_ip="10.1.0.1", active_mds_ip="10.0.0.1")]
+    )
+    coord = DomainSyncCoordinator(settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=ds)
+    svc = RulebaseRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+
+    try:
+        outcome = await svc.refresh_package_rulebase(
+            "mds1",
+            "Corp",
+            "Typo_Nonexistent_Pkg",
+            rulebase_type="access",
+            mode="smart",
+        )
+        assert outcome.refreshed_domains == []
+        assert "mds1:Corp" in outcome.failed_domains
+        assert "Typo_Nonexistent_Pkg" in outcome.failed_domains["mds1:Corp"]
+
+        # Verify NO status='ok' row keyed by raw user input exists in arodonata_domain_sync_state
+        raw_state = await cache.get_sync_state("mds1", "Corp", "rulebase", "package:access:Typo_Nonexistent_Pkg")
+        assert raw_state is None
+        all_states = await cache.list_sync_states("mds1", "Corp", scope="rulebase")
+        assert all("Typo_Nonexistent_Pkg" not in st.item_type for st in all_states)
+    finally:
+        await db.close()

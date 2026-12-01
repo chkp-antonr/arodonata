@@ -276,7 +276,28 @@ async def test_baseline_snapshot_persisted_and_reverted_on_mutation(tmp_path: Pa
                 def __init__(self, outer: _RevClient) -> None:
                     self._outer = outer
 
-                async def evict_sid(self, mgmt_name: str, domain: str, *, auth_identity: str | None = None) -> None:
+                async def list_sids(self, mgmt_name: str | None = None) -> list[Any]:
+                    from arodonata.core.models.domains import SIDCacheEntry
+
+                    return [
+                        SIDCacheEntry(
+                            id="mds1:DomainA:admin",
+                            mgmt_name="mds1",
+                            domain_name="DomainA",
+                            sid="sid-ro",
+                            server_ip="10.0.0.1",
+                            auth_identity="admin",
+                        )
+                    ]
+
+                async def evict_sid(
+                    self,
+                    mgmt_name: str,
+                    domain: str,
+                    *,
+                    auth_identity: str | None = None,
+                    row_id: str | None = None,
+                ) -> None:
                     self._outer.evicted.append((mgmt_name, domain))
 
             self.cache = _Cache(self)
@@ -1044,3 +1065,179 @@ async def test_replay_mock_enforces_strict_command_name_validation_parity() -> N
     assert mock.command_counts["login"] == 1
     await mock.api_call("mds1", "web_api/show-session", {})
     assert mock.command_counts["show-session"] == 1
+
+
+@pytest.mark.spec("SCN-ITEST-025-1")
+def test_ci_workflow_gates_and_pytest_sh_bucket_dispatch(tmp_path: Path) -> None:
+    """SCN-ITEST-025-1: CI workflow enforces lint/format/mypy/unit/cov/doc-sync gates and pytest.sh deduplicates buckets."""
+    workflow_text = (REPO_ROOT / ".github/workflows/specs.yml").read_text(encoding="utf-8")
+    for expected in (
+        "master_v2",
+        "markdownlint",
+        "openspec schema validate arodonata",
+        "openspec validate --all --strict --no-interactive",
+        "check_spec_traceability.py",
+        "uv sync --all-extras --dev",
+        "uv run ruff check .",
+        "uv run ruff format --check .",
+        "uv run mypy src",
+        "./pytest.sh",
+        "./pytest.sh cov",
+        "docs/scripts/build_notebooklm_docs.py",
+        "git diff --exit-code docs-notebooklm plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references",
+    ):
+        assert expected in workflow_text, f"Missing CI gate token: {expected}"
+
+    pytest_sh_text = (REPO_ROOT / "pytest.sh").read_text(encoding="utf-8")
+    assert "local has_path=0" in pytest_sh_text
+    assert 'run_bucket "$n" "$@"' in pytest_sh_text
+
+    # Verify single-bucket dispatch via run_bucket propagates return code and handles explicit test paths
+    script_path, bin_dir, log_file = _make_stub_pytest_runner_workspace(tmp_path, fail_marker="bucket_4")
+    env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    ok_res = subprocess.run(
+        _runner_cmd(script_path, "int-2", "tests/integration/b2/test_cpcrud.py"),
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert ok_res.returncode == 0
+    fail_res = subprocess.run(
+        _runner_cmd(script_path, "int-4"),
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert fail_res.returncode == 1
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert "-m bucket_2 tests/integration/b2/test_cpcrud.py" in lines[0]
+    assert "tests/integration/b4 -m bucket_4" in lines[1]
+
+
+@pytest.mark.spec("SCN-ITEST-025-2")
+async def test_session_guard_recovery_enforces_scope_and_protects_matching_domains(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-ITEST-025-2: Lab guard rejects mismatched/untagged state files and protects matching scope through exit."""
+    import importlib.util
+
+    guard_path = REPO_ROOT / "examples" / "_session_guard.py"
+    spec = importlib.util.spec_from_file_location("_session_guard_under_test", guard_path)
+    assert spec is not None and spec.loader is not None
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+
+    state_file = tmp_path / "session_guard_state.json"
+    monkeypatch.setattr(guard, "STATE_FILE", state_file)
+
+    class _FakeGuardClient:
+        def __init__(self) -> None:
+            self.head_uids: dict[str, str] = {"DomainA": "uid-a-1", "DomainB": "uid-b-1"}
+            self.reverts: list[tuple[str, str, str]] = []
+            self.invalidated: list[tuple[str, str]] = []
+
+        def invalidate_domain(self, mgmt_name: str, domain: str) -> None:
+            self.invalidated.append((mgmt_name, domain))
+
+        async def create_dedicated_session(
+            self,
+            mgmt_name: str,
+            domain: str,
+            *,
+            session_name: str = "",
+        ) -> tuple[str, str]:
+            return ("sid-guard", "10.0.0.1")
+
+        async def logout_sid(self, mgmt_name: str, sid: str, *, server_ip: str | None = None) -> bool:
+            return True
+
+        async def api_call(
+            self,
+            mgmt_name: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            domain: str | None = None,
+            sid: str | None = None,
+            server_ip: str | None = None,
+            wait_for_task: bool = True,
+        ) -> ApiCallResult:
+            dom = domain or ""
+            if command == "show-last-published-session":
+                return ApiCallResult(success=True, data={"uid": self.head_uids[dom], "name": f"rev-{dom}"})
+            if command == "show-sessions":
+                return ApiCallResult(success=True, data={"objects": []})
+            if command == "revert-to-revision":
+                target = str((payload or {}).get("to-session") or "")
+                self.reverts.append((mgmt_name, dom, target))
+                self.head_uids[dom] = target
+                return ApiCallResult(success=True, data={"message": "OK"})
+            return ApiCallResult(success=True, data={})
+
+        async def __aenter__(self) -> _FakeGuardClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    client = _FakeGuardClient()
+
+    # 1. Legacy untagged state file fails closed without reverting
+    state_file.write_text(json.dumps({"DomainA": {"uid": "uid-a-0"}}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="untagged or legacy"):
+        async with guard.guarded_session(client, "mgmt_a", ["DomainA"]):
+            pass
+    assert client.reverts == []
+
+    # 2. Mismatched mgmt_name or domains fails closed naming recorded scope
+    state_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mgmt_name": "mgmt_a",
+                "domains": ["DomainA"],
+                "baseline": {"DomainA": {"uid": "uid-a-0", "name": "base-a"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="mgmt_a"):
+        async with guard.guarded_session(client, "mgmt_b", ["DomainB"]):
+            pass
+    with pytest.raises(RuntimeError, match="DomainA"):
+        async with guard.guarded_session(client, "mgmt_a", ["DomainC"]):
+            pass
+    assert client.reverts == []
+
+    # CLI _main() also rejects mismatched scope (isolate dotenv so repo .env* files never pollute os.environ)
+    import sys
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *_a, **_kw: False)
+    monkeypatch.setattr(sys, "argv", ["_session_guard.py", "mgmt_b", "DomainB"])
+    monkeypatch.setattr(guard, "ArodonataSettings", lambda: type("_S", (), {"mgmt_names": ["mgmt_b"]})())
+    monkeypatch.setattr(guard, "ArodonataClient", lambda **_kw: client)
+    with pytest.raises(RuntimeError, match="mgmt_a"):
+        await guard._main()
+    assert client.reverts == []
+
+    # 3. Matching scope restores drifted baseline, protects requested domain during body, and reverts on exit
+    client.head_uids["DomainA"] = "uid-a-drifted"
+    async with guard.guarded_session(client, "mgmt_a", ["DomainA"]) as baseline:
+        # Recovered to uid-a-0 before yielding, and state file holds tagged scope
+        assert client.head_uids["DomainA"] == "uid-a-0"
+        assert baseline["DomainA"]["uid"] == "uid-a-0"
+        persisted = json.loads(state_file.read_text(encoding="utf-8"))
+        assert persisted["version"] == 1
+        assert persisted["mgmt_name"] == "mgmt_a"
+        assert persisted["domains"] == ["DomainA"]
+        # Mutate during body -> exit must revert back to uid-a-0
+        client.head_uids["DomainA"] = "uid-a-new-change"
+
+    assert client.head_uids["DomainA"] == "uid-a-0"
+    assert client.reverts == [("mgmt_a", "DomainA", "uid-a-0"), ("mgmt_a", "DomainA", "uid-a-0")]
+    assert not state_file.exists()

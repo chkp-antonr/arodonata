@@ -9,6 +9,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult
 
 from arodonata.client import ArodonataClient
+from arodonata.core.models.common import CacheMode
 from arodonata.core.models.rulebase import DomainRulebaseSnapshot, RulebaseType
 from arodonata.core.primitives import is_uuid
 from arodonata.mcp.config import ArodonataMCPSettings
@@ -66,6 +67,7 @@ def _build_catalog_payload(
     }
     if hint_message:
         catalog_payload["hint"] = hint_message
+        catalog_payload["hint_message"] = hint_message
     return catalog_payload
 
 
@@ -245,7 +247,15 @@ def register_rulebase_tools(
         client = client_getter()
         eff_mgmt = resolve_mgmt_name(client, mgmt_name)
         mode, is_live_mode = _normalize_cache_mode(cache_mode, default="smart")
-        eff_domain = await validate_domain_or_fail(client, eff_mgmt, domain, allow_refresh=(mode != "cache"))
+        domain_probed: set[str] = set()
+        eff_domain = await validate_domain_or_fail(
+            client,
+            eff_mgmt,
+            domain,
+            allow_refresh=(mode != "cache"),
+            probed_servers=domain_probed,
+        )
+        live_domain_refresh = bool(domain_probed)
 
         eff_package = package.strip() if package and package.strip() else None
         eff_layer = layer.strip() if layer and layer.strip() else None
@@ -306,10 +316,13 @@ def register_rulebase_tools(
                 cache_mode=mode,
             )
         else:
+            dom_mode: CacheMode = "cache" if mode == "cache" else "smart"
+            if await _enforce_live_quota_if_sync_required(client, eff_mgmt, None, "domains", dom_mode):
+                live_domain_refresh = True
             known_domains = await client.get_domains(
                 mgmt_name=eff_mgmt,
                 include_global=True,
-                cache_mode=("cache" if mode == "cache" else "smart"),
+                cache_mode=dom_mode,
             )
             non_global = [d.name for d in known_domains if d.name != "Global"]
             if len(non_global) == 1:
@@ -330,12 +343,34 @@ def register_rulebase_tools(
                     mgmt_name=eff_mgmt,
                 )
 
-        # Discovery mode: when neither package nor layer is specified, return cached packages and layers
+        # Discovery mode: when neither package nor layer is specified, return cached/refreshed packages and layers
         if not eff_package and not eff_layer:
-            await _enforce_live_quota_if_sync_required(client, eff_mgmt, target_domain, "rulebase", mode)
+            sync_required = await _enforce_live_quota_if_sync_required(
+                client, eff_mgmt, target_domain, "rulebase", mode
+            )
             snap, _, _, _, snap_age = await client.rulebase_source.ensure_and_load_snapshot(
                 eff_mgmt, target_domain, cache_mode=mode
             )
+            catalog_hint: str | None = None
+            if is_live_mode or has_live_only_params:
+                catalog_state = "refreshed" if sync_required else "cached"
+                if is_live_mode and has_live_only_params:
+                    catalog_hint = (
+                        "Live mode and live-only parameters were ignored because neither `package` nor `layer` was "
+                        f"specified; returned the {catalog_state} rulebase catalog instead."
+                    )
+                elif is_live_mode:
+                    catalog_hint = (
+                        "Live mode was ignored because neither `package` nor `layer` was specified; "
+                        f"returned the {catalog_state} rulebase catalog instead."
+                    )
+                else:
+                    catalog_hint = (
+                        "Live-only parameters were ignored because neither `package` nor `layer` was specified; "
+                        f"returned the {catalog_state} rulebase catalog instead."
+                    )
+                if not sync_required and not live_domain_refresh:
+                    rollback_active_quota_if_needed(live_only=True)
             known_sids = await collect_known_sids(client, eff_mgmt)
             return json_tool_result(
                 _build_catalog_payload(
@@ -344,6 +379,7 @@ def register_rulebase_tools(
                     eff_mgmt=eff_mgmt,
                     target_domain=target_domain,
                     rulebase_type=rulebase_type,
+                    hint_message=catalog_hint,
                 ),
                 known_sids=known_sids,
             )

@@ -134,6 +134,7 @@ class ArodonataMCPSettings(BaseSettings):
     allow_write_api: bool = Field(default=False)
     cpcrud: bool = Field(default=False)
     allow_insecure_unauthenticated: bool = Field(default=False)
+    allow_stateful_host_auth: bool = Field(default=False)
     tool_rate_limit_per_minute: int = Field(default=120, ge=0)
     live_tool_rate_limit_per_minute: int = Field(default=30, ge=0)
 
@@ -256,6 +257,15 @@ class ArodonataMCPSettings(BaseSettings):
             raise ConfigurationError(
                 "auth_mode='jwt' requires an explicit token_verifier instance passed to "
                 "create_mcp_server / create_asgi_app."
+            )
+
+        if self.auth_mode == "host" and not self.stateless_http and not self.allow_stateful_host_auth:
+            raise ConfigurationError(
+                "auth_mode='host' with stateless_http=False is refused by default because stateful Streamable-HTTP "
+                "sessions pin the initialize-time UserContext principal across subsequent requests. "
+                "Use stateless_http=True (the default for auth_mode='host') or set "
+                "allow_stateful_host_auth=True (ARODONATA_MCP_ALLOW_STATEFUL_HOST_AUTH=true) explicitly "
+                "for single-tenant deployments."
             )
 
         if standalone and self.auth_mode == "static":

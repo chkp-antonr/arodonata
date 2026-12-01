@@ -34,7 +34,12 @@ async def test_rapid_logout_login_cycles_handled(
         sid_entry = await apikey_client.cache.get_sid(mgmt_name, "System Data")
         if sid_entry is not None:
             await apikey_client.logout_sid(mgmt_name, sid_entry.sid, server_ip=sid_entry.server_ip)
-            await apikey_client.cache.evict_sid(mgmt_name, "System Data")
+            await apikey_client.cache.evict_sid(
+                mgmt_name,
+                "System Data",
+                auth_identity=sid_entry.auth_identity,
+                row_id=sid_entry.id or None,
+            )
         result = await asyncio.wait_for(
             apikey_client.api_call(mgmt_name, "show-api-versions"),
             timeout=_THROTTLED_CYCLE_BUDGET_SECONDS,
@@ -98,7 +103,12 @@ async def test_throttle_error_code_is_retried_not_fatal(
                 )
             return await orig_execute(server_ip, command, payload, **kwargs)
 
-        await client.cache.evict_sid(mgmt_name, "System Data")
+        await client.cache.evict_sid(
+            mgmt_name,
+            "System Data",
+            auth_identity=sid_entry.auth_identity,
+            row_id=sid_entry.id or None,
+        )
         with patch.object(client.amgmt.transport, "execute", side_effect=throttled_once):
             res = await asyncio.wait_for(
                 client.api_call(mgmt_name, "show-api-versions"),

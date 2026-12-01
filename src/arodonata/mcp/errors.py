@@ -179,9 +179,21 @@ def _rollback_active_quota(state: _ActiveQuotaState | None) -> None:
         state.live_units_consumed = 0
 
 
-def rollback_active_quota_if_needed() -> None:
-    """Roll back quota slots consumed for the active MCP tool invocation (used on upfront validation/cap errors)."""
-    _rollback_active_quota(_ACTIVE_MCP_QUOTA_STATE.get())
+def rollback_active_quota_if_needed(*, live_only: bool = False) -> None:
+    """Roll back quota slots consumed for the active MCP tool invocation (all slots or live-only)."""
+    state = _ACTIVE_MCP_QUOTA_STATE.get()
+    if state is None:
+        return
+    if live_only:
+        if state.live_units_consumed > 0:
+            state.quota_manager.rollback_consumed(
+                state.client_id,
+                general=0,
+                live=state.live_units_consumed,
+            )
+            state.live_units_consumed = 0
+        return
+    _rollback_active_quota(state)
 
 
 def consume_live_quota_if_needed(*, cost: int = 1, cap_at_limit_if_empty: bool = False) -> None:
@@ -265,6 +277,7 @@ async def get_known_domain_names(
     """Return sorted known domain names for `mgmt_name` from the `domains` cache table."""
     cached = await client.cache.get_domains(mgmt_name=mgmt_name, include_global=True)
     if not cached and refresh_if_empty:
+        consume_live_quota_if_needed(cost=1)
         if probed_servers is not None:
             probed_servers.add(mgmt_name)
         try:

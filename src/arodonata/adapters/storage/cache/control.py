@@ -121,11 +121,16 @@ class ControlCacheMixin(SqlCacheBase):
         domain_name: str,
         *,
         auth_identity: str | None = None,
+        row_id: str | None = None,
     ) -> bool:
-        """Remove the cached SID for `(mgmt_name, domain_name)` immediately."""
+        """Remove a cached SID by `row_id`, `auth_identity`, or legacy `auth_identity IS NULL` scope."""
         span_attrs(mgmt_name=mgmt_name, domain=domain_name)
         async with self._db.session() as session:
-            if auth_identity is not None:
+            if row_id is not None:
+                result = await session.execute(
+                    delete(SIDCacheRecord).where(SIDCacheRecord.id == row_id)  # type: ignore[arg-type]
+                )
+            elif auth_identity is not None:
                 key = f"{mgmt_name}:{domain_name}:{auth_identity}"
                 result = await session.execute(
                     delete(SIDCacheRecord).where(SIDCacheRecord.id == key)  # type: ignore[arg-type]
@@ -135,6 +140,7 @@ class ControlCacheMixin(SqlCacheBase):
                     delete(SIDCacheRecord).where(
                         SIDCacheRecord.mgmt_name == mgmt_name,  # type: ignore[arg-type]
                         SIDCacheRecord.domain_name == domain_name,  # type: ignore[arg-type]
+                        col(SIDCacheRecord.auth_identity).is_(None),
                     )
                 )
             await session.commit()

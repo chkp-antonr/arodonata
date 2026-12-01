@@ -411,7 +411,7 @@ ARODONATA_TLS_TRUST=tofu
 | `ARODONATA_MGMT_NAMES` / `ARODONATA_MGMT_SERVERS` | Comma-separated server names and `host[:port]` entries | Multi-MDS or multi-SMS fleets |
 | `ARODONATA_API_KEY` or `ARODONATA_API_KEY_VARS` | API key value (single) or names of key env vars (multi) | Standard API key auth |
 | `ARODONATA_TLS_TRUST` | `"tofu"` (save fingerprint on 1st connect), `"pinned"` (require exact `ARODONATA_TLS_FINGERPRINTS`), `"lab-memory"` (trust ephemeral cert in memory only) | Always `"tofu"` or `"pinned"` in production; `"lab-memory"` only for temporary labs or local mock server |
-| `ARODONATA_TLS_FINGERPRINTS` | SHA-256 server fingerprints (`host:port=SHA256:...`) | Production / CI with `tls_trust="pinned"` |
+| `ARODONATA_TLS_FINGERPRINTS` | SHA-256 server fingerprints (`host:port=SHA256:...` for strict per-host pins, or bare `SHA256:...` registered as global `*:<idx>` cluster anchors trusted across any managed host in `"tofu"`, `"pinned"`, and `"lab"` modes) | Production / CI with `tls_trust="pinned"` (prefer `host:port=...` unless intentionally sharing a cluster anchor) |
 | `ARODONATA_DATABASE_URL` | SQLAlchemy cache DB (`sqlite+aiosqlite:///./state/cache.db` or `:memory:`) | Keep `:memory:` for one-shot reads; set a file path for repeated runs or `plan` -> `apply` |
 | `ARODONATA_CPRID_SCRIPT_MODE` | `"inline"` (default), `"repository"`, or `"auto"` | Set `"repository"` if RBAC forbids one-time scripts (`run-script`) |
 | `ARODONATA_CONCURRENT_LIMIT` | Parallel requests per server (`1..20`, default `4`) | Lower to `1..2` on overloaded MDSM boxes |

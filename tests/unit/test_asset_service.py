@@ -535,20 +535,26 @@ async def test_cross_domain_vsx_reconciliation_locking_and_skip_noop() -> None:
     modified = mgr.reconcile_cross_domain([p1, p2, c2])
     assert any(a.id == c2.id and a.parent_id == p2.id for a in modified)
 
-    # 2. Skip on mode="cache" or wrote_any=False, and acquire cache.lock on _reconcile_cross_domain_vsx
+    # 2. Skip on mode="cache" or wrote_any=False, and acquire explicit lock_port on _reconcile_cross_domain_vsx
     locks_acquired: list[str] = []
+    vsx_patches: list[Any] = []
 
-    class _FakeCache:
+    class _FakeLockPort:
         @contextlib.asynccontextmanager
         async def lock(self, lock_key: str, **kwargs: Any) -> Any:
             locks_acquired.append(lock_key)
             yield "owner-1"
 
+    class _FakeCache:
         async def get_assets(self, **kwargs: Any) -> list[Asset]:
             return [p2, c2] if kwargs.get("mgmt_name") == "mds2" else [p2, c2]
 
         async def upsert_assets(self, assets: list[Asset]) -> None:
-            return None
+            raise AssertionError("upsert_assets fallback must not be invoked")
+
+        async def update_assets_vsx_links(self, patches: Any) -> int:
+            vsx_patches.extend(patches)
+            return len(patches)
 
     class _NoOpCoord:
         async def ensure(self, **kwargs: Any) -> RefreshOutcome:
@@ -564,6 +570,7 @@ async def test_cross_domain_vsx_reconciliation_locking_and_skip_noop() -> None:
         api=None,  # type: ignore[arg-type]
         cache=_FakeCache(),  # type: ignore[arg-type]
         coordinator=_NoOpCoord(),  # type: ignore[arg-type]
+        lock_port=_FakeLockPort(),  # type: ignore[arg-type]
     )
 
     # No-op smart refresh and cache mode must NOT call _reconcile_cross_domain_vsx or acquire lock
@@ -602,7 +609,7 @@ async def test_asset_service_reconcile_lock_timeout_empty_types_and_vsx_fallback
 
                 return _RaiseCtx()
 
-        _lock_port = _LP()
+        lock_port = _LP()
 
         async def ensure(self, **kwargs: Any) -> RefreshOutcome:
             raise AssertionError("get_assets(types=[]) must short-circuit before coordinator.ensure")
@@ -649,3 +656,103 @@ async def test_asset_service_reconcile_lock_timeout_empty_types_and_vsx_fallback
     enriched = {a.uid: a for a in await VSXRelationshipManager(_EmptyGenApi()).enrich("m", "d", [parent, child])}  # type: ignore[arg-type]
     assert enriched["vs1"].parent_uid == "vsx-local"
     assert enriched["vsx-local"].virtual_system_uids == ["vs1"]
+
+
+@pytest.mark.spec("SCN-CACHE-024-3")
+async def test_vsx_reconciliation_uses_formal_asset_cache_port_and_fails_closed_without_updater(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-CACHE-024-3: Reconciliation uses formal LockPort + AssetCachePort.update_assets_vsx_links and fails closed when absent."""
+    import contextlib
+
+    from arodonata.core.models.assets import Asset
+    from arodonata.core.ports import AssetCachePort
+    from arodonata.core.services import asset_service as asset_mod
+
+    parent = Asset(
+        id="mds1:DomA:vsx-p1",
+        asset_id="mds1:DomA:VSX_P1",
+        mgmt_name="mds1",
+        domain_name="DomA",
+        uid="vsx-p1",
+        name="VSX_P1",
+        type="vsx-gateway",
+    )
+    child = Asset(
+        id="mds1:DomB:vs-c1",
+        asset_id="mds1:DomB:VS_C1",
+        mgmt_name="mds1",
+        domain_name="DomB",
+        uid="vs-c1",
+        name="VS_C1",
+        type="virtual-system",
+        parent_uid="vsx-p1",
+    )
+
+    locks_used: list[str] = []
+    patches_written: list[Any] = []
+
+    class _FormalLockPort:
+        @contextlib.asynccontextmanager
+        async def lock(self, lock_key: str, **_kw: Any) -> Any:
+            locks_used.append(lock_key)
+            yield "owner-formal"
+
+    class _FormalAssetCache:
+        # Deliberately define a decoy .lock() to ensure duck-typing cache.lock is NEVER called
+        def lock(self, *_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("AssetRefreshService must not duck-type cache.lock")
+
+        async def get_assets(self, **_kw: Any) -> list[Asset]:
+            return [parent.model_copy(deep=True), child.model_copy(deep=True)]
+
+        async def replace_domain_assets(self, *_a: Any, **_kw: Any) -> int:
+            return 0
+
+        async def upsert_assets(self, _assets: Any) -> int:
+            raise AssertionError("upsert_assets must not be used for VSX reconciliation")
+
+        async def update_assets_vsx_links(self, patches: Any) -> int:
+            patches_written.extend(patches)
+            return len(patches)
+
+    class _CoordWithPublicLockPort:
+        lock_port = _FormalLockPort()
+        _lock_port = None  # private attribute must not be relied on
+
+    formal_cache = _FormalAssetCache()
+    assert isinstance(formal_cache, AssetCachePort)
+    svc = AssetRefreshService(
+        settings=ArodonataSettings(),
+        api=None,  # type: ignore[arg-type]
+        cache=formal_cache,  # type: ignore[arg-type]
+        coordinator=_CoordWithPublicLockPort(),  # type: ignore[arg-type]
+    )
+    await svc._reconcile_cross_domain_vsx_for_mgmt("mds1")
+    assert locks_used == ["vsx-reconcile:mds1"]
+    assert len(patches_written) >= 1
+
+    # 2. Custom test double lacking update_assets_vsx_links fails closed with WARNING (never calls upsert_assets)
+    warnings: list[str] = []
+    monkeypatch.setattr(asset_mod.logger, "warning", lambda msg, *_a, **_kw: warnings.append(str(msg)))
+    upsert_called = False
+
+    class _IncompleteCache:
+        async def get_assets(self, **_kw: Any) -> list[Asset]:
+            return [parent.model_copy(deep=True), child.model_copy(deep=True)]
+
+        async def upsert_assets(self, _assets: Any) -> int:
+            nonlocal upsert_called
+            upsert_called = True
+            return 0
+
+    svc_fail_closed = AssetRefreshService(
+        settings=ArodonataSettings(),
+        api=None,  # type: ignore[arg-type]
+        cache=_IncompleteCache(),  # type: ignore[arg-type]
+        coordinator=_CoordWithPublicLockPort(),  # type: ignore[arg-type]
+        lock_port=_FormalLockPort(),  # type: ignore[arg-type]
+    )
+    await svc_fail_closed._reconcile_cross_domain_vsx_for_mgmt("mds1")
+    assert upsert_called is False
+    assert any("update_assets_vsx_links" in w for w in warnings)

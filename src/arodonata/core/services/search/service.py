@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
+from arodonata.core.config import ArodonataSettings
 from arodonata.core.context import get_write_session
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import CacheMode, SyncScope, to_naive_utc, utc_now
@@ -62,12 +63,14 @@ class SearchService:
         object_service: ObjectService,
         service_cache: ServiceCacheService | None = None,
         asset_service: AssetRefreshService | None = None,
+        settings: ArodonataSettings | None = None,
         now_fn: Callable[[], datetime] = utc_now,
     ) -> None:
         self._cache = cache
         self._object_service = object_service
         self._service_cache = service_cache
         self._asset_service = asset_service
+        self._settings = settings
         self._now: Callable[[], datetime] = lambda: to_naive_utc(now_fn())
 
     @traced(module=_SEARCH_TRACE_MODULE)

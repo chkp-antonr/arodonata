@@ -279,6 +279,7 @@ class SessionCleaner:
                                     cached_entry.mgmt_name,
                                     cached_entry.domain_name,
                                     auth_identity=cached_entry.auth_identity,
+                                    row_id=cached_entry.id or None,
                                 )
                 return True
 

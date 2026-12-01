@@ -20,6 +20,7 @@ from contextlib import suppress
 from datetime import datetime
 from typing import Any, Protocol
 
+from arodonata.core.context import normalize_domain_key
 from arodonata.core.errors import ServerIdentityError, ValidationError, redact_sid
 from arodonata.core.models.common import parse_cp_publish_timestamp, utc_now
 from arodonata.core.ports import ApiPort, ObjectCachePort, ServiceCachePort, SidCachePort, SyncStatePort
@@ -70,9 +71,9 @@ class _PlannerCachePort(ObjectCachePort, ServiceCachePort, SidCachePort, SyncSta
 
 
 def _resolve_domain_name(mapping: Mapping[str, Any], default: str = "") -> str:
-    """Resolve `domain` / `domain_name` safely, falling back to `default` when `None` or blank."""
+    """Resolve `domain` / `domain_name` and canonicalize blank/`None` via `normalize_domain_key()`."""
     raw = mapping.get("domain") or mapping.get("domain_name") or default
-    return str(raw).strip() if raw is not None else ""
+    return normalize_domain_key(str(raw) if raw is not None else None)
 
 
 class Planner:
@@ -272,7 +273,7 @@ class Planner:
         steps_by_target: list[list[tuple[str, dict[str, Any]]]] = []
         for t in targets:
             t_mgmt = str(t.get("mgmt_name") or self._default_mgmt_name).strip()
-            t_dom = str(t.get("domain_name") or "").strip()
+            t_dom = _resolve_domain_name(t)
             steps = self._collect_ordered_steps(t)
             steps_by_target.append(steps)
             if not steps and (t_mgmt, t_dom) not in seen_pairs:
@@ -387,7 +388,7 @@ class Planner:
 
         for target_idx, t in enumerate(targets):
             t_mgmt = str(t.get("mgmt_name") or self._default_mgmt_name).strip()
-            t_dom = str(t.get("domain_name") or "").strip()
+            t_dom = _resolve_domain_name(t)
             eff_name_pol: NameConflictPolicy = (
                 on_name_conflict if on_name_conflict is not None else (t.get("on_name_conflict") or "update")
             )
@@ -563,14 +564,18 @@ class Planner:
         if len(set(final_action_ids)) != len(final_action_ids):
             raise ValidationError("Duplicate action_id detected while building CPCRUD Plan.")
 
-        global_name_resolutions = {
-            k: v for dom_state in domain_states.values() for k, v in dom_state.global_res.items()
-        }
+        global_name_resolutions: dict[str, str] = {}
+        domain_name_resolutions: dict[str, dict[str, str]] = {}
+        for (m_name, d_name), dom_state in domain_states.items():
+            section_key = f"{m_name}:{normalize_domain_key(d_name)}"
+            domain_name_resolutions[section_key] = dict(dom_state.global_res)
+            global_name_resolutions.update(dom_state.global_res)
         return Plan(
             created_at=self._now(),
             domain_stamps=domain_stamps,
             actions=actions,
             name_resolutions=global_name_resolutions,
+            domain_name_resolutions=domain_name_resolutions,
             template=dict(template),
         )
 

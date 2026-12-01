@@ -158,23 +158,30 @@ class AMgmtClient:
             monotonic_fn=monotonic_fn,
             sleep_fn=sleep_fn,
         )
-        default_lock_ttl = max(
+        slot_lock_ttl = max(
             180.0,
             float(self._settings.connect_timeout)
             + float(max(self._settings.api_timeout, self._settings.login_timeout))
+            + 60.0,
+        )
+        gate_lock_ttl = max(
+            180.0,
+            float(self._settings.connect_timeout)
+            + float(max(self._settings.api_timeout, self._settings.login_timeout))
+            + float(self._settings.login_throttle_window)
             + 60.0,
         )
         self._rate_limiter = rate_limiter or RateLimiter(
             concurrent_limit=self._settings.concurrent_limit,
             slot_timeout=self._settings.rate_limit_slot_timeout,
             lock_port=self._lock_port,
-            slot_lock_ttl=default_lock_ttl,
+            slot_lock_ttl=slot_lock_ttl,
             monotonic_fn=monotonic_fn,
             sleep_fn=sleep_fn,
         )
         self._login_gate = login_gate or LoginGate(
             lock_port=self._lock_port,
-            gate_lock_ttl=default_lock_ttl,
+            gate_lock_ttl=gate_lock_ttl,
             monotonic_fn=monotonic_fn,
             sleep_fn=sleep_fn,
         )

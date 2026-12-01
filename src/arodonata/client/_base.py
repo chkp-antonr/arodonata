@@ -148,6 +148,7 @@ class ClientBase:
             api=self._api,
             cache=self._cache,
             coordinator=self._sync_coordinator,
+            lock_port=self._lock_port,
             cluster_manager=cluster_manager,
             vsx_manager=vsx_manager,
             now_fn=now_fn,
@@ -157,6 +158,7 @@ class ClientBase:
             object_service=self._object_service,
             service_cache=self._service_cache,
             asset_service=self._asset_service,
+            settings=self._settings,
             now_fn=now_fn,
         )
         self._rulebase_refresh = RulebaseRefreshService(

@@ -393,7 +393,14 @@ async def revert_domain_to(
         )
     # Evict all cached read-only SIDs for this domain across all test users/identities
     # because Check Point revert-to-revision wipes any session opened after the target revision.
-    await client.cache.evict_sid(mgmt_name, baseline.domain, auth_identity=None)
+    for entry in await client.cache.list_sids(mgmt_name=mgmt_name):
+        if entry.domain_name == baseline.domain:
+            await client.cache.evict_sid(
+                mgmt_name,
+                baseline.domain,
+                auth_identity=entry.auth_identity,
+                row_id=entry.id or None,
+            )
     client.invalidate_domain(mgmt_name, baseline.domain)
     logger.info("cp_revert_complete", domain=baseline.domain, to_session=baseline.session_uid)
     return True

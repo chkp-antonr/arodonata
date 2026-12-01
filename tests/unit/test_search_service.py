@@ -1839,3 +1839,192 @@ async def test_describe_and_query_objects_domain_filter_and_cold_cache_check() -
         assert res_corp_only["objects"][0]["domain_name"] == "Corp"
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-024-2")
+async def test_local_cache_query_sql_pushdown_exists_probe_and_scan_cap() -> None:
+    """SCN-CACHE-024-2: SQL pushdown filters domains/types/assets, EXISTS probe avoids full scan, and scan cap fails closed."""
+    from arodonata.core.errors import ValidationError
+    from arodonata.core.services.asset_service import AssetRefreshService
+
+    db = DatabaseManager(engine="sqlite+aiosqlite:///:memory:")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        max_cache_scan_rows=100,
+    )
+    api = SearchFakeApi()
+    ds = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+    ds.tracker.mark_refreshed("mds1")
+    coord = DomainSyncCoordinator(settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=ds)
+    obj_svc = ObjectService(settings=settings, api=api, cache=cache, coordinator=coord)
+    svc_cache = ServiceCacheService(settings=settings, api=api, cache=cache, coordinator=coord)
+    asset_svc = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord, lock_port=lock_port)
+    search = SearchService(
+        cache=cache,
+        object_service=obj_svc,
+        service_cache=svc_cache,
+        asset_service=asset_svc,
+        settings=settings,
+    )
+
+    try:
+        # 1. Seed multi-domain objects and assets for SQL pushdown tests
+        await cache.upsert_domains(
+            [
+                DomainInfo(mgmt_name="mds1", uid="d1", name="DomA", active_ip="10.0.0.1", active_mds_ip="10.0.0.1"),
+                DomainInfo(mgmt_name="mds1", uid="d2", name="DomB", active_ip="10.0.0.1", active_mds_ip="10.0.0.1"),
+                DomainInfo(mgmt_name="mds1", uid="d3", name="DomC", active_ip="10.0.0.1", active_mds_ip="10.0.0.1"),
+            ]
+        )
+        await cache.upsert_objects(
+            [
+                CPObject(
+                    id="mds1:DomA:h1",
+                    mgmt_name="mds1",
+                    domain_name="DomA",
+                    uid="h1",
+                    name="H_A",
+                    type="host",
+                    ipv4_address="10.1.0.1",
+                ),
+                CPObject(
+                    id="mds1:DomB:n1",
+                    mgmt_name="mds1",
+                    domain_name="DomB",
+                    uid="n1",
+                    name="N_B",
+                    type="network",
+                    subnet4="10.2.0.0",
+                    mask_length4=24,
+                ),
+                CPObject(
+                    id="mds1:DomC:h3",
+                    mgmt_name="mds1",
+                    domain_name="DomC",
+                    uid="h3",
+                    name="H_C",
+                    type="host",
+                    ipv4_address="10.3.0.1",
+                ),
+            ]
+        )
+        await cache.upsert_assets(
+            [
+                Asset(
+                    id="mds1:DomA:gw1",
+                    asset_id="mds1:DomA:GW1",
+                    mgmt_name="mds1",
+                    domain_name="DomA",
+                    uid="gw1",
+                    name="GW1",
+                    type="simple-gateway",
+                    asset_role="gateway",
+                    platform_family="gaia",
+                    is_policy_target=True,
+                    is_execution_target=True,
+                ),
+                Asset(
+                    id="mds1:DomB:sms1",
+                    asset_id="mds1:DomB:SMS1",
+                    mgmt_name="mds1",
+                    domain_name="DomB",
+                    uid="sms1",
+                    name="SMS1",
+                    type="checkpoint-host",
+                    asset_role="management_server",
+                    platform_family="gaia",
+                    is_policy_target=False,
+                    is_execution_target=False,
+                ),
+            ]
+        )
+
+        # Spy on SqlCacheAdapter calls to confirm SQL pushdown kwargs and EXISTS probe usage
+        obj_kwargs_seen: list[dict[str, Any]] = []
+        asset_kwargs_seen: list[dict[str, Any]] = []
+        exists_calls: list[dict[str, Any]] = []
+        orig_get_objects = cache.get_objects
+        orig_get_assets = cache.get_assets
+        orig_has_cached = cache.has_cached_objects
+
+        async def _spy_get_objects(*args: Any, **kwargs: Any) -> list[CPObject]:
+            obj_kwargs_seen.append(dict(kwargs))
+            return await orig_get_objects(*args, **kwargs)
+
+        async def _spy_get_assets(*args: Any, **kwargs: Any) -> list[Asset]:
+            asset_kwargs_seen.append(dict(kwargs))
+            return await orig_get_assets(*args, **kwargs)
+
+        async def _spy_has_cached(*args: Any, **kwargs: Any) -> bool:
+            exists_calls.append(dict(kwargs))
+            return await orig_has_cached(*args, **kwargs)
+
+        cache.get_objects = _spy_get_objects  # type: ignore[method-assign]
+        cache.get_assets = _spy_get_assets  # type: ignore[method-assign]
+        cache.has_cached_objects = _spy_has_cached  # type: ignore[method-assign]
+
+        # Multi-domain + type pushdown on objects
+        q_objs = await search.query_objects(
+            mgmt_name="mds1",
+            domains=["DomA", "DomB"],
+            types=["host"],
+            cache_mode="cache",
+        )
+        assert q_objs["total"] == 1
+        assert q_objs["objects"][0]["name"] == "H_A"
+        assert obj_kwargs_seen[-1]["domains"] == ["DomA", "DomB"]
+        assert obj_kwargs_seen[-1]["types"] == ["host"]
+        assert obj_kwargs_seen[-1]["limit"] == 101
+
+        # Asset column pushdown (roles, platforms, is_policy_target, is_execution_target)
+        q_assets = await search.query_objects(
+            mgmt_name="mds1",
+            domains=["DomA", "DomB"],
+            roles=["gateway"],
+            platforms=["gaia"],
+            is_policy_target=True,
+            is_execution_target=True,
+            cache_mode="cache",
+        )
+        assert q_assets["total"] == 1
+        assert q_assets["objects"][0]["name"] == "GW1"
+        assert asset_kwargs_seen[-1]["roles"] == ["gateway"]
+        assert asset_kwargs_seen[-1]["platforms"] == ["gaia"]
+        assert asset_kwargs_seen[-1]["is_policy_target"] is True
+        assert asset_kwargs_seen[-1]["is_execution_target"] is True
+        assert asset_kwargs_seen[-1]["limit"] == 101
+
+        # Cold-cache probe in aggregate="describe" uses has_cached_objects instead of full-table get_objects
+        obj_kwargs_seen.clear()
+        exists_calls.clear()
+        await search.query_objects(mgmt_name="mds1", aggregate="describe", cache_mode="smart")
+        assert len(exists_calls) >= 1
+        assert await cache.has_cached_objects("mds1", "DomA") is True
+        assert await cache.has_cached_objects("mds1", "NoSuchDom") is False
+        assert await cache.has_cached_objects("mds1", domains=[]) is False
+
+        # 2. Exceeding max_cache_scan_rows (100) fails closed with ValidationError instructing caller to narrow filters
+        bulk = [
+            CPObject(
+                id=f"mds1:DomC:bulk-{i}",
+                mgmt_name="mds1",
+                domain_name="DomC",
+                uid=f"bulk-{i}",
+                name=f"BulkHost_{i:03d}",
+                type="host",
+                ipv4_address=f"10.99.0.{i % 250 + 1}",
+            )
+            for i in range(105)
+        ]
+        await cache.upsert_objects(bulk)
+        with pytest.raises(ValidationError, match="max_cache_scan_rows"):
+            await search.query_objects(mgmt_name="mds1", cache_mode="cache")
+        with pytest.raises(ValidationError, match="max_cache_scan_rows"):
+            await search.describe_objects(mgmt_name="mds1")
+    finally:
+        await db.close()

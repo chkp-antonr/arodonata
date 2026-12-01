@@ -7,6 +7,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any
 
+from arodonata.core.context import normalize_domain_key
 from arodonata.core.errors import redact_sid, sanitize_mapping
 from arodonata.core.models.rulebase import RulebaseType
 from arodonata.core.telemetry import span_attrs, traced
@@ -341,6 +342,16 @@ def build_change_report_from_plan(
                 object_changes.append(_action_to_object_entry(act, field_diffs))
 
         if rule_changes or object_changes or include_unchanged:
+            section_key = f"{mgmt_name}:{normalize_domain_key(dom_name)}"
+            raw_section_key = f"{mgmt_name}:{dom_name}"
+            if section_key in plan.domain_name_resolutions:
+                section_resolutions = plan.domain_name_resolutions[section_key]
+            elif raw_section_key in plan.domain_name_resolutions:
+                section_resolutions = plan.domain_name_resolutions[raw_section_key]
+            elif plan.domain_name_resolutions:
+                section_resolutions = {}
+            else:
+                section_resolutions = plan.name_resolutions
             sessions.append(
                 SessionChangeReport(
                     mgmt_name=mgmt_name or "default",
@@ -353,7 +364,7 @@ def build_change_report_from_plan(
                     numbering_basis="Dry-run preview synthesized offline from CPCRUD Plan (no Check Point write session opened)",
                     rule_changes=rule_changes,
                     object_changes=object_changes,
-                    resolved_names={redact_sid(str(k)): redact_sid(str(v)) for k, v in plan.name_resolutions.items()},
+                    resolved_names={redact_sid(str(k)): redact_sid(str(v)) for k, v in section_resolutions.items()},
                 )
             )
 

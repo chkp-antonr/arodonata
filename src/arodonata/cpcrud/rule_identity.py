@@ -374,7 +374,7 @@ def match_rule(
     if rulebase_type == "nat":
         des_nat = desired_nat_traffic_tuple(spec, name_resolutions=name_resolutions)
         for r in rules:
-            if req_name and r.name and str(r.uid).startswith("planned:") and r.name != req_name:
+            if req_name and r.name.strip() and r.name != req_name:
                 continue
             if isinstance(r, NatRuleEntry) and existing_nat_traffic_tuple(r, obj_dict=obj_dict) == des_nat:
                 return r
@@ -402,7 +402,7 @@ def match_rule(
                 # Skip matching the trailing Cleanup rule unless explicitly named "Cleanup rule"
                 if r.name.strip().lower() == "cleanup rule" and req_name.lower() != "cleanup rule":
                     continue
-                if req_name and r.name and str(r.uid).startswith("planned:") and r.name != req_name:
+                if req_name and r.name.strip() and r.name != req_name:
                     continue
                 if existing_access_traffic_tuple(r, obj_dict=obj_dict) == des_acc:
                     return r

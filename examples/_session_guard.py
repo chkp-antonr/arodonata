@@ -35,6 +35,54 @@ from arodonata import ArodonataClient, ArodonataSettings
 log = logging.getLogger(__name__)
 
 STATE_FILE = Path(__file__).parent / "_tmp" / "session_guard_state.json"
+STATE_VERSION = 1
+
+
+def _write_state_file(
+    mgmt_name: str,
+    domains: list[str],
+    baseline: dict[str, dict[str, Any]],
+) -> None:
+    """Persist scope-tagged baseline state for crash recovery."""
+    payload = {
+        "version": STATE_VERSION,
+        "mgmt_name": mgmt_name,
+        "domains": sorted(domains),
+        "baseline": baseline,
+    }
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _load_and_validate_state(
+    mgmt_name: str,
+    domains: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Read and validate the persisted recovery scope before restoring."""
+    raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    if (
+        not isinstance(raw, dict)
+        or raw.get("version") != STATE_VERSION
+        or not isinstance(raw.get("mgmt_name"), str)
+        or not isinstance(raw.get("domains"), list)
+        or not isinstance(raw.get("baseline"), dict)
+    ):
+        raise RuntimeError(
+            f"Refusing to restore untagged or legacy session guard state file {STATE_FILE}: "
+            "missing required scope metadata ('version', 'mgmt_name', 'domains', 'baseline'). "
+            "Inspect or remove the file manually before continuing."
+        )
+
+    recorded_mgmt = raw["mgmt_name"]
+    recorded_domains = sorted(str(d) for d in raw["domains"])
+    requested_domains = sorted(domains)
+    if recorded_mgmt != mgmt_name or recorded_domains != requested_domains:
+        raise RuntimeError(
+            f"Refusing to restore session guard state file {STATE_FILE}: "
+            f"recorded scope (mgmt_name={recorded_mgmt!r}, domains={recorded_domains}) "
+            f"does not match requested scope (mgmt_name={mgmt_name!r}, domains={requested_domains})."
+        )
+    return raw["baseline"]
 
 
 async def _last_published_session(client: ArodonataClient, mgmt_name: str, domain: str) -> dict[str, Any]:
@@ -156,15 +204,17 @@ async def guarded_session(
     """Snapshot ``domains`` before running work and revert back to baseline on exit."""
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     if STATE_FILE.exists():
-        baseline: dict[str, dict[str, Any]] = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        recovered_baseline = _load_and_validate_state(mgmt_name, domains)
         log.warning(
             "Recovered baseline from previous unclean run (%s) -- restoring before continuing.",
             STATE_FILE,
         )
-        await _restore_to_baseline(client, mgmt_name, baseline)
+        await _restore_to_baseline(client, mgmt_name, recovered_baseline)
+        baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
+        _write_state_file(mgmt_name, domains, baseline)
     else:
         baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
-        STATE_FILE.write_text(json.dumps(baseline, indent=2), encoding="utf-8")
+        _write_state_file(mgmt_name, domains, baseline)
 
     try:
         yield baseline
@@ -190,16 +240,15 @@ async def _main() -> None:
 
     async with ArodonataClient(settings=settings) as client:
         if STATE_FILE.exists():
-            baseline = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            baseline = _load_and_validate_state(mgmt_name, domains)
             print(f"Found saved baseline in {STATE_FILE} -- reverting {list(baseline)} to it now.")
             reverted = await _restore_to_baseline(client, mgmt_name, baseline)
             print(f"Reverted domains: {reverted or 'none (no drift)'}")
             STATE_FILE.unlink(missing_ok=True)
             print("Baseline file removed. Guard cycle complete.")
         else:
-            STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
             baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
-            STATE_FILE.write_text(json.dumps(baseline, indent=2), encoding="utf-8")
+            _write_state_file(mgmt_name, domains, baseline)
             print(f"Saved baseline for {list(baseline)} to {STATE_FILE}.")
             print("Do your manual work now, then re-run this script (same args) to revert.")
 

@@ -263,6 +263,43 @@ async def fetch_domain_topology_from_mds(
     return matched
 
 
+async def _resolve_target_pair(
+    raw_target: str,
+    raw_mds: str,
+    endpoint_port: int,
+    *,
+    endpoint_host: str | None = None,
+    endpoint_resolved: set[str] | None = None,
+    pinned_target: str | None = None,
+) -> tuple[str, str, int]:
+    """Resolve and pin `(target_ip, mds_ip, port)` to canonical IP literals, failing closed on DNS miss."""
+    cleaned_target = raw_target.strip()
+    if pinned_target is not None:
+        target_ip = pinned_target
+    elif _is_ip_literal(cleaned_target):
+        target_ip = canonicalize_host(cleaned_target)
+    else:
+        resolved_targets = await _resolve_hostname_ips(cleaned_target)
+        if not resolved_targets:
+            raise ValidationError(f"Unable to resolve management server hostname {raw_target!r} to an IP address.")
+        target_ip = sorted(resolved_targets)[0]
+
+    cleaned_mds = raw_mds.strip()
+    canonical_mds = canonicalize_host(cleaned_mds)
+    if _is_ip_literal(cleaned_mds):
+        mds_ip = canonical_mds
+    elif canonical_mds == canonicalize_host(cleaned_target):
+        mds_ip = target_ip
+    elif endpoint_host is not None and canonical_mds == canonicalize_host(endpoint_host) and endpoint_resolved:
+        mds_ip = sorted(endpoint_resolved)[0]
+    else:
+        resolved_mds = await _resolve_hostname_ips(cleaned_mds)
+        if not resolved_mds:
+            raise ValidationError(f"Unable to resolve MDS hostname {raw_mds!r} to an IP address.")
+        mds_ip = sorted(resolved_mds)[0]
+    return target_ip, mds_ip, endpoint_port
+
+
 async def validate_explicit_server_ip(
     *,
     mgmt_name: str,
@@ -315,14 +352,14 @@ async def validate_explicit_server_ip(
             f"Known trusted hosts: {sorted(trusted_ips)}."
         )
     resolved_mds_ip = resolve_active_mds_ip_for_target(pinned_target, endpoint.host, cached_domains)
-    if _is_ip_literal(resolved_mds_ip):
-        resolved_mds_ip = canonicalize_host(resolved_mds_ip)
-    elif canonicalize_host(resolved_mds_ip) == canonicalize_host(endpoint.host) and endpoint_resolved:
-        resolved_mds_ip = sorted(endpoint_resolved)[0]
-    else:
-        mds_resolved = await _resolve_hostname_ips(resolved_mds_ip)
-        resolved_mds_ip = sorted(mds_resolved)[0] if mds_resolved else canonicalize_host(resolved_mds_ip)
-    return pinned_target, resolved_mds_ip, endpoint.port
+    return await _resolve_target_pair(
+        pinned_target,
+        resolved_mds_ip,
+        endpoint.port,
+        endpoint_host=endpoint.host,
+        endpoint_resolved=endpoint_resolved,
+        pinned_target=pinned_target,
+    )
 
 
 async def resolve_default_target_ips(
@@ -331,24 +368,7 @@ async def resolve_default_target_ips(
     endpoint_port: int,
 ) -> tuple[str, str, int]:
     """Resolve and pin default `raw_target` and `raw_mds` hosts to canonical IPs (failing closed on DNS miss)."""
-    cleaned_target = raw_target.strip()
-    if _is_ip_literal(cleaned_target):
-        target_ip = canonicalize_host(cleaned_target)
-    else:
-        resolved_targets = await _resolve_hostname_ips(cleaned_target)
-        if not resolved_targets:
-            raise ValidationError(f"Unable to resolve management server hostname {raw_target!r} to an IP address.")
-        target_ip = sorted(resolved_targets)[0]
-
-    cleaned_mds = raw_mds.strip()
-    if _is_ip_literal(cleaned_mds):
-        mds_ip = canonicalize_host(cleaned_mds)
-    elif canonicalize_host(cleaned_mds) == canonicalize_host(cleaned_target):
-        mds_ip = target_ip
-    else:
-        resolved_mds = await _resolve_hostname_ips(cleaned_mds)
-        mds_ip = sorted(resolved_mds)[0] if resolved_mds else canonicalize_host(cleaned_mds)
-    return target_ip, mds_ip, endpoint_port
+    return await _resolve_target_pair(raw_target, raw_mds, endpoint_port)
 
 
 async def resolve_failover_domain_ip(

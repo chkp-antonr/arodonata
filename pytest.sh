@@ -29,7 +29,7 @@ BUCKET_PAUSE_SECONDS="${BUCKET_PAUSE_SECONDS:-${ARODONATA_TEST_BUCKET_PAUSE:-90}
 run_bucket() {
   local n="$1"
   shift
-  has_path=0
+  local has_path=0
   for arg in "$@"; do
     if [[ "$arg" != -* && ( -e "$arg" || "$arg" == tests/* ) ]]; then
       has_path=1
@@ -58,18 +58,8 @@ case "$mode" in
   int-1|int-2|int-3|int-4|int-5|int-6|int-7)
     n="${mode#int-}"
     shift
-    has_path=0
-    for arg in "$@"; do
-      if [[ "$arg" != -* && ( -e "$arg" || "$arg" == tests/* ) ]]; then
-        has_path=1
-        break
-      fi
-    done
-    if [[ "$has_path" -eq 1 ]]; then
-      exec uv run pytest "${INT_OPTS[@]}" -m "bucket_${n}" "$@"
-    else
-      exec uv run pytest "${INT_OPTS[@]}" "${INT_ROOT}/b${n}" -m "bucket_${n}" "$@"
-    fi
+    run_bucket "$n" "$@"
+    exit $?
     ;;
   int-full)
     shift

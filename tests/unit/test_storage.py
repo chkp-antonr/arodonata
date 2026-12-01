@@ -1383,3 +1383,129 @@ async def test_external_nonexistent_sqlite_engine_and_file_uri_hardening(tmp_pat
     uri_sym.symlink_to(real_target)
     with pytest.raises(CacheError, match="symlink"):
         DatabaseManager(engine=f"sqlite+aiosqlite:///file:{uri_sym}?uri=true")
+
+
+@pytest.mark.spec("SCN-SESS-019-2")
+async def test_evict_sid_scopes_null_identity_and_row_id_without_wiping_siblings() -> None:
+    """SCN-SESS-019-2: evict_sid(auth_identity=None) deletes only legacy NULL-identity rows; row_id deletes exact row."""
+    db = DatabaseManager(engine=None)
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    try:
+        legacy = SIDCacheEntry(
+            id="mds1:CMA1",
+            mgmt_name="mds1",
+            domain_name="CMA1",
+            sid="sid_legacy_null",
+            server_ip="10.0.0.11",
+            auth_identity=None,
+        )
+        alice = SIDCacheEntry(
+            id="mds1:CMA1:alice",
+            mgmt_name="mds1",
+            domain_name="CMA1",
+            sid="sid_alice_scoped",
+            server_ip="10.0.0.11",
+            auth_identity="alice",
+        )
+        bob = SIDCacheEntry(
+            id="mds1:CMA1:bob",
+            mgmt_name="mds1",
+            domain_name="CMA1",
+            sid="sid_bob_scoped",
+            server_ip="10.0.0.11",
+            auth_identity="bob",
+        )
+        for entry in (legacy, alice, bob):
+            await cache.upsert_sid(entry)
+
+        # Direct auth_identity=None evicts ONLY the legacy NULL-identity row
+        assert await cache.evict_sid("mds1", "CMA1", auth_identity=None) is True
+        remaining = {e.id: e for e in await cache.list_sids("mds1")}
+        assert set(remaining.keys()) == {"mds1:CMA1:alice", "mds1:CMA1:bob"}
+        # Second call with auth_identity=None is a no-op and preserves alice & bob
+        assert await cache.evict_sid("mds1", "CMA1", auth_identity=None) is False
+        assert {e.id for e in await cache.list_sids("mds1")} == {"mds1:CMA1:alice", "mds1:CMA1:bob"}
+
+        # Primary-key row_id eviction removes only the targeted row
+        assert await cache.evict_sid("mds1", "CMA1", row_id="mds1:CMA1:alice") is True
+        assert {e.id for e in await cache.list_sids("mds1")} == {"mds1:CMA1:bob"}
+    finally:
+        await db.close()
+
+
+async def test_sql_cache_pushdown_empty_filters_limits_and_vsx_link_edge_cases() -> None:
+    """Cover SQL pushdown short-circuit empty sequences, limits, has_cached_objects, and update_assets_vsx_links guards."""
+    db = DatabaseManager(engine=None)
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    try:
+        assert await cache.has_cached_objects() is False
+        assert await cache.has_cached_objects(domains=[]) is False
+
+        await cache.upsert_objects(
+            [
+                CPObject.from_cp_dict(
+                    "mds1", "D1", {"uid": "h1", "name": "h1", "type": "host", "ipv4-address": "1.1.1.1"}
+                ),
+                CPObject.from_cp_dict(
+                    "mds1", "D2", {"uid": "h2", "name": "h2", "type": "host", "ipv4-address": "1.1.1.2"}
+                ),
+            ]
+        )
+        await cache.upsert_services(
+            [
+                CPService.from_cp_dict("mds1", "D1", {"uid": "s1", "name": "s1", "type": "service-tcp", "port": "80"}),
+                CPService.from_cp_dict("mds1", "D2", {"uid": "s2", "name": "s2", "type": "service-tcp", "port": "443"}),
+            ]
+        )
+        await cache.upsert_assets(
+            [
+                Asset(
+                    mgmt_name="mds1",
+                    domain_name="D1",
+                    uid="a1",
+                    name="gw1",
+                    type="simple-gateway",
+                    asset_role="gateway",
+                    platform_family="gaia",
+                    is_policy_target=True,
+                    is_execution_target=True,
+                ),
+            ]
+        )
+
+        # has_cached_objects with mgmt_name=None, domains=[...]
+        assert await cache.has_cached_objects(domains=["D1"]) is True
+        assert await cache.has_cached_objects(domains=["NoSuchDomain"]) is False
+
+        # Empty sequences short-circuit cleanly; domains + limit pushdown work across objects/services/assets
+        assert await cache.get_objects("mds1", domains=[]) == []
+        assert len(await cache.get_objects("mds1", domains=["D1", "D2"], limit=1)) == 1
+        assert await cache.get_services("mds1", domains=[]) == []
+        assert len(await cache.get_services("mds1", domains=["D1", "D2"], limit=1)) == 1
+        assert await cache.get_assets("mds1", domains=[]) == []
+        assert await cache.get_assets("mds1", roles=[]) == []
+        assert await cache.get_assets("mds1", platforms=[]) == []
+        assert (
+            len(
+                await cache.get_assets(
+                    "mds1",
+                    domains=["D1"],
+                    roles=["gateway"],
+                    platforms="gaia",
+                    is_policy_target=True,
+                    is_execution_target=True,
+                    limit=1,
+                )
+            )
+            == 1
+        )
+        assert await cache.get_assets("mds1", is_policy_target=False) == []
+        assert await cache.get_assets("mds1", is_execution_target=False) == []
+
+        # update_assets_vsx_links empty patches and non-allowlisted column patch
+        assert await cache.update_assets_vsx_links([]) == 0
+        assert await cache.update_assets_vsx_links([("mds1:D1:a1", utc_now(), {"not_allowed_col": "x"})]) == 0
+    finally:
+        await db.close()

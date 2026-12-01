@@ -277,8 +277,9 @@ def register_cpcrud_tools(
 
         if not isinstance(sig, str) or not hmac.compare_digest(sig, expected_sig):
             raise ToolFailure(
-                "Untrusted or tampered CPCRUD plan: plans passed to cpcrud_apply/cpcrud_inverse must be "
-                "created and signed by cpcrud_plan on this server for the active caller."
+                "Untrusted or tampered CPCRUD plan (or cross-worker/post-restart plan; plan HMAC keys are process-local): "
+                "plans passed to cpcrud_apply/cpcrud_inverse must be created and signed by cpcrud_plan in the same "
+                "server process for the active caller."
             )
 
         stored_report: ApplyReport | None = None

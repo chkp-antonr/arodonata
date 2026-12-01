@@ -5,8 +5,9 @@ Pure typing protocols with zero transport or ORM dependencies.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
+from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
 from arodonata.core.context import AuthContext, UserContext
@@ -173,8 +174,9 @@ class SidCachePort(Protocol):
         domain_name: str,
         *,
         auth_identity: str | None = None,
+        row_id: str | None = None,
     ) -> bool:
-        """Remove the cached SID for `(mgmt_name, domain_name)` (and optional `auth_identity`) immediately."""
+        """Remove a cached SID row by `row_id`, `(mgmt_name, domain_name, auth_identity)`, or legacy NULL-identity."""
         ...
 
     async def list_sids(self, mgmt_name: str | None = None) -> list[SIDCacheEntry]:
@@ -219,11 +221,23 @@ class ObjectCachePort(Protocol):
         mgmt_name: str | None = None,
         domain_name: str | None = None,
         *,
+        domains: Sequence[str] | None = None,
         types: Sequence[str] | None = None,
         names: Sequence[str] | None = None,
         uids: Sequence[str] | None = None,
+        limit: int | None = None,
     ) -> list[CPObject]:
         """Query cached network objects from `arodonata_objects`."""
+        ...
+
+    async def has_cached_objects(
+        self,
+        mgmt_name: str | None = None,
+        domain_name: str | None = None,
+        *,
+        domains: Sequence[str] | None = None,
+    ) -> bool:
+        """Return `True` if at least one cached network object matches the scope."""
         ...
 
     async def get_object_by_uid(
@@ -287,9 +301,11 @@ class ServiceCachePort(Protocol):
         mgmt_name: str | None = None,
         domain_name: str | None = None,
         *,
+        domains: Sequence[str] | None = None,
         types: Sequence[str] | None = None,
         names: Sequence[str] | None = None,
         uids: Sequence[str] | None = None,
+        limit: int | None = None,
     ) -> list[CPService]:
         """Query cached service objects from `arodonata_services`."""
         ...
@@ -355,7 +371,13 @@ class AssetCachePort(Protocol):
         mgmt_name: str | None = None,
         domain_name: str | None = None,
         *,
+        domains: Sequence[str] | None = None,
         types: Sequence[str] | None = None,
+        roles: Sequence[str] | None = None,
+        platforms: Sequence[str] | None = None,
+        is_policy_target: bool | None = None,
+        is_execution_target: bool | None = None,
+        limit: int | None = None,
     ) -> list[Asset]:
         """Query cached gateway/cluster/VSX/server assets from `arodonata_assets`."""
         ...
@@ -376,6 +398,13 @@ class AssetCachePort(Protocol):
         assets: Sequence[Asset],
     ) -> int:
         """Insert or update `Asset` rows in `arodonata_assets`."""
+        ...
+
+    async def update_assets_vsx_links(
+        self,
+        patches: Sequence[tuple[str, datetime, Mapping[str, Any]]],
+    ) -> int:
+        """Conditionally update VSX-linking columns on existing `arodonata_assets` rows."""
         ...
 
 

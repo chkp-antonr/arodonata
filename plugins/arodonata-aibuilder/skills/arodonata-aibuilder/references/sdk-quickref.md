@@ -141,6 +141,7 @@ login_max_wait: float = 900.0
 cache_ttl: int = 300
 domain_list_ttl: int = 3600
 max_incremental_changes: int = 500
+max_cache_scan_rows: int = 100000
 tls_trust: TlsTrustMode = 'tofu'
 tls_known_hosts_path: str = str(Path.home() / '.config' / 'arodonata' / 'tls_known_hosts.json')
 tls_fingerprints: str = ''

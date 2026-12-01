@@ -219,6 +219,7 @@ login_max_wait: float = Field(default=900.0, gt=0, validation_alias=AliasChoices
 cache_ttl: int = Field(default=300, ge=0, validation_alias=AliasChoices('ARODONATA_CACHE_TTL'))
 domain_list_ttl: int = Field(default=3600, ge=0, validation_alias=AliasChoices('ARODONATA_DOMAIN_LIST_TTL'))
 max_incremental_changes: int = Field(default=500, ge=1, validation_alias=AliasChoices('ARODONATA_MAX_INCREMENTAL_CHANGES'))
+max_cache_scan_rows: int = Field(default=100000, ge=100, validation_alias=AliasChoices('ARODONATA_MAX_CACHE_SCAN_ROWS'))
 tls_trust: TlsTrustMode = Field(default='tofu', validation_alias=AliasChoices('ARODONATA_TLS_TRUST'))
 tls_known_hosts_path: str = Field(default_factory=lambda: str(Path.home() / '.config' / 'arodonata' / 'tls_known_hosts.json'), validation_alias=AliasChoices('ARODONATA_TLS_KNOWN_HOSTS_PATH'))
 tls_fingerprints: str = Field(default='', validation_alias=AliasChoices('ARODONATA_TLS_FINGERPRINTS'))
@@ -2233,9 +2234,9 @@ Fetch a cached shared read-only session entry for `(mgmt_name, domain_name, auth
 
 Insert or update a shared read-only session entry in `arodonata_sid_cache`.
 
-###### `async def evict_sid(self, mgmt_name: str, domain_name: str, *, auth_identity: str | None = None) -> bool`
+###### `async def evict_sid(self, mgmt_name: str, domain_name: str, *, auth_identity: str | None = None, row_id: str | None = None) -> bool`
 
-Remove the cached SID for `(mgmt_name, domain_name)` (and optional `auth_identity`) immediately.
+Remove a cached SID row by `row_id`, `(mgmt_name, domain_name, auth_identity)`, or legacy NULL-identity.
 
 ###### `async def list_sids(self, mgmt_name: str | None = None) -> list[SIDCacheEntry]`
 
@@ -2271,9 +2272,13 @@ Protocol for persistent network object cache operations.
 
 ##### Methods
 
-###### `async def get_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None) -> list[CPObject]`
+###### `async def get_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, limit: int | None = None) -> list[CPObject]`
 
 Query cached network objects from `arodonata_objects`.
+
+###### `async def has_cached_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None) -> bool`
+
+Return `True` if at least one cached network object matches the scope.
 
 ###### `async def get_object_by_uid(self, mgmt_name: str, domain_name: str, uid: str) -> CPObject | None`
 
@@ -2304,7 +2309,7 @@ Protocol for persistent service object cache operations.
 
 ##### Methods
 
-###### `async def get_services(self, mgmt_name: str | None = None, domain_name: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None) -> list[CPService]`
+###### `async def get_services(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, limit: int | None = None) -> list[CPService]`
 
 Query cached service objects from `arodonata_services`.
 
@@ -2337,7 +2342,7 @@ Protocol for persistent gateway, cluster, VSX, and server asset cache operations
 
 ##### Methods
 
-###### `async def get_assets(self, mgmt_name: str | None = None, domain_name: str | None = None, *, types: Sequence[str] | None = None) -> list[Asset]`
+###### `async def get_assets(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, limit: int | None = None) -> list[Asset]`
 
 Query cached gateway/cluster/VSX/server assets from `arodonata_assets`.
 
@@ -2348,6 +2353,10 @@ Atomically replace all cached assets for `(mgmt_name, domain_name)`.
 ###### `async def upsert_assets(self, assets: Sequence[Asset]) -> int`
 
 Insert or update `Asset` rows in `arodonata_assets`.
+
+###### `async def update_assets_vsx_links(self, patches: Sequence[tuple[str, datetime, Mapping[str, Any]]]) -> int`
+
+Conditionally update VSX-linking columns on existing `arodonata_assets` rows.
 
 #### class `TopologyCachePort(Protocol)`
 
@@ -2663,7 +2672,7 @@ Synchronizes and queries cached gateway, cluster, VSX, and management server ass
 
 ##### Methods
 
-###### `def __init__(self, *, settings: ArodonataSettings, api: ApiPort, cache: AssetCachePort, coordinator: DomainSyncCoordinator, cluster_manager: ClusterRelationshipManager | None = None, vsx_manager: VSXRelationshipManager | None = None, now_fn: Callable[[], datetime] = utc_now) -> None`
+###### `def __init__(self, *, settings: ArodonataSettings, api: ApiPort, cache: AssetCachePort, coordinator: DomainSyncCoordinator, lock_port: LockPort | None = None, cluster_manager: ClusterRelationshipManager | None = None, vsx_manager: VSXRelationshipManager | None = None, now_fn: Callable[[], datetime] = utc_now) -> None`
 
 _No docstring._
 
@@ -3038,7 +3047,7 @@ Cache-first object search, recursive group membership resolution, and structured
 
 ##### Methods
 
-###### `def __init__(self, *, cache: _SearchServiceCachePort, object_service: ObjectService, service_cache: ServiceCacheService | None = None, asset_service: AssetRefreshService | None = None, now_fn: Callable[[], datetime] = utc_now) -> None`
+###### `def __init__(self, *, cache: _SearchServiceCachePort, object_service: ObjectService, service_cache: ServiceCacheService | None = None, asset_service: AssetRefreshService | None = None, settings: ArodonataSettings | None = None, now_fn: Callable[[], datetime] = utc_now) -> None`
 
 _No docstring._
 
@@ -3215,6 +3224,13 @@ Coordinates bounded per-MDS-member domain synchronization, locking, and stalenes
 ###### `def __init__(self, *, settings: ArodonataSettings, api: ApiPort, cache: _SyncCoordinatorCachePort, lock_port: LockPort, domain_service: DomainService, now_fn: Callable[[], datetime] = utc_now) -> None`
 
 _No docstring._
+
+###### `def lock_port(self) -> LockPort`
+
+```python
+@property
+```
+Distributed `LockPort` used by this coordinator.
 
 ###### `def invalidate_domain(self, mgmt_name: str, domain_name: str | None = None) -> None`
 
@@ -4264,6 +4280,13 @@ against the same MDS member do not trigger Check Point's 3 logins/minute rate li
 
 _No docstring._
 
+###### `def gate_lock_ttl(self) -> float`
+
+```python
+@property
+```
+Distributed lock TTL in seconds for serialized login gating.
+
 ###### `def record_cooldown(self, mds_ip: str, cooldown_seconds: float, *, principal: str | None = None) -> None`
 
 Record a shared throttle or backoff cooldown window for `mds_ip` (`W4`).
@@ -5004,12 +5027,12 @@ Fetch a cached shared read-only session entry for `(mgmt_name, domain_name)`.
 ```
 Insert or update a shared read-only session entry in `arodonata_sid_cache`.
 
-###### `async def evict_sid(self, mgmt_name: str, domain_name: str, *, auth_identity: str | None = None) -> bool`
+###### `async def evict_sid(self, mgmt_name: str, domain_name: str, *, auth_identity: str | None = None, row_id: str | None = None) -> bool`
 
 ```python
 @traced
 ```
-Remove the cached SID for `(mgmt_name, domain_name)` immediately.
+Remove a cached SID by `row_id`, `auth_identity`, or legacy `auth_identity IS NULL` scope.
 
 ###### `async def list_sids(self, mgmt_name: str | None = None) -> list[SIDCacheEntry]`
 
@@ -5049,12 +5072,19 @@ Implements `ObjectCachePort`, `ServiceCachePort`, and `AssetCachePort` over SQL 
 
 ##### Methods
 
-###### `async def get_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None) -> list[CPObject]`
+###### `async def get_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, limit: int | None = None) -> list[CPObject]`
 
 ```python
 @traced
 ```
 Query cached network objects from `arodonata_objects`.
+
+###### `async def has_cached_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None) -> bool`
+
+```python
+@traced
+```
+Return `True` if at least one cached network object exists for the scope (`SELECT id ... LIMIT 1`).
 
 ###### `async def get_object_by_uid(self, mgmt_name: str, domain_name: str, uid: str) -> CPObject | None`
 
@@ -5091,7 +5121,7 @@ Delete `CPObject` rows matching `uids` in `(mgmt_name, domain_name)`.
 ```
 Atomically delete `deleted_uids`, upsert `objects`, and update `sync_states` in one transaction.
 
-###### `async def get_services(self, mgmt_name: str | None = None, domain_name: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None) -> list[CPService]`
+###### `async def get_services(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, limit: int | None = None) -> list[CPService]`
 
 ```python
 @traced
@@ -5133,7 +5163,7 @@ Delete `CPService` rows matching `uids` in `(mgmt_name, domain_name)`.
 ```
 Atomically delete `deleted_uids`, upsert `services`, and update `sync_states` in one transaction.
 
-###### `async def get_assets(self, mgmt_name: str | None = None, domain_name: str | None = None, *, types: Sequence[str] | None = None) -> list[Asset]`
+###### `async def get_assets(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, limit: int | None = None) -> list[Asset]`
 
 ```python
 @traced
@@ -6183,11 +6213,11 @@ standalone layer context (`number_layer_rulebase`) and policy package context
 
 Resolve `(package_uid, package_name)` from `snapshot` with exact-first, guarded name matching.
 
-##### `def number_layer_rulebase(snapshot: DomainRulebaseSnapshot, layer_name_or_uid: str, *, rulebase_type: RulebaseType | None = None, prefix: str = '', package_uid: str | None = None, package_name: str | None = None, parent_rule_uid: str | None = None, fallback_domain_layer_uid: str | None = None, allowed_domain_layer_uids: set[str] | None = None, expand_placeholders: bool = False, expand_inline_layers: bool = True, snapshot_session_uid: str | None = None, snapshot_published_at: datetime | None = None, sync_status: SyncStatus = 'idle', _visited_layers: set[str] | None = None) -> NumberedLayerRulebase`
+##### `def number_layer_rulebase(snapshot: DomainRulebaseSnapshot, layer_name_or_uid: str, *, rulebase_type: RulebaseType | None = None, prefix: str = '', package_uid: str | None = None, package_name: str | None = None, parent_rule_uid: str | None = None, fallback_domain_layer_uid: str | None = None, allowed_domain_layer_uids: set[str] | None = None, expand_placeholders: bool = False, expand_inline_layers: bool = True, snapshot_session_uid: str | None = None, snapshot_published_at: datetime | None = None, sync_status: SyncStatus = 'idle', _visited_layers: set[str] | None = None, _index: _SnapshotNumberingIndex | None = None) -> NumberedLayerRulebase`
 
 Compute SmartConsole hierarchical numbering for a layer (and its inline / placeholder sub-layers).
 
-##### `def number_package_rulebase(snapshot: DomainRulebaseSnapshot, package_name_or_uid: str, *, rulebase_type: RulebaseType = 'access', snapshot_session_uid: str | None = None, snapshot_published_at: datetime | None = None, sync_status: SyncStatus = 'idle') -> PackageRulebase`
+##### `def number_package_rulebase(snapshot: DomainRulebaseSnapshot, package_name_or_uid: str, *, rulebase_type: RulebaseType = 'access', snapshot_session_uid: str | None = None, snapshot_published_at: datetime | None = None, sync_status: SyncStatus = 'idle', _index: _SnapshotNumberingIndex | None = None) -> PackageRulebase`
 
 Compute SmartConsole-accurate hierarchical numbering for a policy package.
 
@@ -6408,7 +6438,7 @@ Single-pass execution helpers for `Executor` (`arodonata.cpcrud._executor_pass`)
 
 #### Module-Level Functions
 
-##### `async def execute_single_pass(*, api: ApiPort, now_fn: Callable[[], datetime], on_domain_invalidated: Callable[[str, str | None], None] | None, staged_registry: OrderedDict[tuple[str, str, str], StagedSessionInfo], plan: Plan, check_domain_head: _HeadCheckFn | None = None, invalidate_domain: _InvalidateFn | None = None, force: bool = False, no_publish: bool = False, keep_session: bool = False, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None) -> tuple[list[CPCRUDEvent], ApplyReport]`
+##### `async def execute_single_pass(*, api: ApiPort, now_fn: Callable[[], datetime], on_domain_invalidated: Callable[[str, str | None], None] | None, staged_registry: OrderedDict[tuple[str, str, str], StagedSessionInfo], plan: Plan, check_domain_head: _HeadCheckFn | None = None, invalidate_domain: _InvalidateFn | None = None, force: bool = False, no_publish: bool = False, keep_session: bool = False, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, events_out: list[CPCRUDEvent] | None = None) -> tuple[list[CPCRUDEvent], ApplyReport]`
 
 Execute one pass of `plan`, collecting both `CPCRUDEvent` items and the pass `ApplyReport`.
 
@@ -6783,6 +6813,7 @@ created_at: datetime = Field(default_factory=utc_now)
 domain_stamps: dict[str, DomainStamp] = Field(default_factory=dict)
 actions: list[PlannedAction] = Field(default_factory=list)
 name_resolutions: dict[str, str] = Field(default_factory=dict)
+domain_name_resolutions: dict[str, dict[str, str]] = Field(default_factory=dict)
 template: dict[str, Any] = Field(default_factory=dict)
 ```
 ##### Methods
@@ -7717,6 +7748,7 @@ allowed_origins: CsvStrList = Field(default_factory=lambda: list(DEFAULT_ALLOWED
 allow_write_api: bool = Field(default=False)
 cpcrud: bool = Field(default=False)
 allow_insecure_unauthenticated: bool = Field(default=False)
+allow_stateful_host_auth: bool = Field(default=False)
 tool_rate_limit_per_minute: int = Field(default=120, ge=0)
 live_tool_rate_limit_per_minute: int = Field(default=30, ge=0)
 json_response: bool = Field(default=False)
@@ -7771,9 +7803,9 @@ Collect active session tokens from the SID cache, public dedicated-SID registry,
 
 Resolve the active MCP caller identity (`client_id[:user_id]`) from `UserContext`, or `'anonymous'`.
 
-##### `def rollback_active_quota_if_needed() -> None`
+##### `def rollback_active_quota_if_needed(*, live_only: bool = False) -> None`
 
-Roll back quota slots consumed for the active MCP tool invocation (used on upfront validation/cap errors).
+Roll back quota slots consumed for the active MCP tool invocation (all slots or live-only).
 
 ##### `def consume_live_quota_if_needed(*, cost: int = 1, cap_at_limit_if_empty: bool = False) -> None`
 
@@ -7995,16 +8027,16 @@ MCP server and embeddable ASGI application factories (`create_mcp_server`, `crea
 
 #### Module-Level Functions
 
-##### `def create_mcp_server(client: ArodonataClient | None = None, *, settings: ArodonataSettings | None = None, trust_policy: TrustPolicy | None = None, mcp_settings: ArodonataMCPSettings | None = None, auth_mode: MCPAuthMode | None = None, token_verifier: TokenVerifier | None = None, allowed_hosts: list[str] | None = None, allowed_origins: list[str] | None = None, allow_write_api: bool | None = None, cpcrud: bool | None = None, host: str | None = None, port: int | None = None, enable_dns_rebinding_protection: bool | None = None, allow_insecure_unauthenticated: bool | None = None, quota_manager: MCPToolQuotaManager | None = None, environ: dict[str, str] | None = None) -> MCPServer`
+##### `def create_mcp_server(client: ArodonataClient | None = None, *, settings: ArodonataSettings | None = None, trust_policy: TrustPolicy | None = None, mcp_settings: ArodonataMCPSettings | None = None, auth_mode: MCPAuthMode | None = None, token_verifier: TokenVerifier | None = None, allowed_hosts: list[str] | None = None, allowed_origins: list[str] | None = None, allow_write_api: bool | None = None, cpcrud: bool | None = None, host: str | None = None, port: int | None = None, enable_dns_rebinding_protection: bool | None = None, allow_insecure_unauthenticated: bool | None = None, allow_stateful_host_auth: bool | None = None, stateless_http: bool | None = None, quota_manager: MCPToolQuotaManager | None = None, environ: dict[str, str] | None = None) -> MCPServer`
 
 Create and configure an `MCPServer` instance wired to `ArodonataClient`.
 
 Enforces `ArodonataMCPSettings.validate_security_policy()` fail-closed prior to tool registration.
 When `auth_mode="host"` is specified for embedding inside an authenticating ASGI host,
-Arodonata disables its internal token verifier (`token_verifier=None`) and relies on the
-enclosing ASGI host middleware for request authentication.
+Arodonata disables its internal token verifier (`token_verifier=None`), defaults `stateless_http=True`,
+and relies on the enclosing ASGI host middleware for request authentication.
 
-##### `def create_asgi_app(client: ArodonataClient | None = None, *, mcp_server: MCPServer | None = None, settings: ArodonataSettings | None = None, trust_policy: TrustPolicy | None = None, mcp_settings: ArodonataMCPSettings | None = None, auth_mode: MCPAuthMode | None = None, token_verifier: TokenVerifier | None = None, allowed_hosts: list[str] | None = None, allowed_origins: list[str] | None = None, allow_write_api: bool | None = None, cpcrud: bool | None = None, path: str | None = None, host: str | None = None, port: int | None = None, enable_dns_rebinding_protection: bool | None = None, allow_insecure_unauthenticated: bool | None = None, json_response: bool | None = None, stateless_http: bool | None = None, quota_manager: MCPToolQuotaManager | None = None, environ: dict[str, str] | None = None) -> ArodonataASGIApp`
+##### `def create_asgi_app(client: ArodonataClient | None = None, *, mcp_server: MCPServer | None = None, settings: ArodonataSettings | None = None, trust_policy: TrustPolicy | None = None, mcp_settings: ArodonataMCPSettings | None = None, auth_mode: MCPAuthMode | None = None, token_verifier: TokenVerifier | None = None, allowed_hosts: list[str] | None = None, allowed_origins: list[str] | None = None, allow_write_api: bool | None = None, cpcrud: bool | None = None, path: str | None = None, host: str | None = None, port: int | None = None, enable_dns_rebinding_protection: bool | None = None, allow_insecure_unauthenticated: bool | None = None, allow_stateful_host_auth: bool | None = None, json_response: bool | None = None, stateless_http: bool | None = None, quota_manager: MCPToolQuotaManager | None = None, environ: dict[str, str] | None = None) -> ArodonataASGIApp`
 
 Create a Streamable-HTTP ASGI application ready for `uvicorn` or Starlette/FastAPI mounting.
 
@@ -8016,8 +8048,9 @@ Enforces:
 - Browser `Origin` header validation (`Origin` not in `allowed_origins` -> HTTP `403`).
 - Static/JWT bearer token verification (`auth_mode="static"` / `"jwt"`) binding `client_id`
   in `UserContext`, or pass-through in `auth_mode="host"`. In `auth_mode="host"`, the enclosing
-  ASGI middleware must bind `UserContext` on every request, and multi-tenant hosts serving
-  varying identities over one endpoint should set `stateless_http=True`.
+  ASGI middleware must bind `UserContext` on every request, and `create_asgi_app()` defaults
+  `stateless_http=True` (rejecting explicit `stateless_http=False` unless
+  `allow_stateful_host_auth=True`).
 
 #### class `ArodonataASGIApp`
 

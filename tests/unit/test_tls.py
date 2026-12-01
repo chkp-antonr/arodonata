@@ -749,3 +749,41 @@ async def test_port_less_tls_pin_binds_mgmt_port_and_discovery_uses_sys_ip(
     assert dom.active_ip == "10.0.0.51"
     assert slot_keys and all(k == "10.0.0.50" for k in slot_keys)
     await client.close()
+
+
+@pytest.mark.spec("SCN-TRANS-011-1")
+def test_bare_tls_fingerprint_global_anchor_vs_host_bound_pin_in_pinned_mode(tmp_path: Path) -> None:
+    """SCN-TRANS-011-1: Bare SHA-256 fingerprint acts as global *:<idx> anchor in pinned mode; keyed pin stays host-bound."""
+    from arodonata.core.errors import ServerIdentityError
+
+    der_cluster, fp_cluster = _make_der("mds-cluster-anchor")
+    der_host_pin, fp_host_pin = _make_der("host-specific-pin")
+    der_unknown, _fp_unknown = _make_der("unknown-rogue")
+
+    # 1. Bare fingerprint registers as global *:0 anchor accepted on any managed host:port in pinned mode
+    bare_policy = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "bare_pinned.json",
+        pinned_fingerprints=fp_cluster,
+    )
+    assert bare_policy.pinned_fingerprints == {"*:0": fp_cluster}
+    assert bare_policy.verify_der("10.99.0.1", 443, der_cluster) == fp_cluster
+    assert bare_policy.verify_der("10.99.0.2", 8443, der_cluster) == fp_cluster
+    # Unknown certificate fingerprint on that host is still rejected with ServerIdentityError
+    with pytest.raises(ServerIdentityError):
+        bare_policy.verify_der("10.99.0.1", 443, der_unknown)
+
+    # 2. Keyed host:port=FINGERPRINT stays strictly bound to its host and port (rejecting mismatched certs on that host)
+    keyed_policy = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "keyed_pinned.json",
+        pinned_fingerprints=f"10.99.0.1:443={fp_host_pin},{fp_cluster}",
+    )
+    assert keyed_policy.verify_der("10.99.0.1", 443, der_host_pin) == fp_host_pin
+    # Even though fp_cluster is a bare global anchor, 10.99.0.1:443 is strictly bound to fp_host_pin
+    with pytest.raises(CertificateMismatchError):
+        keyed_policy.verify_der("10.99.0.1", 443, der_cluster)
+    # Meanwhile another unpinned host accepts the bare global cluster anchor, and rejects unknown certs
+    assert keyed_policy.verify_der("10.99.0.2", 443, der_cluster) == fp_cluster
+    with pytest.raises(ServerIdentityError):
+        keyed_policy.verify_der("10.99.0.2", 443, der_unknown)

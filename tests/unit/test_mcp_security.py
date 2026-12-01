@@ -1053,3 +1053,152 @@ async def test_mcp_quota_ordering_dedup_rollback_and_global_smart_quota() -> Non
             assert res_glob.is_error is False
             _, live_glob_dq = qm._get_buckets("CLIENT_GLOB:glob-user")
             assert len(live_glob_dq) >= 1
+
+
+@pytest.mark.spec("SCN-MCP-021-1")
+@pytest.mark.asyncio
+async def test_host_auth_mode_defaults_stateless_and_isolates_multi_principal_asgi_requests() -> None:
+    """SCN-MCP-021-1: auth_mode='host' defaults stateless_http=True, rejects explicit False without opt-in, and binds per-request principals end-to-end over ASGI."""
+    from arodonata.core.models.domains import DomainInfo, DomainSyncState
+
+    # 1. Explicit stateless_http=False in auth_mode="host" raises ConfigurationError unless allow_stateful_host_auth=True
+    with pytest.raises(ConfigurationError, match="allow_stateful_host_auth"):
+        create_asgi_app(auth_mode="host", stateless_http=False)
+    with pytest.raises(ConfigurationError, match="allow_stateful_host_auth"):
+        create_asgi_app(mcp_settings=ArodonataMCPSettings(auth_mode="host", stateless_http=False))
+
+    opt_in = create_asgi_app(auth_mode="host", stateless_http=False, allow_stateful_host_auth=True)
+    assert opt_in.mcp_settings.stateless_http is False
+    assert opt_in.mcp_settings.allow_stateful_host_auth is True
+
+    # 2. Default auth_mode="host" resolves stateless_http=True and isolates distinct ASGI principals end-to-end
+    clock = [900.0]
+    mcp_cfg = ArodonataMCPSettings(
+        auth_mode="host",
+        cpcrud=True,
+        json_response=True,
+        tool_rate_limit_per_minute=20,
+        live_tool_rate_limit_per_minute=10,
+    )
+    qm = MCPToolQuotaManager.from_settings(mcp_cfg, monotonic_fn=lambda: clock[0])
+
+    async with ArodonataClient(
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1", cache_ttl=300),
+        api=_SmartQuotaFakeApi(),
+    ) as client:
+        now_dt = client._now() if hasattr(client, "_now") else __import__("datetime").datetime.utcnow()
+        await client.cache.upsert_domains([DomainInfo(id="mds1:Corp", mgmt_name="mds1", uid="d1", name="Corp")])
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                scope="objects",
+                item_type="host",
+                last_session_uid="pub-1",
+                status="ok",
+                synced_at=now_dt,
+            )
+        )
+
+        asgi_app = create_asgi_app(client, mcp_settings=mcp_cfg, quota_manager=qm)
+        assert asgi_app.mcp_settings.stateless_http is True
+
+        # Enclosing host ASGI middleware binds per-request UserContext from host headers
+        async def _host_auth_middleware(scope: Any, receive: Any, send: Any) -> None:
+            if scope.get("type") == "http":
+                headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+                cid = headers.get("x-host-client", "anon")
+                uid = headers.get("x-host-user", "anon")
+                with user_context(client_id=cid, user_id=uid):
+                    await asgi_app(scope, receive, send)
+                return
+            await asgi_app(scope, receive, send)
+
+        async def _asgi_post(payload: dict[str, Any], *, client_hdr: str, user_hdr: str) -> tuple[int, dict[str, Any]]:
+            body_bytes = json.dumps(payload).encode("utf-8")
+            sent = False
+
+            async def _receive() -> dict[str, Any]:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body_bytes, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            status_code = 0
+            chunks: list[bytes] = []
+
+            async def _send(message: dict[str, Any]) -> None:
+                nonlocal status_code
+                if message["type"] == "http.response.start":
+                    status_code = int(message["status"])
+                elif message["type"] == "http.response.body":
+                    chunks.append(bytes(message.get("body", b"")))
+
+            scope: dict[str, Any] = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/mcp",
+                "raw_path": b"/mcp",
+                "query_string": b"",
+                "headers": [
+                    (b"host", b"127.0.0.1:8000"),
+                    (b"accept", b"application/json, text/event-stream"),
+                    (b"content-type", b"application/json"),
+                    (b"x-host-client", client_hdr.encode("latin1")),
+                    (b"x-host-user", user_hdr.encode("latin1")),
+                ],
+                "client": ("127.0.0.1", 50000),
+                "server": ("127.0.0.1", 8000),
+            }
+            await _host_auth_middleware(scope, _receive, _send)
+            return status_code, json.loads(b"".join(chunks).decode("utf-8"))
+
+        async with asgi_app.router.lifespan_context(asgi_app.starlette_app):
+            # Principal A calls cpcrud_plan
+            plan_req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "cpcrud_plan",
+                    "arguments": {
+                        "template": {
+                            "version": 1,
+                            "mgmt_name": "mds1",
+                            "domain": "Corp",
+                            "objects": [{"name": "Host_A_Only", "type": "host", "ipv4-address": "10.88.0.1"}],
+                        }
+                    },
+                },
+            }
+            st_a, body_a = await _asgi_post(plan_req, client_hdr="TENANT_A", user_hdr="alice")
+            assert st_a == 200
+            tool_res_a = body_a["result"]
+            assert tool_res_a.get("isError", False) is False
+            plan_payload = json.loads(tool_res_a["content"][0]["text"])
+            plan_id_a = plan_payload["plan_id"]
+
+            # Principal B attempts to apply Principal A's plan_id -> must be rejected as foreign owner!
+            apply_req_b = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "cpcrud_apply",
+                    "arguments": {"plan_id": plan_id_a},
+                },
+            }
+            st_b, body_b = await _asgi_post(apply_req_b, client_hdr="TENANT_B", user_hdr="bob")
+            assert st_b == 200
+            tool_res_b = body_b["result"]
+            assert tool_res_b.get("isError", False) is True
+
+        # Independent quota buckets attributed per principal
+        gen_a, _ = qm._get_buckets("TENANT_A:alice")
+        gen_b, _ = qm._get_buckets("TENANT_B:bob")
+        assert len(gen_a) == 1
+        assert len(gen_b) == 1

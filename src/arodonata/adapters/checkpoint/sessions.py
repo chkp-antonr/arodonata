@@ -820,12 +820,22 @@ class LoginCoordinator:
             raise
         except Exception:
             if cached is not None and cached.sid == target_sid:
-                await self._cache.evict_sid(mgmt_name, cached.domain_name, auth_identity=cached.auth_identity)
+                await self._cache.evict_sid(
+                    mgmt_name,
+                    cached.domain_name,
+                    auth_identity=cached.auth_identity,
+                    row_id=cached.id or None,
+                )
             return False
 
         if not res.success:
             if cached is not None and cached.sid == target_sid:
-                await self._cache.evict_sid(mgmt_name, cached.domain_name, auth_identity=cached.auth_identity)
+                await self._cache.evict_sid(
+                    mgmt_name,
+                    cached.domain_name,
+                    auth_identity=cached.auth_identity,
+                    row_id=cached.id or None,
+                )
             return False
 
         if cached is not None and cached.sid == target_sid:
@@ -893,6 +903,7 @@ class LoginCoordinator:
                 entry.mgmt_name,
                 entry.domain_name,
                 auth_identity=entry.auth_identity,
+                row_id=entry.id or None,
             )
 
         scope = derive_session_pool_scope(sid)
@@ -963,6 +974,7 @@ class LoginCoordinator:
                             entry.mgmt_name,
                             entry.domain_name,
                             auth_identity=entry.auth_identity,
+                            row_id=entry.id or None,
                         )
 
         if first_identity_err is not None:

@@ -155,8 +155,10 @@ async def test_rulebase_refresh_and_client_facade_branches() -> None:
         return_value=RefreshOutcome(scope="rulebase", refreshed_domains=["mds1:StaleDom"])
     )  # type: ignore[method-assign]
     out_missing_pkg = await svc.refresh_package_rulebase("mds1", "StaleDom", "MissingPkg", mode="refresh")
-    assert out_missing_pkg.refreshed_domains == ["mds1:StaleDom"]
-    cache.upsert_domain_rulebase_layers.assert_awaited_once()
+    assert out_missing_pkg.refreshed_domains == []
+    assert "mds1:StaleDom" in out_missing_pkg.failed_domains
+    assert "MissingPkg" in out_missing_pkg.failed_domains["mds1:StaleDom"]
+    cache.upsert_domain_rulebase_layers.assert_not_awaited()
 
     # ClientRulebaseReportsMixin rule filters & warm helper & api version fallback
     client = _FakeRulebaseClient()

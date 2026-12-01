@@ -35,6 +35,7 @@ from arodonata.core.events import (
     CPCRUDDomainPublishedEvent,
     CPCRUDEvent,
     CPCRUDStartedEvent,
+    StagedSessionEvent,
 )
 from arodonata.core.models.common import ApiCallResult, utc_now
 from arodonata.core.ports import ApiPort
@@ -112,6 +113,7 @@ class Executor:
         user: UserContext | None = None,
         session_name: str | None = None,
         session_description: str | None = None,
+        events_out: list[CPCRUDEvent] | None = None,
     ) -> tuple[list[CPCRUDEvent], ApplyReport]:
         """Execute one pass of `plan`, collecting both `CPCRUDEvent` items and the pass `ApplyReport`."""
         return await execute_single_pass(
@@ -129,6 +131,7 @@ class Executor:
             user=user,
             session_name=session_name,
             session_description=session_description,
+            events_out=events_out,
         )
 
     async def stream_apply(
@@ -145,16 +148,24 @@ class Executor:
         session_description: str | None = None,
     ) -> AsyncIterator[CPCRUDEvent]:
         """Execute `plan` in a dedicated `WriteSession` per domain and yield `CPCRUDEvent` updates."""
-        events, cumulative_report = await self._stream_single_pass(
-            plan,
-            force=force,
-            no_publish=no_publish,
-            keep_session=keep_session,
-            auth=auth,
-            user=user,
-            session_name=session_name,
-            session_description=session_description,
-        )
+        pass_events: list[CPCRUDEvent] = []
+        try:
+            events, cumulative_report = await self._stream_single_pass(
+                plan,
+                force=force,
+                no_publish=no_publish,
+                keep_session=keep_session,
+                auth=auth,
+                user=user,
+                session_name=session_name,
+                session_description=session_description,
+                events_out=pass_events,
+            )
+        except BaseException:
+            for ev in pass_events:
+                if isinstance(ev, StagedSessionEvent):
+                    yield ev
+            raise
         for ev in events:
             yield ev
 
@@ -193,6 +204,7 @@ class Executor:
                 domain_stamps=dict(current_stamps),
                 actions=remaining_actions,
                 name_resolutions=plan.name_resolutions,
+                domain_name_resolutions=plan.domain_name_resolutions,
                 template=plan.template,
             )
 
