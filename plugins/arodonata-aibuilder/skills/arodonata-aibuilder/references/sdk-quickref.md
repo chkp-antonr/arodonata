@@ -128,6 +128,8 @@ api_timeout: float = 120.0
 login_timeout: float = 120.0
 task_timeout: float = 900.0
 rate_limit_slot_timeout: float = 90.0
+readonly_transport_retries: int = 2
+sync_lock_wait_timeout: float = 0.0
 session_timeout: int = 600
 session_expire_seconds: int = 540
 concurrent_limit: int = 4
@@ -222,9 +224,11 @@ ipv4_address_last: str | None = None
 fqdn: str | None = None
 is_sub_domain: bool | None = None
 primary_category: str | None = None
+additional_categories: list[str] = []
 url_list: list[str] = []
 urls_defined_as_regular_expression: bool | None = None
 description: str = ''
+groups: list[str] = []
 members: list[str] = []
 comments: str = ''
 color: str | None = None
@@ -281,8 +285,8 @@ is_global: bool = False
 raw_data: dict[str, Any] = {}
 updated_at: datetime = utc_now()
 
-def parse_domain_entry(mgmt_name: str, raw: dict[str, Any], *, mds_ip_by_name: dict[str, str] | None = None, default_host: str | None = None, now_fn: Callable[[], datetime] | None = None, fallback_uid: bool = False) -> DomainInfo
-def parse_domain_dict(mgmt_name: str, raw: dict[str, Any], *, default_host: str | None = None, mds_ip_by_name: dict[str, str] | None = None, now_fn: Callable[[], datetime] = utc_now) -> DomainInfo
+def parse_domain_entry(mgmt_name: str, raw: dict[str, Any], *, mds_ip_by_name: dict[str, str] | None = None, mds_ip_by_domain: dict[str, str] | None = None, default_host: str | None = None, now_fn: Callable[[], datetime] | None = None, fallback_uid: bool = False) -> DomainInfo
+def parse_domain_dict(mgmt_name: str, raw: dict[str, Any], *, default_host: str | None = None, mds_ip_by_name: dict[str, str] | None = None, mds_ip_by_domain: dict[str, str] | None = None, now_fn: Callable[[], datetime] = utc_now) -> DomainInfo
 ```
 
 ## 4. `ScriptRepositoryService` (`arodonata.ScriptRepositoryService`)

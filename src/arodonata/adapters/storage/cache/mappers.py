@@ -128,6 +128,20 @@ def _sync_state_to_row(state: DomainSyncState) -> dict[str, Any]:
     }
 
 
+def _extract_raw_str_list(raw_val: Any) -> list[str]:
+    if not isinstance(raw_val, list):
+        return []
+    out: list[str] = []
+    for item in raw_val:
+        if isinstance(item, str) and item:
+            out.append(item)
+        elif isinstance(item, dict):
+            name = item.get("name") or item.get("uid")
+            if isinstance(name, str) and name:
+                out.append(name)
+    return out
+
+
 def _record_to_cp_object(rec: CPObjectRecord) -> CPObject:
     raw = dict(rec.raw_data or {})
     raw_url_list = raw.get("url-list") if "url-list" in raw else raw.get("url_list")
@@ -137,6 +151,11 @@ def _record_to_cp_object(rec: CPObjectRecord) -> CPObject:
         if "urls-defined-as-regular-expression" in raw
         else raw.get("urls_defined_as_regular_expression")
     )
+    raw_additional_cats = (
+        raw.get("additional-categories") if "additional-categories" in raw else raw.get("additional_categories")
+    )
+    additional_categories = _extract_raw_str_list(raw_additional_cats)
+    groups = _extract_raw_str_list(raw.get("groups"))
     return CPObject(
         id=rec.id,
         object_id=rec.object_id or f"{rec.mgmt_name}:{rec.domain_name}:{rec.name}",
@@ -156,9 +175,11 @@ def _record_to_cp_object(rec: CPObjectRecord) -> CPObject:
         fqdn=rec.fqdn,
         is_sub_domain=rec.is_sub_domain,
         primary_category=raw.get("primary-category") or raw.get("primary_category"),
+        additional_categories=additional_categories,
         url_list=url_list,
         urls_defined_as_regular_expression=bool(raw_regex) if raw_regex is not None else None,
         description=str(raw.get("description") or ""),
+        groups=groups,
         members=list(rec.members or []),
         comments=rec.comments,
         color=rec.color,

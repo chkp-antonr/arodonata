@@ -24,6 +24,8 @@ SHOW_OBJECTS_TYPE_TO_CMD: dict[str, str] = {
     "group-with-exclusion": "show-groups-with-exclusion",
     "dns-domain": "show-dns-domains",
     "application-site": "show-application-sites",
+    "application-site-category": "show-application-site-categories",
+    "application-site-group": "show-application-site-groups",
     "security-zone": "show-security-zones",
     "dynamic-object": "show-dynamic-objects",
     "service-tcp": "show-services-tcp",

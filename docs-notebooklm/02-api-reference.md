@@ -206,6 +206,8 @@ api_timeout: float = Field(default=120.0, gt=0, validation_alias=AliasChoices('A
 login_timeout: float = Field(default=120.0, gt=0, validation_alias=AliasChoices('ARODONATA_LOGIN_TIMEOUT'))
 task_timeout: float = Field(default=900.0, gt=0, validation_alias=AliasChoices('ARODONATA_TASK_TIMEOUT'))
 rate_limit_slot_timeout: float = Field(default=90.0, gt=0, validation_alias=AliasChoices('ARODONATA_RATE_LIMIT_SLOT_TIMEOUT'))
+readonly_transport_retries: int = Field(default=2, ge=0, le=5, validation_alias=AliasChoices('ARODONATA_READONLY_TRANSPORT_RETRIES'))
+sync_lock_wait_timeout: float = Field(default=0.0, ge=0.0, le=600.0, validation_alias=AliasChoices('ARODONATA_SYNC_LOCK_WAIT_TIMEOUT'))
 session_timeout: int = Field(default=600, gt=0, validation_alias=AliasChoices('ARODONATA_SESSION_TIMEOUT'))
 session_expire_seconds: int = Field(default=540, gt=0, validation_alias=AliasChoices('ARODONATA_SESSION_EXPIRE_SECONDS', 'ARODONATA_SESSION_EXPIRE'))
 concurrent_limit: int = Field(default=4, ge=1, le=20, validation_alias=AliasChoices('ARODONATA_CONCURRENT_LIMIT'))
@@ -588,7 +590,7 @@ Raised when low-level HTTP/TCP transport communication fails.
 
 ##### Methods
 
-###### `def __init__(self, message: str = '', *, phase: TransportPhase = 'post-send', request_sent: bool | None = None, known_sids: Iterable[str] | None = None) -> None`
+###### `def __init__(self, message: str = '', *, phase: TransportPhase = 'post-send', request_sent: bool | None = None, retryable_readonly_read: bool = False, known_sids: Iterable[str] | None = None) -> None`
 
 _No docstring._
 
@@ -631,6 +633,12 @@ Base exception for database cache and synchronization errors.
 #### class `LockAcquisitionError(CacheError)`
 
 Raised when a distributed database lock cannot be acquired within the timeout.
+
+##### Methods
+
+###### `def __init__(self, message: str = '', *, lock_key: str | None = None, requester_owner_id: str | None = None, holder_owner_id: str | None = None, holder_expires_at: datetime | None = None, known_sids: Iterable[str] | None = None) -> None`
+
+_No docstring._
 
 #### class `DomainNotFoundError(ArodonataError)`
 
@@ -1079,11 +1087,18 @@ Domain, session cache, and synchronization state models.
 
 #### Module-Level Functions
 
-##### `def parse_domain_entry(mgmt_name: str, raw: dict[str, Any], *, mds_ip_by_name: dict[str, str] | None = None, default_host: str | None = None, now_fn: Callable[[], datetime] | None = None, fallback_uid: bool = False) -> DomainInfo`
+##### `def resolve_domain_mds_host(dom: DomainInfo, fallback_host: str) -> str`
+
+Resolve the canonical MDS grouping host for `dom`, falling back to `fallback_host` rather than per-CMA `active_ip`.
+
+Also detects legacy cached rows where `active_mds_ip == active_ip` contradicts `dom.servers` (no inline MDS IP
+matching `active_mds_ip` and distinct from `fallback_host`), preventing per-CMA concurrency collapse before TTL expiry.
+
+##### `def parse_domain_entry(mgmt_name: str, raw: dict[str, Any], *, mds_ip_by_name: dict[str, str] | None = None, mds_ip_by_domain: dict[str, str] | None = None, default_host: str | None = None, now_fn: Callable[[], datetime] | None = None, fallback_uid: bool = False) -> DomainInfo`
 
 Convert a raw Check Point `show-domains` / `show-domain` / `show-global-domain` dict into `DomainInfo`.
 
-##### `def parse_domain_dict(mgmt_name: str, raw: dict[str, Any], *, default_host: str | None = None, mds_ip_by_name: dict[str, str] | None = None, now_fn: Callable[[], datetime] = utc_now) -> DomainInfo`
+##### `def parse_domain_dict(mgmt_name: str, raw: dict[str, Any], *, default_host: str | None = None, mds_ip_by_name: dict[str, str] | None = None, mds_ip_by_domain: dict[str, str] | None = None, now_fn: Callable[[], datetime] = utc_now) -> DomainInfo`
 
 Convert a raw Check Point `show-domains` / `show-domain` / `show-global-domain` dict with domain fallbacks.
 
@@ -1247,9 +1262,11 @@ ipv4_address_last: str | None = Field(default=None, validation_alias=AliasChoice
 fqdn: str | None = None
 is_sub_domain: bool | None = Field(default=None, validation_alias=AliasChoices('is_sub_domain', 'is-sub-domain'))
 primary_category: str | None = Field(default=None, validation_alias=AliasChoices('primary_category', 'primary-category'))
+additional_categories: list[str] = Field(default_factory=list, validation_alias=AliasChoices('additional_categories', 'additional-categories'))
 url_list: list[str] = Field(default_factory=list, validation_alias=AliasChoices('url_list', 'url-list'))
 urls_defined_as_regular_expression: bool | None = Field(default=None, validation_alias=AliasChoices('urls_defined_as_regular_expression', 'urls-defined-as-regular-expression'))
 description: str = ''
+groups: list[str] = Field(default_factory=list)
 members: list[str] = Field(default_factory=list)
 comments: str = ''
 color: str | None = None
@@ -2479,6 +2496,10 @@ Shared pure core primitives for UUID matching, composite IDs, string sequences, 
 
 Return `True` if `command` is a read-only Check Point Web API command (`C8`).
 
+##### `def is_retryable_readonly_command(command: str) -> bool`
+
+Return `True` only for strictly idempotent read-only `show-*` commands safe to retry on truncated reads.
+
 ##### `def validate_command_name(command: str) -> str`
 
 Validate and normalize a Check Point Web API command name against `^[a-z0-9]+(-[a-z0-9]+)*$`.
@@ -2598,11 +2619,11 @@ Return `True` if `show-domains` failed because the server is a single-domain Sma
 
 Safely parse server-reported `total` domain count without throwing on malformed payloads.
 
-##### `async def fetch_mds_ip_map(execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, on_mds_ip: Callable[[str], None] | None = None) -> dict[str, str]`
+##### `async def fetch_mds_ip_map(execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, on_mds_ip: Callable[[str], None] | None = None, domain_mds_out: dict[str, str] | None = None) -> dict[str, str]`
 
-Query `show-mdss` on the system domain to map MDS member names to IP addresses.
+Query `show-mdss` on the system domain (with `standard` RBAC fallback) to map MDS names/UIDs/domains to IPs.
 
-##### `async def fetch_global_domain_entry(mgmt_name: str, execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, default_host: str | None = None, mds_ip_by_name: dict[str, str] | None = None, now_fn: Callable[[], datetime] = utc_now, require_uid: bool = True, fallback_uid: bool = False) -> DomainInfo | None`
+##### `async def fetch_global_domain_entry(mgmt_name: str, execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, default_host: str | None = None, mds_ip_by_name: dict[str, str] | None = None, mds_ip_by_domain: dict[str, str] | None = None, now_fn: Callable[[], datetime] = utc_now, require_uid: bool = True, fallback_uid: bool = False) -> DomainInfo | None`
 
 Query `show-global-domain` and parse it into a normalized `Global` `DomainInfo` row.
 
@@ -2626,6 +2647,7 @@ is_single_domain: bool
 saw_objects_list: bool
 domains: list[DomainInfo]
 mds_ip_by_name: dict[str, str]
+mds_ip_by_domain: dict[str, str] = field(default_factory=dict)
 ```
 ### `arodonata/core/services/_typed_cache_sync.py`
 
@@ -3114,13 +3136,17 @@ Search term classification, term matching, and BFS group-membership resolution.
 
 Classify a single search term into `"ipv4"`, `"cidr"`, `"range"`, `"wildcard"`, `"uid"`, or `"name"`.
 
+##### `def unescape_cp_regex_url(url: str) -> str`
+
+Unescape common Check Point regex URL escapes (`\.` -> `.`, `\/` -> `/`).
+
 ##### `def matches_classified_term(obj: CPObject, term: ClassifiedSearchTerm, *, exact_match: bool = False) -> bool`
 
 Return `True` if `obj` matches `term`.
 
 ##### `def resolve_group_memberships(matches: Sequence[CPObject], all_objects: Sequence[CPObject], *, max_depth: int) -> dict[str, list[GroupMembershipNode]]`
 
-Build reverse member-to-group index per `(mgmt_name, domain_name)` and traverse BFS up to `max_depth`.
+Build reverse member-to-group/category index per `(mgmt_name, domain_name)` and traverse BFS up to `max_depth`.
 
 ##### `def asset_matches_classified_term(asset: Asset, term: ClassifiedSearchTerm, *, exact_match: bool = False) -> bool`
 
@@ -4129,12 +4155,12 @@ Total number of requests that opened a fresh connection.
 
 Close and remove any pooled connections idle for more than `max_idle_seconds`.
 
-###### `def acquire_for_command(self, host: str, port: int, command: str, *, session_scope: str | None = None) -> PooledSocketEntry | None`
+###### `def acquire_for_command(self, host: str, port: int, command: str, *, session_scope: str | None = None, force_fresh: bool = False) -> PooledSocketEntry | None`
 
 Acquire a pooled verified connection for `(host, port, scope)` if eligible.
 
-Always evicts expired connections first. For non-pooled commands, closes idle sockets
-before returning `None` so a fresh TLS-verified connection is established cleanly.
+Always evicts expired connections first. For non-pooled commands or when `force_fresh=True`,
+closes idle sockets before returning `None` so a fresh TLS-verified connection is established cleanly.
 
 ###### `def release_after_command(self, entry: PooledSocketEntry, command: str, *, should_close: bool = False, session_scope: str | None = None) -> bool`
 
@@ -4571,7 +4597,7 @@ closed with `ValidationError` before any connection is attempted.
 
 Resolve and pin default `raw_target` and `raw_mds` hosts to canonical IPs (failing closed on DNS miss).
 
-##### `async def resolve_failover_domain_ip(*, mgmt_name: str, dom_key: str, target_ip: str, require_change: bool, reason: str, refresh_domain_fn: Callable[[str, str], Awaitable[DomainInfo | None]]) -> tuple[str, str] | None`
+##### `async def resolve_failover_domain_ip(*, mgmt_name: str, dom_key: str, target_ip: str, require_change: bool, reason: str, refresh_domain_fn: Callable[[str, str], Awaitable[DomainInfo | None]], default_mds_ip: str | None = None) -> tuple[str, str] | None`
 
 Re-query MDS for the domain's active IP and return `(active_ip, active_mds_ip)` if usable.
 
@@ -4901,7 +4927,7 @@ Active `TrustPolicy`.
 ```
 Active `VerifiedConnectionPool`.
 
-###### `async def execute(self, host: str, command: str, payload: dict[str, Any] | None = None, *, port: int = 443, sid: str | None = None, timeout: float | None = None, session_scope: str | None = None, tls_identity_host: str | None = None) -> ApiCallResult`
+###### `async def execute(self, host: str, command: str, payload: dict[str, Any] | None = None, *, port: int = 443, sid: str | None = None, timeout: float | None = None, session_scope: str | None = None, tls_identity_host: str | None = None, force_fresh_connection: bool = False) -> ApiCallResult`
 
 ```python
 @traced

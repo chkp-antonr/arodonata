@@ -20,6 +20,9 @@ DEFAULT_OBJECT_TYPES: tuple[str, ...] = (
     "address-range",
     "group",
     "dns-domain",
+    "application-site",
+    "application-site-category",
+    "application-site-group",
 )
 
 DEFAULT_SERVICE_TYPES: tuple[str, ...] = (
@@ -42,6 +45,12 @@ OBJECT_TYPE_ALIASES: dict[str, str] = {
     "security_zone": "security-zone",
     "app-site": "application-site",
     "application_site": "application-site",
+    "app-site-category": "application-site-category",
+    "application_site_category": "application-site-category",
+    "site-category": "application-site-category",
+    "app-site-group": "application-site-group",
+    "application_site_group": "application-site-group",
+    "site-group": "application-site-group",
 }
 
 SERVICE_TYPE_ALIASES: dict[str, str] = {

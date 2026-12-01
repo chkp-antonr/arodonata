@@ -81,15 +81,27 @@ class SqlLockAdapter:
                 return datetime.fromisoformat(raw_str)
         return utc_now()
 
-    async def _try_acquire_once(
+    async def _inspect_lock_holder(self, lock_key: str) -> tuple[str | None, datetime | None]:
+        """Best-effort lookup of the active lock holder and expiration timestamp for diagnostic messages."""
+        try:
+            async with self._db.session() as session:
+                row = await session.get(DistributedLockRecord, lock_key)
+                if row is not None:
+                    return row.owner_id, _ensure_utc(row.expires_at)
+        except Exception:
+            pass
+        return None, None
+
+    async def _try_acquire_once_detailed(
         self,
         lock_key: str,
         *,
         ttl_seconds: float,
         owner_id: str,
-    ) -> bool:
-        """Attempt a single atomic lock acquisition or expired-lock reclamation (`W16`, `I6`)."""
+    ) -> tuple[bool, str | None, datetime | None]:
+        """Attempt a single atomic lock acquisition, returning `(acquired, holder_owner_id, holder_expires_at)`."""
         for attempt in range(_MAX_TRANSIENT_RETRIES):
+            hit_integrity_error = False
             async with self._db.session() as session:
                 try:
                     now = await self._get_db_utc_now(session)
@@ -113,8 +125,9 @@ class SqlLockAdapter:
                         if row_expires is not None and row_expires <= now:
                             await session.delete(existing_row)
                         else:
+                            holder_owner = existing_row.owner_id
                             await session.rollback()
-                            return False
+                            return False, holder_owner, row_expires
 
                     # 3. Insert the new lock row
                     record = DistributedLockRecord(
@@ -125,19 +138,71 @@ class SqlLockAdapter:
                     )
                     session.add(record)
                     await session.commit()
-                    return True
+                    return True, None, None
                 except IntegrityError:
                     await session.rollback()
-                    return False
+                    hit_integrity_error = True
                 except (OperationalError, DBAPIError) as exc:
                     await session.rollback()
                     if _is_transient_db_error(exc):
                         if attempt + 1 < _MAX_TRANSIENT_RETRIES:
                             await asyncio.sleep(0.02 * (attempt + 1))
                             continue
-                        return False
+                        return False, None, None
                     raise
-        return False
+            if hit_integrity_error:
+                inspected_owner, inspected_expires = await self._inspect_lock_holder(lock_key)
+                return False, inspected_owner, inspected_expires
+        return False, None, None
+
+    async def _try_acquire_once(
+        self,
+        lock_key: str,
+        *,
+        ttl_seconds: float,
+        owner_id: str,
+    ) -> bool:
+        """Attempt a single atomic lock acquisition or expired-lock reclamation (`W16`, `I6`)."""
+        acquired, _holder_owner, _holder_expires = await self._try_acquire_once_detailed(
+            lock_key,
+            ttl_seconds=ttl_seconds,
+            owner_id=owner_id,
+        )
+        return acquired
+
+    async def _acquire_with_holder(
+        self,
+        lock_key: str,
+        *,
+        ttl_seconds: float = 60.0,
+        owner_id: str | None = None,
+        wait_timeout: float | None = None,
+        poll_interval: float = 0.05,
+    ) -> tuple[bool, str | None, datetime | None]:
+        """Acquire `lock_key` and return `(acquired, last_holder_owner_id, last_holder_expires_at)`."""
+        resolved_owner = owner_id or self._default_owner_id
+        span_attrs(lock_key=lock_key, lock_owner=resolved_owner, ttl_seconds=ttl_seconds)
+
+        deadline = (time.monotonic() + wait_timeout) if (wait_timeout is not None and wait_timeout > 0) else None
+        last_holder_owner: str | None = None
+        last_holder_expires: datetime | None = None
+        while True:
+            acquired, holder_owner, holder_expires = await self._try_acquire_once_detailed(
+                lock_key,
+                ttl_seconds=ttl_seconds,
+                owner_id=resolved_owner,
+            )
+            if acquired:
+                span_attrs(lock_acquired=True)
+                return True, None, None
+            if holder_owner is not None:
+                last_holder_owner = holder_owner
+                last_holder_expires = holder_expires
+            if deadline is None or time.monotonic() >= deadline:
+                span_attrs(lock_acquired=False)
+                return False, last_holder_owner, last_holder_expires
+            remaining = max(0.001, deadline - time.monotonic())
+            await asyncio.sleep(min(poll_interval, remaining))
 
     @traced
     async def acquire(
@@ -150,24 +215,14 @@ class SqlLockAdapter:
         poll_interval: float = 0.05,
     ) -> bool:
         """Acquire `lock_key`, reclaiming expired rows and optionally waiting up to `wait_timeout`."""
-        resolved_owner = owner_id or self._default_owner_id
-        span_attrs(lock_key=lock_key, lock_owner=resolved_owner, ttl_seconds=ttl_seconds)
-
-        deadline = (time.monotonic() + wait_timeout) if (wait_timeout is not None and wait_timeout > 0) else None
-        while True:
-            acquired = await self._try_acquire_once(
-                lock_key,
-                ttl_seconds=ttl_seconds,
-                owner_id=resolved_owner,
-            )
-            if acquired:
-                span_attrs(lock_acquired=True)
-                return True
-            if deadline is None or time.monotonic() >= deadline:
-                span_attrs(lock_acquired=False)
-                return False
-            remaining = max(0.001, deadline - time.monotonic())
-            await asyncio.sleep(min(poll_interval, remaining))
+        acquired, _holder_owner, _holder_expires = await self._acquire_with_holder(
+            lock_key,
+            ttl_seconds=ttl_seconds,
+            owner_id=owner_id,
+            wait_timeout=wait_timeout,
+            poll_interval=poll_interval,
+        )
+        return acquired
 
     @traced
     async def renew(
@@ -256,15 +311,39 @@ class SqlLockAdapter:
     ) -> AsyncIterator[str]:
         """Async context manager acquiring `lock_key` on entry and releasing on exit."""
         resolved_owner = owner_id or f"{self._default_owner_id}:{uuid.uuid4().hex[:8]}"
-        acquired = await self.acquire(
-            lock_key,
-            ttl_seconds=ttl_seconds,
-            owner_id=resolved_owner,
-            wait_timeout=wait_timeout,
-            poll_interval=poll_interval,
-        )
+        if type(self).acquire is SqlLockAdapter.acquire and "acquire" not in self.__dict__:
+            acquired, holder_owner, holder_expires = await self._acquire_with_holder(
+                lock_key,
+                ttl_seconds=ttl_seconds,
+                owner_id=resolved_owner,
+                wait_timeout=wait_timeout,
+                poll_interval=poll_interval,
+            )
+        else:
+            acquired = await self.acquire(
+                lock_key,
+                ttl_seconds=ttl_seconds,
+                owner_id=resolved_owner,
+                wait_timeout=wait_timeout,
+                poll_interval=poll_interval,
+            )
+            holder_owner, holder_expires = (None, None) if acquired else await self._inspect_lock_holder(lock_key)
         if not acquired:
-            raise LockAcquisitionError(f"Could not acquire distributed lock {lock_key!r} (owner={resolved_owner!r}).")
+            if holder_owner is not None:
+                exp_str = f"{holder_expires.isoformat()}Z" if holder_expires is not None else "unknown"
+                msg = (
+                    f"Could not acquire distributed lock {lock_key!r}: "
+                    f"held by owner={holder_owner!r} (expires_at={exp_str}), requester={resolved_owner!r}."
+                )
+            else:
+                msg = f"Could not acquire distributed lock {lock_key!r}: holder unavailable (requester={resolved_owner!r})."
+            raise LockAcquisitionError(
+                msg,
+                lock_key=lock_key,
+                requester_owner_id=resolved_owner,
+                holder_owner_id=holder_owner,
+                holder_expires_at=holder_expires,
+            )
         body_err: BaseException | None = None
         try:
             yield resolved_owner

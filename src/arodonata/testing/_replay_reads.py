@@ -303,6 +303,9 @@ def handle_domain_read_command(
         "show-wildcard",
         "show-wildcards",
         "show-gsn-handover-groups",
+        "show-application-sites",
+        "show-application-site-categories",
+        "show-application-site-groups",
     }:
         return cp_ok({"objects": [], "from": 0, "to": 0, "total": 0})
 

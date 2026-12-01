@@ -140,6 +140,17 @@ ENTITY_SPECS: tuple[EntitySpec, ...] = (
         default_fields=(("primary-category", "Custom_Application_Site"), ("urls-defined-as-regular-expression", False)),
     ),
     EntitySpec(
+        obj_type="application-site-category",
+        plural_show="show-application-site-categories",
+        text_fields=("name", "description", "comments"),
+    ),
+    EntitySpec(
+        obj_type="application-site-group",
+        plural_show="show-application-site-groups",
+        is_group=True,
+        text_fields=("name", "comments"),
+    ),
+    EntitySpec(
         obj_type="group",
         plural_show="show-groups",
         is_group=True,

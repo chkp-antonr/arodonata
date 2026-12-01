@@ -76,6 +76,30 @@ def classify_search_term(term: str) -> ClassifiedSearchTerm:
     return ClassifiedSearchTerm(cleaned, "name")
 
 
+def unescape_cp_regex_url(url: str) -> str:
+    """Unescape common Check Point regex URL escapes (`\\.` -> `.`, `\\/` -> `/`)."""
+    return url.replace(r"\.", ".").replace(r"\/", "/")
+
+
+def _url_and_category_candidates(obj: CPObject) -> list[str]:
+    """Collect URL patterns (raw + regex-unescaped) and category names from a `CPObject`."""
+    candidates: list[str] = []
+    if obj.primary_category:
+        candidates.append(obj.primary_category)
+    for cat in getattr(obj, "additional_categories", None) or []:
+        if cat:
+            candidates.append(str(cat))
+    for raw_url in getattr(obj, "url_list", None) or []:
+        if not raw_url:
+            continue
+        url_str = str(raw_url)
+        candidates.append(url_str)
+        unescaped = unescape_cp_regex_url(url_str)
+        if unescaped != url_str:
+            candidates.append(unescaped)
+    return candidates
+
+
 def matches_classified_term(
     obj: CPObject,
     term: ClassifiedSearchTerm,
@@ -122,6 +146,8 @@ def matches_classified_term(
             return not (o_hi < q_lo or o_lo > q_hi)
         return False
 
+    url_cat_candidates = _url_and_category_candidates(obj)
+
     if term.kind == "wildcard":
         pattern = term.raw.lower()
         candidates = [
@@ -133,6 +159,8 @@ def matches_classified_term(
             obj.ipv4_address or "",
             obj.subnet4 or "",
             obj.comments or "",
+            getattr(obj, "description", "") or "",
+            *url_cat_candidates,
         ]
         return any(c and fnmatchcase(c.lower(), pattern) for c in candidates)
 
@@ -146,6 +174,7 @@ def matches_classified_term(
             obj.fqdn or "",
             obj.ipv4_address or "",
             obj.subnet4 or "",
+            *url_cat_candidates,
         ]
         return any(c.lower() == needle for c in exact_candidates if c)
 
@@ -158,6 +187,8 @@ def matches_classified_term(
         obj.ipv4_address or "",
         obj.subnet4 or "",
         obj.comments or "",
+        getattr(obj, "description", "") or "",
+        *url_cat_candidates,
     ]
     return any(needle in c.lower() for c in candidates if c)
 
@@ -168,12 +199,49 @@ def resolve_group_memberships(
     *,
     max_depth: int,
 ) -> dict[str, list[GroupMembershipNode]]:
-    """Build reverse member-to-group index per `(mgmt_name, domain_name)` and traverse BFS up to `max_depth`."""
+    """Build reverse member-to-group/category index per `(mgmt_name, domain_name)` and traverse BFS up to `max_depth`."""
     reverse_groups: dict[tuple[str, str, str], list[CPObject]] = defaultdict(list)
+    categories_by_key: dict[tuple[str, str, str], list[CPObject]] = defaultdict(list)
+    groups_by_name_or_uid: dict[tuple[str, str, str], list[CPObject]] = defaultdict(list)
+
     for obj in all_objects:
-        if obj.type in ("group", "group-with-exclusion") or obj.members:
+        if obj.type in ("group", "group-with-exclusion", "application-site-group") or obj.members:
             for member_uid in obj.members:
                 reverse_groups[(obj.mgmt_name, obj.domain_name, member_uid)].append(obj)
+            if obj.name:
+                groups_by_name_or_uid[(obj.mgmt_name, obj.domain_name, obj.name.lower())].append(obj)
+            if obj.uid:
+                groups_by_name_or_uid[(obj.mgmt_name, obj.domain_name, obj.uid.lower())].append(obj)
+        if obj.type == "application-site-category" and obj.name:
+            categories_by_key[(obj.mgmt_name, obj.domain_name, obj.name.lower())].append(obj)
+
+    def _add_parent_edge(child: CPObject, parent: CPObject) -> None:
+        if parent.uid == child.uid:
+            return
+        bucket = reverse_groups[(child.mgmt_name, child.domain_name, child.uid)]
+        if not any(existing.id == parent.id for existing in bucket):
+            bucket.append(parent)
+
+    for obj in all_objects:
+        cat_names: list[str] = []
+        if obj.primary_category:
+            cat_names.append(obj.primary_category)
+        cat_names.extend(getattr(obj, "additional_categories", None) or [])
+        for cat_name in cat_names:
+            cat_low = str(cat_name).strip().lower()
+            if not cat_low:
+                continue
+            for dom_candidate in (obj.domain_name, "Global"):
+                for cat_obj in categories_by_key.get((obj.mgmt_name, dom_candidate, cat_low), ()):
+                    _add_parent_edge(obj, cat_obj)
+
+        for grp_ref in getattr(obj, "groups", None) or []:
+            grp_low = str(grp_ref).strip().lower()
+            if not grp_low:
+                continue
+            for dom_candidate in (obj.domain_name, "Global"):
+                for grp_obj in groups_by_name_or_uid.get((obj.mgmt_name, dom_candidate, grp_low), ()):
+                    _add_parent_edge(obj, grp_obj)
 
     result: dict[str, list[GroupMembershipNode]] = {}
     for match in matches:

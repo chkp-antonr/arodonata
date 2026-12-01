@@ -385,6 +385,7 @@ class DomainService:
         is_single_domain = discovery.is_single_domain
         discovered = list(discovery.domains)
         mds_ip_by_name = discovery.mds_ip_by_name
+        mds_ip_by_domain = discovery.mds_ip_by_domain
 
         # If show-domains succeeded with no objects, or failed because server is single-domain SmartCenter,
         # synthesize the default single-domain entry if no user domains were returned.
@@ -447,6 +448,7 @@ class DomainService:
                 mgmt_name,
                 default_host=default_host,
                 mds_ip_by_name=mds_ip_by_name,
+                mds_ip_by_domain=mds_ip_by_domain,
             )
             discovered.append(global_dom)
 
@@ -472,9 +474,17 @@ class DomainService:
         )
         return discovered
 
-    async def _fetch_mds_ip_map(self, mgmt_name: str) -> dict[str, str]:
+    async def _fetch_mds_ip_map(
+        self,
+        mgmt_name: str,
+        *,
+        domain_mds_out: dict[str, str] | None = None,
+    ) -> dict[str, str]:
         """Query `show-mdss` on the system domain to map MDS member names to IP addresses."""
-        return await fetch_mds_ip_map(lambda cmd, payload: self._api.api_call(mgmt_name, cmd, payload, domain=None))
+        return await fetch_mds_ip_map(
+            lambda cmd, payload: self._api.api_call(mgmt_name, cmd, payload, domain=None),
+            domain_mds_out=domain_mds_out,
+        )
 
     async def _fetch_or_synthesize_global_domain(
         self,
@@ -482,10 +492,12 @@ class DomainService:
         *,
         default_host: str | None = None,
         mds_ip_by_name: dict[str, str] | None = None,
+        mds_ip_by_domain: dict[str, str] | None = None,
     ) -> DomainInfo:
         """Query `show-global-domain` or synthesize a canonical `Global` `DomainInfo` row."""
         now = self._now()
         eff_mds_ips = dict(mds_ip_by_name or {})
+        eff_domain_mds_ips = dict(mds_ip_by_domain or {})
 
         async def _exec_global(cmd: str, payload: dict[str, Any]) -> ApiCallResult:
             return await self._api.api_call(mgmt_name, cmd, payload, domain=None)
@@ -495,16 +507,33 @@ class DomainService:
             _exec_global,
             default_host=default_host,
             mds_ip_by_name=eff_mds_ips,
+            mds_ip_by_domain=eff_domain_mds_ips,
             now_fn=self._now,
             require_uid=True,
             fallback_uid=True,
         )
         if dom is not None:
-            if not eff_mds_ips and any(
-                isinstance(srv, dict) and isinstance(srv.get("multi-domain-server"), str) for srv in dom.servers
+            if (
+                not eff_mds_ips
+                and not eff_domain_mds_ips
+                and any(
+                    isinstance(srv, dict)
+                    and (
+                        isinstance(srv.get("multi-domain-server"), str)
+                        or (
+                            isinstance(srv.get("multi-domain-server"), dict)
+                            and not any(
+                                srv["multi-domain-server"].get(k)
+                                for k in ("ipv4-address", "ip-address", "ipv6-address", "ip")
+                            )
+                        )
+                    )
+                    for srv in dom.servers
+                )
             ):
-                fetched_ips = await self._fetch_mds_ip_map(mgmt_name)
-                if fetched_ips:
+                fetched_domain_mds: dict[str, str] = {}
+                fetched_ips = await self._fetch_mds_ip_map(mgmt_name, domain_mds_out=fetched_domain_mds)
+                if fetched_ips or fetched_domain_mds:
                     raw_with_ips = dict(dom.raw_data)
                     raw_with_ips.setdefault("name", "Global")
                     raw_with_ips["is_global"] = True
@@ -513,6 +542,7 @@ class DomainService:
                         raw_with_ips,
                         default_host=default_host,
                         mds_ip_by_name=fetched_ips,
+                        mds_ip_by_domain=fetched_domain_mds,
                         now_fn=self._now,
                     ).model_copy(update={"name": "Global", "is_global": True, "domain_type": "global"})
             return dom

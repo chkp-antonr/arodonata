@@ -1252,3 +1252,158 @@ async def test_connector_and_transport_error_and_peercert_fallback_branches(tmp_
     with pytest.raises(ServerIdentityError):
         await t_id_fail.execute("10.0.0.1", "show-hosts", tls_identity_host="rogue.example.com")
     assert bad_proto.closed is True
+
+
+async def test_force_fresh_connection_and_retryable_readonly_read_classification(tmp_path: Path) -> None:
+    """Verify force_fresh_connection bypasses/evicts pool and TransportError sets retryable_readonly_read accurately."""
+    import errno
+    from unittest.mock import MagicMock
+
+    der, fp = _make_der("fresh-classify")
+    clock = FakeClock(500.0)
+    pool = VerifiedConnectionPool(max_idle_seconds=10.0, monotonic_fn=clock)
+    policy = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "known-fc.json",
+        pinned_fingerprints=f"10.0.0.1:443={fp}",
+    )
+
+    seen_calls: list[dict[str, Any]] = []
+    protocols: list[FakeSocketProtocol] = []
+
+    async def _sender(**kwargs: Any) -> tuple[RawHttpResponse, PooledSocketEntry | None]:
+        reused = kwargs["reused_entry"]
+        seen_calls.append({"reused": reused is not None, "conn_hdr": kwargs["headers"].get("Connection")})
+        proto = reused.protocol if reused is not None else FakeSocketProtocol()
+        if reused is None:
+            protocols.append(proto)
+        entry = reused or PooledSocketEntry(
+            host=kwargs["host"],
+            port=kwargs["port"],
+            fingerprint=fp,
+            protocol=proto,
+            last_used_at=clock(),
+        )
+        return RawHttpResponse(status=200, body=b'{"objects":[]}'), entry
+
+    transport = ApiTransport(
+        settings=ArodonataSettings(tls_trust="pinned"),
+        trust_policy=policy,
+        connection_pool=pool,
+        peer_cert_getter=lambda _h, _p: der,
+        request_sender=_sender,
+    )
+
+    # 1. Normal show-hosts pools the socket
+    await transport.execute("10.0.0.1", "show-hosts")
+    assert pool.pooled_count("10.0.0.1", 443) == 1
+    assert seen_calls[-1] == {"reused": False, "conn_hdr": None}
+
+    # 2. force_fresh_connection=True evicts existing pooled socket, sends Connection: close, and does not re-pool
+    await transport.execute("10.0.0.1", "show-hosts", force_fresh_connection=True)
+    assert seen_calls[-1] == {"reused": False, "conn_hdr": "close"}
+    assert protocols[0].closed is True
+    assert protocols[1].closed is True
+    assert pool.pooled_count("10.0.0.1", 443) == 0
+
+    # 3. Custom sender classification: ClientPayloadError, ServerDisconnectedError, ConnectionResetError vs BrokenPipeError
+    for exc_obj, exp_phase, exp_retryable in (
+        (aiohttp.ClientPayloadError("TransferEncodingError"), "read", True),
+        (aiohttp.ServerDisconnectedError("peer closed"), "post-send", True),
+        (ConnectionResetError("rst"), "post-send", True),
+        (BrokenPipeError("broken pipe"), "post-send", False),
+    ):
+        err_pool = VerifiedConnectionPool(monotonic_fn=clock)
+        idle_proto = FakeSocketProtocol()
+        err_pool.release_after_command(
+            PooledSocketEntry(host="10.0.0.1", port=443, fingerprint=fp, protocol=idle_proto, last_used_at=clock()),
+            "show-hosts",
+            should_close=False,
+        )
+
+        async def _boom(_e: BaseException = exc_obj, **_kw: Any) -> tuple[RawHttpResponse, PooledSocketEntry | None]:
+            raise _e
+
+        t_err = ApiTransport(
+            settings=ArodonataSettings(tls_trust="pinned"),
+            trust_policy=policy,
+            connection_pool=err_pool,
+            peer_cert_getter=lambda _h, _p: der,
+            request_sender=_boom,
+        )
+        with pytest.raises(TransportError) as ei:
+            await t_err.execute("10.0.0.1", "show-hosts")
+        assert ei.value.phase == exp_phase
+        assert ei.value.request_sent is True
+        assert ei.value.retryable_readonly_read is exp_retryable
+        assert idle_proto.closed is True
+        assert err_pool.pooled_count("10.0.0.1", 443) == 0
+
+    # 4. aiohttp path classification: ClientPayloadError, ServerDisconnectedError, ClientOSError(ECONNRESET), ClientOSError(EPIPE)
+    for exc_obj, exp_phase, exp_retryable in (
+        (aiohttp.ClientPayloadError("Not enough data"), "read", True),
+        (aiohttp.ServerDisconnectedError("closed"), "post-send", True),
+        (aiohttp.ClientOSError(errno.ECONNRESET, "Connection reset by peer"), "post-send", True),
+        (aiohttp.ClientOSError(errno.EPIPE, "Broken pipe"), "post-send", False),
+        (aiohttp.ClientError("generic"), "post-send", False),
+    ):
+        aio_pool = VerifiedConnectionPool(monotonic_fn=clock)
+        aio_t = ApiTransport(
+            settings=ArodonataSettings(tls_trust="pinned"),
+            trust_policy=policy,
+            connection_pool=aio_pool,
+        )
+
+        class _ErrCtx:
+            def __init__(self, err: BaseException) -> None:
+                self._err = err
+
+            async def __aenter__(self) -> Any:
+                raise self._err
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+        fake_sess = MagicMock()
+        fake_sess.closed = False
+        fake_sess.post = MagicMock(return_value=_ErrCtx(exc_obj))
+        aio_t._session = fake_sess
+
+        with pytest.raises(TransportError) as ei:
+            await aio_t.execute("10.0.0.1", "show-hosts")
+        assert ei.value.phase == exp_phase
+        assert ei.value.request_sent is True
+        assert ei.value.retryable_readonly_read is exp_retryable
+
+    # 5. FingerprintTCPConnector._release closes (never re-pools) when force_fresh=True
+    from aiohttp.client_reqrep import ConnectionKey
+
+    conn_pool = VerifiedConnectionPool(monotonic_fn=clock)
+    connector = FingerprintTCPConnector(trust_policy=policy, connection_pool=conn_pool)
+    try:
+        fake_proto = MagicMock()
+        fake_proto.should_close = False
+        fake_key = ConnectionKey(
+            host="10.0.0.1",
+            port=443,
+            is_ssl=True,
+            ssl=True,
+            proxy=None,
+            proxy_auth=None,
+            proxy_headers_hash=None,
+        )
+        from arodonata.adapters.checkpoint.connector import _ProtoTrackEntry
+
+        connector._acquired.add(fake_proto)
+        connector._proto_state[fake_proto] = _ProtoTrackEntry(
+            fingerprint=fp,
+            command="show-hosts",
+            pool_scope="",
+            request_count=1,
+            force_fresh=True,
+        )
+        connector._release(fake_key, fake_proto, should_close=False)
+        fake_proto.close.assert_called_once()
+        assert conn_pool.pooled_count("10.0.0.1", 443) == 0
+    finally:
+        await connector.close()

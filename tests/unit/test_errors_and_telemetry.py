@@ -286,3 +286,59 @@ async def test_telemetry_scrubs_exception_group_and_extended_secret_keys() -> No
     assert "eg_secret_pw_222" not in str(excs[1])
     assert REDACTED_PLACEHOLDER in str(excs[0])
     assert REDACTED_PLACEHOLDER in str(excs[1])
+
+
+def test_transport_error_lock_diagnostics_and_retryable_readonly_command_guard() -> None:
+    """Verify TransportError.retryable_readonly_read, LockAcquisitionError holder fields, and show-* retry guard."""
+    from datetime import datetime
+
+    from arodonata.core.errors import LockAcquisitionError, TransportError
+    from arodonata.core.primitives import is_retryable_readonly_command
+
+    t_default = TransportError("boom", phase="post-send", request_sent=True)
+    assert t_default.retryable_readonly_read is False
+
+    t_retryable = TransportError(
+        "truncated body",
+        phase="read",
+        request_sent=True,
+        retryable_readonly_read=True,
+    )
+    assert t_retryable.retryable_readonly_read is True
+    assert t_retryable.phase == "read"
+    assert t_retryable.request_sent is True
+
+    exp_dt = datetime(2026, 12, 1, 15, 0, 0)
+    lock_err = LockAcquisitionError(
+        "Could not acquire lock",
+        lock_key="sync:mds1:AMER-04:objects",
+        requester_owner_id="worker-b",
+        holder_owner_id="worker-a",
+        holder_expires_at=exp_dt,
+    )
+    assert lock_err.lock_key == "sync:mds1:AMER-04:objects"
+    assert lock_err.requester_owner_id == "worker-b"
+    assert lock_err.holder_owner_id == "worker-a"
+    assert lock_err.holder_expires_at == exp_dt
+
+    assert is_retryable_readonly_command("show-hosts") is True
+    assert is_retryable_readonly_command("show-access-rulebase") is True
+    assert is_retryable_readonly_command("web_api/show-domains") is True
+    for non_retryable in (
+        "keepalive",
+        "where-used",
+        "login",
+        "logout",
+        "publish",
+        "discard",
+        "run-script",
+        "add-host",
+        "set-host",
+        "delete-host",
+        "install-policy",
+        "show-hosts/../publish",
+        "SHOW-HOSTS",
+        " show-hosts ",
+        "",
+    ):
+        assert is_retryable_readonly_command(non_retryable) is False

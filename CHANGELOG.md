@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **transport,sessions,sync,config**: Hardened multi-domain bulk object sync resilience (`REQ-TRANS-007`, `REQ-TRANS-012`, `REQ-SESS-020`, `REQ-CACHE-025`, `REQ-CONFIG-012`): bounded fresh-socket retry (`readonly_transport_retries`, default `2`) for strictly idempotent `show-*` commands on mid-stream HTTP payload truncation or peer disconnect (`ClientPayloadError`/`TransferEncodingError`, `ServerDisconnectedError`, `ConnectionResetError`) while strictly preserving C8 non-resend safety; hardened R80.40–R82 `show-domains`/`show-mdss` `active_mds_ip` resolution with non-CMA `endpoint.host` fallback and legacy poisoned-row guard across `DomainSyncCoordinator`, `RateLimiter`, and `LoginGate`; accurate `LockAcquisitionError` active holder diagnostics (`holder_owner_id`, `holder_expires_at`, `requester_owner_id`); and optional deadlock-free cross-worker wait/coalescing (`sync_lock_wait_timeout`, default `0.0`).
+- **objects,search,testing**: Added `application-site`, `application-site-category`, and `application-site-group` object sync, cache mapping (`additional_categories`), URL regex unescaping/search matching, and mock/replay emulator support.
 - **testing,coverage**: Added branch-coverage configuration (`[tool.coverage.run]` / `[tool.coverage.report]` with `branch = true` and `fail_under = 90`), `scripts/check_branch_coverage.py` pure branch-coverage gate CLI, and expanded unit test suites across core, adapters, storage, CPCRUD, rulebase, topology, reports, search, API reference, and MCP modules.
 
 ### Changed

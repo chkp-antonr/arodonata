@@ -235,9 +235,10 @@ async def test_task_based_query_commands_through_api_query_and_fail_on_page_erro
 
 @pytest.mark.spec("SCN-TRANS-007-3")
 async def test_cma_failover_loop_never_resends_after_post_send_transport_error(tmp_path: Path) -> None:
-    """SCN-TRANS-007-3: `AMgmtClient.api_call` CMA failover never resends when `TransportError(request_sent=True)` occurs."""
+    """SCN-TRANS-007-3: Mutating commands, BrokenPipeError, and CMA failover never resend after `request_sent=True`."""
     der, fp = _make_der("failover")
     hosts_hit: list[str] = []
+    err_mode = "reset"
 
     async def _sender(**kwargs: Any) -> tuple[RawHttpResponse, PooledSocketEntry | None]:
         cmd = kwargs["command"]
@@ -266,6 +267,8 @@ async def test_cma_failover_loop_never_resends_after_post_send_transport_error(t
                 ),
                 kwargs.get("reused_entry"),
             )
+        if err_mode == "broken_pipe":
+            raise BrokenPipeError("broken pipe after write")
         raise ConnectionResetError("connection reset after write")
 
     cfg = ArodonataSettings(
@@ -283,7 +286,12 @@ async def test_cma_failover_loop_never_resends_after_post_send_transport_error(t
     transport = ApiTransport(
         settings=cfg, trust_policy=policy, peer_cert_getter=lambda _h, _p: der, request_sender=_sender
     )
-    client = AMgmtClient(settings=cfg, engine=None, transport=transport, trust_policy=policy)
+    sleep_delays: list[float] = []
+
+    async def _no_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    client = AMgmtClient(settings=cfg, engine=None, transport=transport, trust_policy=policy, sleep_fn=_no_sleep)
     try:
         await client.initialize()
         await client.cache.upsert_domains(
@@ -300,11 +308,204 @@ async def test_cma_failover_loop_never_resends_after_post_send_transport_error(t
             ],
         )
 
+        # 1. BrokenPipeError on show-hosts never retries and never triggers CMA failover
+        err_mode = "broken_pipe"
         with pytest.raises(TransportError) as exc_info:
             await client.api_call("mds1", "show-hosts", domain="Corp")
         assert exc_info.value.request_sent is True
         assert exc_info.value.phase == "post-send"
-        # Neither transport nor CMA failover retried on 10.0.0.11 or re-queried show-domains
+        assert exc_info.value.retryable_readonly_read is False
         assert hosts_hit == ["10.0.0.10:login", "10.0.0.10:show-hosts"]
+
+        # 2. Mutating command on ConnectionResetError never retries and never triggers CMA failover
+        hosts_hit.clear()
+        err_mode = "reset"
+        with pytest.raises(TransportError) as mut_exc:
+            await client.api_call("mds1", "add-host", {"name": "h1"}, domain="Corp", sid="ded_sid_1")
+        assert mut_exc.value.request_sent is True
+        assert mut_exc.value.phase == "post-send"
+        assert hosts_hit == ["10.0.0.10:add-host"]
+
+        # 3. show-hosts on ConnectionResetError retries on SAME target (10.0.0.10), never triggers CMA failover to 10.0.0.11
+        hosts_hit.clear()
+        with pytest.raises(TransportError) as ro_exc:
+            await client.api_call("mds1", "show-hosts", domain="Corp")
+        assert ro_exc.value.request_sent is True
+        assert ro_exc.value.phase == "post-send"
+        assert hosts_hit == ["10.0.0.10:show-hosts", "10.0.0.10:show-hosts", "10.0.0.10:show-hosts"]
+        assert not any("10.0.0.11" in h or "show-domains" in h for h in hosts_hit)
+    finally:
+        await client.close(logout=False)
+
+
+@pytest.mark.spec("SCN-TRANS-012-1", "SCN-TRANS-012-2", "SCN-TRANS-012-3")
+async def test_bounded_fresh_socket_retry_for_show_commands_and_c8_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-TRANS-012-1/2/3: Paginated show-hosts recovers on fresh non-pooled socket; mutating/timeout/disabled never retry."""
+    from arodonata.adapters.checkpoint import client as client_mod
+    from arodonata.core.errors import REDACTED_PLACEHOLDER, ApiTimeoutError
+
+    der, fp = _make_der("ro-retry")
+    policy = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "known-ro.json",
+        pinned_fingerprints=f"10.0.0.1:443={fp}",
+    )
+
+    # Track calls, headers, reused_entry, and whether RateLimiter slot is free during sleep
+    events_log: list[dict[str, Any]] = []
+    warn_logs: list[str] = []
+    monkeypatch.setattr(client_mod.logger, "warning", lambda msg, **_kw: warn_logs.append(str(msg)))
+
+    page2_failures_left = 1
+    always_fail = False
+    current_exc: list[BaseException] = [
+        aiohttp.ClientPayloadError(
+            "Response payload is not completed: <TransferEncodingError: 400, sid=sid_ro_secret_999>"
+        )
+    ]
+    login_count = 0
+
+    class _FakeProto:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def is_connected(self) -> bool:
+            return not self.closed
+
+        def close(self) -> None:
+            self.closed = True
+
+    async def _sender(**kwargs: Any) -> tuple[RawHttpResponse, PooledSocketEntry | None]:
+        nonlocal page2_failures_left, login_count
+        cmd = kwargs["command"]
+        payload = json.loads(kwargs["body"].decode("utf-8")) if kwargs["body"] else {}
+        reused = kwargs.get("reused_entry")
+        events_log.append(
+            {
+                "cmd": cmd,
+                "offset": payload.get("offset"),
+                "reused": reused is not None,
+                "conn_hdr": kwargs["headers"].get("Connection"),
+            }
+        )
+        entry = reused or PooledSocketEntry(
+            host=kwargs["host"],
+            port=kwargs["port"],
+            fingerprint=fp,
+            protocol=_FakeProto(),
+            last_used_at=100.0,
+        )
+        if cmd == "login":
+            login_count += 1
+            return RawHttpResponse(status=200, body=b'{"sid":"sid_ro_secret_999","uid":"u1"}'), entry
+        if always_fail:
+            raise current_exc[0]
+        if cmd == "show-hosts":
+            offset = int(payload.get("offset", 0))
+            if offset == 2 and page2_failures_left > 0:
+                page2_failures_left -= 1
+                raise current_exc[0]
+            if offset == 0:
+                body = {"objects": [{"uid": "h1"}, {"uid": "h2"}], "from": 1, "to": 2, "total": 4}
+            else:
+                body = {"objects": [{"uid": "h3"}, {"uid": "h4"}], "from": 3, "to": 4, "total": 4}
+            return RawHttpResponse(status=200, body=json.dumps(body).encode("utf-8")), entry
+        raise current_exc[0]
+
+    cfg = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        tls_trust="pinned",
+        tls_fingerprints=f"10.0.0.1:443={fp}",
+        concurrent_limit=1,
+        readonly_transport_retries=2,
+    )
+    transport = ApiTransport(
+        settings=cfg, trust_policy=policy, peer_cert_getter=lambda _h, _p: der, request_sender=_sender
+    )
+    sleep_calls: list[tuple[float, int]] = []
+    client: AMgmtClient | None = None
+
+    async def _checking_sleep(delay: float) -> None:
+        assert client is not None
+        # RateLimiter slot MUST be released before backoff sleep!
+        q = client.rate_limiter._get_queue("10.0.0.1")
+        sleep_calls.append((delay, len(q.available_slots)))
+
+    client = AMgmtClient(settings=cfg, engine=None, transport=transport, trust_policy=policy, sleep_fn=_checking_sleep)
+    try:
+        # 1. SCN-TRANS-012-1: Mid-stream truncated page 2 recovers transparently on fresh non-pooled socket
+        q_res = await client.api_query("mds1", "show-hosts", limit=2)
+        assert q_res.success is True
+        assert [o["uid"] for o in q_res.objects] == ["h1", "h2", "h3", "h4"]
+        assert login_count == 1  # Cached read-only SID preserved (no re-login)
+        show_events = [e for e in events_log if e["cmd"] == "show-hosts"]
+        # Page 1 (offset 0), Page 2 initial fail (offset 2), Page 2 fresh retry (offset 2) — NO restart from offset 0!
+        assert [e["offset"] for e in show_events] == [0, 2, 2]
+        assert show_events[2]["reused"] is False
+        assert show_events[2]["conn_hdr"] == "close"
+        assert len(sleep_calls) == 1
+        assert 0.25 <= sleep_calls[0][0] <= 0.50
+        assert sleep_calls[0][1] == 1  # RateLimiter slot was free during sleep
+        assert warn_logs and all("sid_ro_secret_999" not in m for m in warn_logs)
+        assert any(REDACTED_PLACEHOLDER in m for m in warn_logs)
+
+        # 2. SCN-TRANS-012-2: Mutating & non-show-* commands never retry after request_sent=True
+        always_fail = True
+        for non_retry_cmd in (
+            "add-host",
+            "set-host",
+            "delete-host",
+            "publish",
+            "discard",
+            "run-script",
+            "keepalive",
+            "where-used",
+        ):
+            events_log.clear()
+            with pytest.raises(TransportError):
+                await client.api_call("mds1", non_retry_cmd, {}, sid="ded_sid_c8")
+            assert len(events_log) == 1, f"{non_retry_cmd} must never retry"
+
+        # Socket read timeout on show-hosts never retries
+        events_log.clear()
+        current_exc[0] = TimeoutError("read timed out")
+        with pytest.raises(ApiTimeoutError) as to_exc:
+            await client.api_call("mds1", "show-hosts")
+        assert to_exc.value.retryable_readonly_read is False
+        assert len(events_log) == 1
+
+        # 3. SCN-TRANS-012-3: Retry ceiling (1 + 2 = 3 attempts) vs readonly_transport_retries=0 (1 attempt)
+        current_exc[0] = aiohttp.ClientPayloadError("TransferEncodingError persistent")
+        events_log.clear()
+        with pytest.raises(TransportError):
+            await client.api_call("mds1", "show-hosts")
+        assert len(events_log) == 3
+
+        cfg_zero = ArodonataSettings(
+            mgmt_name="mds1",
+            mgmt_ip="10.0.0.1",
+            api_key="k",
+            tls_trust="pinned",
+            tls_fingerprints=f"10.0.0.1:443={fp}",
+            readonly_transport_retries=0,
+        )
+        t_zero = ApiTransport(
+            settings=cfg_zero, trust_policy=policy, peer_cert_getter=lambda _h, _p: der, request_sender=_sender
+        )
+        c_zero = AMgmtClient(
+            settings=cfg_zero, engine=None, transport=t_zero, trust_policy=policy, sleep_fn=_checking_sleep
+        )
+        try:
+            events_log.clear()
+            with pytest.raises(TransportError):
+                await c_zero.api_call("mds1", "show-hosts", sid="sid_ro_secret_999")
+            assert len(events_log) == 1
+        finally:
+            await c_zero.close(logout=False)
     finally:
         await client.close(logout=False)

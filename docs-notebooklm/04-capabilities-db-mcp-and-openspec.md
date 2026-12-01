@@ -2276,6 +2276,41 @@ The sync coordinator SHALL cancel an in-flight domain sync immediately when lock
 - **THEN** reconciliation SHALL acquire the explicit `LockPort` without private-attribute `getattr` duck-typing and invoke `update_assets_vsx_links`
 - **AND** if conditional VSX updating is unavailable, reconciliation SHALL fail closed by skipping the write with a warning instead of falling back to full-row `upsert_assets()`
 
+### Requirement: Accurate Distributed Lock Holder Diagnostics and Deadlock-Free Cross-Worker Sync Contention Handling
+
+**ID**: REQ-CACHE-025\
+**Intent**: Ensure distributed lock collision logs identify the true lock holder and expiration rather than the failed requester, and enable bounded cross-worker wait/coalescing without holding MDS semaphore permits or risking deadlocks.\
+**Non-goals**: Changing `arodonata_distributed_locks` DDL (`REQ-CACHE-001`), mid-flight lock renewal heartbeat semantics (`REQ-CACHE-024`), or in-process single-flight coalescing (`REQ-CACHE-020`).
+
+`SqlLockAdapter` SHALL report the actual active lock holder (`holder_owner_id`, `holder_expires_at`) alongside `requester_owner_id` and `lock_key` on `LockAcquisitionError`. `DomainSyncCoordinator` SHALL emit `DomainSyncStartedEvent` only after acquiring the domain lock and, when `sync_lock_wait_timeout > 0`, SHALL release the per-MDS semaphore permit before waiting/polling for cross-worker completion or lock release, never holding a distributed lock while awaiting an MDS permit.
+
+#### Scenario: SCN-CACHE-025-1 — LockAcquisitionError reports actual active holder owner_id and expires_at alongside requester
+
+- **GIVEN** `worker-holder-A` holds an active lock on `sync:mds1:AMER-04:objects` in `arodonata_distributed_locks` with expiration `T_exp`
+- **WHEN** `worker-requester-B` fails to acquire that lock via `SqlLockAdapter.lock()` (either on active-row check or concurrent insert `IntegrityError`)
+- **THEN** `SqlLockAdapter` SHALL raise `LockAcquisitionError` exposing `lock_key="sync:mds1:AMER-04:objects"`, `holder_owner_id="worker-holder-A"`, `holder_expires_at=T_exp`, and `requester_owner_id="worker-requester-B"`
+- **AND** the error message SHALL clearly distinguish the active holder (`held by owner='worker-holder-A'`) and its expiration timestamp from `requester='worker-requester-B'`
+
+#### Scenario: SCN-CACHE-025-2 — Immediate skip default emits holder diagnostics without premature DomainSyncStartedEvent
+
+- **GIVEN** `sync_lock_wait_timeout=0.0` (default) and another worker holds `sync:mds1:AMER-04:objects`
+- **WHEN** `DomainSyncCoordinator.stream_ensure()` runs for `AMER-04`
+- **THEN** the coordinator SHALL NOT emit `DomainSyncStartedEvent` or `DomainSyncFailedEvent`, SHALL keep `arodonata_domain_sync_state.status` unchanged, and SHALL emit `DomainSyncSkippedEvent` containing the active `holder_owner_id`, `holder_expires_at`, and `requester_owner_id` in message and `details`
+
+#### Scenario: SCN-CACHE-025-3 — Bounded cross-worker wait releases MDS semaphore permit and coalesces on sibling worker completion
+
+- **GIVEN** `sync_lock_wait_timeout > 0` on an MDS with `domain_sync_concurrency=1`, where `worker-A` holds the lock on `DomLocked` while `DomFree` is also queued on the same MDS
+- **WHEN** `worker-B` runs `DomainSyncCoordinator.ensure()` across `["DomLocked", "DomFree"]`
+- **THEN** `worker-B` SHALL immediately release the per-MDS semaphore permit upon `LockAcquisitionError` so `DomFree` synchronizes concurrently without starvation or deadlock
+- **AND** if `worker-A` finishes and commits fresh `DomainSyncState` within `sync_lock_wait_timeout` in `"smart"`/`"smart-fast"` mode, `worker-B` SHALL coalesce cross-worker and emit `DomainSyncSkippedEvent` with the populated fresh cache
+- **AND** if `worker-A` releases the lock without fresh state (or in `"force"` mode), `worker-B` SHALL re-acquire the MDS permit and lock to complete synchronization; if `sync_lock_wait_timeout` expires while still held, `worker-B` SHALL skip cleanly with holder diagnostics
+
+#### Scenario: SCN-CACHE-025-4 — Re-entrant coordinator calls never wait on contended distributed locks while holding outer MDS permits
+
+- **GIVEN** `sync_lock_wait_timeout > 0` and a re-entrant `DomainSyncCoordinator` call executing while the current task already holds an outer per-MDS permit
+- **WHEN** the inner call encounters a distributed lock held by another worker
+- **THEN** the coordinator SHALL skip immediately without blocking on `sync_lock_wait_timeout` while holding the outer MDS permit
+
 
 ---
 
@@ -3263,6 +3298,26 @@ The system SHALL support hierarchical dotted-prefix span gating via `ARODONATA_T
 - **WHEN** `ArodonataMCPSettings()` is instantiated without explicit overrides or with `ARODONATA_MCP_*` variables set
 - **THEN** `path` SHALL default to `"/mcp"` (never `os.environ["PATH"]`), `host` SHALL remain `"127.0.0.1"` (or `ARODONATA_MCP_HOST`), and `auth_mode`, `port`, `allow_write_api`, `cpcrud`, and `allow_insecure_unauthenticated` SHALL ignore all unprefixed ambient OS variables
 - **AND** explicit Python constructor keyword arguments such as `ArodonataMCPSettings(path="/custom", host="127.0.0.1")` SHALL still apply
+
+### Requirement: Read-Only Transport Retry and Cross-Worker Sync Lock Wait Configuration
+
+**ID**: REQ-CONFIG-012\
+**Intent**: Provide bounded, type-validated knobs for read-only transport recovery retries and cross-worker sync lock wait timeouts with backward-compatible defaults.\
+**Non-goals**: Changing existing socket connect/read/task timeout budgets (`REQ-CONFIG-004`) or per-MDS concurrency defaults (`REQ-CONFIG-001`).
+
+`ArodonataSettings` SHALL expose and validate `readonly_transport_retries` (`int`, default `2`, range `0..5`, env `ARODONATA_READONLY_TRANSPORT_RETRIES`) and `sync_lock_wait_timeout` (`float`, default `0.0`, range `0.0..600.0`, env `ARODONATA_SYNC_LOCK_WAIT_TIMEOUT`), resolving explicit constructor keyword arguments over `os.environ` without implicitly loading `.env` files.
+
+#### Scenario: SCN-CONFIG-012-1 — Resilience defaults and constructor-over-env precedence
+
+- **GIVEN** default environment vs `ARODONATA_READONLY_TRANSPORT_RETRIES="3"` and `ARODONATA_SYNC_LOCK_WAIT_TIMEOUT="30.0"` in `os.environ`
+- **WHEN** `ArodonataSettings()` is instantiated without overrides, from `os.environ`, or with explicit constructor keyword arguments
+- **THEN** defaults SHALL resolve to `readonly_transport_retries == 2` and `sync_lock_wait_timeout == 0.0`
+- **AND** explicit constructor keyword arguments SHALL override `os.environ` without reading `.env` files from disk
+
+#### Scenario: SCN-CONFIG-012-2 — Out-of-range retry or sync lock wait values fail validation
+
+- **WHEN** `ArodonataSettings` receives `readonly_transport_retries < 0` or `> 5`, OR `sync_lock_wait_timeout < 0.0` or `> 600.0`
+- **THEN** settings initialization SHALL fail immediately with `pydantic.ValidationError`
 
 
 ---
@@ -6157,6 +6212,34 @@ HTTP-response domain failover during login MUST resolve switched targets through
 - **THEN** eviction SHALL delete only the legacy `auth_identity IS NULL` / matched primary-key row rather than executing a domain-wide cross-identity wildcard delete
 - **AND** `alice` and `bob`'s identity-scoped cached SIDs for the same domain SHALL remain intact
 
+### Requirement: Hardened Active MDS IP Resolution and Concurrency Grouping Fallback
+
+**ID**: REQ-SESS-020\
+**Intent**: Prevent missing or non-standard `show-domains` `multi-domain-server` fields from falling back to per-CMA `active_ip` and collapsing per-MDS concurrency protection across `DomainSyncCoordinator`, `RateLimiter`, and `LoginGate`.\
+**Non-goals**: Changing per-MDS `concurrent_limit` or `domain_sync_concurrency` defaults (`REQ-SESS-007`, `REQ-CONFIG-001`) or single-domain SmartCenter synthesis (`REQ-SESS-001`).
+
+`DomainService` and `AMgmtClient` SHALL resolve `active_mds_ip` across Check Point R80.40–R82 `show-domains` and `show-mdss` response shapes (dict with or without IP, string name/UID/IP literal, `ip-address`, `multi-domain-server-ip`, and `show-mdss` `domains` mappings with RBAC `standard` fallback), and SHALL group per-MDS sync semaphores, `RateLimiter`, and `LoginGate` by `active_mds_ip` falling back to configured `endpoint.host` rather than per-CMA `active_ip`.
+
+#### Scenario: SCN-SESS-020-1 — show-domains and show-mdss resolve active_mds_ip across R80.40–R82 payload shapes
+
+- **GIVEN** Check Point `show-domains` responses where `servers[]` carries `multi-domain-server` as a dict with `ipv4-address`/`ip-address`, a dict with only `name` or `uid`, a string MDS name or UID, a string IP literal, a `multi-domain-server-ip` field, dict-shaped `servers`, log-server alongside management-server entries, or omitted `multi-domain-server` paired with `show-mdss` (`full` or RBAC-fallback `standard`)
+- **WHEN** `DomainService` or `AMgmtClient` discovers and parses MDS domains
+- **THEN** discovery SHALL invoke `show-mdss` whenever any domain server lacks an inline MDS IP (falling back to `details-level="standard"` if `full` is RBAC-rejected), match by name (exact/case-insensitive), UID, or `show-mdss` `domains` membership, and prefer management servers over log servers
+- **AND** each `DomainInfo.active_mds_ip` SHALL resolve to the hosting MDS member IP rather than the domain's per-CMA `active_ip`
+
+#### Scenario: SCN-SESS-020-2 — Unresolved MDS IP falls back to configured endpoint host and preserves per-MDS concurrency cap
+
+- **GIVEN** multiple customer domains on the same `mgmt_name` (`endpoint.host="10.198.33.10"`) with distinct per-CMA `active_ip` values (`10.198.33.141`, `.142`, ..., `.149`) where `show-domains` lacks MDS IP metadata and `show-mdss` fails or returns empty, OR pre-existing cached rows where `active_mds_ip == active_ip` contradicts `servers`
+- **WHEN** `DomainSyncCoordinator.ensure()` synchronizes domains and `AMgmtClient` acquires `RateLimiter` and `LoginGate` slots
+- **THEN** `DomainInfo.active_mds_ip` and the concurrency grouping keys for `DomainSyncCoordinator`, `RateLimiter`, and `LoginGate` SHALL fall back to canonical `endpoint.host` (`"10.198.33.10"`) rather than per-CMA `active_ip`
+- **AND** concurrent domain syncs on that MDS SHALL remain strictly bounded by `settings.domain_sync_concurrency` (default `2`) instead of spawning separate per-CMA buckets
+
+#### Scenario: SCN-SESS-020-3 — Distinct resolved MDS member IPs retain parallel per-MDS-member concurrency
+
+- **GIVEN** an MDS cluster with two distinct MDS members (`10.10.0.1` and `10.10.0.2`) resolved from `show-domains` or `show-mdss` hosting customer domains across both members
+- **WHEN** `DomainSyncCoordinator.ensure()` and `AMgmtClient` synchronize domains across the cluster
+- **THEN** domains hosted on `10.10.0.1` and `10.10.0.2` SHALL remain partitioned into distinct per-MDS-member groups with independent `domain_sync_concurrency`, `RateLimiter`, and `LoginGate` buckets
+
 
 ---
 
@@ -6329,9 +6412,9 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 
 **ID**: REQ-TRANS-007\
 **Intent**: Enforce unambiguous failure semantics and never double-execute non-idempotent Check Point commands after bytes leave the socket.\
-**Non-goals**: Timeout budget settings resolution (`REQ-CONFIG-004`).
+**Non-goals**: Timeout budget settings resolution (`REQ-CONFIG-004`) or bounded client-layer retries for read-only `show-*` commands (`REQ-TRANS-012`).
 
-`AMgmtClient` HTTPS transport SHALL enforce connect/read timeouts and `max_response_bytes` response-body limits, disable redirects (`allow_redirects=False`), classify `TransportError` (`phase="connect"` / `request_sent=False` before wire send, including `RateLimitTimeoutError`, vs `"read"` / `"post-send"` with `request_sent=True`), and never resend after `request_sent=True`.
+`AMgmtClient` HTTPS transport SHALL enforce connect/read timeouts and `max_response_bytes` limits, disable redirects (`allow_redirects=False`), classify `TransportError` (`phase="connect"` / `request_sent=False` before send, including `RateLimitTimeoutError`, vs `"read"` / `"post-send"` with `request_sent=True` and `retryable_readonly_read`), and never resend at the transport layer or via CMA failover after `request_sent=True`.
 
 #### Scenario: SCN-TRANS-007-1 — Socket connect or handshake timeout
 
@@ -6341,22 +6424,23 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 #### Scenario: SCN-TRANS-007-2 — Socket read timeout
 
 - **WHEN** waiting for the server's HTTP response exceeds the call's read timeout
-- **THEN** the transport SHALL raise `ApiTimeoutError` with `phase="read"`, `request_sent=True`, naming the server and command and warning that the command may still have executed
+- **THEN** the transport SHALL raise `ApiTimeoutError` with `phase="read"`, `request_sent=True`, `retryable_readonly_read=False`, naming the server and command and warning that the command may still have executed
 
 #### Scenario: SCN-TRANS-007-3 — Connection reset or broken pipe after request transmission never resends
 
 - **WHEN** the peer resets or closes the connection (`ConnectionResetError`, `BrokenPipeError`, `ServerDisconnectedError`, or post-connect `ClientOSError`) after request bytes were written
-- **THEN** the transport SHALL raise `TransportError` with `phase="post-send"` (`request_sent=True`), and neither the transport nor CMA failover recovery SHALL resend the request
+- **THEN** the transport SHALL close pooled sockets for `(host, port)` and raise `TransportError` with `phase="post-send"` and `request_sent=True`, never resending at the transport layer
+- **AND** mutating, session-lifecycle, and non-`show-*` commands, `BrokenPipeError`, and CMA failover recovery SHALL NEVER resend or switch servers after `request_sent=True`
 
 #### Scenario: SCN-TRANS-007-4 — HTTP redirects are never followed
 
 - **WHEN** the server responds with any `3xx` redirect status (`301`, `302`, `303`, `307`, `308`)
-- **THEN** the transport SHALL NOT follow the redirect (`allow_redirects=False`), SHALL NOT transmit `X-chkp-sid` or request bodies to `Location`, and SHALL fail the call immediately
+- **THEN** the transport SHALL NOT follow the redirect (`allow_redirects=False`), SHALL NOT transmit `X-chkp-sid` or request bodies to `Location`, and SHALL fail the call immediately with `retryable_readonly_read=False`
 
 #### Scenario: SCN-TRANS-007-5 — Oversized HTTP response body rejected before unbounded memory buffering
 
 - **WHEN** a server sends a response whose `Content-Length` header or streamed byte count exceeds `ArodonataSettings.max_response_bytes`
-- **THEN** `ApiTransport` SHALL abort reading at `max_response_bytes + 1` bytes, close the socket without pooling, raise `TransportError` with `phase="read"` (`request_sent=True`), and never automatically resend the request
+- **THEN** `ApiTransport` SHALL abort reading at `max_response_bytes + 1` bytes, close the socket without pooling, raise `TransportError` with `phase="read"`, `request_sent=True`, `retryable_readonly_read=False`, and never automatically resend the request
 
 ### Requirement: Atomic Multi-Key TOFU Binding and Cooldown-Safe Login Locking
 
@@ -6438,3 +6522,31 @@ Host-less (bare) SHA-256 entries configured in `ARODONATA_TLS_FINGERPRINTS` SHAL
 - **WHEN** `TrustPolicy` verifies a certificate matching that bare fingerprint on any managed `host:port`
 - **THEN** verification SHALL accept the certificate as a globally trusted cluster anchor without failing for missing per-host pin keys
 - **AND** an unknown certificate fingerprint on that host SHALL still be rejected with `ServerIdentityError`
+
+### Requirement: Bounded Fresh-Socket Retry for Read-Only Show Commands on Truncated Response Reads
+
+**ID**: REQ-TRANS-012\
+**Intent**: Prevent a single mid-stream HTTP payload truncation or peer disconnect during long `show-*` pagination from aborting an entire multi-thousand-object domain sync while preserving the C8 non-resend invariant for all non-read-only commands.\
+**Non-goals**: Retrying mutating or session-lifecycle commands, retrying socket read timeouts (`REQ-TRANS-007`), or changing keep-alive pool limits (`REQ-TRANS-004`).
+
+`AMgmtClient` SHALL allow bounded same-target fresh-socket retries (`settings.readonly_transport_retries`, default `2`, `0` disables) exclusively for strictly idempotent read-only `show-*` commands on `TransportError(retryable_readonly_read=True)` (`ClientPayloadError`/`TransferEncodingError`, `ServerDisconnectedError`, or `ConnectionResetError`), evicting pooled sockets, sending `Connection: close`, backing off outside `RateLimiter` slots, and preserving cached SIDs.
+
+#### Scenario: SCN-TRANS-012-1 — Truncated show-hosts page recovers transparently on a fresh non-pooled socket without restarting pagination
+
+- **GIVEN** `AMgmtClient.api_query("mds1", "show-hosts", ...)` paginating across multiple pages with `readonly_transport_retries=2`
+- **WHEN** a mid-listing page fails with `aiohttp.ClientPayloadError` (`TransferEncodingError`), `aiohttp.ServerDisconnectedError`, or `ConnectionResetError` during response read
+- **THEN** `ApiTransport` SHALL evict pooled sockets for `(host, port)` and raise `TransportError(request_sent=True, retryable_readonly_read=True)`
+- **AND** `AMgmtClient` SHALL release its `RateLimiter` slot, sleep a short jittered backoff, retry that exact page against the same target with a fresh non-pooled connection (`Connection: close`, never re-pooled) while preserving the cached read-only SID, and complete pagination without restarting from offset `0`
+
+#### Scenario: SCN-TRANS-012-2 — Mutating, session-lifecycle, and non-retryable commands never retry after request_sent=True
+
+- **GIVEN** `AMgmtClient.api_call()` with `readonly_transport_retries=2`
+- **WHEN** any mutating or non-`show-*` command (`add-host`, `set-host`, `delete-host`, `publish`, `discard`, `run-script`, `login`, `logout`, `keepalive`, `where-used`) encounters `ClientPayloadError`, `ServerDisconnectedError`, or `ConnectionResetError`, OR any `show-*` command encounters `ApiTimeoutError(phase="read")`, `BrokenPipeError`, `3xx` redirect, `max_response_bytes`, or `ServerIdentityError`
+- **THEN** `AMgmtClient` SHALL execute at most 1 attempt and propagate the error immediately without retrying or triggering CMA failover
+
+#### Scenario: SCN-TRANS-012-3 — Retry ceiling and disable switch bound show-* recovery attempts deterministically
+
+- **GIVEN** a `show-hosts` endpoint that fails persistently with `ClientPayloadError` (`TransferEncodingError`)
+- **WHEN** `AMgmtClient.api_call()` executes with `readonly_transport_retries=2` vs `readonly_transport_retries=0`
+- **THEN** `readonly_transport_retries=2` SHALL execute 3 total attempts (1 initial plus 2 fresh-socket retries) and raise `TransportError` with SIDs redacted in any retry warning logs
+- **AND** `readonly_transport_retries=0` SHALL execute exactly 1 attempt without retrying
