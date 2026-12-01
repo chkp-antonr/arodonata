@@ -12,7 +12,7 @@ from arodonata.client import ArodonataClient
 from arodonata.core.errors import sanitize_mapping
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import CANONICAL_ASSET_TYPES, CacheMode, SyncScope
-from arodonata.core.models.domains import DomainInfo
+from arodonata.core.models.domains import DomainInfo, resolve_domain_mds_host
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.rulebase import RulebaseLayerEntry, RulebaseType
 from arodonata.core.models.services import CPService
@@ -105,7 +105,12 @@ def _sign_plan(
     return hmac.new(hmac_key, payload, hashlib.sha256).hexdigest()
 
 
-def _serialize_domain(dom: DomainInfo, details_level: str = "standard") -> dict[str, Any]:
+def _serialize_domain(
+    dom: DomainInfo,
+    details_level: str = "standard",
+    *,
+    default_host: str | None = None,
+) -> dict[str, Any]:
     """Serialize `DomainInfo` preserving server-level fields (`servers`, `domain-type`, etc.) at `standard` / `full`."""
     level = (details_level or "standard").strip().lower()
     if level == "uid":
@@ -120,6 +125,7 @@ def _serialize_domain(dom: DomainInfo, details_level: str = "standard") -> dict[
     if dom.raw_data:
         base.update(sanitize_mapping(dom.raw_data))
 
+    eff_mds_ip = resolve_domain_mds_host(dom, default_host) if default_host else dom.active_mds_ip
     base.update(
         {
             "uid": dom.uid,
@@ -128,7 +134,7 @@ def _serialize_domain(dom: DomainInfo, details_level: str = "standard") -> dict[
             "domain_type": dom.domain_type,
             "mgmt_name": dom.mgmt_name,
             "active_ip": dom.active_ip,
-            "active_mds_ip": dom.active_mds_ip,
+            "active_mds_ip": eff_mds_ip,
             "standby_ips": list(dom.standby_ips),
             "servers": list(dom.servers) if dom.servers else base.get("servers", []),
             "is_global": dom.is_global,

@@ -392,7 +392,7 @@ HTTP-response domain failover during login MUST resolve switched targets through
 
 - **GIVEN** Check Point `show-domains` responses where `servers[]` carries `multi-domain-server` as a dict with `ipv4-address`/`ip-address`, a dict with only `name` or `uid`, a string MDS name or UID, a string IP literal, a `multi-domain-server-ip` field, dict-shaped `servers`, log-server alongside management-server entries, or omitted `multi-domain-server` paired with `show-mdss` (`full` or RBAC-fallback `standard`)
 - **WHEN** `DomainService` or `AMgmtClient` discovers and parses MDS domains
-- **THEN** discovery SHALL invoke `show-mdss` whenever any domain server lacks an inline MDS IP (falling back to `details-level="standard"` if `full` is RBAC-rejected), match by name (exact/case-insensitive), UID, or `show-mdss` `domains` membership, and prefer management servers over log servers
+- **THEN** discovery SHALL invoke `show-mdss` whenever a multi-domain response or a server declaring `multi-domain-server` lacks an inline MDS IP (skipping unnecessary `show-mdss` calls for single-object responses without `multi-domain-server`, and falling back to `details-level="standard"` if `full` is RBAC-rejected), match by name (exact/case-insensitive), UID, or `show-mdss` `domains` membership, and prefer management servers over log servers
 - **AND** each `DomainInfo.active_mds_ip` SHALL resolve to the hosting MDS member IP rather than the domain's per-CMA `active_ip`
 
 #### Scenario: SCN-SESS-020-2 — Unresolved MDS IP falls back to configured endpoint host and preserves per-MDS concurrency cap

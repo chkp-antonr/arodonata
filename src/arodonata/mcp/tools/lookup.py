@@ -109,7 +109,14 @@ def register_lookup_tools(
             cache_mode="force" if is_live else mode,
         )
         age = None if is_live else await _compute_cache_age(client, eff_mgmt, None, "domains", "*")
-        serialized = [_serialize_domain(d, details_level=details_level) for d in domains]
+        serialized = [
+            _serialize_domain(
+                d,
+                details_level=details_level,
+                default_host=(ep.host if (ep := client.settings.servers.get(d.mgmt_name)) is not None else None),
+            )
+            for d in domains
+        ]
         known_sids = await collect_known_sids(client, eff_mgmt)
         return json_tool_result(
             _build_page_envelope(
