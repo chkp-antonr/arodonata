@@ -33,6 +33,12 @@ class _ServiceLookupMixin(_HybridStateReaderBase):
                 types=[svc_type],
                 names=lookup_names,
             ),
+            global_cache_fetch_by_names=lambda lookup_names: self._cache.get_services(
+                mgmt_name=mgmt_name,
+                domain_name="Global",
+                types=[svc_type],
+                names=lookup_names,
+            ),
             parser=lambda raw: CPService.from_cp_dict(mgmt_name, domain_name, raw),
         )
 
@@ -55,6 +61,7 @@ class _ServiceLookupMixin(_HybridStateReaderBase):
             deleted_store=self._deleted_services,
             virtual_store=self._virtual_services,
             cache_fetch_by_uid=lambda: self._cache.get_service_by_uid(mgmt_name, domain_name, uid),
+            global_cache_fetch_by_uid=lambda: self._cache.get_service_by_uid(mgmt_name, "Global", uid),
             parser=lambda raw: CPService.from_cp_dict(mgmt_name, domain_name, raw),
         )
 

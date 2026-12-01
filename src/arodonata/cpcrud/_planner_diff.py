@@ -58,6 +58,15 @@ async def _lookup_error_action(
     )
 
 
+def _is_inherited_global_entity(domain_name: str, existing: CPObject | CPService) -> bool:
+    """Return `True` when `existing` is an inherited read-only Global entity viewed from a local domain."""
+    return bool(
+        domain_name
+        and domain_name != "Global"
+        and (existing.original_domain == "Global" or existing.domain_name == "Global")
+    )
+
+
 def _plan_entity_delete(
     *,
     action_id: str,
@@ -80,6 +89,29 @@ def _plan_entity_delete(
             outcome=Outcome.UNCHANGED,
             desired_spec=dict(spec),
             message=f"{entity_type} {display_name!r} is already absent.",
+        )
+    if _is_inherited_global_entity(domain_name, existing):
+        prior = (
+            _build_prior_service_state(existing)
+            if isinstance(existing, CPService)
+            else _build_prior_object_state(existing)
+        )
+        return _make_error_action(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation="delete",
+            object_type=entity_type,
+            name=existing.name,
+            requested_name=display_name,
+            resolved_name=existing.name,
+            target_uid=existing.uid,
+            prior_state=prior,
+            desired_spec=spec,
+            error=(
+                f"Cannot delete read-only inherited Global {entity_type} {existing.name!r} "
+                f"from local domain {domain_name!r}. Target the 'Global' domain to delete it."
+            ),
         )
     del_payload = _entity_wire_identity(existing)
     if isinstance(existing, CPService):
@@ -147,11 +179,7 @@ def _plan_value_conflict_action(
     res_map: dict[str, str],
 ) -> PlannedAction | None:
     if policy.on_ip_conflict == "error":
-        err_msg = (
-            f"{conflict_label} conflict for {entity_type} {req_name!r}: "
-            f"already exists as {matched.name!r} ({matched.uid}) and on_ip_conflict='error'."
-        )
-        return PlannedAction(
+        return _make_error_action(
             action_id=action_id,
             mgmt_name=mgmt_name,
             domain_name=domain_name,
@@ -161,10 +189,11 @@ def _plan_value_conflict_action(
             requested_name=req_name,
             resolved_name=req_name,
             target_uid=matched.uid,
-            outcome=Outcome.ERROR,
-            desired_spec=dict(spec),
-            message=err_msg,
-            error=err_msg,
+            desired_spec=spec,
+            error=(
+                f"{conflict_label} conflict for {entity_type} {req_name!r}: "
+                f"already exists as {matched.name!r} ({matched.uid}) and on_ip_conflict='error'."
+            ),
         )
     if policy.on_ip_conflict == "reuse":
         res_map[req_name] = matched.name
@@ -494,7 +523,22 @@ def _plan_existing_entity_diff[T: (CPObject, CPService)](
             desired_spec=spec,
             error=str(exc),
         )
-    if not diffs:
+    is_inherited_global = _is_inherited_global_entity(domain_name, existing)
+    if not diffs or (verb != "set" and policy.on_name_conflict == "reuse"):
+        is_reuse = bool(diffs)
+        if is_reuse:
+            diff_keys = ", ".join(sorted(diffs.keys()))
+            scope_lbl = "inherited Global " if is_inherited_global else ""
+            msg = (
+                f"Reuse existing {scope_lbl}{entity_type} {existing.name!r} without overwriting "
+                f"[{diff_keys}] (on_name_conflict='reuse')."
+            )
+        else:
+            msg = (
+                f"Reuse existing inherited Global {entity_type} {existing.name!r} (unchanged)."
+                if is_inherited_global
+                else f"{entity_type} {existing.name!r} is unchanged."
+            )
         return PlannedAction(
             action_id=action_id,
             mgmt_name=mgmt_name,
@@ -505,32 +549,51 @@ def _plan_existing_entity_diff[T: (CPObject, CPService)](
             requested_name=display_name,
             resolved_name=existing.name,
             target_uid=existing.uid,
-            outcome=Outcome.UNCHANGED,
-            prior_state=prior_state_fn(existing),
-            desired_spec=dict(spec),
-            message=f"{entity_type} {existing.name!r} is unchanged.",
-        )
-    if policy.on_name_conflict == "error":
-        diff_keys = ", ".join(sorted(diffs.keys()))
-        err_msg = (
-            f"Name conflict on {entity_type} {existing.name!r}: differs on [{diff_keys}] and on_name_conflict='error'."
-        )
-        return PlannedAction(
-            action_id=action_id,
-            mgmt_name=mgmt_name,
-            domain_name=domain_name,
-            operation=verb,
-            object_type=entity_type,
-            name=existing.name,
-            requested_name=display_name,
-            resolved_name=existing.name,
-            target_uid=existing.uid,
-            outcome=Outcome.ERROR,
+            outcome=Outcome.REUSE if is_reuse else Outcome.UNCHANGED,
             diffs=diffs,
             prior_state=prior_state_fn(existing),
             desired_spec=dict(spec),
-            message=err_msg,
-            error=err_msg,
+            message=msg,
+        )
+    diff_keys = ", ".join(sorted(diffs.keys()))
+    if policy.on_name_conflict == "error":
+        return _make_error_action(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation=verb,
+            object_type=entity_type,
+            name=existing.name,
+            requested_name=display_name,
+            resolved_name=existing.name,
+            target_uid=existing.uid,
+            diffs=diffs,
+            prior_state=prior_state_fn(existing),
+            desired_spec=spec,
+            error=(
+                f"Name conflict on {entity_type} {existing.name!r}: "
+                f"differs on [{diff_keys}] and on_name_conflict='error'."
+            ),
+        )
+    if is_inherited_global:
+        return _make_error_action(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation=verb,
+            object_type=entity_type,
+            name=existing.name,
+            requested_name=display_name,
+            resolved_name=existing.name,
+            target_uid=existing.uid,
+            diffs=diffs,
+            prior_state=prior_state_fn(existing),
+            desired_spec=spec,
+            error=(
+                f"Cannot update read-only inherited Global {entity_type} {existing.name!r} "
+                f"from local domain {domain_name!r} (differs on [{diff_keys}]). "
+                "Target the 'Global' domain to modify it, or use on_name_conflict='reuse' to reuse it as-is."
+            ),
         )
 
     update_payload.update(_entity_wire_identity(existing))

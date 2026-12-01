@@ -2703,3 +2703,361 @@ async def test_multidomain_plan_isolates_domain_name_resolutions_and_normalizes_
         assert by_dom[SYSTEM_DOMAIN_KEY].resolved_names == {}
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-024-1", "SCN-CPCRUD-024-2")
+@pytest.mark.asyncio
+async def test_planner_dns_domain_none_no_false_diff_and_on_name_conflict_reuse() -> None:
+    """`dns-domain` with `is_sub_domain=None` avoids false diffs, and `on_name_conflict='reuse'` reuses differing objects while explicit `set-group` proceeds."""
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        api = PlannerFakeApi()
+
+        await _seed_fresh_cache(
+            cache,
+            session_uid=api.published_uid,
+            objects=[
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="dd-none",
+                    name=".unknown.example",
+                    type="dns-domain",
+                    is_sub_domain=None,
+                ),
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="dd-baidu",
+                    name=".baidu.com",
+                    type="dns-domain",
+                    is_sub_domain=False,
+                ),
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="grp-allow",
+                    name="AllowedDomains",
+                    type="group",
+                    members=[],
+                    raw_data={"members": []},
+                ),
+            ],
+        )
+        planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")
+
+        # 1. Existing dns-domain with is_sub_domain=None under on_name_conflict="error" -> UNCHANGED, dependent set-group proceeds
+        plan_none = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "operations": [
+                    {
+                        "operation": "present",
+                        "type": "dns-domain",
+                        "name": ".unknown.example",
+                        "is_sub_domain": True,
+                        "on_name_conflict": "error",
+                    },
+                    {
+                        "operation": "set",
+                        "type": "group",
+                        "name": "AllowedDomains",
+                        "members": {"add": [".unknown.example"]},
+                    },
+                ],
+            }
+        )
+        assert plan_none.actions[0].outcome == Outcome.UNCHANGED
+        assert plan_none.actions[0].diffs == {}
+        assert plan_none.actions[1].outcome == Outcome.UPDATE
+        assert plan_none.actions[1].command == "set-group"
+        assert plan_none.actions[1].payload["members"] == {"add": [".unknown.example"]}
+
+        # 2. Existing dns-domain with is_sub_domain=False vs desired True under on_name_conflict="reuse" -> REUSE + explicit set-group proceeds
+        plan_reuse = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_name_conflict": "reuse",
+                "operations": [
+                    {
+                        "operation": "present",
+                        "type": "dns-domain",
+                        "name": ".baidu.com",
+                        "is_sub_domain": True,
+                    },
+                    {
+                        "operation": "set",
+                        "type": "group",
+                        "name": "AllowedDomains",
+                        "members": {"add": [".baidu.com"]},
+                    },
+                    {
+                        "operation": "present",
+                        "type": "access-rule",
+                        "layer": "Network",
+                        "name": "Allow Web",
+                        "comments": "different comment",
+                    },
+                ],
+            }
+        )
+        dd_act, grp_act, rule_act = plan_reuse.actions
+        assert dd_act.outcome == Outcome.REUSE
+        assert dd_act.command is None
+        assert dd_act.payload == {}
+        assert dd_act.target_uid == "dd-baidu"
+        assert "is-sub-domain" in dd_act.diffs
+        assert grp_act.outcome == Outcome.UPDATE
+        assert grp_act.command == "set-group"
+        assert grp_act.payload["members"] == {"add": [".baidu.com"]}
+        assert rule_act.outcome == Outcome.REUSE
+        assert rule_act.command is None
+        assert rule_act.payload == {}
+        assert "comments" in rule_act.diffs
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-025-2")
+@pytest.mark.asyncio
+async def test_planner_inherited_global_object_readonly_guard_and_reuse() -> None:
+    """Inherited `Global` objects cannot be mutated or deleted from local domains, but reuse cleanly under `on_name_conflict='reuse'`."""
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        api = PlannerFakeApi()
+
+        await _seed_fresh_cache(
+            cache,
+            session_uid=api.published_uid,
+            objects=[
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    original_domain="Global",
+                    uid="dd-global-baidu",
+                    name=".baidu.com",
+                    type="dns-domain",
+                    is_sub_domain=False,
+                ),
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Global",
+                    original_domain="Global",
+                    uid="dd-global-baidu",
+                    name=".baidu.com",
+                    type="dns-domain",
+                    is_sub_domain=False,
+                ),
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="grp-allow",
+                    name="AllowedDomains",
+                    type="group",
+                    members=[],
+                    raw_data={"members": []},
+                ),
+            ],
+        )
+        await cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Global",
+                scope="objects",
+                item_type="dns-domain",
+                last_session_uid=api.published_uid,
+                last_published_at=datetime(2026, 10, 24, 8, 0, 0),
+                status="ok",
+            )
+        )
+        planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")
+
+        # 1. Local domain present + on_name_conflict="reuse" -> Outcome.REUSE, dependent set-group proceeds
+        plan_reuse = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_name_conflict": "reuse",
+                "operations": [
+                    {"operation": "present", "type": "dns-domain", "name": ".baidu.com", "is_sub_domain": True},
+                    {
+                        "operation": "set",
+                        "type": "group",
+                        "name": "AllowedDomains",
+                        "members": {"add": [".baidu.com"]},
+                    },
+                ],
+            }
+        )
+        assert plan_reuse.actions[0].outcome == Outcome.REUSE
+        assert plan_reuse.actions[0].command is None
+        assert "Global" in plan_reuse.actions[0].message
+        assert plan_reuse.actions[1].outcome == Outcome.UPDATE
+        assert plan_reuse.actions[1].command == "set-group"
+
+        # 2. Local domain present + on_name_conflict="update" -> read-only Global Outcome.ERROR (no set-dns-domain)
+        plan_upd = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_name_conflict": "update",
+                "objects": [
+                    {"operation": "present", "type": "dns-domain", "name": ".baidu.com", "is_sub_domain": True},
+                ],
+            }
+        )
+        assert plan_upd.actions[0].outcome == Outcome.ERROR
+        assert plan_upd.actions[0].command is None
+        assert "read-only inherited Global" in (plan_upd.actions[0].error or "")
+
+        # 3. Local domain explicit set (even with root on_name_conflict="reuse") -> read-only Global Outcome.ERROR
+        plan_set = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_name_conflict": "reuse",
+                "objects": [
+                    {"operation": "set", "type": "dns-domain", "name": ".baidu.com", "is_sub_domain": True},
+                ],
+            }
+        )
+        assert plan_set.actions[0].outcome == Outcome.ERROR
+        assert "read-only inherited Global" in (plan_set.actions[0].error or "")
+
+        # 4. Local domain delete on inherited Global object -> read-only Global Outcome.ERROR
+        plan_del = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "objects": [
+                    {"operation": "delete", "type": "dns-domain", "name": ".baidu.com"},
+                ],
+            }
+        )
+        assert plan_del.actions[0].outcome == Outcome.ERROR
+        assert "read-only inherited Global" in (plan_del.actions[0].error or "")
+
+        # 5. Targeting domain="Global" directly allows set-dns-domain normally
+        plan_global = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Global",
+                "on_name_conflict": "update",
+                "objects": [
+                    {"operation": "present", "type": "dns-domain", "name": ".baidu.com", "is_sub_domain": True},
+                ],
+            }
+        )
+        assert plan_global.actions[0].outcome == Outcome.UPDATE
+        assert plan_global.actions[0].command == "set-dns-domain"
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-025-1")
+@pytest.mark.asyncio
+async def test_planner_recognizes_inherited_global_dns_domain_when_local_cache_is_fresh() -> None:
+    """Planner targeting a local domain with fresh local cache recognizes Global `dns-domain` objects without planning duplicate `add-dns-domain` or illegal `set-dns-domain`."""
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        api = PlannerFakeApi()
+
+        # Local "Corp" cache is fresh and has only the group; ".baidu.com" exists ONLY in "Global" cache
+        await _seed_fresh_cache(
+            cache,
+            session_uid=api.published_uid,
+            objects=[
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Global",
+                    original_domain="Global",
+                    uid="dd-global-only-baidu",
+                    name=".baidu.com",
+                    type="dns-domain",
+                    is_sub_domain=False,
+                ),
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="grp-allow",
+                    name="AllowedDomains",
+                    type="group",
+                    members=[],
+                    raw_data={"members": []},
+                ),
+            ],
+        )
+        await cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Global",
+                scope="objects",
+                item_type="dns-domain",
+                last_session_uid=api.published_uid,
+                last_published_at=datetime(2026, 10, 24, 8, 0, 0),
+                status="ok",
+            )
+        )
+
+        planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")
+        plan = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_name_conflict": "reuse",
+                "operations": [
+                    {
+                        "operation": "present",
+                        "type": "dns-domain",
+                        "name": ".baidu.com",
+                        "is_sub_domain": True,
+                    },
+                    {
+                        "operation": "set",
+                        "type": "group",
+                        "name": "AllowedDomains",
+                        "members": {"add": [".baidu.com"]},
+                    },
+                ],
+            }
+        )
+
+        # Plan.domain_stamps stays scoped to targeted local domain ("mds1:Global" is internal to reader)
+        assert set(plan.domain_stamps.keys()) == {"mds1:Corp"}
+        dd_act, grp_act = plan.actions
+        assert dd_act.outcome == Outcome.REUSE
+        assert dd_act.command is None
+        assert dd_act.target_uid == "dd-global-only-baidu"
+        assert grp_act.outcome == Outcome.UPDATE
+        assert grp_act.command == "set-group"
+        assert grp_act.payload["members"] == {"add": [".baidu.com"]}
+
+        # Under on_name_conflict="update", it fails closed as read-only Global instead of planning add-dns-domain or set-dns-domain
+        plan_upd = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_name_conflict": "update",
+                "objects": [
+                    {
+                        "operation": "present",
+                        "type": "dns-domain",
+                        "name": ".baidu.com",
+                        "is_sub_domain": True,
+                    }
+                ],
+            }
+        )
+        assert plan_upd.actions[0].outcome == Outcome.ERROR
+        assert plan_upd.actions[0].command is None
+        assert "read-only inherited Global" in (plan_upd.actions[0].error or "")
+    finally:
+        await db.close()

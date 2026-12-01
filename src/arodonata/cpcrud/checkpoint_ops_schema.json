@@ -105,7 +105,7 @@
   "definitions": {
     "NameConflictPolicy": {
       "type": "string",
-      "enum": ["update", "error"]
+      "enum": ["update", "reuse", "error"]
     },
     "IpConflictPolicy": {
       "type": "string",

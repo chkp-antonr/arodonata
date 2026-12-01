@@ -259,3 +259,168 @@ def test_nested_inline_groups_and_site_group_disambiguation() -> None:
     site_url = parse_object_expression("PortalSite(https://portal.example.com)")
     assert site_url["type"] == "application-site"
     assert site_url["url-list"] == ["https://portal.example.com"]
+
+
+@pytest.mark.spec("SCN-CPCRUD-026-1")
+def test_custom_name_shorthand_for_objects_and_services() -> None:
+    """`<CustomName>:<Value>` assigns explicit names across hosts, ranges, networks, wildcard app-sites, and services."""
+    host_v4 = parse_object_expression("MyHost:10.1.1.1")
+    host_v6 = parse_object_expression("MyHostV6:2001:db8::1")
+    rng_short = parse_object_expression("MyRange:192.168.1.1-3")
+    rng_full = parse_object_expression("MyRange:192.168.1.1-192.168.1.3")
+    net_cidr = parse_object_expression("MyNet:10.1.1.0/24")
+    site_star = parse_object_expression("MySite:*example.com")
+    site_stardot = parse_object_expression("MySite:*.example.com")
+
+    assert host_v4 == {"type": "host", "name": "MyHost", "ipv4-address": "10.1.1.1"}
+    assert host_v6 == {"type": "host", "name": "MyHostV6", "ipv6-address": "2001:db8::1"}
+    assert rng_short == {
+        "type": "address-range",
+        "name": "MyRange",
+        "ipv4-address-first": "192.168.1.1",
+        "ipv4-address-last": "192.168.1.3",
+    }
+    assert rng_full == rng_short
+    assert net_cidr == {"type": "network", "name": "MyNet", "subnet4": "10.1.1.0", "mask-length4": 24}
+    assert site_star == {
+        "type": "application-site",
+        "name": "MySite",
+        "primary-category": "Custom_Application_Site",
+        "urls-defined-as-regular-expression": True,
+        "url-list": [r"\/example\.com", r"\.example\.com"],
+    }
+    assert site_stardot == site_star
+
+    svc_https_slash = parse_service_expression("MyHTTPS:tcp/8443")
+    svc_https_under = parse_service_expression("MyHTTPS:tcp_8443")
+    svc_dns = parse_service_expression("MyDNS:udp/53")
+    svc_dns_under = parse_service_expression("MyDNS:udp_53")
+    svc_ping = parse_service_expression("MyPing:icmp/8")
+    svc_ping_code = parse_service_expression("MyPing:icmp/8/0")
+    svc_ping_under = parse_service_expression("MyPing:icmp_8_0")
+
+    assert svc_https_slash == {"type": "service-tcp", "name": "MyHTTPS", "port": "8443"}
+    assert svc_https_under == svc_https_slash
+    assert svc_dns == {"type": "service-udp", "name": "MyDNS", "port": "53"}
+    assert svc_dns_under == svc_dns
+    assert svc_ping == {"type": "service-icmp", "name": "MyPing", "icmp-type": 8}
+    assert svc_ping_code == {"type": "service-icmp", "name": "MyPing", "icmp-type": 8, "icmp-code": 0}
+    assert svc_ping_under == svc_ping_code
+
+    template = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Corp",
+        "objects": [host_v4, host_v6, rng_short, net_cidr, site_star],
+        "services": [svc_https_slash, svc_dns, svc_ping, svc_ping_code],
+    }
+    assert validate_template(template) == []
+
+
+@pytest.mark.spec("SCN-CPCRUD-026-2")
+def test_expand_group_expression_with_custom_named_and_mixed_members() -> None:
+    """`expand_group_expression` and `parse_group_expression` handle mixed custom-named, standard, and existing members."""
+    objs, grp = expand_group_expression("AppGrp(MyRange:192.168.1.1-3, Existing_Host, 10.1.1.1)")
+    assert grp == {
+        "type": "group",
+        "name": "grpAppGrp",
+        "members": ["MyRange", "Existing_Host", "Host_10.1.1.1"],
+    }
+    assert objs == [
+        {
+            "type": "address-range",
+            "name": "MyRange",
+            "ipv4-address-first": "192.168.1.1",
+            "ipv4-address-last": "192.168.1.3",
+        },
+        {
+            "type": "host",
+            "name": "Host_10.1.1.1",
+            "ipv4-address": "10.1.1.1",
+        },
+    ]
+    assert parse_group_expression("AppGrp(MyRange:192.168.1.1-3, Existing_Host, 10.1.1.1)") == grp
+    assert validate_template({"version": 1, "mgmt_name": "mds1", "objects": objs, "groups": [grp]}) == []
+
+
+@pytest.mark.spec("SCN-CPCRUD-026-3")
+def test_custom_name_shorthand_collision_guards_and_invalid_names() -> None:
+    """Collision guards preserve IPv6, protocol shorthand, and colon-containing refs while rejecting invalid custom names."""
+    # IPv6 literals remain auto-named IPv6 hosts
+    assert parse_object_expression("2001:db8::1") == {
+        "type": "host",
+        "name": "Host_2001_db8__1",
+        "ipv6-address": "2001:db8::1",
+    }
+    assert parse_object_expression("::1") == {
+        "type": "host",
+        "name": "Host___1",
+        "ipv6-address": "::1",
+    }
+    assert parse_object_expression("fe80::1") == {
+        "type": "host",
+        "name": "Host_fe80__1",
+        "ipv6-address": "fe80::1",
+    }
+    assert parse_object_expression("Host_2001:db8::1") == {
+        "type": "host",
+        "name": "Host_2001_db8__1",
+        "ipv6-address": "2001:db8::1",
+    }
+
+    # Standard protocol shorthand remains auto-named
+    assert parse_service_expression("tcp:443") == {"type": "service-tcp", "name": "TCP_443", "port": "443"}
+    assert parse_service_expression("udp:53") == {"type": "service-udp", "name": "UDP_53", "port": "53"}
+    assert parse_service_expression("icmp:8") == {"type": "service-icmp", "name": "ICMP_8", "icmp-type": 8}
+    assert parse_service_expression("icmp:8:0") == {
+        "type": "service-icmp",
+        "name": "ICMP_8_0",
+        "icmp-type": 8,
+        "icmp-code": 0,
+    }
+
+    # Colon-containing existing references whose RHS is not a shorthand expression fall back cleanly inside groups
+    objs, grp = expand_group_expression("LegacyGrp(Legacy:WebServer, MyHost:10.1.1.1)")
+    assert grp == {"type": "group", "name": "grpLegacyGrp", "members": ["Legacy:WebServer", "MyHost"]}
+    assert objs == [{"type": "host", "name": "MyHost", "ipv4-address": "10.1.1.1"}]
+
+    # URLs, invalid custom names, reserved keywords, nested custom names, and custom-named dns-domain are rejected
+    for bad_obj in (
+        "https://example.com",
+        "http://10.1.1.1",
+        ":10.1.1.1",
+        "   :10.1.1.1",
+        "My Host:10.1.1.1",
+        "MyHost :10.1.1.1",
+        "MyHost: 10.1.1.1",
+        ".bad:10.1.1.1",
+        "bad/name:10.1.1.1",
+        "bad*name:10.1.1.1",
+        "bad(name):10.1.1.1",
+        "tcp:10.1.1.1",
+        "UDP:10.1.1.1",
+        "icmp:10.1.1.1",
+        "MyDom:.example.com",
+        "A:B:10.1.1.1",
+        "Legacy:NotAnIp",
+    ):
+        with pytest.raises(ValidationError):
+            parse_object_expression(bad_obj)
+
+    for bad_svc in (
+        "https://example.com",
+        ":tcp/443",
+        "My Svc:tcp/443",
+        "MySvc: tcp/443",
+        ".bad:tcp/443",
+        "bad/name:tcp/443",
+        "bad*name:tcp/443",
+        "bad(name):tcp/443",
+        "tcp:tcp/443",
+        "udp:udp/53",
+        "icmp:icmp/8",
+        "icmp_bad",
+        "MySvc:not_a_service",
+    ):
+        with pytest.raises(ValidationError):
+            parse_service_expression(bad_svc)

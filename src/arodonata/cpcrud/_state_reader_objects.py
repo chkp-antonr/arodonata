@@ -40,6 +40,12 @@ class _ObjectLookupMixin(_HybridStateReaderBase):
                 types=[obj_type],
                 names=lookup_names,
             ),
+            global_cache_fetch_by_names=lambda lookup_names: self._cache.get_objects(
+                mgmt_name=mgmt_name,
+                domain_name="Global",
+                types=[obj_type],
+                names=lookup_names,
+            ),
             parser=lambda raw: CPObject.from_cp_dict(mgmt_name, domain_name, raw),
             allow_dot_domain_fallback=True,
         )
@@ -63,6 +69,7 @@ class _ObjectLookupMixin(_HybridStateReaderBase):
             deleted_store=self._deleted_objects,
             virtual_store=self._virtual_objects,
             cache_fetch_by_uid=lambda: self._cache.get_object_by_uid(mgmt_name, domain_name, uid),
+            global_cache_fetch_by_uid=lambda: self._cache.get_object_by_uid(mgmt_name, "Global", uid),
             parser=lambda raw: CPObject.from_cp_dict(mgmt_name, domain_name, raw),
         )
 

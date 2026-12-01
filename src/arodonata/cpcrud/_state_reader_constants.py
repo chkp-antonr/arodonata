@@ -5,10 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from arodonata.core.errors import ArodonataError
+from arodonata.core.context import SYSTEM_DOMAIN_KEY
+from arodonata.core.errors import ArodonataError, ValidationError
 from arodonata.core.errors import is_not_found_error as is_not_found_error
 from arodonata.core.models.common import to_naive_utc
 from arodonata.core.models.domains import DomainSyncState
+from arodonata.core.models.objects import CPObject
+from arodonata.core.models.services import CPService
+from arodonata.core.primitives import mask_to_prefix_len
 from arodonata.cpcrud.models import DomainStamp
 
 OBJECT_ITEM_TYPES: frozenset[str] = frozenset(
@@ -135,3 +139,171 @@ def _sync_state_matches_stamp(
 
     # Require at least one non-None identifier on the stamp to trust the cache
     return stamp.last_session_uid is not None or stamp.last_published_at is not None
+
+
+def normalize_mask_length(
+    mask_length: int | float | str | None,
+    subnet_mask: str | None = None,
+    *,
+    strict: bool = False,
+) -> int | None:
+    """Normalize a mask length or dotted-quad subnet mask into an integer prefix length (0..32).
+
+    When `strict=True`, explicitly supplied invalid `mask_length` or `subnet_mask` values raise
+    `ValidationError` instead of silently returning `None`.
+    """
+    if mask_length is not None:
+        parsed = mask_to_prefix_len(mask_length)
+        if parsed is not None:
+            return parsed
+        if strict:
+            raise ValidationError(
+                f"Invalid IPv4 mask_length4 value {mask_length!r}: expected prefix length 0..32 or contiguous netmask."
+            )
+    if subnet_mask is not None and str(subnet_mask).strip():
+        parsed_sub = mask_to_prefix_len(subnet_mask, allow_prefix_int=False)
+        if parsed_sub is not None:
+            return parsed_sub
+        if strict:
+            raise ValidationError(
+                f"Invalid IPv4 subnet_mask value {subnet_mask!r}: expected contiguous dotted-quad netmask."
+            )
+    return None
+
+
+def _is_local_mdsm_domain(domain_name: str) -> bool:
+    """Return `True` when `domain_name` identifies a local MDSM domain eligible for `Global` inheritance."""
+    return bool(domain_name) and domain_name not in ("Global", SYSTEM_DOMAIN_KEY)
+
+
+def _apply_fetched_entity_overlay[T: (CPObject, CPService)](
+    entity_type: str,
+    fetched: T | None,
+    del_set: set[str],
+    virt_map: dict[str, T],
+) -> T | None:
+    """Reconcile a fetched cache/API entity against intra-plan virtual updates and deletions."""
+    if fetched is None:
+        return None
+    if fetched.uid and f"uid:{fetched.uid}" in del_set:
+        return None
+    if fetched.uid and (uid_override := virt_map.get(f"uid:{fetched.uid}")) is not None:
+        return uid_override
+    if f"name:{entity_type}:{fetched.name}" in del_set:
+        return None
+    if (name_override := virt_map.get(f"name:{entity_type}:{fetched.name}")) is not None:
+        return name_override
+    return fetched
+
+
+def _apply_live_entity_overlay[T: (CPObject, CPService)](
+    entity_type: str,
+    domain_name: str,
+    parsed: T,
+    del_set: set[str],
+    virt_map: dict[str, T],
+    global_del_set: set[str],
+    global_virt_map: dict[str, T],
+) -> T | None:
+    """Apply `Global` (when inherited) and local intra-plan overlays to a live-fetched entity."""
+    eff: T | None = parsed
+    if _is_local_mdsm_domain(domain_name) and parsed.original_domain == "Global":
+        eff = _apply_fetched_entity_overlay(entity_type, parsed, global_del_set, global_virt_map)
+        if eff is None:
+            return None
+    return _apply_fetched_entity_overlay(entity_type, eff, del_set, virt_map)
+
+
+def _match_cached_names[T: (CPObject, CPService)](
+    entity_type: str,
+    requested_name: str,
+    lookup_names: Sequence[str],
+    items: Sequence[T],
+    del_set: set[str],
+    virt_map: dict[str, T],
+) -> T | None:
+    """Resolve the highest-priority name in `lookup_names` from cached `items` and overlay maps."""
+    for target_name in lookup_names:
+        if target_name != requested_name:
+            if f"name:{entity_type}:{target_name}" in del_set:
+                return None
+            if (dot_virt := virt_map.get(f"name:{entity_type}:{target_name}")) is not None:
+                return dot_virt
+        for item in items:
+            if (
+                item.name == target_name
+                and (resolved := _apply_fetched_entity_overlay(entity_type, item, del_set, virt_map)) is not None
+            ):
+                return resolved
+    return None
+
+
+def _merge_entity_overlay[T: (CPObject, CPService)](
+    entity_type: str,
+    base_list: list[T],
+    del_set: set[str],
+    virt_map: dict[str, T],
+) -> list[T]:
+    """Merge intra-plan virtual creations, updates, and deletions onto `base_list`."""
+    result: list[T] = []
+    seen_names: set[str] = set()
+    for item in base_list:
+        if (item.uid and f"uid:{item.uid}" in del_set) or f"name:{entity_type}:{item.name}" in del_set:
+            continue
+        override = (virt_map.get(f"uid:{item.uid}") if item.uid else None) or virt_map.get(
+            f"name:{entity_type}:{item.name}"
+        )
+        eff = override if override is not None else item
+        if eff.name not in seen_names:
+            result.append(eff)
+            seen_names.add(eff.name)
+
+    for key, virt_item in virt_map.items():
+        if key.startswith(f"name:{entity_type}:") and virt_item.name not in seen_names:
+            result.append(virt_item)
+            seen_names.add(virt_item.name)
+
+    return result
+
+
+def _record_virtual_entity[T: (CPObject, CPService)](
+    virtual_store: dict[tuple[str, str], dict[str, T]],
+    deleted_store: dict[tuple[str, str], set[str]],
+    entity: T,
+    *,
+    previous_name: str | None = None,
+) -> None:
+    """Record a virtual entity creation or update in `(virtual_store, deleted_store)`."""
+    dom_key = (entity.mgmt_name, entity.domain_name)
+    bucket = virtual_store.setdefault(dom_key, {})
+    deleted = deleted_store.setdefault(dom_key, set())
+    if previous_name and previous_name != entity.name:
+        deleted.add(f"name:{entity.type}:{previous_name}")
+        bucket.pop(f"name:{entity.type}:{previous_name}", None)
+    bucket[f"name:{entity.type}:{entity.name}"] = entity
+    if entity.uid:
+        bucket[f"uid:{entity.uid}"] = entity
+        deleted.discard(f"uid:{entity.uid}")
+    deleted.discard(f"name:{entity.type}:{entity.name}")
+
+
+def _record_virtual_entity_delete(
+    virtual_store: dict[tuple[str, str], dict[str, Any]],
+    deleted_store: dict[tuple[str, str], set[str]],
+    mgmt_name: str,
+    domain_name: str,
+    *,
+    entity_type: str,
+    name: str | None = None,
+    uid: str | None = None,
+) -> None:
+    """Record a virtual entity deletion in `(virtual_store, deleted_store)`."""
+    dom_key = (mgmt_name, domain_name)
+    bucket = virtual_store.setdefault(dom_key, {})
+    deleted = deleted_store.setdefault(dom_key, set())
+    if name:
+        deleted.add(f"name:{entity_type}:{name}")
+        bucket.pop(f"name:{entity_type}:{name}", None)
+    if uid:
+        deleted.add(f"uid:{uid}")
+        bucket.pop(f"uid:{uid}", None)

@@ -1376,7 +1376,7 @@ Before inspecting any objects or rules, `Planner` queries `show-last-published-s
 
 `HybridStateReader` serves object, service, and rule lookups using a tiered strategy:
 
-- **Cache Hit (Fast Path)**: If `arodonata_domain_sync_state` for `(mgmt_name, domain, scope, item_type)` matches the planner's `DomainStamp` (`last_published_at` and `last_session_uid`), lookups (`host`, `network`, `address-range`, `group`, `dns-domain`, `application-site`, `service-tcp`, `service-udp`, `service-icmp`, etc.) resolve directly from `arodonata_objects` and `arodonata_services` in local SQL.
+- **Cache Hit (Fast Path) & Inherited `Global` Fallback**: If `arodonata_domain_sync_state` for `(mgmt_name, domain, scope, item_type)` matches the planner's `DomainStamp` (`last_published_at` and `last_session_uid`), lookups (`host`, `network`, `address-range`, `group`, `dns-domain`, `application-site`, `service-tcp`, `service-udp`, `service-icmp`, etc.) resolve directly from `arodonata_objects` and `arodonata_services` in local SQL. For local MDSM domains (`domain` non-empty and not `"Global"` / `"System Data"`), a fresh local cache miss automatically falls back to inherited `"Global"` entities (via fresh `"Global"` cache or live local-domain lookup) so inherited objects are recognized instead of duplicated.
 - **Targeted Cold-Cache API Lookup**: When local cache is cold or stale, `HybridStateReader` first issues targeted `show-objects` queries (`filter` + `ip-only=True`)—with `application-site` value-matching using normalized `url-list` keys (`normalize_app_site_url_key`)—before falling back to full paginated `api_query` (`show-hosts`, `show-services-tcp`, etc.) only when necessary (e.g., `generic_err_command_not_recognized` or ICMP type/code lookups).
 - **Intra-Plan Virtual State Overlay**: Each `plan()` call instantiates a fresh `HybridStateReader` whose virtual overlay tracks objects, services, and groups planned earlier in the same template so downstream groups and rules see newly planned members immediately.
 - **Fail-Closed Lookup Errors**: Transport or API errors during state lookup raise `StateLookupError` and produce `Outcome.ERROR` (plus `Outcome.SKIPPED_DEPENDENCY` on dependent groups/rules) rather than falsely assuming an object is missing and planning a duplicate `CREATE`.
@@ -1385,9 +1385,10 @@ Before inspecting any objects or rules, `Planner` queries `show-last-published-s
 
 When planning an object or service:
 
-- **`on_name_conflict: "update" | "error"`**:
-  - If an object with the same `name` exists with identical desired fields → `Outcome.UNCHANGED` (`no-op`).
-  - If fields differ and `on_name_conflict="update"` → `Outcome.UPDATE` with field-level `FieldChange` diffs.
+- **`on_name_conflict: "update" | "reuse" | "error"`**:
+  - If an object with the same `name` exists with identical desired fields (or a `dns-domain` has unknown cached `is_sub_domain=None`) → `Outcome.UNCHANGED` (`no-op`).
+  - If fields differ on `operation: "present"` and `on_name_conflict="reuse"` → `Outcome.REUSE` with zero writes, preserving existing attributes (including read-only inherited `Global` objects) while explicit `operation: "set"` steps proceed normally.
+  - If fields differ and `on_name_conflict="update"` → `Outcome.UPDATE` with field-level `FieldChange` diffs (unless the target is a read-only inherited `Global` object in a local domain, which fails closed with `Outcome.ERROR`).
   - If fields differ and `on_name_conflict="error"` → `Outcome.ERROR`.
 - **`on_ip_conflict: "reuse" | "create_new" | "error"`**:
   - Evaluated when no object has the requested `name`, but an existing object in the domain already owns the same IPv4/IPv6 value, CIDR subnet, IP range, port/ICMP tuple, DNS FQDN, or `application-site` URL set:
@@ -1412,7 +1413,7 @@ When `await client.cpcrud.apply(plan, force=False)` runs:
 
 ### 6. Shorthand Expression Parser (`expressions.py`)
 
-`arodonata.cpcrud.expressions` parses concise operator strings into normalized Check Point object/service dictionaries using `NamingPrefixes`: `parse_object_expression()`, `parse_service_expression()`, `parse_group_expression()`, `expand_group_expression()`, `parse_app_site_expression()`, `parse_range_token()`, `normalize_wildcard_domain()`, and `wildcard_domain_to_cp_regex_urls()` (covering hosts, CIDRs, short IP ranges like `10.1.1.1-9`, `tcp/udp/icmp` tokens, DNS sub-domains, wildcard `application-site` regex URLs, and nested group trees).
+`arodonata.cpcrud.expressions` parses concise operator strings into normalized Check Point object/service dictionaries using `NamingPrefixes` or explicit `<CustomName>:<Value>` overrides (e.g., `MyHost:10.1.1.1`, `MyRange:192.168.1.1-3`, `MyNet:10.1.1.0/24`, `MySite:*example.com`, `MyHTTPS:tcp/8443`, `MyPing:icmp/8/0`, with collision guards preserving IPv6 literals, `tcp:443`/`udp:53`/`icmp:8:0`, URLs, and colon-containing existing references): `parse_object_expression()`, `parse_service_expression()`, `parse_group_expression()`, `expand_group_expression()`, `parse_app_site_expression()`, `parse_range_token()`, `normalize_wildcard_domain()`, and `wildcard_domain_to_cp_regex_urls()` (covering hosts, CIDRs, short IP ranges like `10.1.1.1-9`, `tcp/udp/icmp` tokens, DNS sub-domains, wildcard `application-site` regex URLs, and nested group trees).
 
 ### 7. Incremental Group & Rule Cell Deltas (`DiffSafetyError`)
 
@@ -2913,6 +2914,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **cpcrud**: Added non-destructive `on_name_conflict="reuse"` (`NameConflictPolicy = Literal["update", "reuse", "error"]`) across `checkpoint_ops_schema.json`, `models.py`, and entity/rule planning so `present` operations reuse differing existing entities as `Outcome.REUSE` without overwriting attributes while explicit `set` steps proceed normally (`REQ-CPCRUD-024`), added inherited `Global` lookup fallback on fresh local MDSM domain caches in `HybridStateReader` alongside read-only local-domain mutation/deletion guards (`REQ-CPCRUD-025`), and added `<CustomName>:<Value>` shorthand syntax across `parse_object_expression`, `parse_service_expression`, and `expand_group_expression` / `parse_group_expression` with strict IPv6/protocol/URL collision guards (`REQ-CPCRUD-026`).
 - **transport,sessions,sync,config**: Hardened multi-domain bulk object sync resilience (`REQ-TRANS-007`, `REQ-TRANS-012`, `REQ-SESS-020`, `REQ-CACHE-025`, `REQ-CONFIG-012`): bounded fresh-socket retry (`readonly_transport_retries`, default `2`) for strictly idempotent `show-*` commands on mid-stream HTTP payload truncation or peer disconnect (`ClientPayloadError`/`TransferEncodingError`, `ServerDisconnectedError`, `ConnectionResetError`) while strictly preserving C8 non-resend safety; hardened R80.40–R82 `show-domains`/`show-mdss` `active_mds_ip` resolution with non-CMA `endpoint.host` fallback and legacy poisoned-row guard across `DomainSyncCoordinator`, `RateLimiter`, and `LoginGate`; accurate `LockAcquisitionError` active holder diagnostics (`holder_owner_id`, `holder_expires_at`, `requester_owner_id`); and optional deadlock-free cross-worker wait/coalescing (`sync_lock_wait_timeout`, default `0.0`).
 - **objects,search,testing**: Added `application-site`, `application-site-category`, and `application-site-group` object sync, cache mapping (`additional_categories`), URL regex unescaping/search matching, and mock/replay emulator support.
 - **testing,coverage**: Added branch-coverage configuration (`[tool.coverage.run]` / `[tool.coverage.report]` with `branch = true` and `fail_under = 90`), `scripts/check_branch_coverage.py` pure branch-coverage gate CLI, and expanded unit test suites across core, adapters, storage, CPCRUD, rulebase, topology, reports, search, API reference, and MCP modules.
@@ -2923,6 +2925,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cpcrud**: Prevented spurious `is-sub-domain` diffs in `compute_object_diff()` when cached `dns-domain` rows have `is_sub_domain=None`, eliminating false `on_name_conflict="error"` failures and cascading `SKIPPED_DEPENDENCY` on dependent `set-group` or rule actions (`REQ-CPCRUD-024`).
 - **integration-tests**: Updated the `throttled_once` transport mock in `tests/integration/b3/test_throttling.py` to accept and forward `session_scope` and `tls_identity_host` keyword arguments.
 
 ## v2.7.4 (2026-11-28)

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **cpcrud**: Added non-destructive `on_name_conflict="reuse"` (`NameConflictPolicy = Literal["update", "reuse", "error"]`) across `checkpoint_ops_schema.json`, `models.py`, and entity/rule planning so `present` operations reuse differing existing entities as `Outcome.REUSE` without overwriting attributes while explicit `set` steps proceed normally (`REQ-CPCRUD-024`), added inherited `Global` lookup fallback on fresh local MDSM domain caches in `HybridStateReader` alongside read-only local-domain mutation/deletion guards (`REQ-CPCRUD-025`), and added `<CustomName>:<Value>` shorthand syntax across `parse_object_expression`, `parse_service_expression`, and `expand_group_expression` / `parse_group_expression` with strict IPv6/protocol/URL collision guards (`REQ-CPCRUD-026`).
 - **transport,sessions,sync,config**: Hardened multi-domain bulk object sync resilience (`REQ-TRANS-007`, `REQ-TRANS-012`, `REQ-SESS-020`, `REQ-CACHE-025`, `REQ-CONFIG-012`): bounded fresh-socket retry (`readonly_transport_retries`, default `2`) for strictly idempotent `show-*` commands on mid-stream HTTP payload truncation or peer disconnect (`ClientPayloadError`/`TransferEncodingError`, `ServerDisconnectedError`, `ConnectionResetError`) while strictly preserving C8 non-resend safety; hardened R80.40–R82 `show-domains`/`show-mdss` `active_mds_ip` resolution with non-CMA `endpoint.host` fallback and legacy poisoned-row guard across `DomainSyncCoordinator`, `RateLimiter`, and `LoginGate`; accurate `LockAcquisitionError` active holder diagnostics (`holder_owner_id`, `holder_expires_at`, `requester_owner_id`); and optional deadlock-free cross-worker wait/coalescing (`sync_lock_wait_timeout`, default `0.0`).
 - **objects,search,testing**: Added `application-site`, `application-site-category`, and `application-site-group` object sync, cache mapping (`additional_categories`), URL regex unescaping/search matching, and mock/replay emulator support.
 - **testing,coverage**: Added branch-coverage configuration (`[tool.coverage.run]` / `[tool.coverage.report]` with `branch = true` and `fail_under = 90`), `scripts/check_branch_coverage.py` pure branch-coverage gate CLI, and expanded unit test suites across core, adapters, storage, CPCRUD, rulebase, topology, reports, search, API reference, and MCP modules.
@@ -19,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cpcrud**: Prevented spurious `is-sub-domain` diffs in `compute_object_diff()` when cached `dns-domain` rows have `is_sub_domain=None`, eliminating false `on_name_conflict="error"` failures and cascading `SKIPPED_DEPENDENCY` on dependent `set-group` or rule actions (`REQ-CPCRUD-024`).
 - **integration-tests**: Updated the `throttled_once` transport mock in `tests/integration/b3/test_throttling.py` to accept and forward `session_scope` and `tls_identity_host` keyword arguments.
 
 ## v2.7.4 (2026-11-28)

@@ -6522,14 +6522,7 @@ Plan an `access-rule`, `nat-rule`, `https-rule`, or `threat-rule` operation.
 
 Shared constants, overlay helpers, and base state reader (`arodonata.cpcrud._state_reader_common`).
 
-#### Module-Level Functions
-
-##### `def normalize_mask_length(mask_length: int | float | str | None, subnet_mask: str | None = None, *, strict: bool = False) -> int | None`
-
-Normalize a mask length or dotted-quad subnet mask into an integer prefix length (0..32).
-
-When `strict=True`, explicitly supplied invalid `mask_length` or `subnet_mask` values raise
-`ValidationError` instead of silently returning `None`.
+_No public classes or functions in this module._
 
 ### `arodonata/cpcrud/_state_reader_constants.py`
 
@@ -6544,6 +6537,13 @@ Return canonical comparison key for an `application-site` URL entry (case-folded
 ##### `def match_deleted_entity_overlay(*, uid: str | None, name: str | None, entity_type: str | None, virt_objects: Mapping[str, Any], virt_services: Mapping[str, Any], del_objects: set[str], del_services: set[str], rule_buckets: Sequence[tuple[set[str], Mapping[str, Any]]]) -> bool`
 
 Return `True` when `(uid, name, entity_type)` resolves as virtually deleted in overlay state.
+
+##### `def normalize_mask_length(mask_length: int | float | str | None, subnet_mask: str | None = None, *, strict: bool = False) -> int | None`
+
+Normalize a mask length or dotted-quad subnet mask into an integer prefix length (0..32).
+
+When `strict=True`, explicitly supplied invalid `mask_length` or `subnet_mask` values raise
+`ValidationError` instead of silently returning `None`.
 
 #### class `StateLookupError(ArodonataError)`
 
@@ -6691,7 +6691,7 @@ Parse `*domain`, `*.domain`, or `SiteName(*d1, *.d2)` into a CPCRUD `application
 
 ##### `def parse_service_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]`
 
-Parse TCP, UDP, or ICMP shorthand service expressions into CPCRUD `ServiceOperation` dicts.
+Parse TCP, UDP, or ICMP shorthand service expressions (including `<CustomName>:<Value>`) into CPCRUD dicts.
 
 ##### `def expand_group_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]`
 
@@ -6703,7 +6703,7 @@ Parse `GroupName(m1, m2)` into a schema-valid CPCRUD `group` dictionary.
 
 ##### `def parse_object_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]`
 
-Parse a shorthand host, CIDR, range, `.domain`, wildcard app-site, or inline group expression.
+Parse a shorthand host, CIDR, range, `.domain`, wildcard app-site, `<CustomName>:<Value>`, or inline group expression.
 
 ### `arodonata/cpcrud/inverse.py`
 
