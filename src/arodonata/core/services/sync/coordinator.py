@@ -48,6 +48,10 @@ from arodonata.core.telemetry import traced
 _SYNC_MODULE = "arodonata.core.services.sync_coordinator"
 
 
+class _MidFlightLockLostError(LockAcquisitionError):
+    """Internal marker for distributed lock loss after acquisition (records domain failure, not skip)."""
+
+
 class DomainSyncCoordinator(SyncInvalidationMixin):
     """Coordinates bounded per-MDS-member domain synchronization, locking, and staleness probes."""
 
@@ -72,6 +76,11 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
         self._invalidation_counter: int = 0
         self._slice_synced_seq: dict[tuple[str, str, str, str], int] = {}
         self._fallback_registry = _ProcessSyncRegistry()
+
+    @property
+    def lock_port(self) -> LockPort:
+        """Distributed `LockPort` used by this coordinator."""
+        return self._lock_port
 
     def _get_sync_registry(self) -> _ProcessSyncRegistry:
         """Return the process-wide `_ProcessSyncRegistry` shared across coordinators using the same DB engine."""
@@ -189,28 +198,58 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
         handler: DomainSyncHandler,
         emit: Callable[[SyncProgressEvent], Awaitable[None]],
     ) -> int:
-        """Execute `handler` under distributed `LockPort` with periodic lock renewal."""
+        """Execute `handler` under distributed `LockPort` with periodic lock renewal and lock-loss abort."""
         async with self._lock_port.lock(lock_key, ttl_seconds=lock_ttl_seconds) as owner_id:
             heartbeat_interval = max(0.05, float(lock_ttl_seconds) / 3.0)
+            heartbeat_error: Exception | None = None
+
+            async def _run_handler() -> int:
+                await self.verify_session_clean(dom.mgmt_name, dom.name)
+                return await handler(probe, emit)
+
+            handler_task: asyncio.Task[int] = asyncio.create_task(_run_handler())
 
             async def _heartbeat_loop() -> None:
+                nonlocal heartbeat_error
                 while True:
                     await asyncio.sleep(heartbeat_interval)
-                    with _suppress(Exception):
-                        await self._lock_port.renew(
+                    try:
+                        renewed = await self._lock_port.renew(
                             lock_key,
                             ttl_seconds=lock_ttl_seconds,
                             owner_id=owner_id,
                         )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        heartbeat_error = exc
+                        handler_task.cancel()
+                        return
+                    if not renewed:
+                        heartbeat_error = _MidFlightLockLostError(
+                            f"Lost distributed sync lock {lock_key!r} mid-flight (owner={owner_id!r})."
+                        )
+                        handler_task.cancel()
+                        return
 
             hb_task = asyncio.create_task(_heartbeat_loop())
             try:
-                await self.verify_session_clean(dom.mgmt_name, dom.name)
-                return await handler(probe, emit)
+                result = await handler_task
+                if heartbeat_error is not None:
+                    raise heartbeat_error
+                return result
+            except asyncio.CancelledError:
+                if heartbeat_error is not None:
+                    raise heartbeat_error from None
+                raise
             finally:
                 hb_task.cancel()
                 with _suppress(asyncio.CancelledError, Exception):
                     await hb_task
+                if not handler_task.done():
+                    handler_task.cancel()
+                    with _suppress(asyncio.CancelledError, Exception):
+                        await handler_task
 
     async def _record_domain_failure(
         self,
@@ -408,6 +447,19 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                         if my_flight is not None:
                             my_flight.identity_error = id_exc
                         raise
+                    except _MidFlightLockLostError as exc:
+                        failed_types = (
+                            list(probe.stale_types) if (probe is not None and probe.stale_types) else type_list
+                        )
+                        await self._record_domain_failure(
+                            dom=dom,
+                            scope=scope,
+                            failed_types=failed_types,
+                            exc=exc,
+                            state_lock=state_lock,
+                            failed_domains=failed_domains,
+                            emit=emit,
+                        )
                     except LockAcquisitionError as exc:
                         async with state_lock:
                             skipped_domains.append(dom_label)

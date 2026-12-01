@@ -430,6 +430,7 @@ def register_admin_tools(
             )
             dedicated_sid = sid
             register_active_mcp_sid(sid)
+            logout_succeeded = False
             try:
                 res = await client.api_call(
                     eff_mgmt,
@@ -441,8 +442,10 @@ def register_admin_tools(
                     wait_for_task=wait_for_task,
                     timeout=eff_timeout,
                 )
+                if clean_cmd == "logout":
+                    logout_succeeded = bool(res.success)
             finally:
-                if clean_cmd != "logout":
+                if not (clean_cmd == "logout" and logout_succeeded):
                     try:
                         await asyncio.shield(client.api.logout_sid(eff_mgmt, sid, server_ip=srv_ip))
                     except Exception as logout_exc:

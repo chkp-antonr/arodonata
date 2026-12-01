@@ -926,6 +926,9 @@ async def fetch_paged_rulebase(
                 continue
             break
 
+        if rules_seen_in_page == 0 and isinstance(to_index, int) and to_index > offset:
+            offset = next_offset
+            continue
         if rules_seen_in_page < page_limit:
             break
         offset = next_offset

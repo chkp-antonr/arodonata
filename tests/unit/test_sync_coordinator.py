@@ -1733,3 +1733,91 @@ async def test_try_incremental_sync_caps_show_changes_pages_and_falls_back() -> 
     assert res is None
     assert show_changes_calls == 2
     await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-024-1")
+@pytest.mark.asyncio
+async def test_sync_heartbeat_aborts_handler_on_lock_loss_or_db_error() -> None:
+    """SCN-CACHE-024-1: Heartbeat cancels in-flight handler on renew()==False or DB error and emits DomainSyncFailedEvent."""
+    from contextlib import asynccontextmanager
+
+    for mode in ("renew_false", "renew_error"):
+        db = DatabaseManager()
+        await db.initialize()
+        cache = SqlCacheAdapter(db)
+        api = CoordinatorFakeApi()
+        settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret", cache_ttl=0)
+        dom = DomainInfo(mgmt_name="mds1", uid="d1", name="Corp", active_ip="10.1.0.1", active_mds_ip="10.0.0.1")
+        await cache.upsert_domains([dom])
+
+        class _FailingRenewLockPort:
+            def __init__(self, fail_mode: str) -> None:
+                self._fail_mode = fail_mode
+
+            async def acquire(self, *_a: Any, **_kw: Any) -> bool:
+                return True
+
+            async def release(self, *_a: Any, **_kw: Any) -> bool:
+                return True
+
+            async def renew(self, lock_key: str, *, ttl_seconds: float = 60.0, owner_id: str | None = None) -> bool:
+                if self._fail_mode == "renew_false":
+                    return False
+                raise RuntimeError("non-transient database connection lost")
+
+            @asynccontextmanager
+            async def lock(self, lock_key: str, **_kw: Any):  # type: ignore[no-untyped-def]
+                yield "owner-hb-1"
+
+        lock_port = _FailingRenewLockPort(mode)
+        ds = DomainService(
+            settings=settings,
+            api=api,
+            cache=cache,
+            lock_port=lock_port,  # type: ignore[arg-type]
+        )
+        ds.tracker.mark_refreshed("mds1")
+        coord = DomainSyncCoordinator(
+            settings=settings,
+            api=api,
+            cache=cache,
+            lock_port=lock_port,  # type: ignore[arg-type]
+            domain_service=ds,
+        )
+
+        handler_cancelled = False
+        handler_completed_write = False
+
+        async def _slow_handler(_probe: DomainProbeResult, _emit: Any) -> int:
+            nonlocal handler_cancelled, handler_completed_write
+            try:
+                await asyncio.sleep(5.0)
+                handler_completed_write = True
+                return 1
+            except asyncio.CancelledError:
+                handler_cancelled = True
+                raise
+
+        events: list[Any] = []
+        async for ev in coord.stream_ensure(
+            scope="objects",
+            item_types=["host"],
+            handler=_slow_handler,
+            mgmt_name="mds1",
+            domains=["Corp"],
+            mode="force",
+            lock_ttl_seconds=0.15,
+        ):
+            events.append(ev)
+
+        assert handler_cancelled is True
+        assert handler_completed_write is False
+        failed_events = [e for e in events if e.event_type == "domain_sync_failed"]
+        assert len(failed_events) == 1
+        completed = next(e for e in events if e.event_type == "sync_completed")
+        assert "mds1:Corp" in completed.details["failed_domains"]
+        assert "mds1:Corp" not in completed.details["refreshed_domains"]
+        assert failed_events[0].domain == "Corp"
+        st = await cache.get_sync_state("mds1", "Corp", "objects", "host")
+        assert st is not None and st.status == "failed"
+        await db.close()

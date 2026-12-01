@@ -323,7 +323,13 @@ async def test_cache_port_subprotocols_narrowed_consumers_and_rulebase_refresh_p
             mgmt_name: str | None = None,
             domain_name: str | None = None,
             *,
+            domains: Any = None,
             types: Any = None,
+            roles: Any = None,
+            platforms: Any = None,
+            is_policy_target: bool | None = None,
+            is_execution_target: bool | None = None,
+            limit: int | None = None,
         ) -> list[Asset]:
             return []
 
@@ -339,6 +345,9 @@ async def test_cache_port_subprotocols_narrowed_consumers_and_rulebase_refresh_p
 
         async def upsert_assets(self, assets: Any) -> int:
             return len(assets)
+
+        async def update_assets_vsx_links(self, patches: Any) -> int:
+            return len(patches)
 
     minimal_asset_cache = _MinimalAssetOnlyCache()
     assert isinstance(minimal_asset_cache, AssetCachePort)

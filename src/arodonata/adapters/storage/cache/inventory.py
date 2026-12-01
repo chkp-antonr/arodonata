@@ -49,9 +49,11 @@ class InventoryCacheMixin(SqlCacheBase):
         mgmt_name: str | None = None,
         domain_name: str | None = None,
         *,
+        domains: Sequence[str] | None = None,
         types: Sequence[str] | None = None,
         names: Sequence[str] | None = None,
         uids: Sequence[str] | None = None,
+        limit: int | None = None,
     ) -> list[CPObject]:
         """Query cached network objects from `arodonata_objects`."""
         span_attrs(mgmt_name=mgmt_name, domain=domain_name, types=list(types) if types else None)
@@ -61,6 +63,10 @@ class InventoryCacheMixin(SqlCacheBase):
                 stmt = stmt.where(CPObjectRecord.mgmt_name == mgmt_name)  # type: ignore[arg-type]
             if domain_name is not None:
                 stmt = stmt.where(CPObjectRecord.domain_name == domain_name)  # type: ignore[arg-type]
+            if domains is not None:
+                if not domains:
+                    return []
+                stmt = stmt.where(CPObjectRecord.domain_name.in_(list(domains)))  # type: ignore[attr-defined]
             if types is not None:
                 if not types:
                     return []
@@ -74,8 +80,33 @@ class InventoryCacheMixin(SqlCacheBase):
                     return []
                 stmt = stmt.where(CPObjectRecord.uid.in_(list(uids)))  # type: ignore[attr-defined]
             stmt = stmt.order_by(CPObjectRecord.name, CPObjectRecord.uid)
+            if limit is not None:
+                stmt = stmt.limit(max(0, int(limit)))
             rows = (await session.execute(stmt)).scalars().all()
             return [_record_to_cp_object(r) for r in rows]
+
+    @traced
+    async def has_cached_objects(
+        self,
+        mgmt_name: str | None = None,
+        domain_name: str | None = None,
+        *,
+        domains: Sequence[str] | None = None,
+    ) -> bool:
+        """Return `True` if at least one cached network object exists for the scope (`SELECT id ... LIMIT 1`)."""
+        span_attrs(mgmt_name=mgmt_name, domain=domain_name)
+        async with self._db.session() as session:
+            stmt = select(col(CPObjectRecord.id))
+            if mgmt_name is not None:
+                stmt = stmt.where(col(CPObjectRecord.mgmt_name) == mgmt_name)
+            if domain_name is not None:
+                stmt = stmt.where(col(CPObjectRecord.domain_name) == domain_name)
+            if domains is not None:
+                if not domains:
+                    return False
+                stmt = stmt.where(col(CPObjectRecord.domain_name).in_(list(domains)))
+            stmt = stmt.limit(1)
+            return (await session.execute(stmt)).first() is not None
 
     @traced
     async def get_object_by_uid(
@@ -207,9 +238,11 @@ class InventoryCacheMixin(SqlCacheBase):
         mgmt_name: str | None = None,
         domain_name: str | None = None,
         *,
+        domains: Sequence[str] | None = None,
         types: Sequence[str] | None = None,
         names: Sequence[str] | None = None,
         uids: Sequence[str] | None = None,
+        limit: int | None = None,
     ) -> list[CPService]:
         """Query cached service objects from `arodonata_services`."""
         span_attrs(mgmt_name=mgmt_name, domain=domain_name, types=list(types) if types else None)
@@ -219,6 +252,10 @@ class InventoryCacheMixin(SqlCacheBase):
                 stmt = stmt.where(CPServiceRecord.mgmt_name == mgmt_name)  # type: ignore[arg-type]
             if domain_name is not None:
                 stmt = stmt.where(CPServiceRecord.domain_name == domain_name)  # type: ignore[arg-type]
+            if domains is not None:
+                if not domains:
+                    return []
+                stmt = stmt.where(CPServiceRecord.domain_name.in_(list(domains)))  # type: ignore[attr-defined]
             if types is not None:
                 if not types:
                     return []
@@ -232,6 +269,8 @@ class InventoryCacheMixin(SqlCacheBase):
                     return []
                 stmt = stmt.where(CPServiceRecord.uid.in_(list(uids)))  # type: ignore[attr-defined]
             stmt = stmt.order_by(CPServiceRecord.name, CPServiceRecord.uid)
+            if limit is not None:
+                stmt = stmt.limit(max(0, int(limit)))
             rows = (await session.execute(stmt)).scalars().all()
             return [_record_to_cp_service(r) for r in rows]
 
@@ -365,7 +404,13 @@ class InventoryCacheMixin(SqlCacheBase):
         mgmt_name: str | None = None,
         domain_name: str | None = None,
         *,
+        domains: Sequence[str] | None = None,
         types: Sequence[str] | None = None,
+        roles: Sequence[str] | None = None,
+        platforms: Sequence[str] | None = None,
+        is_policy_target: bool | None = None,
+        is_execution_target: bool | None = None,
+        limit: int | None = None,
     ) -> list[Asset]:
         """Query cached gateway/cluster/VSX/server assets from `arodonata_assets`."""
         span_attrs(mgmt_name=mgmt_name, domain=domain_name, types=list(types) if types else None)
@@ -375,13 +420,35 @@ class InventoryCacheMixin(SqlCacheBase):
                 stmt = stmt.where(AssetRecord.mgmt_name == mgmt_name)  # type: ignore[arg-type]
             if domain_name is not None:
                 stmt = stmt.where(AssetRecord.domain_name == domain_name)  # type: ignore[arg-type]
+            if domains is not None:
+                if not domains:
+                    return []
+                stmt = stmt.where(AssetRecord.domain_name.in_(list(domains)))  # type: ignore[attr-defined]
             if types is not None:
                 expanded_types = expand_asset_types(types)
                 if not expanded_types:
                     return []
                 lowered_types = [t.lower() for t in expanded_types]
                 stmt = stmt.where(func.lower(col(AssetRecord.type)).in_(lowered_types))
+            if roles is not None:
+                role_items = [roles] if isinstance(roles, str) else list(roles)
+                norm_roles = [str(r).strip().lower().replace("-", "_") for r in role_items if str(r or "").strip()]
+                if not norm_roles:
+                    return []
+                stmt = stmt.where(func.lower(col(AssetRecord.asset_role)).in_(norm_roles))
+            if platforms is not None:
+                plat_items = [platforms] if isinstance(platforms, str) else list(platforms)
+                norm_plats = [str(p).strip().lower().replace("-", "_") for p in plat_items if str(p or "").strip()]
+                if not norm_plats:
+                    return []
+                stmt = stmt.where(func.lower(col(AssetRecord.platform_family)).in_(norm_plats))
+            if is_policy_target is not None:
+                stmt = stmt.where(AssetRecord.is_policy_target == bool(is_policy_target))  # type: ignore[arg-type]
+            if is_execution_target is not None:
+                stmt = stmt.where(AssetRecord.is_execution_target == bool(is_execution_target))  # type: ignore[arg-type]
             stmt = stmt.order_by(AssetRecord.name, AssetRecord.uid)
+            if limit is not None:
+                stmt = stmt.limit(max(0, int(limit)))
             rows = (await session.execute(stmt)).scalars().all()
             return [_record_to_asset(r) for r in rows]
 

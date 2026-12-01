@@ -30,12 +30,12 @@ uv add "arodonata @ git+https://github.com/chkp-antonr/arodonata.git@master_v1"
   - [Overview & Quickstart](docs/index.md)
   - [Capabilities & Downstream Integration Guide (`CAPABILITIES.md`)](docs/CAPABILITIES.md)
   - [Database Schema Reference (17 `arodonata_*` Tables)](docs/architecture/database-schema.md)
-  - [Consolidated MCP Server & Tools](docs/mcp/index.md)
+  - [Consolidated MCP Server & Tools](docs/mcp/index.md) — embedded `auth_mode="host"` defaults to `stateless_http=True` (rejecting explicit `stateless_http=False` unless `allow_stateful_host_auth=True`); `MCPToolQuotaManager`, CPCRUD `plan_hmac_key`, and staged registries are single-process in-memory state (`uvicorn --workers 1`).
   - [Architecture Overview](docs/architecture/index.md) · [Caching & Sync](docs/architecture/caching-and-sync.md) · [Sessions & `SessionOverlay`](docs/architecture/sessions-and-mdm.md) · [CPCRUD Engine](docs/architecture/cpcrud.md)
   - [Configuration Reference](docs/configuration/index.md) · [Multi-Server Setup](docs/configuration/multi-server.md) · [TLS Verification](docs/configuration/tls-verification.md)
   - [Enterprise Replay Mock Server](docs/guides/enterprise-replay-mock-server.md) · [Mock Testing Scenarios & Rule Creation Guide](docs/guides/mock-testing-scenarios.md) · [AI Builder Developer Guide](docs/guides/ai-builder-developer-guide.md)
-- **Portable Single-File HTML Documentation**:
-  - [`docs/_html/arodonata-v2-docs.html`](docs/_html/arodonata-v2-docs.html) — standalone offline HTML file with dark/light theme toggle, sidebar navigation across all 33 documentation pages, and interactive pan/zoom pre-rendered SVG Mermaid diagrams.
+- **Portable Single-File HTML Documentation (Optional Manual Build)**:
+  - [`docs/_html/arodonata-v2-docs.html`](docs/_html/arodonata-v2-docs.html) — standalone offline HTML file with dark/light theme toggle, sidebar navigation across documentation pages, and interactive pan/zoom pre-rendered SVG Mermaid diagrams. Rebuilt manually outside CI using an external local bundler; hermetic CI docs builds run via `mkdocs.yml` (`.github/workflows/docs.yml`).
 - **NotebookLM / LLM Context Bundles (`docs-notebooklm/`)**:
   - [`01-guide-and-concepts.md`](docs-notebooklm/01-guide-and-concepts.md) — complete narrative architecture, database schema, MCP server, and user guides.
   - [`02-api-reference.md`](docs-notebooklm/02-api-reference.md) — full public API reference extracted directly from `src/arodonata` via AST.
@@ -49,17 +49,26 @@ uv add "arodonata @ git+https://github.com/chkp-antonr/arodonata.git@master_v1"
 ### Rebuilding Documentation Artifacts
 
 ```bash
-# 1. Regenerate NotebookLM bundles (docs-notebooklm/01..05.md), sync plugin skill references, and build-docs staging bundle
+# 1. Regenerate NotebookLM bundles (docs-notebooklm/01..05.md), sync plugin skill references, and build-docs staging bundle (CI-verified)
 uv run python docs/scripts/build_notebooklm_docs.py
 
-# 2. Build standalone portable HTML via global build-docs
+# 2. Optional manual local step (outside CI quality gates): build standalone portable HTML via external build-docs
 node ~/.claude/docs-build/build-docs.js docs/_build_bundle/arodonata-v2-docs --out docs/_html
 rm -rf docs/_build_bundle
 
-# 3. Preview or build MkDocs Material site (with auto-generated mkdocstrings API reference)
+# 3. Preview or build hermetic MkDocs Material site (mkdocs.yml, auto-generated mkdocstrings API reference)
 uv run mkdocs serve
 uv run mkdocs build
 ```
+
+### Local Runtime State (`_tmp/`)
+
+Gitignored local directories store ephemeral test and guard artifacts:
+
+- `_tmp/integration.lock` — single-run mutual-exclusion lock for live integration suites
+- `_tmp/arodonata.db` — default local SQLite cache database
+- `_tmp/cp_baseline/` — live lab revision baseline snapshots used for automatic revert
+- `examples/_tmp/session_guard_state.json` — scope-checked crash-recovery state for `examples/_session_guard.py`
 
 ## Running Tests (`./pytest.sh`)
 

@@ -2139,3 +2139,121 @@ async def test_session_cleaner_returns_false_with_warning_when_show_sessions_fai
     finally:
         tr_mod.logger.warning = orig_warn  # type: ignore[method-assign]
         await client.close(logout=False)
+
+
+@pytest.mark.spec("SCN-SESS-019-2")
+async def test_login_coordinator_legacy_null_sid_eviction_preserves_sibling_principals(tmp_path: Path) -> None:
+    """SCN-SESS-019-2: Logout and keepalive eviction of a legacy auth_identity=None row preserves alice and bob SIDs."""
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    await client._db.initialize()
+    try:
+        now = rig.now()
+        alice = SIDCacheEntry(
+            id="mds1:Corp:alice",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            sid="sid_alice_keep",
+            server_ip="10.0.0.1",
+            auth_identity="alice",
+            created_at=now,
+            last_used_at=now,
+            expires_at=now + timedelta(seconds=600),
+        )
+        bob = SIDCacheEntry(
+            id="mds1:Corp:bob",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            sid="sid_bob_keep",
+            server_ip="10.0.0.1",
+            auth_identity="bob",
+            created_at=now,
+            last_used_at=now,
+            expires_at=now + timedelta(seconds=600),
+        )
+        legacy_logout = SIDCacheEntry(
+            id="mds1:Corp",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            sid="sid_legacy_logout",
+            server_ip="10.0.0.1",
+            auth_identity=None,
+            created_at=now,
+            last_used_at=now,
+            expires_at=now + timedelta(seconds=600),
+        )
+        await client.cache.upsert_sid(alice)
+        await client.cache.upsert_sid(bob)
+        await client.cache.upsert_sid(legacy_logout)
+
+        # 1. logout_sid on legacy row preserves alice & bob
+        server.handlers.append((200, {"message": "OK"}))
+        assert await client.login_coordinator.logout_sid("mds1", "sid_legacy_logout", server_ip="10.0.0.1") is True
+        assert {e.id for e in await client.cache.list_sids("mds1")} == {"mds1:Corp:alice", "mds1:Corp:bob"}
+
+        # 2. keepalive_sid failure on legacy row preserves alice & bob
+        legacy_ka = SIDCacheEntry(
+            id="mds1:Corp",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            sid="sid_legacy_ka",
+            server_ip="10.0.0.1",
+            auth_identity=None,
+            created_at=now,
+            last_used_at=now,
+            expires_at=now + timedelta(seconds=600),
+        )
+        await client.cache.upsert_sid(legacy_ka)
+        server.handlers.append((401, {"code": "generic_err_invalid_session_id", "message": "expired"}))
+        assert (
+            await client.login_coordinator.keepalive_sid("mds1", "Corp", sid="sid_legacy_ka", server_ip="10.0.0.1")
+            is False
+        )
+        assert {e.id for e in await client.cache.list_sids("mds1")} == {"mds1:Corp:alice", "mds1:Corp:bob"}
+    finally:
+        await client.close(logout=False)
+
+
+async def test_target_resolver_fails_closed_on_unresolvable_mds_hostname(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DA-026: Unified _resolve_target_pair rejects unresolvable MDS hostnames in both explicit and default paths."""
+    from arodonata.adapters.checkpoint import target_resolver as tr_mod
+    from arodonata.core.config import ServerEndpointConfig
+    from arodonata.core.errors import ValidationError
+
+    async def _dns(host: str) -> set[str]:
+        if host == "cma.good.local":
+            return {"10.1.0.10"}
+        return set()
+
+    monkeypatch.setattr(tr_mod, "_resolve_hostname_ips", _dns)
+
+    # 1. resolve_default_target_ips fails closed when raw_mds cannot resolve
+    with pytest.raises(ValidationError, match="Unable to resolve MDS hostname"):
+        await tr_mod.resolve_default_target_ips("10.1.0.10", "mds.unresolvable.local", 443)
+
+    # 2. validate_explicit_server_ip fails closed when active_mds_ip hostname cannot resolve
+    endpoint = ServerEndpointConfig(name="mds1", host="10.1.0.1", port=443)
+    cached_dom = DomainInfo(
+        mgmt_name="mds1",
+        uid="d1",
+        name="Corp",
+        active_ip="10.1.0.10",
+        active_mds_ip="mds.unresolvable.local",
+    )
+
+    async def _collect(_mgmt: str, _ep: str) -> tuple[set[str], list[DomainInfo]]:
+        return ({"10.1.0.1", "10.1.0.10"}, [cached_dom])
+
+    async def _refresh(_mgmt: str, _dom: str) -> DomainInfo | None:
+        return None
+
+    with pytest.raises(ValidationError, match="Unable to resolve MDS hostname"):
+        await tr_mod.validate_explicit_server_ip(
+            mgmt_name="mds1",
+            domain="Corp",
+            explicit_server_ip="10.1.0.10",
+            endpoint=endpoint,
+            collect_hosts_fn=_collect,
+            refresh_domain_fn=_refresh,
+        )

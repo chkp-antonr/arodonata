@@ -9,17 +9,23 @@ standalone layer context (`number_layer_rulebase`) and policy package context
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 from arodonata.core.models.common import SyncStatus
 from arodonata.core.models.rulebase import (
+    AccessRuleEntry,
     DomainRulebaseSnapshot,
+    HttpsRuleEntry,
+    NatRuleEntry,
     RulebaseLayerEntry,
     RulebasePackageLayerEntry,
     RulebaseSectionEntry,
     RulebaseType,
+    ThreatRuleEntry,
     extract_policy_packages,
 )
 from arodonata.rulebase.models import (
@@ -43,6 +49,367 @@ def _uid_or_name_matches(
     if entry_uid and target_uid:
         return entry_uid == target_uid
     return bool(entry_name and target_name and entry_name == target_name)
+
+
+@dataclass(frozen=True, slots=True)
+class _SnapshotNumberingIndex:
+    """Single-pass per-call index over a `DomainRulebaseSnapshot` avoiding `O(P x L x R)` rescans."""
+
+    layers_by_uid: dict[tuple[RulebaseType, str], RulebaseLayerEntry]
+    layers_by_uid_any: dict[str, RulebaseLayerEntry]
+    layers_by_uid_lower: dict[tuple[RulebaseType, str], RulebaseLayerEntry]
+    layers_by_uid_lower_any: dict[str, RulebaseLayerEntry]
+    layers_by_name: dict[tuple[RulebaseType, str], RulebaseLayerEntry]
+    layers_by_name_any: dict[str, RulebaseLayerEntry]
+    layers_by_name_lower: dict[tuple[RulebaseType, str], RulebaseLayerEntry]
+    layers_by_name_lower_any: dict[str, RulebaseLayerEntry]
+    layer_name_by_uid: dict[str, str]
+
+    sections_by_uid: dict[tuple[RulebaseType, str], list[RulebaseSectionEntry]]
+    sections_no_uid_by_name: dict[tuple[RulebaseType, str], list[RulebaseSectionEntry]]
+    sections_all_by_name: dict[tuple[RulebaseType, str], list[RulebaseSectionEntry]]
+
+    access_by_uid: dict[str, list[AccessRuleEntry]]
+    access_no_uid_by_name: dict[str, list[AccessRuleEntry]]
+    access_all_by_name: dict[str, list[AccessRuleEntry]]
+
+    https_by_uid: dict[str, list[HttpsRuleEntry]]
+    https_no_uid_by_name: dict[str, list[HttpsRuleEntry]]
+    https_all_by_name: dict[str, list[HttpsRuleEntry]]
+
+    threat_by_uid: dict[str, list[ThreatRuleEntry]]
+    threat_no_uid_by_name: dict[str, list[ThreatRuleEntry]]
+    threat_all_by_name: dict[str, list[ThreatRuleEntry]]
+
+    nat_by_pkg_uid: dict[str, list[NatRuleEntry]]
+    nat_no_uid_by_pkg_name: dict[str, list[NatRuleEntry]]
+    nat_all_by_pkg_name: dict[str, list[NatRuleEntry]]
+
+    package_layers_by_pkg_uid: dict[tuple[RulebaseType, str], list[RulebasePackageLayerEntry]]
+    package_layers_no_uid_by_pkg_name: dict[tuple[RulebaseType, str], list[RulebasePackageLayerEntry]]
+    package_layers_all_by_pkg_name: dict[tuple[RulebaseType, str], list[RulebasePackageLayerEntry]]
+
+    placeholders_by_layer_uid: dict[str, list[AccessRuleEntry]]
+    placeholders_no_uid_by_name: dict[str, list[AccessRuleEntry]]
+    placeholders_all_by_name: dict[str, list[AccessRuleEntry]]
+
+    rule_layer_uids_by_rule_uid: dict[str, set[str]]
+    nat_pkg_uids_by_rule_uid: dict[str, set[str]]
+    parent_layer_uids_by_child_uid: dict[str, set[str]]
+    has_uidless_rules: bool
+
+    @classmethod
+    def from_snapshot(cls, snapshot: DomainRulebaseSnapshot) -> _SnapshotNumberingIndex:
+        """Build all numbering and location lookup tables in a single linear pass over `snapshot`."""
+        layers_by_uid: dict[tuple[RulebaseType, str], RulebaseLayerEntry] = {}
+        layers_by_uid_any: dict[str, RulebaseLayerEntry] = {}
+        layers_by_uid_lower: dict[tuple[RulebaseType, str], RulebaseLayerEntry] = {}
+        layers_by_uid_lower_any: dict[str, RulebaseLayerEntry] = {}
+        layers_by_name: dict[tuple[RulebaseType, str], RulebaseLayerEntry] = {}
+        layers_by_name_any: dict[str, RulebaseLayerEntry] = {}
+        layers_by_name_lower: dict[tuple[RulebaseType, str], RulebaseLayerEntry] = {}
+        layers_by_name_lower_any: dict[str, RulebaseLayerEntry] = {}
+        layer_name_by_uid: dict[str, str] = {}
+
+        def _register_layer(entry: RulebaseLayerEntry) -> None:
+            rt = entry.rulebase_type
+            if entry.uid:
+                layers_by_uid.setdefault((rt, entry.uid), entry)
+                layers_by_uid_any.setdefault(entry.uid, entry)
+                uid_low = entry.uid.lower()
+                layers_by_uid_lower.setdefault((rt, uid_low), entry)
+                layers_by_uid_lower_any.setdefault(uid_low, entry)
+                if entry.name:
+                    layer_name_by_uid.setdefault(entry.uid, entry.name)
+            if entry.name:
+                layers_by_name.setdefault((rt, entry.name), entry)
+                layers_by_name_any.setdefault(entry.name, entry)
+                name_low = entry.name.lower()
+                layers_by_name_lower.setdefault((rt, name_low), entry)
+                layers_by_name_lower_any.setdefault(name_low, entry)
+
+        for layer in snapshot.layers:
+            _register_layer(layer)
+
+        package_layers_by_pkg_uid: dict[tuple[RulebaseType, str], list[RulebasePackageLayerEntry]] = {}
+        package_layers_no_uid_by_pkg_name: dict[tuple[RulebaseType, str], list[RulebasePackageLayerEntry]] = {}
+        package_layers_all_by_pkg_name: dict[tuple[RulebaseType, str], list[RulebasePackageLayerEntry]] = {}
+
+        for pl in snapshot.package_layers:
+            rt = pl.rulebase_type
+            if pl.package_uid:
+                package_layers_by_pkg_uid.setdefault((rt, pl.package_uid), []).append(pl)
+            elif pl.package_name:
+                package_layers_no_uid_by_pkg_name.setdefault((rt, pl.package_name), []).append(pl)
+            if pl.package_name:
+                package_layers_all_by_pkg_name.setdefault((rt, pl.package_name), []).append(pl)
+            if (rt, pl.layer_uid) not in layers_by_uid and (rt, pl.layer_name) not in layers_by_name:
+                _register_layer(
+                    RulebaseLayerEntry(
+                        mgmt_name=snapshot.mgmt_name,
+                        domain_name=snapshot.domain_name,
+                        uid=pl.layer_uid,
+                        name=pl.layer_name,
+                        rulebase_type=rt,
+                    )
+                )
+
+        sections_by_uid: dict[tuple[RulebaseType, str], list[RulebaseSectionEntry]] = {}
+        sections_no_uid_by_name: dict[tuple[RulebaseType, str], list[RulebaseSectionEntry]] = {}
+        sections_all_by_name: dict[tuple[RulebaseType, str], list[RulebaseSectionEntry]] = {}
+        for sec in snapshot.sections:
+            rt = sec.rulebase_type
+            if sec.layer_uid:
+                sections_by_uid.setdefault((rt, sec.layer_uid), []).append(sec)
+            elif sec.layer_name:
+                sections_no_uid_by_name.setdefault((rt, sec.layer_name), []).append(sec)
+            if sec.layer_name:
+                sections_all_by_name.setdefault((rt, sec.layer_name), []).append(sec)
+
+        access_by_uid: dict[str, list[AccessRuleEntry]] = {}
+        access_no_uid_by_name: dict[str, list[AccessRuleEntry]] = {}
+        access_all_by_name: dict[str, list[AccessRuleEntry]] = {}
+        placeholders_by_layer_uid: dict[str, list[AccessRuleEntry]] = {}
+        placeholders_no_uid_by_name: dict[str, list[AccessRuleEntry]] = {}
+        placeholders_all_by_name: dict[str, list[AccessRuleEntry]] = {}
+        rule_layer_uids_by_rule_uid: dict[str, set[str]] = {}
+        parent_layer_uids_by_child_uid: dict[str, set[str]] = {}
+        has_uidless_rules = False
+
+        for ar in snapshot.access_rules:
+            if ar.layer_uid:
+                access_by_uid.setdefault(ar.layer_uid, []).append(ar)
+                rule_layer_uids_by_rule_uid.setdefault(ar.uid, set()).add(ar.layer_uid)
+                if ar.inline_layer_uid:
+                    parent_layer_uids_by_child_uid.setdefault(ar.inline_layer_uid, set()).add(ar.layer_uid)
+                if ar.placeholder_domain_layer_uid:
+                    parent_layer_uids_by_child_uid.setdefault(ar.placeholder_domain_layer_uid, set()).add(ar.layer_uid)
+            else:
+                has_uidless_rules = True
+                if ar.layer_name:
+                    access_no_uid_by_name.setdefault(ar.layer_name, []).append(ar)
+            if ar.layer_name:
+                access_all_by_name.setdefault(ar.layer_name, []).append(ar)
+            if ar.rule_type == "place-holder":
+                if ar.layer_uid:
+                    placeholders_by_layer_uid.setdefault(ar.layer_uid, []).append(ar)
+                elif ar.layer_name:
+                    placeholders_no_uid_by_name.setdefault(ar.layer_name, []).append(ar)
+                if ar.layer_name:
+                    placeholders_all_by_name.setdefault(ar.layer_name, []).append(ar)
+            if ("access", ar.layer_uid) not in layers_by_uid and ("access", ar.layer_name) not in layers_by_name:
+                _register_layer(
+                    RulebaseLayerEntry(
+                        mgmt_name=snapshot.mgmt_name,
+                        domain_name=snapshot.domain_name,
+                        uid=ar.layer_uid,
+                        name=ar.layer_name,
+                        rulebase_type="access",
+                    )
+                )
+
+        https_by_uid: dict[str, list[HttpsRuleEntry]] = {}
+        https_no_uid_by_name: dict[str, list[HttpsRuleEntry]] = {}
+        https_all_by_name: dict[str, list[HttpsRuleEntry]] = {}
+        for hr in snapshot.https_rules:
+            if hr.layer_uid:
+                https_by_uid.setdefault(hr.layer_uid, []).append(hr)
+                rule_layer_uids_by_rule_uid.setdefault(hr.uid, set()).add(hr.layer_uid)
+                if hr.inline_layer_uid:
+                    parent_layer_uids_by_child_uid.setdefault(hr.inline_layer_uid, set()).add(hr.layer_uid)
+            else:
+                has_uidless_rules = True
+                if hr.layer_name:
+                    https_no_uid_by_name.setdefault(hr.layer_name, []).append(hr)
+            if hr.layer_name:
+                https_all_by_name.setdefault(hr.layer_name, []).append(hr)
+            if ("https", hr.layer_uid) not in layers_by_uid and ("https", hr.layer_name) not in layers_by_name:
+                _register_layer(
+                    RulebaseLayerEntry(
+                        mgmt_name=snapshot.mgmt_name,
+                        domain_name=snapshot.domain_name,
+                        uid=hr.layer_uid,
+                        name=hr.layer_name,
+                        rulebase_type="https",
+                    )
+                )
+
+        threat_by_uid: dict[str, list[ThreatRuleEntry]] = {}
+        threat_no_uid_by_name: dict[str, list[ThreatRuleEntry]] = {}
+        threat_all_by_name: dict[str, list[ThreatRuleEntry]] = {}
+        for tr in snapshot.threat_rules:
+            if tr.layer_uid:
+                threat_by_uid.setdefault(tr.layer_uid, []).append(tr)
+                rule_layer_uids_by_rule_uid.setdefault(tr.uid, set()).add(tr.layer_uid)
+            else:
+                has_uidless_rules = True
+                if tr.layer_name:
+                    threat_no_uid_by_name.setdefault(tr.layer_name, []).append(tr)
+            if tr.layer_name:
+                threat_all_by_name.setdefault(tr.layer_name, []).append(tr)
+            if ("threat", tr.layer_uid) not in layers_by_uid and ("threat", tr.layer_name) not in layers_by_name:
+                _register_layer(
+                    RulebaseLayerEntry(
+                        mgmt_name=snapshot.mgmt_name,
+                        domain_name=snapshot.domain_name,
+                        uid=tr.layer_uid,
+                        name=tr.layer_name,
+                        rulebase_type="threat",
+                    )
+                )
+
+        nat_by_pkg_uid: dict[str, list[NatRuleEntry]] = {}
+        nat_no_uid_by_pkg_name: dict[str, list[NatRuleEntry]] = {}
+        nat_all_by_pkg_name: dict[str, list[NatRuleEntry]] = {}
+        nat_pkg_uids_by_rule_uid: dict[str, set[str]] = {}
+        for nr in snapshot.nat_rules:
+            if nr.package_uid:
+                nat_by_pkg_uid.setdefault(nr.package_uid, []).append(nr)
+                nat_pkg_uids_by_rule_uid.setdefault(nr.uid, set()).add(nr.package_uid)
+            else:
+                has_uidless_rules = True
+                if nr.package_name:
+                    nat_no_uid_by_pkg_name.setdefault(nr.package_name, []).append(nr)
+            if nr.package_name:
+                nat_all_by_pkg_name.setdefault(nr.package_name, []).append(nr)
+
+        return cls(
+            layers_by_uid=layers_by_uid,
+            layers_by_uid_any=layers_by_uid_any,
+            layers_by_uid_lower=layers_by_uid_lower,
+            layers_by_uid_lower_any=layers_by_uid_lower_any,
+            layers_by_name=layers_by_name,
+            layers_by_name_any=layers_by_name_any,
+            layers_by_name_lower=layers_by_name_lower,
+            layers_by_name_lower_any=layers_by_name_lower_any,
+            layer_name_by_uid=layer_name_by_uid,
+            sections_by_uid=sections_by_uid,
+            sections_no_uid_by_name=sections_no_uid_by_name,
+            sections_all_by_name=sections_all_by_name,
+            access_by_uid=access_by_uid,
+            access_no_uid_by_name=access_no_uid_by_name,
+            access_all_by_name=access_all_by_name,
+            https_by_uid=https_by_uid,
+            https_no_uid_by_name=https_no_uid_by_name,
+            https_all_by_name=https_all_by_name,
+            threat_by_uid=threat_by_uid,
+            threat_no_uid_by_name=threat_no_uid_by_name,
+            threat_all_by_name=threat_all_by_name,
+            nat_by_pkg_uid=nat_by_pkg_uid,
+            nat_no_uid_by_pkg_name=nat_no_uid_by_pkg_name,
+            nat_all_by_pkg_name=nat_all_by_pkg_name,
+            package_layers_by_pkg_uid=package_layers_by_pkg_uid,
+            package_layers_no_uid_by_pkg_name=package_layers_no_uid_by_pkg_name,
+            package_layers_all_by_pkg_name=package_layers_all_by_pkg_name,
+            placeholders_by_layer_uid=placeholders_by_layer_uid,
+            placeholders_no_uid_by_name=placeholders_no_uid_by_name,
+            placeholders_all_by_name=placeholders_all_by_name,
+            rule_layer_uids_by_rule_uid=rule_layer_uids_by_rule_uid,
+            nat_pkg_uids_by_rule_uid=nat_pkg_uids_by_rule_uid,
+            parent_layer_uids_by_child_uid=parent_layer_uids_by_child_uid,
+            has_uidless_rules=has_uidless_rules,
+        )
+
+    def find_layer(
+        self,
+        layer_name_or_uid: str,
+        rulebase_type: RulebaseType | None = None,
+    ) -> RulebaseLayerEntry | None:
+        target = layer_name_or_uid.strip()
+        if not target:
+            return None
+        target_low = target.lower()
+        if rulebase_type is not None:
+            return (
+                self.layers_by_uid.get((rulebase_type, target))
+                or self.layers_by_name.get((rulebase_type, target))
+                or self.layers_by_uid_lower.get((rulebase_type, target_low))
+                or self.layers_by_name_lower.get((rulebase_type, target_low))
+            )
+        return (
+            self.layers_by_uid_any.get(target)
+            or self.layers_by_name_any.get(target)
+            or self.layers_by_uid_lower_any.get(target_low)
+            or self.layers_by_name_lower_any.get(target_low)
+        )
+
+    def sections_for_layer(
+        self,
+        rulebase_type: RulebaseType,
+        layer_uid: str,
+        layer_name: str,
+    ) -> list[RulebaseSectionEntry]:
+        if layer_uid:
+            out = list(self.sections_by_uid.get((rulebase_type, layer_uid), ()))
+            if layer_name:
+                out.extend(self.sections_no_uid_by_name.get((rulebase_type, layer_name), ()))
+            return out
+        return list(self.sections_all_by_name.get((rulebase_type, layer_name), ())) if layer_name else []
+
+    def access_for_layer(self, layer_uid: str, layer_name: str) -> list[AccessRuleEntry]:
+        if layer_uid:
+            out = list(self.access_by_uid.get(layer_uid, ()))
+            if layer_name:
+                out.extend(self.access_no_uid_by_name.get(layer_name, ()))
+            return out
+        return list(self.access_all_by_name.get(layer_name, ())) if layer_name else []
+
+    def https_for_layer(self, layer_uid: str, layer_name: str) -> list[HttpsRuleEntry]:
+        if layer_uid:
+            out = list(self.https_by_uid.get(layer_uid, ()))
+            if layer_name:
+                out.extend(self.https_no_uid_by_name.get(layer_name, ()))
+            return out
+        return list(self.https_all_by_name.get(layer_name, ())) if layer_name else []
+
+    def threat_for_layer(self, layer_uid: str, layer_name: str) -> list[ThreatRuleEntry]:
+        if layer_uid:
+            out = list(self.threat_by_uid.get(layer_uid, ()))
+            if layer_name:
+                out.extend(self.threat_no_uid_by_name.get(layer_name, ()))
+            return out
+        return list(self.threat_all_by_name.get(layer_name, ())) if layer_name else []
+
+    def nat_for_package(self, pkg_uid: str, pkg_name: str) -> list[NatRuleEntry]:
+        if pkg_uid:
+            out = list(self.nat_by_pkg_uid.get(pkg_uid, ()))
+            if pkg_name:
+                out.extend(self.nat_no_uid_by_pkg_name.get(pkg_name, ()))
+            return out
+        return list(self.nat_all_by_pkg_name.get(pkg_name, ())) if pkg_name else []
+
+    def package_layers_for(
+        self,
+        rulebase_type: RulebaseType,
+        pkg_uid: str,
+        pkg_name: str,
+    ) -> list[RulebasePackageLayerEntry]:
+        if pkg_uid:
+            out = list(self.package_layers_by_pkg_uid.get((rulebase_type, pkg_uid), ()))
+            if pkg_name:
+                out.extend(self.package_layers_no_uid_by_pkg_name.get((rulebase_type, pkg_name), ()))
+            return out
+        return list(self.package_layers_all_by_pkg_name.get((rulebase_type, pkg_name), ())) if pkg_name else []
+
+    def placeholders_for_layer(self, layer_uid: str, layer_name: str) -> list[AccessRuleEntry]:
+        if layer_uid:
+            out = list(self.placeholders_by_layer_uid.get(layer_uid, ()))
+            if layer_name:
+                out.extend(self.placeholders_no_uid_by_name.get(layer_name, ()))
+            return out
+        return list(self.placeholders_all_by_name.get(layer_name, ())) if layer_name else []
+
+    def expand_ancestor_layers(self, seed_layer_uids: set[str]) -> set[str]:
+        """Expand `seed_layer_uids` upward through inline/placeholder parent edges."""
+        expanded = set(seed_layer_uids)
+        queue: deque[str] = deque(seed_layer_uids)
+        while queue:
+            cur = queue.popleft()
+            for parent_uid in self.parent_layer_uids_by_child_uid.get(cur, ()):
+                if parent_uid not in expanded:
+                    expanded.add(parent_uid)
+                    queue.append(parent_uid)
+        return expanded
 
 
 def resolve_package_identity(
@@ -86,66 +453,10 @@ def _find_layer_entry(
     layer_name_or_uid: str,
     rulebase_type: RulebaseType | None = None,
 ) -> RulebaseLayerEntry | None:
-    target = layer_name_or_uid.strip()
-    if not target:
-        return None
-    target_low = target.lower()
-
-    for case_insensitive in (False, True):
-
-        def _matches(uid_val: str, name_val: str, *, ci: bool = case_insensitive) -> bool:
-            if not ci:
-                return bool((uid_val and uid_val == target) or (name_val and name_val == target))
-            return bool((uid_val and uid_val.lower() == target_low) or (name_val and name_val.lower() == target_low))
-
-        for layer in snapshot.layers:
-            if rulebase_type is not None and layer.rulebase_type != rulebase_type:
-                continue
-            if _matches(layer.uid, layer.name):
-                return layer
-        # Fallback: check package_layers or rule entries if layer table entry was omitted in synthetic tests
-        for pl in snapshot.package_layers:
-            if rulebase_type is not None and pl.rulebase_type != rulebase_type:
-                continue
-            if _matches(pl.layer_uid, pl.layer_name):
-                return RulebaseLayerEntry(
-                    mgmt_name=snapshot.mgmt_name,
-                    domain_name=snapshot.domain_name,
-                    uid=pl.layer_uid,
-                    name=pl.layer_name,
-                    rulebase_type=pl.rulebase_type,
-                )
-        if rulebase_type in (None, "access"):
-            for ar in snapshot.access_rules:
-                if _matches(ar.layer_uid, ar.layer_name):
-                    return RulebaseLayerEntry(
-                        mgmt_name=snapshot.mgmt_name,
-                        domain_name=snapshot.domain_name,
-                        uid=ar.layer_uid,
-                        name=ar.layer_name,
-                        rulebase_type="access",
-                    )
-        if rulebase_type in (None, "https"):
-            for hr in snapshot.https_rules:
-                if _matches(hr.layer_uid, hr.layer_name):
-                    return RulebaseLayerEntry(
-                        mgmt_name=snapshot.mgmt_name,
-                        domain_name=snapshot.domain_name,
-                        uid=hr.layer_uid,
-                        name=hr.layer_name,
-                        rulebase_type="https",
-                    )
-        if rulebase_type in (None, "threat"):
-            for tr in snapshot.threat_rules:
-                if _matches(tr.layer_uid, tr.layer_name):
-                    return RulebaseLayerEntry(
-                        mgmt_name=snapshot.mgmt_name,
-                        domain_name=snapshot.domain_name,
-                        uid=tr.layer_uid,
-                        name=tr.layer_name,
-                        rulebase_type="threat",
-                    )
-    return None
+    return _SnapshotNumberingIndex.from_snapshot(snapshot).find_layer(
+        layer_name_or_uid,
+        rulebase_type=rulebase_type,
+    )
 
 
 def _build_sections_for_layer(
@@ -194,10 +505,12 @@ def number_layer_rulebase(
     snapshot_published_at: datetime | None = None,
     sync_status: SyncStatus = "idle",
     _visited_layers: set[str] | None = None,
+    _index: _SnapshotNumberingIndex | None = None,
 ) -> NumberedLayerRulebase:
     """Compute SmartConsole hierarchical numbering for a layer (and its inline / placeholder sub-layers)."""
     visited = set(_visited_layers) if _visited_layers is not None else set()
-    layer_entry = _find_layer_entry(snapshot, layer_name_or_uid, rulebase_type=rulebase_type)
+    index = _index if _index is not None else _SnapshotNumberingIndex.from_snapshot(snapshot)
+    layer_entry = index.find_layer(layer_name_or_uid, rulebase_type=rulebase_type)
 
     if layer_entry is None:
         eff_type: RulebaseType = rulebase_type or "access"
@@ -220,18 +533,14 @@ def number_layer_rulebase(
     eff_type = layer_entry.rulebase_type
     visited.add(eff_uid)
 
-    layer_sections = [
-        s
-        for s in snapshot.sections
-        if _uid_or_name_matches(s.layer_uid, s.layer_name, eff_uid, eff_name) and s.rulebase_type == eff_type
-    ]
+    layer_sections = index.sections_for_layer(eff_type, eff_uid, eff_name)
 
     top_rules: list[NumberedRule] = []
     flat_rules: list[NumberedRule] = []
 
     if eff_type == "access":
         raw_access = sorted(
-            [r for r in snapshot.access_rules if _uid_or_name_matches(r.layer_uid, r.layer_name, eff_uid, eff_name)],
+            index.access_for_layer(eff_uid, eff_name),
             key=lambda r: r.position,
         )
         for idx, entry in enumerate(raw_access, start=1):
@@ -269,6 +578,7 @@ def number_layer_rulebase(
                         snapshot_published_at=snapshot_published_at,
                         sync_status=sync_status,
                         _visited_layers=visited,
+                        _index=index,
                     )
                     children.extend(sub_rb.rules)
                     nested_sections.extend(sub_rb.sections)
@@ -289,6 +599,7 @@ def number_layer_rulebase(
                     snapshot_published_at=snapshot_published_at,
                     sync_status=sync_status,
                     _visited_layers=visited,
+                    _index=index,
                 )
                 children.extend(inline_rb.rules)
                 nested_sections.extend(inline_rb.sections)
@@ -318,7 +629,7 @@ def number_layer_rulebase(
 
     elif eff_type == "https":
         raw_https = sorted(
-            [r for r in snapshot.https_rules if _uid_or_name_matches(r.layer_uid, r.layer_name, eff_uid, eff_name)],
+            index.https_for_layer(eff_uid, eff_name),
             key=lambda r: r.position,
         )
         for idx, h_entry in enumerate(raw_https, start=1):
@@ -340,6 +651,7 @@ def number_layer_rulebase(
                     snapshot_published_at=snapshot_published_at,
                     sync_status=sync_status,
                     _visited_layers=visited,
+                    _index=index,
                 )
                 children.extend(inline_rb.rules)
                 nested_sections.extend(inline_rb.sections)
@@ -359,7 +671,7 @@ def number_layer_rulebase(
 
     elif eff_type == "threat":
         raw_threat = sorted(
-            [r for r in snapshot.threat_rules if _uid_or_name_matches(r.layer_uid, r.layer_name, eff_uid, eff_name)],
+            index.threat_for_layer(eff_uid, eff_name),
             key=lambda r: r.position,
         )
         for idx, t_entry in enumerate(raw_threat, start=1):
@@ -412,42 +724,48 @@ def number_package_rulebase(
     snapshot_session_uid: str | None = None,
     snapshot_published_at: datetime | None = None,
     sync_status: SyncStatus = "idle",
+    _index: _SnapshotNumberingIndex | None = None,
 ) -> PackageRulebase:
     """Compute SmartConsole-accurate hierarchical numbering for a policy package."""
+    index = _index if _index is not None else _SnapshotNumberingIndex.from_snapshot(snapshot)
     target = package_name_or_uid.strip()
     resolved = resolve_package_identity(snapshot, target, rulebase_type=rulebase_type)
     pkg_uid, pkg_name = resolved if resolved is not None else (target, target)
     pkg_layers = sorted(
-        [
-            pl
-            for pl in snapshot.package_layers
-            if pl.rulebase_type == rulebase_type
-            and _uid_or_name_matches(pl.package_uid, pl.package_name, pkg_uid, pkg_name)
-        ],
+        index.package_layers_for(rulebase_type, pkg_uid, pkg_name),
         key=lambda pl: pl.position,
     )
 
     if rulebase_type == "nat":
         nat_entries = sorted(
-            [r for r in snapshot.nat_rules if _uid_or_name_matches(r.package_uid, r.package_name, pkg_uid, pkg_name)],
+            index.nat_for_package(pkg_uid, pkg_name),
             key=lambda r: r.position,
         )
         nat_rules: list[NumberedRule] = []
         for idx, nr in enumerate(nat_entries, start=1):
             nat_rules.append(NumberedRule.from_nat_entry(nr, rule_number=str(idx)))
 
-        nat_layer_uids = {u for u in (f"nat:{pkg_uid}", pkg_uid) if u}
-        nat_layer_names = {n for n in (pkg_name, f"{pkg_name} NAT") if n} if pkg_name else set()
-        nat_sec_entries = [
-            s
-            for s in snapshot.sections
-            if s.rulebase_type == "nat"
-            and (
-                (s.layer_uid in nat_layer_uids)
-                if s.layer_uid and pkg_uid
-                else bool(s.layer_name and s.layer_name in nat_layer_names)
-            )
-        ]
+        nat_layer_uids = [u for u in (f"nat:{pkg_uid}", pkg_uid) if u]
+        nat_layer_names = [n for n in (pkg_name, f"{pkg_name} NAT") if n] if pkg_name else []
+        nat_sec_entries: list[RulebaseSectionEntry] = []
+        seen_nat_sec_ids: set[int] = set()
+        if pkg_uid:
+            for l_uid in nat_layer_uids:
+                for sec in index.sections_by_uid.get(("nat", l_uid), ()):
+                    if id(sec) not in seen_nat_sec_ids:
+                        seen_nat_sec_ids.add(id(sec))
+                        nat_sec_entries.append(sec)
+            for l_name in nat_layer_names:
+                for sec in index.sections_no_uid_by_name.get(("nat", l_name), ()):
+                    if id(sec) not in seen_nat_sec_ids:
+                        seen_nat_sec_ids.add(id(sec))
+                        nat_sec_entries.append(sec)
+        else:
+            for l_name in nat_layer_names:
+                for sec in index.sections_all_by_name.get(("nat", l_name), ()):
+                    if id(sec) not in seen_nat_sec_ids:
+                        seen_nat_sec_ids.add(id(sec))
+                        nat_sec_entries.append(sec)
         numbered_nat_secs = _build_sections_for_layer(nat_sec_entries, nat_rules)
 
         nat_layer_rb = NumberedLayerRulebase(
@@ -485,7 +803,7 @@ def number_package_rulebase(
     embedded_domain_layer_uids: set[str] = set()
     candidate_domain_layers: list[RulebasePackageLayerEntry] = []
     for pl in pkg_layers:
-        l_entry = _find_layer_entry(snapshot, pl.layer_uid, rulebase_type=rulebase_type)
+        l_entry = index.find_layer(pl.layer_uid, rulebase_type=rulebase_type)
         is_glob = l_entry.is_global if l_entry is not None else pl.layer_name.lower().startswith("global")
         if not is_glob:
             candidate_domain_layers.append(pl)
@@ -494,22 +812,18 @@ def number_package_rulebase(
     allowed_dom_uids = {pl.layer_uid for pl in candidate_domain_layers}
 
     for pl in pkg_layers:
-        for ar in snapshot.access_rules:
+        for ar in index.placeholders_for_layer(pl.layer_uid, pl.layer_name):
             if (
-                _uid_or_name_matches(ar.layer_uid, ar.layer_name, pl.layer_uid, pl.layer_name)
-                and ar.rule_type == "place-holder"
+                ar.placeholder_domain_layer_uid
+                and allowed_dom_uids
+                and ar.placeholder_domain_layer_uid not in allowed_dom_uids
+                and fallback_dom_layer_uid
             ):
-                if (
-                    ar.placeholder_domain_layer_uid
-                    and allowed_dom_uids
-                    and ar.placeholder_domain_layer_uid not in allowed_dom_uids
-                    and fallback_dom_layer_uid
-                ):
-                    resolved_dom_uid: str | None = fallback_dom_layer_uid
-                else:
-                    resolved_dom_uid = ar.placeholder_domain_layer_uid or fallback_dom_layer_uid
-                if resolved_dom_uid and resolved_dom_uid != pl.layer_uid:
-                    embedded_domain_layer_uids.add(resolved_dom_uid)
+                resolved_dom_uid: str | None = fallback_dom_layer_uid
+            else:
+                resolved_dom_uid = ar.placeholder_domain_layer_uid or fallback_dom_layer_uid
+            if resolved_dom_uid and resolved_dom_uid != pl.layer_uid:
+                embedded_domain_layer_uids.add(resolved_dom_uid)
 
     numbered_layers: list[NumberedLayerRulebase] = []
     all_sections: list[NumberedSection] = []
@@ -534,6 +848,7 @@ def number_package_rulebase(
             snapshot_session_uid=snapshot_session_uid,
             snapshot_published_at=snapshot_published_at,
             sync_status=sync_status,
+            _index=index,
         )
         numbered_layers.append(layer_rb)
         all_sections.extend(layer_rb.sections)
@@ -637,14 +952,32 @@ def locate_rules_in_snapshot(
     wanted_rules = {u.strip() for u in (rule_uids or []) if u and u.strip()}
     wanted_layers = {u.strip() for u in (layer_uids or []) if u and u.strip()}
 
+    index = _SnapshotNumberingIndex.from_snapshot(snapshot)
     rule_locations: dict[str, list[RuleLocation]] = {u: [] for u in wanted_rules}
     layer_prefixes: dict[str, list[LayerPrefixLocation]] = {u: [] for u in wanted_layers}
-    layer_name_by_uid: dict[str, str] = {l_entry.uid: l_entry.name for l_entry in snapshot.layers}
+    layer_name_by_uid: dict[str, str] = dict(index.layer_name_by_uid)
 
     packages = extract_policy_packages(snapshot)
     seen_package_layer_uids: set[str] = set()
 
-    # 1. Traverse all packages across access, nat, https, threat
+    # Determine relevant packages/layers when callers request specific rule_uids/layer_uids
+    can_prune = bool(wanted_rules or wanted_layers) and not index.has_uidless_rules
+    relevant_layer_uids: set[str] | None = None
+    target_nat_pkg_uids: set[str] = set()
+    if can_prune:
+        seed_layers: set[str] = set()
+        for r_uid in wanted_rules:
+            seed_layers.update(index.rule_layer_uids_by_rule_uid.get(r_uid, ()))
+            target_nat_pkg_uids.update(index.nat_pkg_uids_by_rule_uid.get(r_uid, ()))
+        for l_key in wanted_layers:
+            found_l = index.find_layer(l_key)
+            if found_l is not None and found_l.uid:
+                seed_layers.add(found_l.uid)
+            else:
+                seed_layers.add(l_key)
+        relevant_layer_uids = index.expand_ancestor_layers(seed_layers)
+
+    # 1. Traverse packages across access, nat, https, threat
     all_rb_types: tuple[RulebaseType, ...] = ("access", "nat", "https", "threat")
     for pkg in packages:
         for r_type in all_rb_types:
@@ -657,13 +990,33 @@ def locate_rules_in_snapshot(
             if r_type == "threat" and not pkg.threat_layers:
                 continue
 
+            if relevant_layer_uids is not None:
+                if r_type == "nat":
+                    if (
+                        pkg.uid not in target_nat_pkg_uids
+                        and f"nat:{pkg.uid}" not in wanted_layers
+                        and f"{pkg.name} NAT" not in wanted_layers
+                    ):
+                        continue
+                else:
+                    pkg_type_layers = (
+                        pkg.access_layers
+                        if r_type == "access"
+                        else (pkg.https_layers if r_type == "https" else pkg.threat_layers)
+                    )
+                    if not any(
+                        pl.layer_uid in relevant_layer_uids or pl.layer_name in wanted_layers for pl in pkg_type_layers
+                    ):
+                        continue
+
             pkg_rb = number_package_rulebase(
                 snapshot,
-                pkg.uid,
+                pkg.uid or pkg.name,
                 rulebase_type=r_type,
                 snapshot_session_uid=snapshot_session_uid,
                 snapshot_published_at=snapshot_published_at,
                 sync_status=sync_status,
+                _index=index,
             )
 
             sec_ranges: dict[tuple[str, str], str] = {}
@@ -730,6 +1083,8 @@ def locate_rules_in_snapshot(
 
     # 2. Traverse standalone layers (or any layer when no package covered it)
     for layer in snapshot.layers:
+        if relevant_layer_uids is not None and layer.uid not in relevant_layer_uids:
+            continue
         layer_rb = number_layer_rulebase(
             snapshot,
             layer.uid,
@@ -740,6 +1095,7 @@ def locate_rules_in_snapshot(
             snapshot_session_uid=snapshot_session_uid,
             snapshot_published_at=snapshot_published_at,
             sync_status=sync_status,
+            _index=index,
         )
         sec_ranges = {}
         _index_section_ranges(layer_rb.sections, sec_ranges)

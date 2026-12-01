@@ -9,16 +9,21 @@ from typing import Any
 from arodonata.core.context import (
     AuthContext,
     UserContext,
+    WriteSession,
     get_auth_context,
     get_user_context,
     normalize_domain_key,
     shielded_best_effort,
 )
-from arodonata.core.errors import ServerIdentityError, ValidationError, redact_sid
+from arodonata.core.errors import CacheError, ServerIdentityError, SessionStateError, ValidationError, redact_sid
 from arodonata.core.models.common import ApiCallResult
 from arodonata.core.ports import ApiPort
-from arodonata.cpcrud._executor_helpers import _resolve_executor_owner_key
-from arodonata.cpcrud.models import StagedSessionInfo
+from arodonata.cpcrud._executor_helpers import (
+    _discard_and_logout_staged_info,
+    _resolve_executor_owner_key,
+    _select_staged_eviction_key,
+)
+from arodonata.cpcrud.models import DomainStamp, StagedSessionInfo
 
 
 async def _verify_direct_sid(
@@ -447,3 +452,99 @@ async def adopt_staged_session(
     finally:
         if not adopted:
             await shielded_best_effort(api.logout_sid(mgmt_name, fresh_sid, server_ip=fresh_ip))
+
+
+async def _register_staged_session(
+    api: ApiPort,
+    mgmt_name: str,
+    dom_name: str,
+    dom_key: str,
+    ws: WriteSession,
+    eff_session_name: str,
+    staged_sessions: list[StagedSessionInfo],
+    staged_registry: OrderedDict[tuple[str, str, str], StagedSessionInfo],
+    stamp: DomainStamp | None = None,
+    owner_key: str = "",
+) -> tuple[str, str]:
+    """Query `show-session` (retrying once) and register `StagedSessionInfo`, failing closed if `session_uid` is missing."""
+    session_uid: str | None = (
+        ws.session_uid.strip() if isinstance(ws.session_uid, str) and ws.session_uid.strip() else None
+    )
+    resolved_name = eff_session_name
+    last_err: str | None = None
+    if not session_uid:
+        for _attempt in range(2):
+            try:
+                s_info = await api.api_call(
+                    mgmt_name,
+                    "show-session",
+                    {},
+                    domain=dom_name or None,
+                    sid=ws.sid,
+                    server_ip=ws.server_ip,
+                )
+                if s_info.success and isinstance(s_info.data, dict):
+                    s_uid_val = s_info.data.get("uid")
+                    if isinstance(s_uid_val, str) and s_uid_val.strip():
+                        session_uid = s_uid_val.strip()
+                        if not resolved_name and isinstance(s_info.data.get("name"), str):
+                            resolved_name = str(s_info.data["name"])
+                        break
+                    last_err = "show-session response omitted session uid"
+                else:
+                    last_err = redact_sid(
+                        str(s_info.error_message or s_info.error_code or f"HTTP {s_info.status_code}"),
+                        known_sids=[ws.sid],
+                    )
+            except ServerIdentityError:
+                raise
+            except Exception as exc:
+                last_err = redact_sid(str(exc), known_sids=[ws.sid])
+
+    if not session_uid:
+        ws.discarded = True
+        untrackable = StagedSessionInfo(
+            mgmt_name=mgmt_name,
+            domain_name=dom_name,
+            sid=ws.sid,
+            server_ip=ws.server_ip,
+            session_uid=None,
+            session_name=resolved_name,
+            owner_key=owner_key,
+        )
+        await _discard_and_logout_staged_info(api, untrackable)
+        reason = redact_sid(last_err or "session_uid unavailable", known_sids=[ws.sid])
+        raise SessionStateError(
+            f"Failed to recover session_uid for staged CPCRUD session on {mgmt_name}:{dom_name}: {reason}"
+        )
+
+    staged_info = StagedSessionInfo(
+        mgmt_name=mgmt_name,
+        domain_name=dom_name,
+        sid=ws.sid,
+        server_ip=ws.server_ip,
+        session_uid=session_uid,
+        session_name=resolved_name,
+        baseline_readable=bool(stamp is not None and stamp.readable),
+        baseline_session_uid=stamp.last_session_uid if stamp is not None else None,
+        baseline_published_at=stamp.last_published_at if stamp is not None else None,
+        owner_key=owner_key,
+    )
+    staged_sessions.append(staged_info)
+    st_key = (mgmt_name, dom_key, session_uid)
+    staged_registry.pop(st_key, None)
+    staged_registry[st_key] = staged_info
+    while len(staged_registry) > 256:
+        evict_key = _select_staged_eviction_key(staged_registry, owner_key, exclude_key=st_key)
+        if evict_key is None:
+            staged_registry.pop(st_key, None)
+            if staged_sessions and staged_sessions[-1] is staged_info:
+                staged_sessions.pop()
+            ws.discarded = True
+            await _discard_and_logout_staged_info(api, staged_info)
+            raise CacheError(
+                "Executor staged session registry is full (256 distinct single-session callers); "
+                "publish or discard an existing staged session before staging another."
+            )
+        await _discard_and_logout_staged_info(api, staged_registry.pop(evict_key))
+    return session_uid, resolved_name

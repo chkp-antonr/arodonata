@@ -1472,11 +1472,14 @@ async def test_single_pass_planner_steps_and_split_diff_helpers(monkeypatch: pyt
 
 
 def test_resolve_domain_name_treats_none_as_empty() -> None:
-    """DA-014: `_resolve_domain_name` must treat `{'domain': None}` as default rather than `'None'`."""
+    """DA-014/DA-021: `_resolve_domain_name` normalizes blank/`None` to `SYSTEM_DOMAIN_KEY` without aliasing `'Top'`."""
+    from arodonata.core.context import SYSTEM_DOMAIN_KEY
     from arodonata.cpcrud.planner import _resolve_domain_name
 
     assert _resolve_domain_name({"domain": None}, default="Corp") == "Corp"
-    assert _resolve_domain_name({"domain": None}, default="") == ""
+    assert _resolve_domain_name({"domain": None}, default="") == SYSTEM_DOMAIN_KEY
+    assert _resolve_domain_name({"domain": "   "}, default="") == SYSTEM_DOMAIN_KEY
+    assert _resolve_domain_name({"domain": "Top"}, default="") == "Top"
     assert _resolve_domain_name({"domain": "Global"}, default="Corp") == "Global"
 
 
@@ -2528,3 +2531,175 @@ async def test_parent_groups_on_create_exact_icmp_and_https_prior_state() -> Non
     prior = _build_prior_rule_state(https_existing, rulebase_type="https", layer="HTTPS Inspection", package=None)
     assert "inline-layer" not in prior
     await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-023-2")
+@pytest.mark.asyncio
+async def test_named_present_rule_does_not_hijack_differently_named_real_rule_via_tuple() -> None:
+    """SCN-CPCRUD-023-2: Named present access/NAT rules skip differently-named real rules while unnamed real rules still match."""
+    from arodonata.core.models.rulebase import AccessRuleEntry, NatRuleEntry
+    from arodonata.cpcrud.rule_identity import NAT_ANY_OBJECT_UID, NAT_ORIGINAL_OBJECT_UID, match_rule
+
+    obj_dict = {
+        "u-src": {"uid": "u-src", "name": "Host_Src"},
+        "u-dst": {"uid": "u-dst", "name": "Host_Dst"},
+        "u-svc": {"uid": "u-svc", "name": "https"},
+        "u-xlate": {"uid": "u-xlate", "name": "Host_NAT"},
+    }
+    legacy_acc = AccessRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layer_uid="l-net",
+        layer_name="Network",
+        uid="real-acc-uid-1",
+        name="Legacy Allow",
+        position=1,
+        source=["u-src"],
+        destination=["u-dst"],
+        service=["u-svc"],
+        action="Accept",
+    )
+    unnamed_acc = AccessRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layer_uid="l-net",
+        layer_name="Network",
+        uid="real-acc-uid-unnamed",
+        name="",
+        position=2,
+        source=["u-src"],
+        destination=["u-dst"],
+        service=["u-svc"],
+        action="Accept",
+    )
+    legacy_nat = NatRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        package_uid="p-std",
+        package_name="Standard",
+        uid="real-nat-uid-1",
+        name="Legacy NAT",
+        position=1,
+        method="hide",
+        original_source="u-src",
+        original_destination=NAT_ANY_OBJECT_UID,
+        original_service=NAT_ANY_OBJECT_UID,
+        translated_source="u-xlate",
+        translated_destination=NAT_ORIGINAL_OBJECT_UID,
+        translated_service=NAT_ORIGINAL_OBJECT_UID,
+    )
+
+    # 1. Named present spec must NOT match "Legacy Allow" by traffic tuple
+    spec_new_acc = {
+        "name": "New App Allow",
+        "source": ["Host_Src"],
+        "destination": ["Host_Dst"],
+        "service": ["https"],
+        "action": "Accept",
+    }
+    assert match_rule(spec_new_acc, [legacy_acc], rulebase_type="access", obj_dict=obj_dict) is None
+
+    # 2. Named present NAT spec must NOT match "Legacy NAT" by traffic tuple
+    spec_new_nat = {
+        "name": "New App NAT",
+        "method": "hide",
+        "original-source": "Host_Src",
+        "original-destination": "Any",
+        "original-service": "Any",
+        "translated-source": "Host_NAT",
+        "translated-destination": "Original",
+        "translated-service": "Original",
+    }
+    assert match_rule(spec_new_nat, [legacy_nat], rulebase_type="nat", obj_dict=obj_dict) is None
+
+    # 3. Unnamed real rule (name == "") STILL matches by traffic tuple (SCN-CPCRUD-003-1 idempotency)
+    matched_unnamed = match_rule(spec_new_acc, [legacy_acc, unnamed_acc], rulebase_type="access", obj_dict=obj_dict)
+    assert matched_unnamed is not None and matched_unnamed.uid == "real-acc-uid-unnamed"
+
+
+@pytest.mark.spec("SCN-CPCRUD-023-3")
+@pytest.mark.asyncio
+async def test_multidomain_plan_isolates_domain_name_resolutions_and_normalizes_domain_keys() -> None:
+    """SCN-CPCRUD-023-3: Multi-domain plans preserve per-domain name resolutions and normalize blank domains via normalize_domain_key."""
+    from arodonata.core.context import SYSTEM_DOMAIN_KEY
+    from arodonata.reports.plan_report import build_change_report_from_plan
+
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+
+    try:
+        # Seed DomA and DomB each with a DIFFERENT existing host sharing IP 10.50.0.10
+        pub_at = datetime(2026, 10, 24, 8, 0, 0)
+        await cache.upsert_objects(
+            [
+                CPObject.from_cp_dict(
+                    "mds1",
+                    "DomA",
+                    {"uid": "ua-1", "name": "Existing_Web_A", "type": "host", "ipv4-address": "10.50.0.10"},
+                ),
+                CPObject.from_cp_dict(
+                    "mds1",
+                    "DomB",
+                    {"uid": "ub-1", "name": "Existing_Web_B", "type": "host", "ipv4-address": "10.50.0.10"},
+                ),
+            ]
+        )
+        for dom_n in ("DomA", "DomB", SYSTEM_DOMAIN_KEY, "Top"):
+            await cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1",
+                    domain_name=dom_n,
+                    scope="objects",
+                    item_type="host",
+                    last_session_uid=api.published_uid,
+                    last_published_at=pub_at,
+                    status="ok",
+                )
+            )
+        planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")
+        plan = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "targets": [
+                    {
+                        "domain": "DomA",
+                        "on_ip_conflict": "reuse",
+                        "objects": [{"name": "WebServer", "type": "host", "ipv4-address": "10.50.0.10"}],
+                    },
+                    {
+                        "domain": "DomB",
+                        "on_ip_conflict": "reuse",
+                        "objects": [{"name": "WebServer", "type": "host", "ipv4-address": "10.50.0.10"}],
+                    },
+                    {
+                        "domain": "",
+                        "objects": [{"name": "SysHost", "type": "host", "ipv4-address": "10.50.0.99"}],
+                    },
+                    {
+                        "domain": "Top",
+                        "objects": [{"name": "TopHost", "type": "host", "ipv4-address": "10.50.0.100"}],
+                    },
+                ],
+            }
+        )
+
+        # 1. Per-domain name resolutions are strictly isolated while flat name_resolutions remains populated
+        assert plan.domain_name_resolutions["mds1:DomA"] == {"WebServer": "Existing_Web_A"}
+        assert plan.domain_name_resolutions["mds1:DomB"] == {"WebServer": "Existing_Web_B"}
+        assert "WebServer" in plan.name_resolutions
+
+        # 2. Blank domain normalized to SYSTEM_DOMAIN_KEY, while "Top" stays "Top"
+        assert f"mds1:{SYSTEM_DOMAIN_KEY}" in plan.domain_stamps
+        assert "mds1:Top" in plan.domain_stamps
+        assert "mds1:" not in plan.domain_stamps
+
+        # 3. build_change_report_from_plan renders each domain's own resolved_names without cross-domain clobbering
+        report = build_change_report_from_plan(plan, include_unchanged=True)
+        by_dom = {s.domain_name: s for s in report.sessions}
+        assert by_dom["DomA"].resolved_names == {"WebServer": "Existing_Web_A"}
+        assert by_dom["DomB"].resolved_names == {"WebServer": "Existing_Web_B"}
+        assert by_dom[SYSTEM_DOMAIN_KEY].resolved_names == {}
+    finally:
+        await db.close()

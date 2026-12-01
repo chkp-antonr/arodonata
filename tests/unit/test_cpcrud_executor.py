@@ -1646,3 +1646,114 @@ async def test_pre_takeover_staleness_prevents_takeover_and_preserves_403_preced
         assert res_403.success is False
         assert res_403.error_code == "foreign_session_refused"
         assert not any(cmd == "take-over-session" for cmd, _ in api_calls)
+
+
+@pytest.mark.spec("SCN-CPCRUD-023-1")
+@pytest.mark.asyncio
+async def test_staged_uid_recovery_fails_closed_and_mid_batch_abort_emits_staged_event() -> None:
+    """SCN-CPCRUD-023-1: Unrecoverable session_uid discards/logouts and raises; mid-batch abort yields StagedSessionEvent."""
+    from arodonata.core.errors import ServerIdentityError, SessionStateError
+    from arodonata.core.events import StagedSessionEvent
+    from arodonata.cpcrud.executor import Executor
+    from arodonata.cpcrud.models import DomainStamp, Outcome, Plan, PlannedAction
+
+    plan = Plan(
+        domain_stamps={
+            "mds1:Corp": DomainStamp(mgmt_name="mds1", domain_name="Corp", last_session_uid="head-1", readable=True)
+        },
+        actions=[
+            PlannedAction(
+                action_id="a1",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                operation="add",
+                object_type="host",
+                name="H_Staged_1",
+                outcome=Outcome.CREATE,
+                command="add-host",
+                payload={"name": "H_Staged_1", "ipv4-address": "10.90.0.1"},
+            ),
+            PlannedAction(
+                action_id="a2",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                operation="add",
+                object_type="host",
+                name="H_Staged_2",
+                outcome=Outcome.CREATE,
+                command="add-host",
+                payload={"name": "H_Staged_2", "ipv4-address": "10.90.0.2"},
+            ),
+        ],
+    )
+
+    # 1. show-session fails twice -> shielded discard + logout, SessionStateError with scrubbed SID, no staged entry
+    api_calls: list[str] = []
+    logged_out: list[str] = []
+
+    class _NoUidApi:
+        async def create_dedicated_session(self, *_a: Any, **_kw: Any) -> tuple[str, str]:
+            return ("sid-secret-nouid", "10.0.0.1")
+
+        async def logout_sid(self, _mgmt: str, sid: str, **_kw: Any) -> bool:
+            logged_out.append(sid)
+            return True
+
+        async def api_call(self, _mgmt: str, command: str, *_a: Any, **_kw: Any) -> ApiCallResult:
+            api_calls.append(command)
+            if command == "show-last-published-session":
+                return ApiCallResult(success=True, data={"uid": "head-1"})
+            if command == "show-session":
+                return ApiCallResult(
+                    success=False,
+                    status_code=500,
+                    error_code="err_internal",
+                    error_message="show-session failed for sid-secret-nouid",
+                )
+            return ApiCallResult(success=True, data={})
+
+    ex_fail = Executor(api=_NoUidApi())  # type: ignore[arg-type]
+    with pytest.raises(SessionStateError) as exc_info:
+        await ex_fail.apply(plan, force=True, no_publish=True, keep_session=True)
+    assert "sid-secret-nouid" not in str(exc_info.value)
+    assert api_calls.count("show-session") == 2
+    assert "discard" in api_calls
+    assert "sid-secret-nouid" in logged_out
+    assert ex_fail._staged_sessions == {}
+
+    # 2. show-session retries once on transient error, succeeds, then action #2 raises ServerIdentityError -> StagedSessionEvent emitted!
+    show_attempts = 0
+
+    class _AbortMidBatchApi:
+        async def create_dedicated_session(self, *_a: Any, **_kw: Any) -> tuple[str, str]:
+            return ("sid-staged-ok", "10.0.0.1")
+
+        async def logout_sid(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        async def api_call(
+            self, _mgmt: str, command: str, payload: dict[str, Any] | None = None, **_kw: Any
+        ) -> ApiCallResult:
+            nonlocal show_attempts
+            if command == "show-last-published-session":
+                return ApiCallResult(success=True, data={"uid": "head-1"})
+            if command == "show-session":
+                show_attempts += 1
+                if show_attempts == 1:
+                    raise RuntimeError("transient show-session timeout")
+                return ApiCallResult(success=True, data={"uid": "suid-recovered-42", "name": "staged-42"})
+            if command == "add-host" and (payload or {}).get("name") == "H_Staged_2":
+                raise ServerIdentityError("TLS mismatch mid-batch")
+            return ApiCallResult(success=True, data={"uid": "obj-1"})
+
+    ex_abort = Executor(api=_AbortMidBatchApi())  # type: ignore[arg-type]
+    seen_events: list[Any] = []
+    with pytest.raises(ServerIdentityError):
+        async for ev in ex_abort.stream_apply(plan, force=True, no_publish=True, keep_session=True):
+            seen_events.append(ev)
+
+    assert show_attempts == 2
+    staged_events = [e for e in seen_events if isinstance(e, StagedSessionEvent)]
+    assert len(staged_events) == 1
+    assert staged_events[0].session_uid == "suid-recovered-42"
+    assert ("mds1", "Corp", "suid-recovered-42") in ex_abort._staged_sessions

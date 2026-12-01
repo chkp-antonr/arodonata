@@ -172,23 +172,22 @@ async def _enforce_live_quota_if_sync_required(
     item_types: Sequence[str] | None = None,
     include_global: bool = False,
     now_fn: Callable[[], datetime] = utc_now,
-) -> None:
+) -> bool:
     """Charge the active caller's `live` quota bucket when `mode` requires a remote Management API sync.
 
-    Warm `smart` / `smart-fast` hits within `cache_ttl` (or `domain_list_ttl` for `scope="domains"`)
-    and `cache_mode="cache"` calls stay strictly on the `general` bucket. Cold or stale `smart` /
-    `smart-fast` / cold-upgraded calls and `force` calls consume a `live` quota slot before syncing.
+    Returns `True` if a live remote sync is required (and live quota was charged), or `False` when
+    the call can be satisfied purely from warm local cache.
     """
     if mode == "cache":
-        return
+        return False
     if mode == "force":
         consume_live_quota_if_needed()
-        return
+        return True
 
     eff_ttl = float(client.settings.domain_list_ttl if scope == "domains" else client.settings.cache_ttl)
     if eff_ttl <= 0:
         consume_live_quota_if_needed()
-        return
+        return True
 
     coord = getattr(client, "sync_coordinator", None)
     states = await client.cache.list_sync_states(
@@ -198,7 +197,7 @@ async def _enforce_live_quota_if_sync_required(
     )
     if not states:
         consume_live_quota_if_needed()
-        return
+        return True
 
     by_dom: dict[tuple[str, str], list[DomainSyncState]] = defaultdict(list)
     for st in states:
@@ -219,8 +218,8 @@ async def _enforce_live_quota_if_sync_required(
                     coord=coord,
                 ):
                     consume_live_quota_if_needed()
-                    return
-            return
+                    return True
+            return False
         for dom_name in target_doms:
             matched_keys = [k for k in by_dom if k[1] == dom_name]
             if not matched_keys or any(
@@ -228,8 +227,8 @@ async def _enforce_live_quota_if_sync_required(
                 for k in matched_keys
             ):
                 consume_live_quota_if_needed()
-                return
-        return
+                return True
+        return False
 
     if scope != "domains":
         cached_doms = await client.cache.get_domains(mgmt_name=mgmt_name, include_global=include_global)
@@ -242,12 +241,13 @@ async def _enforce_live_quota_if_sync_required(
                 coord=coord,
             ):
                 consume_live_quota_if_needed()
-                return
+                return True
 
     for dom_states in by_dom.values():
         if not _domain_states_fresh(dom_states, item_types=item_types, now=now, eff_ttl=eff_ttl, coord=coord):
             consume_live_quota_if_needed()
-            return
+            return True
+    return False
 
 
 async def _compute_cache_age(

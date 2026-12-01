@@ -19,18 +19,36 @@ arodonata-v2/
 │   ├── config.yaml           # OpenSpec project configuration (schema: arodonata)
 │   ├── schemas/arodonata/    # Custom OpenSpec schema & spec template with REQ/SCN IDs
 │   └── specs/                # Deployed library capabilities
-├── scripts/                  # [TRACKED] Repository tooling (`check_spec_traceability.py`)
+├── scripts/                  # [TRACKED] Repository tooling (`check_spec_traceability.py`, `check_branch_coverage.py`)
+├── mkdocs.yml                # [TRACKED] Hermetic MkDocs Material site configuration (`.github/workflows/docs.yml`)
 ├── docs/
+│   ├── CAPABILITIES.md       # [TRACKED] Downstream integration guide & capability matrix
+│   ├── index.md              # [TRACKED] MkDocs home & quickstart
+│   ├── _html/                # [TRACKED] Optional manually-rebuilt portable single-file HTML bundle (out-of-gate)
 │   ├── architecture/         # [TRACKED] Architecture, database schema, caching, sessions, CPCRUD
-│   ├── guides/               # [TRACKED] Usage, mock/replay, and integration guides
+│   ├── configuration/        # [TRACKED] Settings, multi-server setup, TLS verification
+│   ├── development/          # [TRACKED] Contributor & development notes
+│   ├── examples/             # [TRACKED] Documentation narrative pages for runnable examples
+│   ├── getting-started/      # [TRACKED] Onboarding & installation walkthroughs
+│   ├── guides/               # [TRACKED] Usage, mock/replay, and AI Builder guides
+│   ├── img/                  # [TRACKED] Documentation images and diagrams
+│   ├── mcp/                  # [TRACKED] MCP server setup, security, and tool reference
 │   ├── scripts/              # [TRACKED] Documentation bundle build scripts (`build_notebooklm_docs.py` — also syncs `plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references/`)
 │   ├── troubleshooting/      # [TRACKED] Post-mortems, Check Point API & ops quirks, knowledge base
+│   ├── user-guide/           # [TRACKED] Core SDK usage and workflow guides
+│   ├── _audit_/              # [IGNORED] Local code-review and deep-audit reports
+│   ├── _build_bundle/        # [IGNORED] Staging directory for optional portable HTML bundling
 │   └── _notes/               # [IGNORED] Scratchpads, raw LLM transcripts, and temporary notes
+├── _tmp/                     # [IGNORED] Local runtime state (`integration.lock`, `arodonata.db`, `cp_baseline/`)
+├── examples/_tmp/            # [IGNORED] Local example crash-recovery state (`session_guard_state.json`)
 ├── docs-notebooklm/          # [TRACKED] Consolidated LLM/NotebookLM knowledge bundles (`01..05.md`)
 ├── plugins/
 │   └── arodonata-aibuilder/  # [TRACKED] Multi-agent plugin bundle (manifests, skill, synced references, templates)
 └── README.md                 # [TRACKED] Project entry point
 ```
+
+- **Hermetic Docs vs. Optional Portable HTML**: CI builds documentation hermetically with MkDocs (`mkdocs.yml`, `.github/workflows/docs.yml`) and enforces NotebookLM/plugin reference determinism (`build_notebooklm_docs.py`). Building the standalone portable HTML file (`docs/_html/arodonata-v2-docs.html` via external `node ~/.claude/docs-build/build-docs.js`) is an optional, manual local step outside the mandatory PR quality gate.
+- **Runtime State (`_tmp/` and `examples/_tmp/`)**: Integration runs store mutual-exclusion locks (`_tmp/integration.lock`), default SQLite caches (`_tmp/arodonata.db`), and live lab baseline snapshots (`_tmp/cp_baseline/`). Scripted example guards store scope-checked recovery state in `examples/_tmp/session_guard_state.json`. Both `_tmp/` directories are gitignored.
 
 ### Session Notes, Plan Archival & Task Finalization (`docs/_notes/`)
 

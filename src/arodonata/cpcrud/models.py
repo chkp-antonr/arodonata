@@ -125,6 +125,7 @@ class Plan(BaseModel):
     domain_stamps: dict[str, DomainStamp] = Field(default_factory=dict)
     actions: list[PlannedAction] = Field(default_factory=list)
     name_resolutions: dict[str, str] = Field(default_factory=dict)
+    domain_name_resolutions: dict[str, dict[str, str]] = Field(default_factory=dict)
     template: dict[str, Any] = Field(default_factory=dict)
 
     def model_post_init(self, __context: Any) -> None:

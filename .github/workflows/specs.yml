@@ -1,4 +1,4 @@
-name: Validate OpenSpec Specifications
+name: CI & OpenSpec Validation
 
 on:
   push:
@@ -43,3 +43,36 @@ jobs:
 
       - name: Check spec IDs, cross-references, and pytest traceability
         run: uv run --no-project python scripts/check_spec_traceability.py
+
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.13
+        uses: astral-sh/setup-uv@v8.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --all-extras --dev
+
+      - name: Ruff lint check
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Strict mypy type check
+        run: uv run mypy src
+
+      - name: Run unit test suite
+        run: ./pytest.sh
+
+      - name: Run coverage and branch-coverage gates
+        run: ./pytest.sh cov
+
+      - name: Check NotebookLM and plugin reference doc-sync determinism
+        run: |
+          uv run python docs/scripts/build_notebooklm_docs.py
+          git diff --exit-code docs-notebooklm plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references

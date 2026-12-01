@@ -61,10 +61,14 @@ def _resolve_mcp_settings(
     port: int | None = None,
     enable_dns_rebinding_protection: bool | None = None,
     allow_insecure_unauthenticated: bool | None = None,
+    allow_stateful_host_auth: bool | None = None,
     json_response: bool | None = None,
     stateless_http: bool | None = None,
 ) -> ArodonataMCPSettings:
     base = mcp_settings.model_copy(deep=True) if mcp_settings is not None else ArodonataMCPSettings()
+    explicit_stateless = (stateless_http is not None) or (
+        "stateless_http" in (mcp_settings.model_fields_set if mcp_settings is not None else base.model_fields_set)
+    )
     if auth_mode is not None:
         base.auth_mode = auth_mode
     if allowed_hosts is not None:
@@ -85,10 +89,14 @@ def _resolve_mcp_settings(
         base.enable_dns_rebinding_protection = enable_dns_rebinding_protection
     if allow_insecure_unauthenticated is not None:
         base.allow_insecure_unauthenticated = allow_insecure_unauthenticated
+    if allow_stateful_host_auth is not None:
+        base.allow_stateful_host_auth = allow_stateful_host_auth
     if json_response is not None:
         base.json_response = json_response
     if stateless_http is not None:
         base.stateless_http = stateless_http
+    elif base.auth_mode == "host" and not explicit_stateless:
+        base.stateless_http = True
     return base
 
 
@@ -201,6 +209,8 @@ def create_mcp_server(
     port: int | None = None,
     enable_dns_rebinding_protection: bool | None = None,
     allow_insecure_unauthenticated: bool | None = None,
+    allow_stateful_host_auth: bool | None = None,
+    stateless_http: bool | None = None,
     quota_manager: MCPToolQuotaManager | None = None,
     environ: dict[str, str] | None = None,
 ) -> MCPServer:
@@ -208,8 +218,8 @@ def create_mcp_server(
 
     Enforces `ArodonataMCPSettings.validate_security_policy()` fail-closed prior to tool registration.
     When `auth_mode="host"` is specified for embedding inside an authenticating ASGI host,
-    Arodonata disables its internal token verifier (`token_verifier=None`) and relies on the
-    enclosing ASGI host middleware for request authentication.
+    Arodonata disables its internal token verifier (`token_verifier=None`), defaults `stateless_http=True`,
+    and relies on the enclosing ASGI host middleware for request authentication.
     """
     eff_mcp = _resolve_mcp_settings(
         mcp_settings,
@@ -222,6 +232,8 @@ def create_mcp_server(
         port=port,
         enable_dns_rebinding_protection=enable_dns_rebinding_protection,
         allow_insecure_unauthenticated=allow_insecure_unauthenticated,
+        allow_stateful_host_auth=allow_stateful_host_auth,
+        stateless_http=stateless_http,
     )
 
     eff_verifier: TokenVerifier | None = None
@@ -310,6 +322,7 @@ def create_asgi_app(
     port: int | None = None,
     enable_dns_rebinding_protection: bool | None = None,
     allow_insecure_unauthenticated: bool | None = None,
+    allow_stateful_host_auth: bool | None = None,
     json_response: bool | None = None,
     stateless_http: bool | None = None,
     quota_manager: MCPToolQuotaManager | None = None,
@@ -325,8 +338,9 @@ def create_asgi_app(
     - Browser `Origin` header validation (`Origin` not in `allowed_origins` -> HTTP `403`).
     - Static/JWT bearer token verification (`auth_mode="static"` / `"jwt"`) binding `client_id`
       in `UserContext`, or pass-through in `auth_mode="host"`. In `auth_mode="host"`, the enclosing
-      ASGI middleware must bind `UserContext` on every request, and multi-tenant hosts serving
-      varying identities over one endpoint should set `stateless_http=True`.
+      ASGI middleware must bind `UserContext` on every request, and `create_asgi_app()` defaults
+      `stateless_http=True` (rejecting explicit `stateless_http=False` unless
+      `allow_stateful_host_auth=True`).
     """
     if mcp_server is not None:
         baked_mcp: ArodonataMCPSettings | None = getattr(mcp_server, "_arodonata_mcp_settings", None)
@@ -353,6 +367,7 @@ def create_asgi_app(
                 port=port,
                 enable_dns_rebinding_protection=enable_dns_rebinding_protection,
                 allow_insecure_unauthenticated=allow_insecure_unauthenticated,
+                allow_stateful_host_auth=allow_stateful_host_auth,
                 json_response=json_response,
                 stateless_http=stateless_http,
             )
@@ -375,6 +390,7 @@ def create_asgi_app(
                 port=port,
                 enable_dns_rebinding_protection=enable_dns_rebinding_protection,
                 allow_insecure_unauthenticated=allow_insecure_unauthenticated,
+                allow_stateful_host_auth=allow_stateful_host_auth,
                 json_response=json_response,
                 stateless_http=stateless_http,
             )
@@ -412,6 +428,7 @@ def create_asgi_app(
             port=port,
             enable_dns_rebinding_protection=enable_dns_rebinding_protection,
             allow_insecure_unauthenticated=allow_insecure_unauthenticated,
+            allow_stateful_host_auth=allow_stateful_host_auth,
             json_response=json_response,
             stateless_http=stateless_http,
         )
@@ -421,6 +438,8 @@ def create_asgi_app(
             trust_policy=trust_policy,
             mcp_settings=eff_mcp,
             token_verifier=token_verifier,
+            stateless_http=eff_mcp.stateless_http,
+            allow_stateful_host_auth=eff_mcp.allow_stateful_host_auth,
             quota_manager=quota_manager,
             environ=environ,
         )

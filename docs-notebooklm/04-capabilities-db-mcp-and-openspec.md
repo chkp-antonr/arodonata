@@ -1420,15 +1420,17 @@ app.mount("/mcp", mcp_asgi)
 | `ARODONATA_MCP_TOOL_RATE_LIMIT_PER_MINUTE` | `int` | `120` | Sliding-window per-caller (`client_id[:user_id]`) tool invocation limit per minute across all MCP tools (`0` disables enforcement) |
 | `ARODONATA_MCP_LIVE_TOOL_RATE_LIMIT_PER_MINUTE` | `int` | `30` | Stricter per-caller sliding-window limit per minute for live/mutating tools, cold/stale `smart` syncs, domain-miss refreshes, and `show_object` live fallbacks (`0` disables enforcement) |
 | `ARODONATA_MCP_JSON_RESPONSE` | `bool` | `False` | Return JSON responses instead of SSE streams on Streamable-HTTP POST |
-| `ARODONATA_MCP_STATELESS_HTTP` | `bool` | `False` | Enable stateless Streamable-HTTP mode per request (recommended when serving multiple identities over one `auth_mode="host"` endpoint) |
+| `ARODONATA_MCP_STATELESS_HTTP` | `bool` | `False` (`True` when `auth_mode="host"`) | Enable stateless Streamable-HTTP mode per request; `create_asgi_app(auth_mode="host")` defaults this to `True` and refuses explicit `False` unless `allow_stateful_host_auth=True` |
+| `ARODONATA_MCP_ALLOW_STATEFUL_HOST_AUTH` | `bool` | `False` | Explicit opt-in required to run `auth_mode="host"` with `stateless_http=False` in single-tenant deployments |
 | `ARODONATA_MCP_SERVER_NAME` | `str` | `"arodonata-mcp"` | Server identifier reported in MCP initialization |
 
-### 4.1 Security, Multi-Tenant Isolation & Quota Semantics
+### 4.1 Security, Multi-Tenant Isolation, Single-Process Scope & Quota Semantics
 
 - **Service-Account Server-Wide Visibility Trust Boundary**: The MCP server authenticates callers at the HTTP/ASGI boundary (`client_id[:user_id]`), while backend Check Point queries execute using the `ArodonataClient` service account's configured `mgmt_names` and domain permissions. Do not expose a single shared MCP endpoint to mutually untrusted tenants expecting per-domain Check Point RBAC partitioning; run separate service-account-scoped MCP instances or enforce domain filtering in an enclosing host gateway.
-- **Embedded `auth_mode="host"` Middleware**: When embedding via `create_asgi_app(..., auth_mode="host")`, the enclosing host ASGI middleware MUST bind `UserContext` on every incoming HTTP request. For multi-tenant hosts handling varying caller identities over one Streamable-HTTP mount, configure `stateless_http=True` so each request executes with its own `UserContext` rather than inheriting the opening session's context.
+- **Embedded `auth_mode="host"` Default `stateless_http=True`**: When embedding via `create_asgi_app(..., auth_mode="host")`, the enclosing host ASGI middleware MUST bind `UserContext` on every incoming HTTP request. `create_asgi_app()` defaults `stateless_http=True` in `auth_mode="host"` so every request attributes quotas and CPCRUD ownership to its own `UserContext` principal rather than pinning the initialize-time principal. Passing explicit `stateless_http=False` in `auth_mode="host"` raises `ConfigurationError` unless `allow_stateful_host_auth=True` (`ARODONATA_MCP_ALLOW_STATEFUL_HOST_AUTH=true`) is explicitly enabled for single-tenant use.
+- **Single-Process Deployment Contract (In-Memory State)**: `MCPToolQuotaManager` sliding-window counters, CPCRUD `plan_hmac_key` / `plan_store`, `last_report`, and staged session registries (`staged_session_store`) are **process-local in-memory state**. Deploy one worker process per MCP endpoint (e.g., `uvicorn --workers 1`), or re-plan after restarts/worker failovers — plans signed in another worker process or prior process lifetime are rejected as process-local HMAC mismatches.
 - **Per-Caller CPCRUD Isolation**: `cpcrud_plan`, `cpcrud_apply`, `cpcrud_inverse`, and `cpcrud_staged_session` scope HMAC signatures, `plan_store`, `last_report`, and `staged_session_store` strictly by resolved caller identity (`client_id[:user_id]`). If `staged_session_store` exceeds `MAX_STORED_PLANS`, same-caller sessions are evicted before other callers' entries, cleanly discarded, and logged out with a SID-redacted `WARNING`.
-- **Smart-Sync Live Quotas**: Cached reads served from fresh warm cache (`cache_mode="cache"` or `cache_mode="smart"` within `cache_ttl`) consume only `tool_rate_limit_per_minute`, while cold/stale `smart` syncs, domain-list cache misses, multi-scope/composite-ID syncs, proportional domain/scope fan-out (`cache_control`, `change_report`), and `show_object` live fallbacks charge `live_tool_rate_limit_per_minute`.
+- **Smart-Sync Live Quotas**: Cached reads served from fresh warm cache (`cache_mode="cache"` or `cache_mode="smart"` within `cache_ttl`) consume only `tool_rate_limit_per_minute`, while cold/stale `smart` syncs, domain-list cache misses, multi-scope/composite-ID syncs, proportional domain/scope fan-out (`cache_control`, `change_report`), and `show_object` live fallbacks charge `live_tool_rate_limit_per_minute`. In `show_rulebase` catalog discovery mode (when `package` and `layer` are omitted), live-only flags emit an explicit `hint_message` and unused live quota is rolled back when served purely from warm cache.
 
 
 ---
@@ -2245,6 +2247,35 @@ Distributed lock operations MUST re-raise non-transient database errors immediat
 - **THEN** `describe` SHALL evaluate cold-cache state and aggregate totals strictly across `"Domain1"` and `"Domain2"`
 - **AND** list/count queries SHALL return rows from both `"Domain1"` and `"Domain2"` rather than dropping sibling domains
 
+### Requirement: Sync Lock-Loss Abort, Bounded Local Cache Queries, and Formal VSX Port Contract
+
+**ID**: REQ-CACHE-024\
+**Intent**: Prevent unlocked concurrent cache writes after lock-renewal loss, prevent unbounded full-table memory exhaustion in local search/query paths, and enforce formal port boundaries for conditional VSX link updates.\
+**Non-goals**: Base lock acquisition retries (`REQ-CACHE-003`) or VSX reconciliation linking rules (`REQ-CACHE-017`, `REQ-CACHE-021`).
+
+The sync coordinator SHALL cancel an in-flight domain sync immediately when lock renewal returns `False` or raises a non-transient error and record a failed sync outcome. Local `query_objects`/`describe_objects` paths SHALL push SQL-expressible filters down to cache adapters, use a lightweight existence probe for cold-cache checks, and enforce a bounded local scan cap. `AssetCachePort` SHALL declare conditional VSX link updates formally and fail closed when unsupported.
+
+#### Scenario: SCN-CACHE-024-1 — Sync heartbeat aborts in-flight handler on lock renewal failure or non-transient DB error
+
+- **GIVEN** an active locked domain sync whose periodic `LockPort.renew()` call returns `False` or raises a non-transient database error
+- **WHEN** the heartbeat loop observes the renewal failure
+- **THEN** the coordinator SHALL cancel the in-flight sync handler before unlocked cache writes complete
+- **AND** it SHALL emit a `DomainSyncFailedEvent` and record the domain as failed without stamping `status="ok"`
+
+#### Scenario: SCN-CACHE-024-2 — Local cache queries push down SQL filters, avoid full-table cold probes, and cap unbounded scans
+
+- **GIVEN** cached objects, services, and assets across multiple domains or management servers
+- **WHEN** `query_objects()` or `describe_objects()` executes with domain sets, object/service/asset types, or asset role/platform/policy flags, OR probes an empty cache
+- **THEN** the cache adapter SHALL filter matching domains, types, and asset columns in SQL and use a lightweight `EXISTS` probe instead of hydrating full tables
+- **AND** an unfiltered local scan exceeding the configured safety cap SHALL fail closed with a `ValidationError` instructing the caller to narrow filters
+
+#### Scenario: SCN-CACHE-024-3 — Conditional VSX link reconciliation uses formal AssetCachePort and LockPort contracts
+
+- **GIVEN** `AssetService` performing cross-domain VSX reconciliation with an `AssetCachePort` and explicit `LockPort`
+- **WHEN** the cache adapter implements `AssetCachePort.update_assets_vsx_links` vs when a custom test double lacks it
+- **THEN** reconciliation SHALL acquire the explicit `LockPort` without private-attribute `getattr` duck-typing and invoke `update_assets_vsx_links`
+- **AND** if conditional VSX updating is unavailable, reconciliation SHALL fail closed by skipping the write with a warning instead of falling back to full-row `upsert_assets()`
+
 
 ---
 
@@ -2435,7 +2466,7 @@ The change report builder SHALL number added, modified, moved, and deleted rules
 **Intent**: Prevent unbounded session history leaks, HTML/Markdown injection via inline markup or CR/CRLF splits, false `MOVED` flags, and spurious empty field diffs in change reports.\
 **Non-goals**: Base scope validation (`REQ-REPORT-001`) or offline plan synthesis (`REQ-REPORT-004`).
 
-`ChangeReportService` SHALL return empty matches with a `ReportWarning` when `RangeScope.from_session` or `to_session` UID is absent, verify `OwnedSession` liveness/domain with shared read-only fallback (`sid=None`), prefix nested `old_rule_number` values accurately, omit empty `FieldDiff`s for reordered unordered lists, preserve dotted `rule_number` strings in dry-run plan reports, and sanitize inline Markdown links, backtick spans, and CR/CRLF characters.
+`collect_change_report()` SHALL return empty matches with a `ReportWarning` when `RangeScope.from_session` or `to_session` UID is absent, verify `OwnedSession` liveness/domain with shared read-only fallback (`sid=None`), prefix nested `old_rule_number` values accurately, omit empty `FieldDiff`s for reordered unordered lists, preserve dotted `rule_number` strings in dry-run plan reports, and sanitize inline Markdown links, backtick spans, and CR/CRLF characters.
 
 #### Scenario: SCN-REPORT-006-1 — Missing RangeScope UID fails closed and OwnedSession falls back cleanly
 
@@ -2463,12 +2494,12 @@ The change report builder SHALL number added, modified, moved, and deleted rules
 **Intent**: Prevent modified-object detail tables and dry-run plan reports from dropping Check Point attributes due to diverged duplicate summary formatters.\
 **Non-goals**: Base report layout structure (`REQ-REPORT-002`) or inline Markdown escaping rules (`REQ-REPORT-006`).
 
-`ChangeReportService` and dry-run `plan_report` synthesis SHALL use a single canonical object summary field registry across summary construction, summary token splitting, and HTML/Markdown cell rendering so `ip-protocol`, `icmp-type`, `icmp-code`, `primary-category`, `urls-defined-as-regular-expression`, `url-list`, `description`, `subnet6`, `mask-length6`, and `ipv6-address-first/last` are preserved uniformly on created, modified, deleted, and planned objects.
+`collect_change_report()` and `build_change_report_from_plan()` SHALL use a single canonical object summary field registry across summary construction, summary token splitting, and HTML/Markdown cell rendering so `ip-protocol`, `icmp-type`, `icmp-code`, `primary-category`, `urls-defined-as-regular-expression`, `url-list`, `description`, `subnet6`, `mask-length6`, and `ipv6-address-first/last` are preserved uniformly on created, modified, deleted, and planned objects.
 
 #### Scenario: SCN-REPORT-007-1 — Unified object summary formatter preserves protocol, ICMP, URL, description, and IPv6 fields
 
 - **GIVEN** modified or planned `service-icmp`, `service-other`, `application-site`, `network`, or `address-range` objects carrying `icmp-type`/`icmp-code`, `ip-protocol`, `primary-category`, `urls-defined-as-regular-expression`, `url-list`, `description`, or IPv6 subnet/range fields
-- **WHEN** `build_change_report()`, `build_plan_report()`, `render_change_report()`, or `format_plan_report()` renders object summaries and `Details` cells
+- **WHEN** `build_change_report()`, `build_change_report_from_plan()`, or `render_change_report()` renders object summaries and `Details` cells
 - **THEN** all present canonical attributes SHALL be emitted in plain summaries, dry-run plan summaries, and both HTML and Markdown modified-object `Details` cells without silent field loss
 - **AND** `_SUMMARY_SPLIT_RE` token parsing SHALL recognize every emitted canonical key consistently across collectors and renderers
 
@@ -3862,6 +3893,35 @@ CPCRUD MUST isolate rule renames and failures from object/service `name_resoluti
 - **WHEN** a plan declares all-codes `icmp/3` under `on_ip_conflict="reuse"`
 - **THEN** `CPCRUD` SHALL NOT reuse the code-specific service and SHALL plan creation of the all-codes ICMP service
 
+### Requirement: Fail-Closed Staged UID Recovery, Real-Rule Traffic-Tuple Isolation, and Per-Domain Plan Resolutions
+
+**ID**: REQ-CPCRUD-023\
+**Intent**: Prevent untrackable orphaned staged sessions, prevent named `present` rule specs from hijacking differently-named published rules via traffic-tuple fallback, and prevent cross-domain name-resolution collisions in multi-domain plans.\
+**Non-goals**: Staged session owner isolation (`REQ-CPCRUD-021`) or virtual rule overlay namespacing (`REQ-CPCRUD-022`).
+
+CPCRUD staging SHALL fail closed by discarding and logging out any staged session whose `session_uid` cannot be recovered, and SHALL emit `StagedSessionEvent` before propagating mid-batch aborts on registered staged sessions. Traffic-tuple rule matching for explicitly-named `present` specs SHALL skip existing real rules carrying a different non-empty name. Multi-domain `Plan` instances SHALL retain per-domain name resolutions and apply canonical domain-key normalization consistently.
+
+#### Scenario: SCN-CPCRUD-023-1 — Unrecoverable staged session_uid fails closed and mid-batch abort surfaces StagedSessionEvent
+
+- **GIVEN** a staged CPCRUD execution (`no_publish=True, keep_session=True`) where `ws.session_uid` is absent and `show-session` fails or omits `"uid"`, OR where a mid-batch `BaseException` unwinds after staged registration succeeded
+- **WHEN** the domain execution pass handles registration or unwinds
+- **THEN** an unrecoverable `session_uid` SHALL trigger shielded discard and logout and report an explicit failure instead of returning an untrackable `session_uid=None` entry
+- **AND** a mid-batch abort after registration SHALL still emit `StagedSessionEvent` carrying the registered `session_uid` before re-raising
+
+#### Scenario: SCN-CPCRUD-023-2 — Named present rule spec does not hijack a differently-named published real rule via traffic tuple
+
+- **GIVEN** a published real access or NAT rule named `"Legacy Allow"` matching a traffic tuple and a `present` rule spec named `"New App Allow"` with the same traffic tuple
+- **WHEN** `CPCRUDService.plan()` matches rules in the layer
+- **THEN** traffic-tuple fallback SHALL skip `"Legacy Allow"` because it carries a different non-empty name and plan a new rule instead of emitting `set-*` with `new-name`
+- **AND** unnamed real rules (`name == ""`) SHALL still match by traffic tuple to preserve `SCN-CPCRUD-003-1` idempotency
+
+#### Scenario: SCN-CPCRUD-023-3 — Multi-domain plans isolate per-domain name resolutions and canonicalize domain keys
+
+- **GIVEN** a multi-domain CPCRUD plan where the same `requested_name` resolves to different existing objects across two domains under conflict policy `"reuse"`
+- **WHEN** `CPCRUDService.plan()` builds the `Plan` and `build_change_report_from_plan()` renders per-domain dry-run sections
+- **THEN** each domain section SHALL display only its own domain's resolved name mapping without last-writer-wins cross-domain overwrite
+- **AND** planner domain bucketing and domain stamps SHALL normalize blank/`None` domains consistently via `normalize_domain_key()` without aliasing `"Top"` to `""`
+
 
 ---
 
@@ -4929,6 +4989,28 @@ When computing `show-changes(to-session=<uid>)` for an uncommitted staged write 
 - **WHEN** `show-changes(to-session=<session_a_uid>)` is invoked against `FileReplayApiMock`
 - **THEN** the returned delta SHALL report only Session A's added host and SHALL NOT report Session B's concurrently published host as deleted
 
+### Requirement: Mandatory CI Quality Gates and Scope-Checked Lab Guard Recovery
+
+**ID**: REQ-ITEST-025\
+**Intent**: Ensure pull requests and pushes to `master_v2` execute all mandatory code, coverage, and doc-sync quality gates and that crash-recovery lab guards never revert an unintended management server or domain scope.\
+**Non-goals**: Local integration lock serialization (`REQ-ITEST-004`) or baseline revision error-code parsing (`REQ-ITEST-023`).
+
+Continuous integration on `master_v2` pushes and pull requests SHALL run ruff lint/format checks, strict mypy, unit tests, coverage gates (90% combined and 85% pure-branch floors), and NotebookLM/plugin reference determinism checks alongside OpenSpec validation. `guarded_session()` SHALL persist its `(mgmt_name, domains)` scope inside the crash-recovery state file and reject mismatched or untagged recovery records rather than reverting a foreign scope.
+
+#### Scenario: SCN-ITEST-025-1 — CI workflow executes lint, typecheck, unit, coverage, and doc-sync determinism gates
+
+- **GIVEN** the repository GitHub Actions workflow targeting `master_v2` pushes and pull requests
+- **WHEN** the workflow definition is validated
+- **THEN** it SHALL run `ruff check`, `ruff format --check`, `mypy src`, `./pytest.sh`, `./pytest.sh cov`, and a `build_notebooklm_docs.py` determinism diff check in addition to markdownlint and OpenSpec validation
+- **AND** `pytest.sh` bucket dispatch SHALL delegate `int-1..int-7` through a single `run_bucket()` helper with local variable scoping
+
+#### Scenario: SCN-ITEST-025-2 — Lab guard recovery fails closed on mismatched management server or domain scope
+
+- **GIVEN** an existing `guarded_session()` baseline recovery file recorded for `(mgmt_a, ["DomainA"])` or missing scope metadata
+- **WHEN** `guarded_session()` or its CLI entry point starts for `(mgmt_b, ["DomainB"])` or `(mgmt_a, ["DomainC"])`
+- **THEN** recovery SHALL refuse with an error naming the recorded scope instead of reverting foreign domains against the wrong management server
+- **AND** when the recorded scope matches the requested `(mgmt_name, domains)`, recovery SHALL restore the baseline and keep protecting the requested domains through exit
+
 
 ---
 
@@ -5366,6 +5448,35 @@ MCP `list_objects` and `list_services` MUST enforce type caps (`<= 20`) and live
 - **THEN** `show_rulebase()` SHALL discover real domains or resolve the target package/layer domain without querying nonexistent `"default"`
 - **AND** live `list_objects` / `list_services` SHALL paginate via `api_query()` so objects past index 500 and multi-type offset pages are returned accurately
 
+### Requirement: Host-Mode Principal Binding, Catalog Quota Parity, Logout Cleanup, and Single-Process Contract
+
+**ID**: REQ-MCP-021\
+**Intent**: Prevent cross-tenant principal misattribution in `auth_mode="host"` ASGI apps, eliminate silent live-flag drops and uncharged/overcharged quota edges, stop dedicated session leaks on failed `logout` calls, and formalize single-process state boundaries.\
+**Non-goals**: Base MCP bearer authentication (`REQ-MCP-001`) or per-client quota bucket limits (`REQ-MCP-012`).
+
+In `auth_mode="host"`, `create_asgi_app()` SHALL default to `stateless_http=True` and reject explicit `stateless_http=False` unless `allow_stateful_host_auth=True`. `show_rulebase` catalog mode SHALL report ignored live-only flags and roll back unused live quota on warm hits; `get_known_domain_names(refresh_if_empty=True)` SHALL charge live quota internally; failed `api_call("logout")` SHALL still run shielded `logout_sid()`; process-local state boundaries SHALL be explicit.
+
+#### Scenario: SCN-MCP-021-1 — Host-mode ASGI defaults to stateless_http=True and preserves per-request principal attribution
+
+- **GIVEN** an ASGI application created via `create_asgi_app(auth_mode="host")` behind host authentication middleware binding different `UserContext` principals per HTTP request
+- **WHEN** two distinct principals invoke MCP tools over the endpoint, OR a caller explicitly passes `stateless_http=False` without `allow_stateful_host_auth=True`
+- **THEN** default `auth_mode="host"` SHALL run with `stateless_http=True` so each request attributes quotas and CPCRUD ownership to its own `UserContext` principal rather than an initialize-time principal
+- **AND** explicit `stateless_http=False` with `auth_mode="host"` SHALL raise `ConfigurationError` unless `allow_stateful_host_auth=True` is configured
+
+#### Scenario: SCN-MCP-021-2 — show_rulebase catalog mode emits live-flag hint with warm-cache quota rollback and domain-miss helper charges live quota
+
+- **GIVEN** a warm rulebase cache where `show_rulebase` is invoked without `package` or `layer` alongside live-only flags (e.g., `show_hits=True`), OR `get_known_domain_names(..., refresh_if_empty=True)` triggers a cold force domain refresh inside an active tool guard
+- **WHEN** the tool and helper execute
+- **THEN** `show_rulebase` SHALL return the cached catalog with an explicit `hint_message` explaining that live-only flags were ignored and SHALL roll back the unused live-quota slot when no live sync occurred
+- **AND** `get_known_domain_names(refresh_if_empty=True)` SHALL invoke `consume_live_quota_if_needed()` internally before triggering `client.get_domains(cache_mode="force")`
+
+#### Scenario: SCN-MCP-021-3 — Failed mutating api_call logout still cleans up its dedicated session and cross-worker plan rejection clarifies process-local scope
+
+- **GIVEN** a write-enabled MCP server executing `api_call("logout")` where the command returns `success=False` or raises an exception, OR `_resolve_verified_plan()` rejecting a plan signed by another process/restart
+- **WHEN** the handler unwinds or rejects the plan
+- **THEN** `api_call("logout")` SHALL still execute shielded `logout_sid()` on failure or exception rather than leaking the dedicated session
+- **AND** `_resolve_verified_plan()` rejection text and MCP documentation SHALL state clearly that CPCRUD plan HMAC keys, staged registries, and tool quotas are process-local (single-worker deployment contract)
+
 
 ---
 
@@ -5630,6 +5741,34 @@ Single-package rulebase collection MUST match embedded package layer metadata by
 - **GIVEN** a local layer named `"Global_Internet"` carrying `domain={"name": "Corp", "domain-type": "domain"}` or `is-global=False`
 - **WHEN** rulebase collection classifies the layer
 - **THEN** the layer SHALL be classified as local (`is_global=False`) and included in local package rulebase numbering
+
+### Requirement: Indexed Rulebase Location, Total-Less Advancing Paging, and Missing-Package Handling
+
+**ID**: REQ-RULE-013\
+**Intent**: Eliminate quadratic/cubic snapshot rescans during rulebase location, prevent silent truncation on total-less zero-rule advancing pages, and prevent nonexistent package refreshes from stamping `status="ok"` rows keyed by raw user input.\
+**Non-goals**: Base SmartConsole hierarchical numbering rules (`REQ-RULE-004`) or rulebase filtering index (`REQ-RULE-008`).
+
+`locate_rules_in_snapshot()` SHALL build a single-pass per-call snapshot index and number only relevant packages/layers while preserving SmartConsole numbering parity. Rulebase paging SHALL continue across zero-rule advancing pages (`to > offset`) even when `total` is omitted, bounded by empty-page and page caps. `refresh_package_rulebase()` SHALL NOT stamp `status="ok"` rows keyed by raw user strings when the target package does not exist.
+
+#### Scenario: SCN-RULE-013-1 — Indexed rulebase location preserves SmartConsole numbering without nested full-snapshot rescans
+
+- **GIVEN** a multi-package domain rulebase snapshot containing access, HTTPS, threat, NAT, inline, and placeholder-embedded layers
+- **WHEN** `locate_rules_in_snapshot()` resolves target rule UIDs
+- **THEN** it SHALL pre-index layers, placeholder references, and per-layer rule lists in a single pass and return identical hierarchical `RuleLocation` results as full package numbering
+
+#### Scenario: SCN-RULE-013-2 — Total-less rulebase pagination continues across zero-rule advancing pages within bounds
+
+- **GIVEN** a Check Point rulebase API response sequence that omits `"total"` and returns a zero-rule page with integer `"to" > offset` followed by populated rules
+- **WHEN** `fetch_paged_rulebase()` collects the layer
+- **THEN** it SHALL advance to `next_offset = to` and collect subsequent rules instead of stopping early on `rules_seen_in_page < page_limit`
+- **AND** consecutive empty advancing pages SHALL still terminate cleanly at `MAX_CONSECUTIVE_EMPTY_RULE_PAGES`
+
+#### Scenario: SCN-RULE-013-3 — Nonexistent package refresh does not stamp status=ok raw-input sync state
+
+- **GIVEN** a caller requesting `refresh_package_rulebase()` for a package name or UID absent from the domain's policy packages
+- **WHEN** package resolution yields no matching `PolicyPackageInfo`
+- **THEN** refresh SHALL NOT upsert a `status="ok"` row keyed by the raw user string into `arodonata_domain_sync_state`
+- **AND** it SHALL report the missing package outcome clearly without masking typos as a fresh empty slice
 
 
 ---
@@ -5996,6 +6135,28 @@ HTTP-response domain failover during login MUST resolve switched targets through
 - **THEN** `cleanup_server_sessions()` SHALL log a SID-scrubbed warning and return `False` instead of silently returning `True`
 - **AND** `LoginCoordinator` max-sessions recovery SHALL NOT issue a futile retry login based on a false `True` cleanup result
 
+### Requirement: LoginGate Cooldown-Aware Lock TTL and Row-Scoped SID Eviction
+
+**ID**: REQ-SESS-019\
+**Intent**: Prevent distributed `LoginGate` locks from expiring mid-throttle cooldown and prevent legacy NULL-identity cache rows from wildcard-wiping other administrators' shared read-only SIDs.\
+**Non-goals**: Login throttle backoff semantics (`REQ-SESS-006`) or concurrency slot FIFO queues (`REQ-SESS-007`).
+
+`LoginGate` distributed lock TTL SHALL account for `login_throttle_window` alongside connection and login timeouts, and post-acquire cooldown waits SHALL NOT hold an expiring distributed gate lock across the throttle sleep. `evict_sid()` SHALL NEVER perform an implicit cross-identity wildcard delete when `auth_identity=None`; `auth_identity=None` SHALL delete only legacy `auth_identity IS NULL` rows, and session logout/keepalive/cleanup paths SHALL evict matched rows by primary key.
+
+#### Scenario: SCN-SESS-019-1 — LoginGate lock TTL covers login_throttle_window and avoids expiring mid-cooldown
+
+- **GIVEN** a client configured with an elevated `login_throttle_window` (e.g., `180s`) and a distributed `LockPort`
+- **WHEN** `LoginGate` is constructed and a queued login encounters a post-acquire throttle cooldown
+- **THEN** the `LoginGate` distributed lock TTL SHALL include `login_throttle_window` (distinct from request slot locks)
+- **AND** any post-acquire cooldown wait SHALL release the distributed lock before sleeping and re-acquire within the remaining wait budget so concurrent workers cannot reclaim an expired gate lock mid-login
+
+#### Scenario: SCN-SESS-019-2 — Evicting with auth_identity=None or a legacy NULL-identity row preserves sibling principals' cached SIDs
+
+- **GIVEN** a domain's `sid_cache` containing both a legacy `auth_identity=None` row and identity-scoped rows for administrators `alice` and `bob`
+- **WHEN** `evict_sid(mgmt_name, domain_name, auth_identity=None)` is called directly OR logout, keepalive failure, or cleanup failure evicts the legacy row's SID
+- **THEN** eviction SHALL delete only the legacy `auth_identity IS NULL` / matched primary-key row rather than executing a domain-wide cross-identity wildcard delete
+- **AND** `alice` and `bob`'s identity-scoped cached SIDs for the same domain SHALL remain intact
+
 
 ---
 
@@ -6262,3 +6423,18 @@ Port-less entries in `ARODONATA_TLS_FINGERPRINTS` MUST bind to `settings.mgmt_po
 - **WHEN** page 2 returns a boundary-swap duplicate UID and triggers a boundary recovery window request
 - **THEN** `api_query()` SHALL count the recovery request against `max_query_pages` and check recovered items against `max_query_objects`
 - **AND** exceeding either limit SHALL return `ApiQueryResult(success=False, error_code="paging_limit_exceeded")`
+
+### Requirement: Bare TLS Fingerprint Global Anchor Semantics
+
+**ID**: REQ-TRANS-011\
+**Intent**: Document and verify the trust boundary when operators configure host-less bare SHA-256 fingerprints in `ARODONATA_TLS_FINGERPRINTS`.\
+**Non-goals**: Keyed `host:port=FINGERPRINT` matching (`REQ-TRANS-002`) or known-hosts file persistence (`REQ-TRANS-003`).
+
+Host-less (bare) SHA-256 entries configured in `ARODONATA_TLS_FINGERPRINTS` SHALL register as global `*:<idx>` trust anchors accepted for any managed host across `"tofu"`, `"pinned"`, and `"lab"` modes via known-identity matching (`SCN-TRANS-002-2`), whereas `host:port=FINGERPRINT` entries SHALL remain strictly bound to their specified host and port.
+
+#### Scenario: SCN-TRANS-011-1 — Bare fingerprint acts as global cluster anchor in pinned mode while keyed pin stays host-bound
+
+- **GIVEN** `tls_trust="pinned"` with a bare SHA-256 fingerprint configured in `ARODONATA_TLS_FINGERPRINTS`
+- **WHEN** `TrustPolicy` verifies a certificate matching that bare fingerprint on any managed `host:port`
+- **THEN** verification SHALL accept the certificate as a globally trusted cluster anchor without failing for missing per-host pin keys
+- **AND** an unknown certificate fingerprint on that host SHALL still be rejected with `ServerIdentityError`

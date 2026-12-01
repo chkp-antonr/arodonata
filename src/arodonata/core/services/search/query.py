@@ -27,6 +27,29 @@ from arodonata.core.services.search.terms import (
 from arodonata.core.services.service_cache import ServiceCacheService
 
 _CANONICAL_ASSET_TYPES_LOWER: frozenset[str] = frozenset(t.lower() for t in CANONICAL_ASSET_TYPES)
+_DEFAULT_MAX_CACHE_SCAN_ROWS: int = 100_000
+
+
+def _resolve_max_cache_scan_rows(svc: Any) -> int:
+    """Resolve the configured local cache scan safety cap from `SearchService` or its `ObjectService` settings."""
+    settings = getattr(svc, "_settings", None)
+    if settings is None:
+        settings = getattr(getattr(svc, "_object_service", None), "_settings", None)
+    raw = getattr(settings, "max_cache_scan_rows", None)
+    if isinstance(raw, int) and raw >= 1:
+        return raw
+    return _DEFAULT_MAX_CACHE_SCAN_ROWS
+
+
+def _enforce_scan_cap(rows: Sequence[Any], cap: int, *, entity_label: str) -> None:
+    """Fail closed with an actionable `ValidationError` when a local cache scan exceeds `cap`."""
+    if len(rows) > cap:
+        raise ValidationError(
+            f"Local cache scan for {entity_label} exceeded max_cache_scan_rows ({cap}). "
+            "Narrow your query with mgmt_name, domain/domains, types, or asset filters "
+            "(or raise ARODONATA_MAX_CACHE_SCAN_ROWS)."
+        )
+
 
 ALLOWED_QUERY_GROUP_BY_FIELDS: frozenset[str] = frozenset(
     {
@@ -315,10 +338,30 @@ async def describe_objects_impl(
         include_global or domain_name == "Global" or (target_domains is not None and "Global" in target_domains)
     )
     cache_domain_filter = target_domains[0] if target_domains and len(target_domains) == 1 else None
+    cache_domains_filter = target_domains if (target_domains is not None and len(target_domains) != 1) else None
+    scan_cap = _resolve_max_cache_scan_rows(svc)
 
-    objects = await svc._cache.get_objects(mgmt_name=mgmt_name, domain_name=cache_domain_filter)
-    services = await svc._cache.get_services(mgmt_name=mgmt_name, domain_name=cache_domain_filter)
-    assets = await svc._cache.get_assets(mgmt_name=mgmt_name, domain_name=cache_domain_filter)
+    objects = await svc._cache.get_objects(
+        mgmt_name=mgmt_name,
+        domain_name=cache_domain_filter,
+        domains=cache_domains_filter,
+        limit=scan_cap + 1,
+    )
+    _enforce_scan_cap(objects, scan_cap, entity_label="objects")
+    services = await svc._cache.get_services(
+        mgmt_name=mgmt_name,
+        domain_name=cache_domain_filter,
+        domains=cache_domains_filter,
+        limit=scan_cap + 1,
+    )
+    _enforce_scan_cap(services, scan_cap, entity_label="services")
+    assets = await svc._cache.get_assets(
+        mgmt_name=mgmt_name,
+        domain_name=cache_domain_filter,
+        domains=cache_domains_filter,
+        limit=scan_cap + 1,
+    )
+    _enforce_scan_cap(assets, scan_cap, entity_label="assets")
     if target_domains is not None:
         allowed_set = set(target_domains)
         objects = [o for o in objects if o.domain_name in allowed_set]
@@ -450,6 +493,8 @@ async def query_objects_impl(
         include_global or domain_name == "Global" or (target_domains is not None and "Global" in target_domains)
     )
     cache_domain_filter = target_domains[0] if target_domains and len(target_domains) == 1 else None
+    cache_domains_filter = target_domains if (target_domains is not None and len(target_domains) != 1) else None
+    scan_cap = _resolve_max_cache_scan_rows(svc)
 
     if aggregate == "describe":
         if cache_mode != "cache":
@@ -465,12 +510,16 @@ async def query_objects_impl(
                         mgmt_name=mgmt_name, domain_name=cache_domain_filter, scope="topology"
                     )
                     topo_doms = {st.domain_name for st in topo_states}
-                    cached_objs = await svc._cache.get_objects(mgmt_name=mgmt_name, domain_name=cache_domain_filter)
-                    cached_obj_doms = {o.domain_name for o in cached_objs}
-                    needs_refresh = any(d in topo_doms or d not in cached_obj_doms for d in missing_doms)
+                    for dom_name in missing_doms:
+                        if dom_name in topo_doms or not await svc._cache.has_cached_objects(
+                            mgmt_name=mgmt_name,
+                            domain_name=dom_name,
+                        ):
+                            needs_refresh = True
+                            break
             elif not obj_states and (
                 bool(await svc._cache.list_sync_states(mgmt_name=mgmt_name, domain_name=None, scope="topology"))
-                or not await svc._cache.get_objects(mgmt_name=mgmt_name, domain_name=None)
+                or not await svc._cache.has_cached_objects(mgmt_name=mgmt_name, domain_name=None)
             ):
                 needs_refresh = True
             if needs_refresh:
@@ -505,8 +554,8 @@ async def query_objects_impl(
         group_by_attrs=[ca for ca, _ in group_specs],
     )
 
+    part = partition_entity_types(types) if types is not None else None
     if cache_mode != "cache":
-        part = partition_entity_types(types) if types is not None else None
         if want_objects:
             obj_types = part.object_types if part is not None else None
             await svc._object_service.refresh_objects(
@@ -538,7 +587,14 @@ async def query_objects_impl(
 
     combined_items: list[CPObject | CPService | Asset] = []
     if want_objects:
-        objs = await svc._cache.get_objects(mgmt_name=mgmt_name, domain_name=cache_domain_filter)
+        objs = await svc._cache.get_objects(
+            mgmt_name=mgmt_name,
+            domain_name=cache_domain_filter,
+            domains=cache_domains_filter,
+            types=part.object_types if part is not None else None,
+            limit=scan_cap + 1,
+        )
+        _enforce_scan_cap(objs, scan_cap, entity_label="objects")
         combined_items.extend(
             ObjectService.apply_context_overlay(
                 objs,
@@ -549,7 +605,14 @@ async def query_objects_impl(
             )
         )
     if want_services:
-        svcs = await svc._cache.get_services(mgmt_name=mgmt_name, domain_name=cache_domain_filter)
+        svcs = await svc._cache.get_services(
+            mgmt_name=mgmt_name,
+            domain_name=cache_domain_filter,
+            domains=cache_domains_filter,
+            types=part.service_types if part is not None else None,
+            limit=scan_cap + 1,
+        )
+        _enforce_scan_cap(svcs, scan_cap, entity_label="services")
         combined_items.extend(
             ServiceCacheService.apply_context_overlay(
                 svcs,
@@ -560,7 +623,19 @@ async def query_objects_impl(
             )
         )
     if want_assets:
-        combined_items.extend(await svc._cache.get_assets(mgmt_name=mgmt_name, domain_name=cache_domain_filter))
+        assets = await svc._cache.get_assets(
+            mgmt_name=mgmt_name,
+            domain_name=cache_domain_filter,
+            domains=cache_domains_filter,
+            types=part.asset_types if part is not None else None,
+            roles=roles,
+            platforms=platforms,
+            is_policy_target=is_policy_target,
+            is_execution_target=is_execution_target,
+            limit=scan_cap + 1,
+        )
+        _enforce_scan_cap(assets, scan_cap, entity_label="assets")
+        combined_items.extend(assets)
 
     filtered_items = _apply_query_filters(
         combined_items,

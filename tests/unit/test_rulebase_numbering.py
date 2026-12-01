@@ -1227,3 +1227,323 @@ def test_guarded_uid_name_fallbacks_and_shared_resolve_package_identity() -> Non
     assert resolve_package_identity(snap, "   ") is None
     assert resolve_package_identity(snap, "pkg-b") == ("pkg-b", "SharedPkg")
     assert number_layer_rulebase(snap, "").rules == []
+
+
+@pytest.mark.spec("SCN-RULE-013-1")
+def test_indexed_rulebase_location_preserves_parity_and_skips_irrelevant_packages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-RULE-013-1: locate_rules_in_snapshot builds single-pass index, prunes unrelated packages, and preserves parity."""
+    from arodonata.core.models.rulebase import HttpsRuleEntry, ThreatRuleEntry
+    from arodonata.rulebase import numbering as num_mod
+
+    snap = _build_hierarchical_snapshot("mds1", "Corp")
+    # Add HTTPS, Threat, NAT rules to Corp_Policy plus two unrelated packages that should be pruned
+    snap.layers.extend(
+        [
+            RulebaseLayerEntry(
+                mgmt_name="mds1", domain_name="Corp", uid="layer-https", name="Corp HTTPS", rulebase_type="https"
+            ),
+            RulebaseLayerEntry(
+                mgmt_name="mds1", domain_name="Corp", uid="layer-threat", name="Corp Threat", rulebase_type="threat"
+            ),
+            RulebaseLayerEntry(
+                mgmt_name="mds1", domain_name="Corp", uid="layer-other-1", name="OtherNet1", rulebase_type="access"
+            ),
+            RulebaseLayerEntry(
+                mgmt_name="mds1", domain_name="Corp", uid="layer-other-2", name="OtherNet2", rulebase_type="access"
+            ),
+        ]
+    )
+    snap.package_layers.extend(
+        [
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-1",
+                package_name="Corp_Policy",
+                rulebase_type="https",
+                layer_uid="layer-https",
+                layer_name="Corp HTTPS",
+                position=1,
+            ),
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-1",
+                package_name="Corp_Policy",
+                rulebase_type="threat",
+                layer_uid="layer-threat",
+                layer_name="Corp Threat",
+                position=1,
+            ),
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-other-1",
+                package_name="Other_Pkg_1",
+                rulebase_type="access",
+                layer_uid="layer-other-1",
+                layer_name="OtherNet1",
+                position=1,
+            ),
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-other-2",
+                package_name="Other_Pkg_2",
+                rulebase_type="access",
+                layer_uid="layer-other-2",
+                layer_name="OtherNet2",
+                position=1,
+            ),
+        ]
+    )
+    snap.https_rules.append(
+        HttpsRuleEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            layer_uid="layer-https",
+            layer_name="Corp HTTPS",
+            uid="r-https-1",
+            name="Bypass Bank",
+            position=1,
+        )
+    )
+    snap.threat_rules.append(
+        ThreatRuleEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            layer_uid="layer-threat",
+            layer_name="Corp Threat",
+            uid="r-threat-1",
+            name="Threat Base",
+            position=1,
+        )
+    )
+    snap.nat_rules.append(
+        NatRuleEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            package_uid="pkg-1",
+            package_name="Corp_Policy",
+            uid="r-nat-1",
+            name="Hide Corp",
+            position=1,
+        )
+    )
+    snap.access_rules.extend(
+        [
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="layer-other-1",
+                layer_name="OtherNet1",
+                uid="r-other-1",
+                name="Other1",
+                position=1,
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="layer-other-2",
+                layer_name="OtherNet2",
+                uid="r-other-2",
+                name="Other2",
+                position=1,
+            ),
+        ]
+    )
+
+    index_builds = 0
+    numbered_pkgs: list[tuple[str, str]] = []
+    orig_from_snapshot = num_mod._SnapshotNumberingIndex.from_snapshot
+    orig_number_pkg = num_mod.number_package_rulebase
+
+    def _spy_from_snapshot(s: DomainRulebaseSnapshot) -> Any:
+        nonlocal index_builds
+        index_builds += 1
+        return orig_from_snapshot(s)
+
+    def _spy_number_pkg(s: DomainRulebaseSnapshot, pkg: str, *, rulebase_type: str = "access", **kw: Any) -> Any:
+        numbered_pkgs.append((pkg, rulebase_type))
+        return orig_number_pkg(s, pkg, rulebase_type=rulebase_type, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(num_mod._SnapshotNumberingIndex, "from_snapshot", staticmethod(_spy_from_snapshot))
+    monkeypatch.setattr(num_mod, "number_package_rulebase", _spy_number_pkg)
+
+    locs = num_mod.locate_rules_in_snapshot(snap, rule_uids=["r-inl-1", "r-https-1", "r-threat-1", "r-nat-1"])
+    assert index_builds == 1
+    # Unrelated packages pkg-other-1 and pkg-other-2 were NOT numbered
+    assert all(pkg == "pkg-1" for pkg, _rt in numbered_pkgs)
+    # Parity with full number_package_rulebase numbering
+    assert locs.rule_locations["r-inl-1"][0].rule_number == "2.2.1"
+    assert locs.rule_locations["r-https-1"][0].rule_number == "1"
+    assert locs.rule_locations["r-threat-1"][0].rule_number == "1"
+    assert locs.rule_locations["r-nat-1"][0].rule_number == "1"
+
+
+def test_snapshot_numbering_index_uidless_entries_and_layer_lookup_branches() -> None:
+    """Cover UID-less package-layer, section, access/https/threat/nat, placeholder, and find_layer index branches."""
+    from arodonata.core.models.rulebase import HttpsRuleEntry, ThreatRuleEntry
+    from arodonata.rulebase import numbering as num_mod
+
+    snap = DomainRulebaseSnapshot(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        package_layers=[
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="",
+                package_name="LegacyPkg",
+                rulebase_type="access",
+                layer_uid="",
+                layer_name="LegacyAccess",
+                position=1,
+            ),
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="",
+                package_name="LegacyPkg",
+                rulebase_type="https",
+                layer_uid="",
+                layer_name="LegacyHttps",
+                position=1,
+            ),
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="",
+                package_name="LegacyPkg",
+                rulebase_type="threat",
+                layer_uid="",
+                layer_name="LegacyThreat",
+                position=1,
+            ),
+        ],
+        sections=[
+            RulebaseSectionEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                rulebase_type="access",
+                layer_uid="",
+                layer_name="LegacyAccess",
+                uid="sec-u1",
+                name="LegacySec",
+                position=1,
+            ),
+        ],
+        access_rules=[
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="",
+                layer_name="LegacyAccess",
+                uid="ar-u1",
+                name="LegacyAccessRule",
+                position=1,
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="",
+                layer_name="LegacyAccess",
+                uid="ar-ph1",
+                name="LegacyPlaceholder",
+                rule_type="place-holder",
+                position=2,
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-unreg-access",
+                layer_name="UnregAccess",
+                uid="ar-unreg",
+                name="UnregAccessRule",
+                position=1,
+            ),
+        ],
+        https_rules=[
+            HttpsRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="",
+                layer_name="LegacyHttps",
+                uid="hr-u1",
+                name="LegacyHttpsRule",
+                position=1,
+            ),
+            HttpsRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-unreg-https",
+                layer_name="UnregHttps",
+                uid="hr-unreg",
+                name="UnregHttpsRule",
+                inline_layer_uid="l-https-child",
+                position=1,
+            ),
+        ],
+        threat_rules=[
+            ThreatRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="",
+                layer_name="LegacyThreat",
+                uid="tr-u1",
+                name="LegacyThreatRule",
+                position=1,
+            ),
+            ThreatRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-unreg-threat",
+                layer_name="UnregThreat",
+                uid="tr-unreg",
+                name="UnregThreatRule",
+                position=1,
+            ),
+        ],
+        nat_rules=[
+            NatRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="",
+                package_name="LegacyPkg",
+                uid="nr-u1",
+                name="LegacyNatRule",
+                position=1,
+            ),
+        ],
+    )
+
+    idx = num_mod._SnapshotNumberingIndex.from_snapshot(snap)
+    assert idx.has_uidless_rules is True
+    assert idx.find_layer("   ") is None
+    assert idx.find_layer("legacyaccess") is not None
+    assert idx.find_layer("legacyaccess", "access") is not None
+    assert idx.find_layer("l-unreg-https", "https") is not None
+    assert idx.find_layer("l-unreg-threat", "threat") is not None
+    assert idx.sections_for_layer("access", "", "LegacyAccess")
+    assert idx.access_for_layer("", "LegacyAccess")
+    assert idx.https_for_layer("", "LegacyHttps")
+    assert idx.threat_for_layer("", "LegacyThreat")
+    assert idx.nat_for_package("", "LegacyPkg")
+    assert idx.package_layers_for("access", "", "LegacyPkg")
+    assert idx.placeholders_for_layer("", "LegacyAccess")
+    assert num_mod._uid_or_name_matches("u1", "N1", "u1", "N1") is True
+    assert num_mod._uid_or_name_matches("", "N1", "", "N1") is True
+
+    # Direct numbering on UID-less layers and packages plus locate_rules_in_snapshot on UID-less snapshot
+    acc_rb = num_mod.number_layer_rulebase(snap, "LegacyAccess", rulebase_type="access")
+    assert [r.uid for r in acc_rb.rules] == ["ar-u1", "ar-ph1"]
+    https_rb = num_mod.number_layer_rulebase(snap, "LegacyHttps", rulebase_type="https")
+    assert [r.uid for r in https_rb.rules] == ["hr-u1"]
+    threat_rb = num_mod.number_layer_rulebase(snap, "LegacyThreat", rulebase_type="threat")
+    assert [r.uid for r in threat_rb.rules] == ["tr-u1"]
+    nat_rb = num_mod.number_package_rulebase(snap, "LegacyPkg", rulebase_type="nat")
+    assert [r.uid for r in nat_rb.flat_rules] == ["nr-u1"]
+    locs = num_mod.locate_rules_in_snapshot(snap, rule_uids=["ar-u1", "hr-u1", "tr-u1", "nr-u1"])
+    assert isinstance(locs.rule_locations, dict)

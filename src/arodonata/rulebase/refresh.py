@@ -453,7 +453,16 @@ class RulebaseRefreshService:
             next((p for p in pkgs if p.uid == resolved_pkg[0]), None) if resolved_pkg is not None else None
         )
 
-        pkg_uid = matched_pkg.uid if matched_pkg is not None else clean_pkg
+        if matched_pkg is None:
+            dom_label = f"{mgmt_name}:{clean_dom}"
+            return RefreshOutcome(
+                scope="rulebase",
+                failed_domains={
+                    dom_label: f"Policy package {clean_pkg!r} not found in domain {clean_dom!r}.",
+                },
+            )
+
+        pkg_uid = matched_pkg.uid
         slice_item_type = f"package:{rulebase_type}:{pkg_uid}"
 
         # Slice-scoped invalidation check so persistent invalidation maps do not zero `cache_ttl` forever.
@@ -472,26 +481,6 @@ class RulebaseRefreshService:
             emit: Callable[[SyncProgressEvent], Awaitable[None]],
         ) -> int:
             synced_at = probe.probe_started_at or self._now()
-            if matched_pkg is None:
-                empty_state = DomainSyncState(
-                    mgmt_name=probe.mgmt_name,
-                    domain_name=probe.domain.name,
-                    scope="rulebase",
-                    item_type=slice_item_type,
-                    last_published_at=probe.remote_published_at,
-                    last_session_uid=probe.remote_session_uid,
-                    synced_at=synced_at,
-                    status="ok",
-                    object_count=0,
-                    last_error=None,
-                )
-                await self._cache.upsert_domain_rulebase_layers(
-                    probe.mgmt_name,
-                    probe.domain.name,
-                    sync_states=[empty_state],
-                )
-                return 0
-
             slice_snap, replaced_layer_uids, replaced_nat_uids = await collect_package_rulebase_slice(
                 self._api,
                 probe.mgmt_name,

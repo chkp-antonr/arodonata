@@ -381,12 +381,17 @@ async def test_rate_limiter_properties_timeout_cancellation_and_db_fallback() ->
         async with db_busy.slot("10.0.0.11", timeout=0.03):
             pass
 
-    # Distributed LoginGate honors cooldown discovered after acquiring distributed lock
+    # Distributed LoginGate honors cooldown discovered after acquiring distributed lock (releases before sleep, re-acquires)
     class SimpleLockPort:
+        def __init__(self) -> None:
+            self.entries = 0
+
         @asynccontextmanager
         async def lock(self, _lock_key: str, **_kw: Any):  # type: ignore[no-untyped-def]
-            gate.record_cooldown("10.0.0.12", 0.02)
-            yield "owner-1"
+            self.entries += 1
+            if self.entries == 1:
+                gate.record_cooldown("10.0.0.12", 0.02)
+            yield f"owner-{self.entries}"
 
     sleeps: list[float] = []
 
@@ -440,3 +445,79 @@ async def test_rate_limiter_properties_timeout_cancellation_and_db_fallback() ->
         assert canonical_key == "2001:db8::1"
     assert sleeps == [5.0]
     assert list(gate._local_locks.keys()) == ["2001:db8::1"]
+
+
+@pytest.mark.spec("SCN-SESS-019-1")
+async def test_login_gate_ttl_includes_throttle_window_and_releases_lock_during_cooldown() -> None:
+    """SCN-SESS-019-1: AMgmtClient sizes gate_lock_ttl with login_throttle_window and LoginGate releases lock before sleeping."""
+    from contextlib import asynccontextmanager
+
+    from arodonata.adapters.checkpoint.client import AMgmtClient
+    from arodonata.core.config import ArodonataSettings
+
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="test-key",
+        connect_timeout=10.0,
+        api_timeout=30.0,
+        login_timeout=30.0,
+        login_throttle_window=180.0,
+    )
+    client = AMgmtClient(settings=settings)
+    try:
+        # RateLimiter slot lock stays compact while LoginGate TTL covers login_throttle_window
+        assert client.rate_limiter._slot_lock_ttl == 180.0
+        assert client.login_gate.gate_lock_ttl == 280.0
+        assert client.login_gate.gate_lock_ttl > client.rate_limiter._slot_lock_ttl
+    finally:
+        await client.close(logout=False)
+
+    # Verify LoginGate releases distributed lock BEFORE sleeping on post-acquire cooldown and re-acquires cleanly
+    clock = [500.0]
+    events: list[str] = []
+
+    class _TrackingLockPort:
+        def __init__(self) -> None:
+            self.held = False
+            self.acquires = 0
+
+        @asynccontextmanager
+        async def lock(self, lock_key: str, *, ttl_seconds: float, **_kw: Any):  # type: ignore[no-untyped-def]
+            self.acquires += 1
+            self.held = True
+            events.append(f"acquire:{self.acquires}:ttl={ttl_seconds}")
+            if self.acquires == 1:
+                gate.record_cooldown("10.0.0.50", 45.0)
+            try:
+                yield f"owner-{self.acquires}"
+            finally:
+                self.held = False
+                events.append(f"release:{self.acquires}")
+
+    lock_port = _TrackingLockPort()
+
+    async def _sleep(sec: float) -> None:
+        assert not lock_port.held, "Distributed LoginGate lock must be released before cooldown sleep"
+        events.append(f"sleep:{sec}")
+        clock[0] += sec
+
+    gate = LoginGate(
+        lock_port=lock_port,  # type: ignore[arg-type]
+        gate_lock_ttl=280.0,
+        monotonic_fn=lambda: clock[0],
+        sleep_fn=_sleep,
+    )
+    async with gate.acquire("10.0.0.50", wait_timeout=120.0):
+        assert lock_port.held is True
+        events.append("body")
+
+    assert lock_port.held is False
+    assert events == [
+        "acquire:1:ttl=280.0",
+        "release:1",
+        "sleep:45.0",
+        "acquire:2:ttl=280.0",
+        "body",
+        "release:2",
+    ]

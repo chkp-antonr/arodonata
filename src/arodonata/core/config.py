@@ -574,6 +574,11 @@ class ArodonataSettings(BaseSettings):
         ge=1,
         validation_alias=AliasChoices("ARODONATA_MAX_INCREMENTAL_CHANGES"),
     )
+    max_cache_scan_rows: int = Field(
+        default=100_000,
+        ge=100,
+        validation_alias=AliasChoices("ARODONATA_MAX_CACHE_SCAN_ROWS"),
+    )
 
     # TLS identity verification
     tls_trust: TlsTrustMode = Field(

@@ -3418,3 +3418,297 @@ async def test_mcp_show_rulebase_dynamic_domain_and_paginated_live_collection() 
         )
         assert res_paged["total"] == 1
         assert res_paged["objects"][0]["name"] == "Host_0555"
+
+
+@pytest.mark.spec("SCN-MCP-021-2")
+@pytest.mark.asyncio
+async def test_show_rulebase_catalog_hint_quota_rollback_and_known_domains_live_charge() -> None:
+    """SCN-MCP-021-2: show_rulebase catalog emits hint_message + rolls back live quota on warm hit; get_known_domain_names charges live quota internally."""
+    from arodonata.core.context import user_context
+    from arodonata.core.models.domains import DomainInfo, DomainSyncState
+    from arodonata.core.models.rulebase import (
+        DomainRulebaseSnapshot,
+        RulebaseLayerEntry,
+        RulebasePackageLayerEntry,
+    )
+    from arodonata.mcp.config import ArodonataMCPSettings
+    from arodonata.mcp.errors import (
+        _ACTIVE_MCP_QUOTA_STATE,
+        ToolFailure,
+        _ActiveQuotaState,
+        get_known_domain_names,
+    )
+    from arodonata.mcp.quota import MCPToolQuotaManager
+
+    clock = [1000.0]
+    mcp_cfg = ArodonataMCPSettings(
+        auth_mode="host",
+        tool_rate_limit_per_minute=20,
+        live_tool_rate_limit_per_minute=2,
+    )
+    qm = MCPToolQuotaManager.from_settings(mcp_cfg, monotonic_fn=lambda: clock[0])
+
+    async with ArodonataClient(
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1", cache_ttl=300),
+        api=MCPFakeApi(),
+    ) as client:
+        now_dt = client._now() if hasattr(client, "_now") else __import__("datetime").datetime.utcnow()
+        await client.cache.upsert_domains([DomainInfo(id="mds1:Corp", mgmt_name="mds1", uid="d1", name="Corp")])
+        await client.cache.replace_domain_rulebase(
+            DomainRulebaseSnapshot(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_layers=[
+                    RulebasePackageLayerEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        package_uid="pkg-1",
+                        package_name="Corp_Pkg",
+                        rulebase_type="access",
+                        layer_uid="l-1",
+                        layer_name="Network",
+                        position=1,
+                    )
+                ],
+                layers=[
+                    RulebaseLayerEntry(
+                        mgmt_name="mds1", domain_name="Corp", uid="l-1", name="Network", rulebase_type="access"
+                    )
+                ],
+            )
+        )
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                scope="rulebase",
+                item_type="*",
+                status="ok",
+                synced_at=now_dt,
+            )
+        )
+
+        server = create_mcp_server(client, mcp_settings=mcp_cfg, quota_manager=qm)
+        with user_context(client_id="CAT_CLIENT", user_id="u1"):
+            cat = _parse_tool_json(
+                await server.call_tool(
+                    "show_rulebase",
+                    {"mgmt_name": "mds1", "domain": "Corp", "show_hits": True, "cache_mode": "smart"},
+                )
+            )
+            assert cat["mode"] == "catalog"
+            assert "Live-only parameters were ignored" in cat["hint_message"]
+            assert "cached rulebase catalog" in cat["hint_message"]
+            # General quota kept (1), unused live quota rolled back (0)
+            gen_dq, live_dq = qm._get_buckets("CAT_CLIENT:u1")
+            assert len(gen_dq) == 1
+            assert len(live_dq) == 0
+
+            # Live mode without live-only params triggers live refresh and uses accurate refreshed-catalog wording
+            cat_live = _parse_tool_json(
+                await server.call_tool(
+                    "show_rulebase",
+                    {"mgmt_name": "mds1", "domain": "Corp", "cache_mode": "live"},
+                )
+            )
+            assert cat_live["mode"] == "catalog"
+            assert "Live mode was ignored" in cat_live["hint_message"]
+            assert "refreshed rulebase catalog" in cat_live["hint_message"]
+            _, live_dq_after_live = qm._get_buckets("CAT_CLIENT:u1")
+            assert len(live_dq_after_live) == 1
+
+            # Live mode + live-only params mentions both and refreshed catalog
+            cat_both = _parse_tool_json(
+                await server.call_tool(
+                    "show_rulebase",
+                    {"mgmt_name": "mds1", "domain": "Corp", "cache_mode": "live", "show_hits": True},
+                )
+            )
+            assert "Live mode and live-only parameters were ignored" in cat_both["hint_message"]
+            assert "refreshed rulebase catalog" in cat_both["hint_message"]
+
+    # 1b. Cold domains cache + warm rulebase cache: validate_domain_or_fail performs live get_domains(force),
+    # so catalog path MUST NOT roll back the live quota unit consumed for that real live call.
+    qm_dom_miss = MCPToolQuotaManager.from_settings(mcp_cfg, monotonic_fn=lambda: clock[0])
+    async with ArodonataClient(
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1"),
+        api=MCPFakeApi(),
+    ) as client_dom_miss:
+        # Intentionally leave domains table EMPTY while warming the rulebase cache for "Corp"
+        await client_dom_miss.cache.replace_domain_rulebase(
+            DomainRulebaseSnapshot(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_layers=[
+                    RulebasePackageLayerEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        package_uid="pkg-1",
+                        package_name="Corp_Pkg",
+                        rulebase_type="access",
+                        layer_uid="l-1",
+                        layer_name="Network",
+                        position=1,
+                    )
+                ],
+                layers=[
+                    RulebaseLayerEntry(
+                        mgmt_name="mds1", domain_name="Corp", uid="l-1", name="Network", rulebase_type="access"
+                    )
+                ],
+            )
+        )
+        await client_dom_miss.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                scope="rulebase",
+                item_type="*",
+                status="ok",
+                synced_at=now_dt,
+            )
+        )
+        srv_dom_miss = create_mcp_server(client_dom_miss, mcp_settings=mcp_cfg, quota_manager=qm_dom_miss)
+        with user_context(client_id="CAT_DOM_MISS", user_id="u1"):
+            cat_miss = _parse_tool_json(
+                await srv_dom_miss.call_tool(
+                    "show_rulebase",
+                    {"mgmt_name": "mds1", "domain": "Corp", "show_hits": True, "cache_mode": "smart"},
+                )
+            )
+            assert cat_miss["mode"] == "catalog"
+            gen_dq_m, live_dq_m = qm_dom_miss._get_buckets("CAT_DOM_MISS:u1")
+            assert len(gen_dq_m) == 1
+            assert len(live_dq_m) == 1
+
+    # 2. get_known_domain_names(..., refresh_if_empty=True) charges live quota internally on cold domain refresh
+    qm2 = MCPToolQuotaManager(
+        rate_limit_per_minute=20,
+        live_rate_limit_per_minute=1,
+        monotonic_fn=lambda: clock[0],
+    )
+    async with ArodonataClient(
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1"),
+        api=MCPFakeApi(),
+    ) as cold_client:
+        state = _ActiveQuotaState(
+            quota_manager=qm2,
+            client_id="DOM_MISS:u2",
+            tool_name="custom_tool",
+            general_units_consumed=1,
+            live_units_consumed=0,
+        )
+        tok = _ACTIVE_MCP_QUOTA_STATE.set(state)
+        try:
+            names = await get_known_domain_names(cold_client, "mds1", refresh_if_empty=True)
+            assert isinstance(names, list)
+            assert state.live_units_consumed == 1
+            _, live_dq2 = qm2._get_buckets("DOM_MISS:u2")
+            assert len(live_dq2) == 1
+        finally:
+            _ACTIVE_MCP_QUOTA_STATE.reset(tok)
+
+        # When live quota is already exhausted (1/1), a second cold refresh raises ToolFailure rate_limit_exceeded
+        qm2_exhausted = MCPToolQuotaManager(
+            rate_limit_per_minute=20,
+            live_rate_limit_per_minute=1,
+            monotonic_fn=lambda: clock[0],
+        )
+        qm2_exhausted.check_and_consume("DOM_MISS:u3", is_live=True)
+        async with ArodonataClient(
+            ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1"),
+            api=MCPFakeApi(),
+        ) as cold_client2:
+            state2 = _ActiveQuotaState(
+                quota_manager=qm2_exhausted,
+                client_id="DOM_MISS:u3",
+                tool_name="custom_tool",
+                general_units_consumed=1,
+                live_units_consumed=0,
+            )
+            tok2 = _ACTIVE_MCP_QUOTA_STATE.set(state2)
+            try:
+                with pytest.raises(ToolFailure, match="Rate limit exceeded"):
+                    await get_known_domain_names(cold_client2, "mds1", refresh_if_empty=True)
+            finally:
+                _ACTIVE_MCP_QUOTA_STATE.reset(tok2)
+
+
+@pytest.mark.spec("SCN-MCP-021-3")
+@pytest.mark.asyncio
+async def test_failed_api_call_logout_still_cleans_up_and_cross_worker_plan_wording() -> None:
+    """SCN-MCP-021-3: Failed/raising api_call('logout') still executes shielded logout_sid(); cross-worker plan rejection clarifies process-local HMAC keys."""
+    from arodonata.core.context import user_context
+    from arodonata.core.models.domains import DomainInfo
+
+    logout_sid_calls: list[str] = []
+    logout_mode: dict[str, str] = {"mode": "fail_result"}
+
+    class _LogoutTestApi(MCPFakeApi):
+        async def create_dedicated_session(self, *_a: Any, **_kw: Any) -> tuple[str, str]:
+            return (f"sid-ded-{logout_mode['mode']}", "10.0.0.1")
+
+        async def logout_sid(self, _mgmt: str, sid: str, **_kw: Any) -> bool:
+            logout_sid_calls.append(sid)
+            return True
+
+        async def api_call(
+            self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kwargs: Any
+        ) -> ApiCallResult:
+            if command == "logout":
+                if logout_mode["mode"] == "fail_result":
+                    return ApiCallResult(
+                        success=False, status_code=500, error_code="err_logout", error_message="logout failed"
+                    )
+                if logout_mode["mode"] == "raise_exc":
+                    raise RuntimeError("socket reset during logout")
+                return ApiCallResult(success=True, status_code=200, data={"message": "OK"})
+            return await super().api_call(mgmt_name, command, payload, **kwargs)
+
+    async with ArodonataClient(
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1"),
+        api=_LogoutTestApi(),
+    ) as client:
+        await client.cache.upsert_domains([DomainInfo(id="mds1:Corp", mgmt_name="mds1", uid="d1", name="Corp")])
+        srv_w1 = create_mcp_server(client, auth_mode="host", allow_write_api=True, cpcrud=True)
+        srv_w2 = create_mcp_server(client, auth_mode="host", allow_write_api=True, cpcrud=True)
+
+        # 1a. api_call("logout") returning success=False MUST still invoke shielded logout_sid()
+        logout_mode["mode"] = "fail_result"
+        res_fail = await srv_w1.call_tool("api_call", {"mgmt_name": "mds1", "domain": "Corp", "command": "logout"})
+        assert res_fail.is_error is True
+        assert "sid-ded-fail_result" in logout_sid_calls
+
+        # 1b. api_call("logout") raising exception MUST still invoke shielded logout_sid()
+        logout_mode["mode"] = "raise_exc"
+        res_exc = await srv_w1.call_tool("api_call", {"mgmt_name": "mds1", "domain": "Corp", "command": "logout"})
+        assert res_exc.is_error is True
+        assert "sid-ded-raise_exc" in logout_sid_calls
+
+        # 1c. api_call("logout") succeeding does NOT double-call logout_sid()
+        logout_sid_calls.clear()
+        logout_mode["mode"] = "ok"
+        res_ok = await srv_w1.call_tool("api_call", {"mgmt_name": "mds1", "domain": "Corp", "command": "logout"})
+        assert res_ok.is_error is False
+        assert logout_sid_calls == []
+
+        # 2. Plan signed by worker 1 rejected by worker 2 with explicit cross-worker/post-restart process-local wording
+        with user_context(client_id="W_CLIENT", user_id="u1"):
+            plan_w1 = _parse_tool_json(
+                await srv_w1.call_tool(
+                    "cpcrud_plan",
+                    {
+                        "template": {
+                            "version": 1,
+                            "mgmt_name": "mds1",
+                            "domain": "Corp",
+                            "objects": [{"name": "H_Worker1", "type": "host", "ipv4-address": "10.70.0.1"}],
+                        }
+                    },
+                )
+            )
+            rej_w2 = await srv_w2.call_tool("cpcrud_apply", {"plan": plan_w1})
+            assert rej_w2.is_error is True
+            rej_text = rej_w2.content[0].text
+            assert "process-local" in rej_text
+            assert "cross-worker" in rej_text

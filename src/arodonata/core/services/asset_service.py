@@ -22,7 +22,7 @@ from arodonata.core.events import DomainSyncProgressEvent, SyncProgressEvent
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import CacheMode, expand_asset_types, to_naive_utc, utc_now
 from arodonata.core.models.domains import DomainSyncState, RefreshOutcome
-from arodonata.core.ports import ApiPort, AssetCachePort
+from arodonata.core.ports import ApiPort, AssetCachePort, LockPort
 from arodonata.core.services._asset_linking import (
     CLUSTER_MEMBER_TYPES,
     CLUSTER_PARENT_TYPES,
@@ -88,6 +88,7 @@ class AssetRefreshService:
         api: ApiPort,
         cache: AssetCachePort,
         coordinator: DomainSyncCoordinator,
+        lock_port: LockPort | None = None,
         cluster_manager: ClusterRelationshipManager | None = None,
         vsx_manager: VSXRelationshipManager | None = None,
         now_fn: Callable[[], datetime] = utc_now,
@@ -96,6 +97,7 @@ class AssetRefreshService:
         self._api = api
         self._cache = cache
         self._coordinator = coordinator
+        self._lock_port = lock_port
         self._cluster_manager = cluster_manager or ClusterRelationshipManager()
         self._vsx_manager = vsx_manager or VSXRelationshipManager(api)
         self._now: Callable[[], datetime] = lambda: to_naive_utc(now_fn())
@@ -111,14 +113,13 @@ class AssetRefreshService:
         return self._vsx_manager
 
     async def _reconcile_cross_domain_vsx_for_mgmt(self, mgmt_name: str) -> None:
-        lock_provider = getattr(self._coordinator, "_lock_port", None)
+        lock_provider: LockPort | None = (
+            self._lock_port if self._lock_port is not None else getattr(self._coordinator, "lock_port", None)
+        )
         lock_key = f"vsx-reconcile:{mgmt_name}"
-        if lock_provider is not None and hasattr(lock_provider, "lock"):
-            lock_ctx: Any = _open_reconcile_lock(lock_provider, lock_key)
-        elif hasattr(self._cache, "lock"):
-            lock_ctx = _open_reconcile_lock(self._cache, lock_key)
-        else:
-            lock_ctx = contextlib.nullcontext()
+        lock_ctx: Any = (
+            _open_reconcile_lock(lock_provider, lock_key) if lock_provider is not None else contextlib.nullcontext()
+        )
         try:
             async with lock_ctx:
                 all_assets = await self._cache.get_assets(mgmt_name=mgmt_name)
@@ -157,7 +158,11 @@ class AssetRefreshService:
                         if patches:
                             await updater(patches)
                     else:
-                        await self._cache.upsert_assets(modified)
+                        logger.warning(
+                            f"Skipped cross-domain VSX link write for '{mgmt_name}': cache adapter does not "
+                            "implement AssetCachePort.update_assets_vsx_links (refusing unsafe upsert_assets fallback).",
+                            mgmt_name=mgmt_name,
+                        )
         except LockAcquisitionError as exc:
             logger.warning(
                 f"Skipped cross-domain VSX reconciliation for '{mgmt_name}' because lock '{lock_key}' was busy: {exc}",

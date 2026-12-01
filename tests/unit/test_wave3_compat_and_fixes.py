@@ -352,6 +352,7 @@ async def test_session_cleaner_multi_identity_seeding_and_keyed_sid_eviction(tmp
             domain_name: str,
             *,
             auth_identity: str | None = None,
+            row_id: str | None = None,
         ) -> bool:
             return False
 

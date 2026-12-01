@@ -20,7 +20,7 @@ from arodonata.core.context import (
     update_overlay_from_command,
     write_session_context,
 )
-from arodonata.core.errors import CacheError, ServerIdentityError, redact_sid
+from arodonata.core.errors import ServerIdentityError, redact_sid
 from arodonata.core.events import (
     CPCRUDActionEvent,
     CPCRUDDomainPublishedEvent,
@@ -31,19 +31,18 @@ from arodonata.core.events import (
 from arodonata.core.models.common import ApiCallResult
 from arodonata.core.ports import ApiPort
 from arodonata.cpcrud._executor_helpers import (
-    _discard_and_logout_staged_info,
     _extract_published_session_uid,
     _is_domain_head_stale,
     _make_action_result_and_event,
     _record_batch_uniform_outcome,
     _record_runtime_failure,
-    _select_staged_eviction_key,
     check_current_domain_head,
     resolve_allowlisted_command,
 )
 from arodonata.cpcrud._executor_helpers import (
     _resolve_executor_owner_key as _resolve_executor_owner_key,
 )
+from arodonata.cpcrud._executor_staged import _register_staged_session as _register_staged_session
 from arodonata.cpcrud._planner_helpers import (
     _extract_group_references,
     _extract_parent_group_references,
@@ -82,74 +81,6 @@ async def _shielded_discard(
             )
         )
     ws.discarded = True
-
-
-async def _register_staged_session(
-    api: ApiPort,
-    mgmt_name: str,
-    dom_name: str,
-    dom_key: str,
-    ws: WriteSession,
-    eff_session_name: str,
-    staged_sessions: list[StagedSessionInfo],
-    staged_registry: OrderedDict[tuple[str, str, str], StagedSessionInfo],
-    stamp: DomainStamp | None = None,
-    owner_key: str = "",
-) -> tuple[str | None, str]:
-    """Query `show-session` if needed and register `StagedSessionInfo` upon opening a staged session."""
-    session_uid: str | None = ws.session_uid
-    resolved_name = eff_session_name
-    if not session_uid:
-        try:
-            s_info = await api.api_call(
-                mgmt_name,
-                "show-session",
-                {},
-                domain=dom_name or None,
-                sid=ws.sid,
-                server_ip=ws.server_ip,
-            )
-            if s_info.success and isinstance(s_info.data, dict):
-                s_uid_val = s_info.data.get("uid")
-                if isinstance(s_uid_val, str) and s_uid_val:
-                    session_uid = s_uid_val
-                if not resolved_name and isinstance(s_info.data.get("name"), str):
-                    resolved_name = str(s_info.data["name"])
-        except ServerIdentityError:
-            raise
-        except Exception:
-            pass
-    staged_info = StagedSessionInfo(
-        mgmt_name=mgmt_name,
-        domain_name=dom_name,
-        sid=ws.sid,
-        server_ip=ws.server_ip,
-        session_uid=session_uid,
-        session_name=resolved_name,
-        baseline_readable=bool(stamp is not None and stamp.readable),
-        baseline_session_uid=stamp.last_session_uid if stamp is not None else None,
-        baseline_published_at=stamp.last_published_at if stamp is not None else None,
-        owner_key=owner_key,
-    )
-    staged_sessions.append(staged_info)
-    if session_uid:
-        st_key = (mgmt_name, dom_key, session_uid)
-        staged_registry.pop(st_key, None)
-        staged_registry[st_key] = staged_info
-        while len(staged_registry) > 256:
-            evict_key = _select_staged_eviction_key(staged_registry, owner_key, exclude_key=st_key)
-            if evict_key is None:
-                staged_registry.pop(st_key, None)
-                if staged_sessions and staged_sessions[-1] is staged_info:
-                    staged_sessions.pop()
-                ws.discarded = True
-                await _discard_and_logout_staged_info(api, staged_info)
-                raise CacheError(
-                    "Executor staged session registry is full (256 distinct single-session callers); "
-                    "publish or discard an existing staged session before staging another."
-                )
-            await _discard_and_logout_staged_info(api, staged_registry.pop(evict_key))
-    return session_uid, resolved_name
 
 
 async def _finalize_domain_session(
@@ -526,6 +457,7 @@ async def _execute_domain_batch(
     resolved_sess_name = eff_session_name
 
     registration_ok = not (no_publish and keep_session)
+    staged_event_emitted = False
     try:
         if no_publish and keep_session:
             session_uid, resolved_sess_name = await _register_staged_session(
@@ -578,8 +510,22 @@ async def _execute_domain_batch(
                 published_sessions=published_sessions,
                 stale_domains=stale_domains,
             )
+            if no_publish and keep_session:
+                staged_event_emitted = True
     except BaseException:
-        if (not registration_ok or not (no_publish and keep_session)) and not ws.published and not ws.discarded:
+        if no_publish and keep_session and registration_ok and session_uid and not staged_event_emitted:
+            events.append(
+                StagedSessionEvent(
+                    mgmt_name=mgmt_name,
+                    domain=dom_name or None,
+                    server_ip=ws.server_ip,
+                    session_uid=session_uid,
+                    session_name=resolved_sess_name,
+                    sid=ws.sid,
+                    message=f"Aborted mid-batch with open staged session on {dom_label} (session_uid={session_uid}).",
+                )
+            )
+        elif (not registration_ok or not (no_publish and keep_session)) and not ws.published and not ws.discarded:
             await _shielded_discard(api, mgmt_name, dom_name, ws)
         raise
     finally:
@@ -606,6 +552,7 @@ async def execute_single_pass(
     user: UserContext | None = None,
     session_name: str | None = None,
     session_description: str | None = None,
+    events_out: list[CPCRUDEvent] | None = None,
 ) -> tuple[list[CPCRUDEvent], ApplyReport]:
     """Execute one pass of `plan`, collecting both `CPCRUDEvent` items and the pass `ApplyReport`."""
 
@@ -621,7 +568,8 @@ async def execute_single_pass(
     eff_head_check: _HeadCheckFn = check_domain_head or _default_head_check
     eff_invalidate: _InvalidateFn = invalidate_domain or _default_invalidate
     started_at = now_fn()
-    events: list[CPCRUDEvent] = [
+    events: list[CPCRUDEvent] = events_out if events_out is not None else []
+    events.append(
         CPCRUDStartedEvent(
             message=f"Starting CPCRUD apply across {len(plan.actions)} planned action(s).",
             details={
@@ -632,7 +580,7 @@ async def execute_single_pass(
                 "keep_session": keep_session,
             },
         )
-    ]
+    )
     results_by_id: dict[str, ActionResult] = {}
     published_domains: list[str] = []
     published_sessions: dict[str, str] = {}
@@ -667,7 +615,8 @@ async def execute_single_pass(
             mgmt_name=mgmt_name,
             dom_name=dom_name,
             dom_actions=domain_groups[(mgmt_name, dom_name)],
-            stamp=plan.domain_stamps.get(f"{mgmt_name}:{dom_name}"),
+            stamp=plan.domain_stamps.get(f"{mgmt_name}:{dom_name}")
+            or plan.domain_stamps.get(f"{mgmt_name}:{normalize_domain_key(dom_name)}"),
             force=force,
             no_publish=no_publish,
             keep_session=keep_session,

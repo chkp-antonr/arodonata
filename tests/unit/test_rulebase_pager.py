@@ -508,3 +508,57 @@ async def test_pager_traced_on_fetch_and_filter_delegates_object_ipv4_bounds() -
     assert _object_matches_ip_or_subnet(dotted_mask_net, "10.77.0.0/25") is True
     assert _object_matches_ip_or_subnet(rng_obj, "10.77.1.15") is True
     assert _object_matches_ip_or_subnet(rng_obj, "10.77.1.25") is False
+
+
+@pytest.mark.spec("SCN-RULE-013-2")
+@pytest.mark.asyncio
+async def test_totalless_paging_advances_across_zero_rule_pages_and_caps_empty_loops() -> None:
+    """SCN-RULE-013-2: Total-less zero-rule advancing pages advance to `to` and still cap at MAX_CONSECUTIVE_EMPTY_RULE_PAGES."""
+    # 1. Zero-rule advancing page (section-only, total omitted) followed by populated rules
+    advancing_pages = {
+        0: {
+            "uid": "layer-empty-lead",
+            "name": "LeadSec",
+            "from": 1,
+            "to": 5,
+            "rulebase": [{"uid": "sec-1", "name": "Empty Lead Section", "type": "access-section", "rulebase": []}],
+        },
+        5: {
+            "uid": "layer-empty-lead",
+            "name": "LeadSec",
+            "from": 6,
+            "to": 7,
+            "rulebase": [
+                {"uid": "r-after-1", "name": "After1", "type": "access-rule", "rule-number": 1},
+                {"uid": "r-after-2", "name": "After2", "type": "access-rule", "rule-number": 2},
+            ],
+        },
+    }
+    res = await fetch_paged_rulebase(
+        PagerFakeApi(advancing_pages),
+        "mds1",
+        "Corp",
+        rulebase_type="access",
+        layer_uid="layer-empty-lead",
+        limit=50,
+    )
+    assert [r.uid for r in res.access_rules] == ["r-after-1", "r-after-2"]
+
+    # 2. Endless total-less empty advancing pages terminate cleanly at MAX_CONSECUTIVE_EMPTY_RULE_PAGES
+    empty_pages = {
+        i * 10: {"uid": "layer-empty", "name": "Empty", "from": i * 10 + 1, "to": (i + 1) * 10, "rulebase": []}
+        for i in range(10)
+    }
+    api_empty = PagerFakeApi(empty_pages)
+    res_empty = await fetch_paged_rulebase(
+        api_empty,
+        "mds1",
+        "Corp",
+        rulebase_type="access",
+        layer_uid="layer-empty",
+        limit=50,
+    )
+    from arodonata.rulebase.pager import MAX_CONSECUTIVE_EMPTY_RULE_PAGES
+
+    assert res_empty.access_rules == []
+    assert len(api_empty.calls) == MAX_CONSECUTIVE_EMPTY_RULE_PAGES
