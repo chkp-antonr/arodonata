@@ -26,6 +26,7 @@ from arodonata.adapters.storage.tables import (
     SIDCacheRecord,
     ThreatRuleRecord,
     TopologyAnnotationRecord,
+    TopologyNetworkExclusionRecord,
 )
 
 __all__ = [
@@ -52,5 +53,6 @@ __all__ = [
     "SqlLockAdapter",
     "ThreatRuleRecord",
     "TopologyAnnotationRecord",
+    "TopologyNetworkExclusionRecord",
     "compute_schema_hash",
 ]

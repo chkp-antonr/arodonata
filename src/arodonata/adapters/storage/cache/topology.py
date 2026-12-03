@@ -3,20 +3,31 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, or_, select
 from sqlmodel import col
 
 from arodonata.adapters.storage.cache._base import SqlCacheBase
 from arodonata.adapters.storage.cache.mappers import (
     _record_to_topology_annotation,
     _record_to_topology_entry,
+    _record_to_topology_network_exclusion,
     _topology_annotation_to_row,
     _topology_entry_to_row,
+    _topology_network_exclusion_to_row,
 )
-from arodonata.adapters.storage.tables import GatewayTopologyRecord, TopologyAnnotationRecord
+from arodonata.adapters.storage.tables import (
+    GatewayTopologyRecord,
+    TopologyAnnotationRecord,
+    TopologyNetworkExclusionRecord,
+)
 from arodonata.core.models.domains import DomainSyncState
-from arodonata.core.models.topology import GatewayTopologyEntry, TopologyAnnotation
+from arodonata.core.models.topology import (
+    GatewayTopologyEntry,
+    TopologyAnnotation,
+    TopologyNetworkExclusion,
+)
 from arodonata.core.telemetry import span_attrs, traced
 
 
@@ -219,6 +230,115 @@ class TopologyCacheMixin(SqlCacheBase):
             res = await session.execute(
                 delete(TopologyAnnotationRecord).where(
                     TopologyAnnotationRecord.id.in_(clean_ids)  # type: ignore[attr-defined]
+                )
+            )
+            await session.commit()
+            return int(getattr(res, "rowcount", 0) or 0)
+
+    @traced
+    async def get_topology_network_exclusions(
+        self,
+        mgmt_name: str | None = None,
+        domain_name: str | None = None,
+        *,
+        scope: str | None = None,
+        gateway_uids: Sequence[str] | None = None,
+        enabled_only: bool = False,
+        include_global: bool = True,
+    ) -> list[TopologyNetworkExclusion]:
+        """Query persistent global and per-gateway network exclusions from `arodonata_topology_network_exclusions`."""
+        span_attrs(mgmt_name=mgmt_name, domain=domain_name, scope=scope)
+        async with self._db.session() as session:
+            stmt = select(TopologyNetworkExclusionRecord)
+            if enabled_only:
+                stmt = stmt.where(TopologyNetworkExclusionRecord.enabled == True)  # type: ignore[arg-type]  # noqa: E712
+
+            gw_predicates: list[Any] = []
+            if mgmt_name is not None:
+                gw_predicates.append(
+                    or_(
+                        TopologyNetworkExclusionRecord.mgmt_name == mgmt_name,  # type: ignore[arg-type]
+                        TopologyNetworkExclusionRecord.mgmt_name == "*",  # type: ignore[arg-type]
+                    )
+                )
+            if domain_name is not None:
+                gw_predicates.append(TopologyNetworkExclusionRecord.domain_name == domain_name)
+            if gateway_uids is not None:
+                if not gateway_uids:
+                    if scope == "gateway" or not include_global:
+                        return []
+                    stmt = stmt.where(TopologyNetworkExclusionRecord.scope == "global")  # type: ignore[arg-type]
+                    gw_predicates = []
+                else:
+                    gw_predicates.append(
+                        TopologyNetworkExclusionRecord.gateway_uid.in_(list(gateway_uids))  # type: ignore[attr-defined]
+                    )
+
+            if scope == "global":
+                stmt = stmt.where(TopologyNetworkExclusionRecord.scope == "global")  # type: ignore[arg-type]
+            elif scope == "gateway":
+                stmt = stmt.where(TopologyNetworkExclusionRecord.scope == "gateway")  # type: ignore[arg-type]
+                for pred in gw_predicates:
+                    stmt = stmt.where(pred)
+            elif gw_predicates:
+                gw_cond = and_(
+                    TopologyNetworkExclusionRecord.scope == "gateway",  # type: ignore[arg-type]
+                    *gw_predicates,
+                )
+                if include_global:
+                    stmt = stmt.where(
+                        or_(
+                            TopologyNetworkExclusionRecord.scope == "global",  # type: ignore[arg-type]
+                            gw_cond,
+                        )
+                    )
+                else:
+                    stmt = stmt.where(gw_cond)
+            elif not include_global:
+                stmt = stmt.where(TopologyNetworkExclusionRecord.scope != "global")  # type: ignore[arg-type]
+
+            stmt = stmt.order_by(
+                col(TopologyNetworkExclusionRecord.scope),
+                col(TopologyNetworkExclusionRecord.mgmt_name),
+                col(TopologyNetworkExclusionRecord.domain_name),
+                col(TopologyNetworkExclusionRecord.gateway_name),
+                col(TopologyNetworkExclusionRecord.gateway_uid),
+                col(TopologyNetworkExclusionRecord.ip_first_int),
+                col(TopologyNetworkExclusionRecord.ip_last_int),
+                col(TopologyNetworkExclusionRecord.cidr_or_range),
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [_record_to_topology_network_exclusion(r) for r in rows]
+
+    @traced
+    async def upsert_topology_network_exclusions(
+        self,
+        exclusions: Sequence[TopologyNetworkExclusion],
+    ) -> int:
+        """Insert or update `TopologyNetworkExclusion` rows in `arodonata_topology_network_exclusions`."""
+        if not exclusions:
+            return 0
+        span_attrs(count=len(exclusions))
+        rows = [_topology_network_exclusion_to_row(item) for item in exclusions]
+        async with self._db.session() as session:
+            await self._dialect_upsert(session, TopologyNetworkExclusionRecord, rows)
+            await session.commit()
+        return len(exclusions)
+
+    @traced
+    async def delete_topology_network_exclusions(
+        self,
+        exclusion_ids: Sequence[str],
+    ) -> int:
+        """Delete `TopologyNetworkExclusion` rows matching `exclusion_ids`."""
+        clean_ids = [i.strip() for i in exclusion_ids if i and i.strip()]
+        if not clean_ids:
+            return 0
+        span_attrs(count=len(clean_ids))
+        async with self._db.session() as session:
+            res = await session.execute(
+                delete(TopologyNetworkExclusionRecord).where(
+                    TopologyNetworkExclusionRecord.id.in_(clean_ids)  # type: ignore[attr-defined]
                 )
             )
             await session.commit()

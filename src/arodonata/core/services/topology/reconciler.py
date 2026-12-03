@@ -19,10 +19,16 @@ from arodonata.core.models.topology import (
     TopologyDiagnosticSeverity,
     TopologyDiscrepancy,
     TopologyDiscrepancyType,
+    TopologyNetworkExclusion,
     TopologyReconciliationReport,
 )
 from arodonata.core.ports import GatewayCliCallable, GatewayCliPort, RulebaseRefreshPort
 from arodonata.core.primitives import MAX_IPV4_INT
+from arodonata.core.services.topology._exclusions import (
+    filter_excluded_topology_entries,
+    is_interval_excluded,
+    load_enabled_network_exclusions,
+)
 from arodonata.core.services.topology._shared import (
     RepositoryScriptArgsCallable,
     _CollectRoutesFn,
@@ -362,6 +368,7 @@ async def _reconcile_policy_against_topology(
     ann_by_if_wildcard: dict[str, TopologyAnnotation],
     assets_by_dom: dict[tuple[str, str], list[Asset]],
     ctx: _DomainRulebaseContext,
+    exclusions: Sequence[TopologyNetworkExclusion] = (),
 ) -> list[TopologyDiscrepancy]:
     """Phase 4: Flag gateway-targeted rules whose explicit networks overlap zero internal intervals."""
     eff_gw_entries, _, _, _, _, _ = _build_effective_gateway_entries(
@@ -415,6 +422,21 @@ async def _reconcile_policy_against_topology(
             for ie in effective_internal
         )
         if any_internal_overlap:
+            continue
+        if exclusions and any(
+            is_interval_excluded(
+                mgmt_name=gw_asset.mgmt_name,
+                domain_name=gw_asset.domain_name,
+                gateway_uid=gw_asset.uid,
+                gateway_name=gw_asset.name,
+                ip_first_int=ep.ip_first_int,
+                ip_last_int=ep.ip_last_int,
+                exclusions=exclusions,
+                gateway_id=gw_asset.id,
+                gateway_asset_id=gw_asset.asset_id,
+            )
+            for ep in (*rule.source_intervals, *rule.destination_intervals)
+        ):
             continue
 
         seen_mismatch_rules.add(rule.rule_uid)
@@ -509,6 +531,9 @@ async def reconcile_gateway_topology(
     )
 
     topo_entries = await cache.get_gateway_topology(mgmt_name=mgmt_name, domain_name=domain)
+    exclusions = await load_enabled_network_exclusions(cache, mgmt_name=mgmt_name, domain_name=domain)
+    if exclusions:
+        topo_entries = filter_excluded_topology_entries(topo_entries, exclusions)
     all_assets = await cache.get_assets(mgmt_name=mgmt_name, domain_name=domain)
     annotations = await cache.get_topology_annotations(mgmt_name=mgmt_name, domain_name=domain)
 
@@ -617,6 +642,7 @@ async def reconcile_gateway_topology(
                     ann_by_if_wildcard=ann_by_if_wildcard,
                     assets_by_dom=assets_by_dom,
                     ctx=policy_ctx,
+                    exclusions=exclusions,
                 )
             )
 

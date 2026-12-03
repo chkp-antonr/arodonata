@@ -22,6 +22,10 @@ from arodonata.core.models.topology import (
 from arodonata.core.ports import ApiPort, RulebaseRefreshPort
 from arodonata.core.primitives import normalize_str_sequence
 from arodonata.core.services.search_service import classify_search_term
+from arodonata.core.services.topology._exclusions import (
+    filter_excluded_topology_entries,
+    load_enabled_network_exclusions,
+)
 from arodonata.core.services.topology._shared import (
     _NormalizedInterface,
     _RefreshTopologyFn,
@@ -455,6 +459,11 @@ async def find_affected_gateways(
 
     if not topo_entries and not annotations and not (include_policy_inferred and all_assets):
         return []
+
+    if topo_entries:
+        exclusions = await load_enabled_network_exclusions(cache, mgmt_name=mgmt_name, domain_name=domain)
+        if exclusions:
+            topo_entries = filter_excluded_topology_entries(topo_entries, exclusions)
 
     endpoint_object_terms = [
         raw_term

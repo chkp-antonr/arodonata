@@ -22,6 +22,7 @@ from arodonata.core.models.topology import (
     TopologyAnnotation,
     TopologyDiagnostic,
     TopologyDiagnosticSeverity,
+    TopologyNetworkExclusion,
     TopologyReconciliationReport,
     TopologySourceType,
     TopologyZone,
@@ -107,6 +108,7 @@ class ClientTopologyMixin(ClientBase):
         gateway: str | None = None,
         topology_zone: TopologyZone | None = None,
         source_types: Sequence[TopologySourceType | str] | None = None,
+        include_excluded: bool = False,
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
     ) -> list[GatewayTopologyEntry]:
@@ -118,6 +120,7 @@ class ClientTopologyMixin(ClientBase):
             gateway=gateway,
             topology_zone=topology_zone,
             source_types=source_types,
+            include_excluded=include_excluded,
             cache_mode=cache_mode,
             cache_ttl=cache_ttl,
         )
@@ -328,6 +331,57 @@ class ClientTopologyMixin(ClientBase):
         )
 
     @traced
+    async def get_topology_network_exclusions(
+        self,
+        mgmt_name: str | None = None,
+        domain: str | None = None,
+        *,
+        scope: str | None = None,
+        gateway: str | None = None,
+        enabled_only: bool = False,
+        include_global: bool = True,
+    ) -> list[TopologyNetworkExclusion]:
+        """Return persistent global and per-gateway `TopologyNetworkExclusion` records."""
+        await self._ensure_initialized()
+        return await self._topology_service.get_topology_network_exclusions(
+            mgmt_name=mgmt_name,
+            domain=domain,
+            scope=scope,
+            gateway=gateway,
+            enabled_only=enabled_only,
+            include_global=include_global,
+        )
+
+    @traced
+    async def upsert_topology_network_exclusions(
+        self,
+        exclusions: Sequence[TopologyNetworkExclusion | dict[str, Any]] | TopologyNetworkExclusion | dict[str, Any],
+    ) -> list[TopologyNetworkExclusion]:
+        """Persist one or more global or per-gateway `TopologyNetworkExclusion` records."""
+        await self._ensure_initialized()
+        return await self._topology_service.upsert_topology_network_exclusions(exclusions)
+
+    @traced
+    async def delete_topology_network_exclusions(
+        self,
+        exclusion_ids: Sequence[str] | str | None = None,
+        *,
+        scope: str | None = None,
+        mgmt_name: str | None = None,
+        domain: str | None = None,
+        gateway_uid: str | None = None,
+    ) -> int:
+        """Delete persistent `TopologyNetworkExclusion` rows matching the supplied filters."""
+        await self._ensure_initialized()
+        return await self._topology_service.delete_topology_network_exclusions(
+            exclusion_ids=exclusion_ids,
+            scope=scope,
+            mgmt_name=mgmt_name,
+            domain=domain,
+            gateway_uid=gateway_uid,
+        )
+
+    @traced
     async def export_topology_prefixes(
         self,
         *,
@@ -337,6 +391,7 @@ class ClientTopologyMixin(ClientBase):
         gateway: str | None = None,
         include_external: bool = False,
         include_ignored: bool = False,
+        include_excluded: bool = False,
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
     ) -> list[ExportedTopologyPrefix]:
@@ -349,6 +404,7 @@ class ClientTopologyMixin(ClientBase):
             gateway=gateway,
             include_external=include_external,
             include_ignored=include_ignored,
+            include_excluded=include_excluded,
             cache_mode=cache_mode,
             cache_ttl=cache_ttl,
         )

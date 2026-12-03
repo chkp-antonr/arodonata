@@ -5,7 +5,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 ## Package Map
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
-- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 63 module(s)
+- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 64 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 29 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 23 module(s)
@@ -1799,6 +1799,12 @@ Construct a `CPService` from a raw Check Point Web API service dictionary.
 
 Gateway interface topology, live routing reconciliation, annotations, and candidate matching models.
 
+#### Module-Level Functions
+
+##### `def build_default_topology_network_exclusions() -> list[TopologyNetworkExclusion]`
+
+Return the built-in default global topology network exclusions seeded on initial schema creation.
+
 #### class `ConfidenceDelta(BaseModel)`
 
 Single signed evidence delta contributing to an endpoint or traffic flow confidence score.
@@ -2120,6 +2126,32 @@ updated_at: datetime = Field(default_factory=utc_now)
 
 _No docstring._
 
+#### class `TopologyNetworkExclusion(BaseModel)`
+
+Persistent global or per-gateway IPv4 network exclusion with CIDR containment matching.
+
+##### Fields / Class Variables
+
+```python
+id: str = ''
+scope: TopologyExclusionScope = 'global'
+mgmt_name: str = '*'
+domain_name: str = '*'
+gateway_uid: str = '*'
+gateway_name: str = ''
+cidr_or_range: str
+ip_first_int: int = 0
+ip_last_int: int = 0
+enabled: bool = True
+comment: str = ''
+updated_at: datetime = Field(default_factory=utc_now)
+```
+##### Methods
+
+###### `def model_post_init(self, __context: Any) -> None`
+
+_No docstring._
+
 #### class `ExportedTopologyPrefix(BaseModel)`
 
 Enriched gateway/interface prefix record for IPAM export and reconciliation.
@@ -2408,6 +2440,18 @@ Insert or update `TopologyAnnotation` rows in `arodonata_topology_annotations`.
 ###### `async def delete_topology_annotations(self, annotation_ids: Sequence[str]) -> int`
 
 Delete `TopologyAnnotation` rows matching `annotation_ids`.
+
+###### `async def get_topology_network_exclusions(self, mgmt_name: str | None = None, domain_name: str | None = None, *, scope: str | None = None, gateway_uids: Sequence[str] | None = None, enabled_only: bool = False, include_global: bool = True) -> list[TopologyNetworkExclusion]`
+
+Query persistent global or per-gateway network exclusions from `arodonata_topology_network_exclusions`.
+
+###### `async def upsert_topology_network_exclusions(self, exclusions: Sequence[TopologyNetworkExclusion]) -> int`
+
+Insert or update `TopologyNetworkExclusion` rows in `arodonata_topology_network_exclusions`.
+
+###### `async def delete_topology_network_exclusions(self, exclusion_ids: Sequence[str]) -> int`
+
+Delete `TopologyNetworkExclusion` rows matching `exclusion_ids`.
 
 #### class `RulebaseCachePort(Protocol)`
 
@@ -3416,6 +3460,32 @@ Gateway topology extraction, live route collection, diagnostics, reconciliation,
 
 _No public classes or functions in this module._
 
+### `arodonata/core/services/topology/_exclusions.py`
+
+Pure CIDR containment helpers and cache loaders for global and per-gateway network exclusions.
+
+#### Module-Level Functions
+
+##### `def exclusion_matches_gateway(exc: TopologyNetworkExclusion, *, mgmt_name: str, domain_name: str, gateway_uid: str, gateway_name: str, gateway_id: str = '', gateway_asset_id: str = '') -> bool`
+
+Return True if an enabled `TopologyNetworkExclusion` applies to the given gateway.
+
+##### `def is_interval_excluded(*, mgmt_name: str, domain_name: str, gateway_uid: str, gateway_name: str, ip_first_int: int, ip_last_int: int, exclusions: Sequence[TopologyNetworkExclusion], gateway_id: str = '', gateway_asset_id: str = '') -> bool`
+
+Return True if `[ip_first_int, ip_last_int]` (excluding `0.0.0.0/0`) is contained in any active exclusion.
+
+##### `def is_entry_excluded(entry: GatewayTopologyEntry, exclusions: Sequence[TopologyNetworkExclusion]) -> bool`
+
+Return True if `entry` is excluded by `exclusions` (explicit `manual` entries are never excluded).
+
+##### `def filter_excluded_topology_entries(entries: Sequence[GatewayTopologyEntry], exclusions: Sequence[TopologyNetworkExclusion]) -> list[GatewayTopologyEntry]`
+
+Filter out topology entries covered by enabled global or per-gateway network exclusions.
+
+##### `async def load_enabled_network_exclusions(cache: Any, *, mgmt_name: str | None = None, domain_name: str | None = None) -> list[TopologyNetworkExclusion]`
+
+Safely load enabled `TopologyNetworkExclusion` records from `cache` (supporting minimal test stubs).
+
 ### `arodonata/core/services/topology/_shared.py`
 
 Shared loggers, constants, internal models, and synchronization primitives for topology modules.
@@ -3432,7 +3502,7 @@ Gateway topology query/summarization, static health diagnostics, and persistent 
 
 #### Module-Level Functions
 
-##### `async def get_gateway_topology(cache: _TopologyServiceCachePort, rulebase_refresh: RulebaseRefreshPort | None, *, refresh_topology_fn: _RefreshTopologyFn, mgmt_name: str | None = None, domain: str | None = None, gateway: str | None = None, topology_zone: TopologyZone | None = None, source_types: Sequence[TopologySourceType | str] | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[GatewayTopologyEntry]`
+##### `async def get_gateway_topology(cache: _TopologyServiceCachePort, rulebase_refresh: RulebaseRefreshPort | None, *, refresh_topology_fn: _RefreshTopologyFn, mgmt_name: str | None = None, domain: str | None = None, gateway: str | None = None, topology_zone: TopologyZone | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_excluded: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[GatewayTopologyEntry]`
 
 Ensure topology is synchronized (unless `cache_mode="cache"`) and return cached `GatewayTopologyEntry` rows.
 
@@ -3455,6 +3525,18 @@ Insert or update persistent `TopologyAnnotation` records and return the normaliz
 ##### `async def delete_topology_annotations(cache: _TopologyServiceCachePort, annotation_ids: Sequence[str] | str | None = None, *, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None) -> int`
 
 Delete persistent `TopologyAnnotation` records by ID or filter.
+
+##### `async def get_topology_network_exclusions(cache: _TopologyServiceCachePort, mgmt_name: str | None = None, domain: str | None = None, *, scope: str | None = None, gateway: str | None = None, enabled_only: bool = False, include_global: bool = True) -> list[TopologyNetworkExclusion]`
+
+Return persistent `TopologyNetworkExclusion` records from `arodonata_topology_network_exclusions`.
+
+##### `async def upsert_topology_network_exclusions(cache: _TopologyServiceCachePort, exclusions: Sequence[TopologyNetworkExclusion | dict[str, Any]] | TopologyNetworkExclusion | dict[str, Any]) -> list[TopologyNetworkExclusion]`
+
+Insert or update persistent `TopologyNetworkExclusion` records and return normalized models.
+
+##### `async def delete_topology_network_exclusions(cache: _TopologyServiceCachePort, exclusion_ids: Sequence[str] | str | None = None, *, scope: str | None = None, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None) -> int`
+
+Delete persistent `TopologyNetworkExclusion` records by ID or filter.
 
 ### `arodonata/core/services/topology/extractor.py`
 
@@ -3689,7 +3771,7 @@ Annotation indexing, effective interval assembly, evidence delta scoring, endpoi
 
 #### Module-Level Functions
 
-##### `async def export_topology_prefixes(cache: TopologyCachePort, weights: TopologyConfidenceWeights, *, refresh_topology_fn: _RefreshTopologyFn, mgmt_name: str | None = None, domain: str | None = None, gateways: Sequence[str] | str | None = None, gateway: str | None = None, include_external: bool = False, include_ignored: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[ExportedTopologyPrefix]`
+##### `async def export_topology_prefixes(cache: TopologyCachePort, weights: TopologyConfidenceWeights, *, refresh_topology_fn: _RefreshTopologyFn, mgmt_name: str | None = None, domain: str | None = None, gateways: Sequence[str] | str | None = None, gateway: str | None = None, include_external: bool = False, include_ignored: bool = False, include_excluded: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[ExportedTopologyPrefix]`
 
 Export deduplicated gateway/interface prefixes with confidence scores and IPAM annotations.
 
@@ -3750,7 +3832,7 @@ Stream `SyncProgressEvent` items while refreshing gateway topology across domain
 ```
 Refresh gateway topology across domains (or targeted `gateways`) and return `RefreshOutcome`.
 
-###### `async def get_gateway_topology(self, mgmt_name: str | None = None, domain: str | None = None, *, gateway: str | None = None, topology_zone: TopologyZone | None = None, source_types: Sequence[TopologySourceType | str] | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[GatewayTopologyEntry]`
+###### `async def get_gateway_topology(self, mgmt_name: str | None = None, domain: str | None = None, *, gateway: str | None = None, topology_zone: TopologyZone | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_excluded: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[GatewayTopologyEntry]`
 
 ```python
 @traced
@@ -3799,6 +3881,27 @@ Insert or update persistent `TopologyAnnotation` records and return the normaliz
 ```
 Delete persistent `TopologyAnnotation` records by ID or filter.
 
+###### `async def get_topology_network_exclusions(self, mgmt_name: str | None = None, domain: str | None = None, *, scope: str | None = None, gateway: str | None = None, enabled_only: bool = False, include_global: bool = True) -> list[TopologyNetworkExclusion]`
+
+```python
+@traced
+```
+Return persistent `TopologyNetworkExclusion` records from `arodonata_topology_network_exclusions`.
+
+###### `async def upsert_topology_network_exclusions(self, exclusions: Sequence[TopologyNetworkExclusion | dict[str, Any]] | TopologyNetworkExclusion | dict[str, Any]) -> list[TopologyNetworkExclusion]`
+
+```python
+@traced
+```
+Insert or update persistent `TopologyNetworkExclusion` records and return the normalized models.
+
+###### `async def delete_topology_network_exclusions(self, exclusion_ids: Sequence[str] | str | None = None, *, scope: str | None = None, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None) -> int`
+
+```python
+@traced
+```
+Delete persistent `TopologyNetworkExclusion` records by ID or filter.
+
 ###### `async def reconcile_gateway_topology(self, mgmt_name: str | None = None, domain: str | None = None, *, gateways: Sequence[str] | str | None = None, collect_routes: bool = False, collect_live_routes: bool = False, check_policy: bool = False, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, repository_script_args_fn: RepositoryScriptArgsCallable | None = None) -> TopologyReconciliationReport`
 
 ```python
@@ -3806,7 +3909,7 @@ Delete persistent `TopologyAnnotation` records by ID or filter.
 ```
 Compare SmartConsole static topology against live gateway routing tables (and optionally gateway-targeted policy rules) and return `TopologyReconciliationReport`.
 
-###### `async def export_topology_prefixes(self, mgmt_name: str | None = None, domain: str | None = None, *, gateways: Sequence[str] | str | None = None, gateway: str | None = None, include_external: bool = False, include_ignored: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[ExportedTopologyPrefix]`
+###### `async def export_topology_prefixes(self, mgmt_name: str | None = None, domain: str | None = None, *, gateways: Sequence[str] | str | None = None, gateway: str | None = None, include_external: bool = False, include_ignored: bool = False, include_excluded: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[ExportedTopologyPrefix]`
 
 ```python
 @traced
@@ -5339,6 +5442,27 @@ Insert or update `TopologyAnnotation` rows in `arodonata_topology_annotations`.
 ```
 Delete `TopologyAnnotation` rows matching `annotation_ids`.
 
+###### `async def get_topology_network_exclusions(self, mgmt_name: str | None = None, domain_name: str | None = None, *, scope: str | None = None, gateway_uids: Sequence[str] | None = None, enabled_only: bool = False, include_global: bool = True) -> list[TopologyNetworkExclusion]`
+
+```python
+@traced
+```
+Query persistent global and per-gateway network exclusions from `arodonata_topology_network_exclusions`.
+
+###### `async def upsert_topology_network_exclusions(self, exclusions: Sequence[TopologyNetworkExclusion]) -> int`
+
+```python
+@traced
+```
+Insert or update `TopologyNetworkExclusion` rows in `arodonata_topology_network_exclusions`.
+
+###### `async def delete_topology_network_exclusions(self, exclusion_ids: Sequence[str]) -> int`
+
+```python
+@traced
+```
+Delete `TopologyNetworkExclusion` rows matching `exclusion_ids`.
+
 ### `arodonata/adapters/storage/cache_adapter.py`
 
 Backward-compatible re-export shim for `arodonata.adapters.storage.cache`.
@@ -5905,6 +6029,26 @@ zone: str = Field(default='')
 site: str = Field(default='')
 comment: str = Field(default='')
 custom_metadata: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
+```
+#### class `TopologyNetworkExclusionRecord(SQLModel)`
+
+Persistent global or per-gateway IPv4 network exclusion in `arodonata_topology_network_exclusions`.
+
+##### Fields / Class Variables
+
+```python
+id: str = Field(primary_key=True)
+scope: str = Field(default='global', index=True)
+mgmt_name: str = Field(default='*', index=True)
+domain_name: str = Field(default='*', index=True)
+gateway_uid: str = Field(default='*', index=True)
+gateway_name: str = Field(default='', index=True)
+cidr_or_range: str = Field(index=True)
+ip_first_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
+ip_last_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
+enabled: bool = Field(default=True, index=True)
+comment: str = Field(default='')
 updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
 ```
 
@@ -9026,7 +9170,7 @@ Synchronize gateway interface topology across target domains (or specific `gatew
 
 Stream `SyncProgressEvent` items while synchronizing gateway interface topology.
 
-###### `async def get_gateway_topology(self, mgmt_name: str | None = None, domain: str | None = None, *, gateway: str | None = None, topology_zone: TopologyZone | None = None, source_types: Sequence[TopologySourceType | str] | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[GatewayTopologyEntry]`
+###### `async def get_gateway_topology(self, mgmt_name: str | None = None, domain: str | None = None, *, gateway: str | None = None, topology_zone: TopologyZone | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_excluded: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[GatewayTopologyEntry]`
 
 ```python
 @traced
@@ -9096,7 +9240,28 @@ Persist one or more administrator `TopologyAnnotation` overrides and IPAM metada
 ```
 Delete persistent administrator `TopologyAnnotation` rows matching the supplied filters.
 
-###### `async def export_topology_prefixes(self, *, mgmt_name: str | None = None, domain: str | None = None, gateways: Sequence[str] | str | None = None, gateway: str | None = None, include_external: bool = False, include_ignored: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[ExportedTopologyPrefix]`
+###### `async def get_topology_network_exclusions(self, mgmt_name: str | None = None, domain: str | None = None, *, scope: str | None = None, gateway: str | None = None, enabled_only: bool = False, include_global: bool = True) -> list[TopologyNetworkExclusion]`
+
+```python
+@traced
+```
+Return persistent global and per-gateway `TopologyNetworkExclusion` records.
+
+###### `async def upsert_topology_network_exclusions(self, exclusions: Sequence[TopologyNetworkExclusion | dict[str, Any]] | TopologyNetworkExclusion | dict[str, Any]) -> list[TopologyNetworkExclusion]`
+
+```python
+@traced
+```
+Persist one or more global or per-gateway `TopologyNetworkExclusion` records.
+
+###### `async def delete_topology_network_exclusions(self, exclusion_ids: Sequence[str] | str | None = None, *, scope: str | None = None, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None) -> int`
+
+```python
+@traced
+```
+Delete persistent `TopologyNetworkExclusion` rows matching the supplied filters.
+
+###### `async def export_topology_prefixes(self, *, mgmt_name: str | None = None, domain: str | None = None, gateways: Sequence[str] | str | None = None, gateway: str | None = None, include_external: bool = False, include_ignored: bool = False, include_excluded: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[ExportedTopologyPrefix]`
 
 ```python
 @traced

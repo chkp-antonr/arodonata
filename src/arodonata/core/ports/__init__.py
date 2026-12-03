@@ -31,6 +31,7 @@ from arodonata.core.models.topology import (
     GatewayCliTarget,
     GatewayTopologyEntry,
     TopologyAnnotation,
+    TopologyNetworkExclusion,
 )
 
 
@@ -471,6 +472,33 @@ class TopologyCachePort(Protocol):
         annotation_ids: Sequence[str],
     ) -> int:
         """Delete `TopologyAnnotation` rows matching `annotation_ids`."""
+        ...
+
+    async def get_topology_network_exclusions(
+        self,
+        mgmt_name: str | None = None,
+        domain_name: str | None = None,
+        *,
+        scope: str | None = None,
+        gateway_uids: Sequence[str] | None = None,
+        enabled_only: bool = False,
+        include_global: bool = True,
+    ) -> list[TopologyNetworkExclusion]:
+        """Query persistent global or per-gateway network exclusions from `arodonata_topology_network_exclusions`."""
+        ...
+
+    async def upsert_topology_network_exclusions(
+        self,
+        exclusions: Sequence[TopologyNetworkExclusion],
+    ) -> int:
+        """Insert or update `TopologyNetworkExclusion` rows in `arodonata_topology_network_exclusions`."""
+        ...
+
+    async def delete_topology_network_exclusions(
+        self,
+        exclusion_ids: Sequence[str],
+    ) -> int:
+        """Delete `TopologyNetworkExclusion` rows matching `exclusion_ids`."""
         ...
 
 

@@ -555,3 +555,26 @@ Topology and sync error-redaction paths MUST include both cached read-only SIDs 
 - **GIVEN** a persisted `TopologyAnnotation` for `gw-dr-1` with default `interface_name="*"` and `cidr_or_range="*"`, `disposition="standby_dynamic"` (or `"ignore"`), and `zone`/`site`/`comment` metadata
 - **WHEN** `find_affected_gateways()`, `export_topology_prefixes()`, or `reconcile_gateway_topology()` executes
 - **THEN** the gateway-wide disposition and IPAM fields SHALL apply as fallback whenever no more-specific interface or CIDR annotation matches
+
+### Requirement: Persistent Global and Per-Gateway Topology Network Exclusions
+
+**ID**: REQ-TOPO-027\
+**Intent**: Allow administrators to exclude global (such as internal Maestro/ElasticXL/VSX SGM `192.0.2.0/24`) and per-gateway IPv4 networks/ranges using CIDR containment across topology inspection, reconciliation, prediction, and IPAM export.\
+**Non-goals**: Excluding `0.0.0.0/0` default routes or overriding explicit administrator `disposition="manual"` entries (`REQ-TOPO-010`).
+
+The system SHALL persist `TopologyNetworkExclusion` rules (`scope` in `{"global", "gateway"}`, IPv4 CIDR/range bounds, `enabled`, `comment`) in `arodonata_topology_network_exclusions`, seed `192.0.2.0/24` globally once on table creation without re-seeding after deletion, and filter contained non-manual intervals across `get_gateway_topology()`, `reconcile_gateway_topology()`, `find_affected_gateways()`, and `export_topology_prefixes()`.
+
+#### Scenario: SCN-TOPO-027-1 — Default 192.0.2.0/24 seeds once on creation and supports global and per-gateway CRUD
+
+- **GIVEN** a freshly initialized `DatabaseManager` / `ArodonataClient` cache
+- **WHEN** `get_topology_network_exclusions()` is queried, then the default `192.0.2.0/24` global exclusion is deleted or disabled, and `DatabaseManager` re-initializes on the same database
+- **THEN** the initial database SHALL contain the enabled global `192.0.2.0/24` exclusion
+- **AND** deleting or editing the default exclusion SHALL persist across re-initialization without re-seeding
+- **AND** invalid inputs (`*`, malformed CIDRs, IPv6, `0.0.0.0/0`, or gateway-scoped rules missing domain/gateway) SHALL be rejected with `ValidationError`/`ValueError`
+
+#### Scenario: SCN-TOPO-027-2 — CIDR containment filters contained prefixes across topology queries, reconciliation, prediction, and IPAM export
+
+- **GIVEN** an enabled global `192.0.2.0/24` exclusion (matching `192.0.2.0/24` and `192.0.2.2/32`) and a gateway-scoped exclusion `10.99.0.0/16` targeting `gw-a` only, plus `manual` annotation entries and `0.0.0.0/0` default routes
+- **WHEN** `get_gateway_topology()`, `reconcile_gateway_topology()`, `find_affected_gateways()`, and `export_topology_prefixes()` run
+- **THEN** contained non-manual `192.0.2.0/24` and `192.0.2.2/32` entries SHALL be excluded across all gateways, `10.99.x.x` entries SHALL be excluded only on `gw-a`, while `manual` entries and `0.0.0.0/0` routes SHALL be preserved
+- **AND** calling `get_gateway_topology(include_excluded=True)` or `export_topology_prefixes(include_excluded=True)` SHALL return the unexcluded raw entries

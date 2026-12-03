@@ -100,6 +100,7 @@ from arodonata.core.models.sentinels import (
 )
 from arodonata.core.models.services import CPService
 from arodonata.core.models.topology import (
+    DEFAULT_TOPOLOGY_EXCLUDED_CIDRS,
     LIVE_ROUTE_SOURCES,
     STATIC_TOPOLOGY_SOURCES,
     AffectedGatewayCandidate,
@@ -120,10 +121,13 @@ from arodonata.core.models.topology import (
     TopologyDiagnosticSeverity,
     TopologyDiscrepancy,
     TopologyDiscrepancyType,
+    TopologyExclusionScope,
+    TopologyNetworkExclusion,
     TopologyReconciliationReport,
     TopologySourceType,
     TopologyZone,
     TrafficFlowMatch,
+    build_default_topology_network_exclusions,
 )
 
 __all__ = [
@@ -155,6 +159,7 @@ __all__ = [
     "CpridScriptMode",
     "DEFAULT_OBJECT_TYPES",
     "DEFAULT_SERVICE_TYPES",
+    "DEFAULT_TOPOLOGY_EXCLUDED_CIDRS",
     "DROP_UID",
     "EXECUTION_TARGET_ROLES",
     "DomainInfo",
@@ -214,12 +219,15 @@ __all__ = [
     "TopologyDiagnosticSeverity",
     "TopologyDiscrepancy",
     "TopologyDiscrepancyType",
+    "TopologyExclusionScope",
+    "TopologyNetworkExclusion",
     "TopologyReconciliationReport",
     "TopologySourceType",
     "TopologyZone",
     "TrafficFlowMatch",
     "WarmupStatusEntry",
     "WarmupTaskStatus",
+    "build_default_topology_network_exclusions",
     "classify_asset",
     "classify_asset_platform",
     "classify_asset_role",
