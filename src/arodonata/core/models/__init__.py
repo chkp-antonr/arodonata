@@ -11,6 +11,7 @@ from arodonata.core.models.assets import (
     classify_asset_role,
 )
 from arodonata.core.models.common import (
+    APPLICATION_SITE_OBJECT_TYPES,
     ASSET_TYPE_ALIASES,
     ASSET_TYPE_EQUIVALENTS,
     CANONICAL_ASSET_TYPES,
@@ -139,6 +140,7 @@ __all__ = [
     "AffectedGatewayCandidate",
     "AnnotationDisposition",
     "AntiSpoofingMode",
+    "APPLICATION_SITE_OBJECT_TYPES",
     "ApiCallResult",
     "ApiQueryResult",
     "Asset",

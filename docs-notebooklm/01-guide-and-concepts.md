@@ -1825,6 +1825,7 @@ Arodonata v2 uses `ArodonataSettings` (`src/arodonata/core/config.py`) built on 
 | `cache_ttl` | `ARODONATA_CACHE_TTL` | `int` | `300` | Freshness window (seconds) before `"smart"` / `"smart-fast"` probes `show-last-published-session` |
 | `domain_list_ttl` | `ARODONATA_DOMAIN_LIST_TTL` | `int` | `3600` | TTL (seconds) for cached MDSM `show-domains` topology (`arodonata_domains`) |
 | `max_incremental_changes` | `ARODONATA_MAX_INCREMENTAL_CHANGES` | `int` | `500` | Threshold of `show-changes` entries above which `"smart-fast"` falls back to full type reload |
+| `default_object_types` | `ARODONATA_DEFAULT_OBJECT_TYPES` | `list[str]` (CSV/JSON) | `["host", "network", "address-range", "group", "dns-domain"]` | Default Check Point object types synced when `types=None` (supports aliases; e.g., set `host,network,address-range,group,dns-domain,application-site,application-site-category,application-site-group` in `.env` to include Sites) |
 | `tls_trust` | `ARODONATA_TLS_TRUST` | `"pinned" \| "tofu" \| "lab-memory"` | `"tofu"` | TLS peer certificate verification mode |
 | `tls_known_hosts_path` | `ARODONATA_TLS_KNOWN_HOSTS_PATH` | `str` | `~/.config/arodonata/tls_known_hosts.json` | Path to persistent `0600` JSON trust store |
 | `tls_fingerprints` | `ARODONATA_TLS_FINGERPRINTS` | `str` | `""` | Comma-separated pinned SHA-256 certificate fingerprints (`host:port=SHA256:...` or bare hex) |
@@ -2927,6 +2928,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- **config,sync,mcp**: Added `ArodonataSettings.default_object_types` (`ARODONATA_DEFAULT_OBJECT_TYPES`, CSV/JSON/sequence with alias normalization and `ConfigurationError` validation rejecting empty lists or service/asset types; `REQ-CONFIG-013`), `APPLICATION_SITE_OBJECT_TYPES` constant alongside top-level `arodonata` exports (`DEFAULT_OBJECT_TYPES`, `APPLICATION_SITE_OBJECT_TYPES`), and propagation across `ObjectService`, `SearchService` (also auto-including `application-site-category` and `application-site-group` when `max_depth > 0`), and MCP `list_objects` (`REQ-CACHE-006`).
+
+### Changed
+
+- **sync,models**: Restricted `DEFAULT_OBJECT_TYPES` back to the five core network object types `("host", "network", "address-range", "group", "dns-domain")` so default object syncs stay fast while keeping built-in-heavy `application-site*` types opt-in via `ARODONATA_DEFAULT_OBJECT_TYPES` or explicit `types=[...]`.
 
 ## v2.7.5 (2026-12-01)
 

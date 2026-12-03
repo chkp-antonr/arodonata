@@ -239,7 +239,9 @@ def register_object_tools(
             domain=domain,
             types=types,
             normalizer=normalize_object_type,
-            default_types=DEFAULT_OBJECT_TYPES,
+            default_types=(
+                getattr(getattr(client, "settings", None), "default_object_types", None) or DEFAULT_OBJECT_TYPES
+            ),
             command_resolver=resolve_object_query_command,
             fetcher=client.get_objects,
             filter_fn=_filter_cp_objects,

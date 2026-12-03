@@ -256,3 +256,23 @@ The system SHALL support hierarchical dotted-prefix span gating via `ARODONATA_T
 
 - **WHEN** `ArodonataSettings` receives `readonly_transport_retries < 0` or `> 5`, OR `sync_lock_wait_timeout < 0.0` or `> 600.0`
 - **THEN** settings initialization SHALL fail immediately with `pydantic.ValidationError`
+
+### Requirement: Configurable Default Synchronized Object Types
+
+**ID**: REQ-CONFIG-013\
+**Intent**: Allow host applications to opt into additional Check Point object types (such as `application-site*`) or narrow default object synchronization via `.env` / `os.environ` without mutating the safe 5-type library fallback.\
+**Non-goals**: Service (`DEFAULT_SERVICE_TYPES`) or asset synchronization defaults (`REQ-CACHE-007`, `REQ-CACHE-008`), or implicit `.env` file loading (`REQ-CONFIG-001`).
+
+`ArodonataSettings` SHALL expose `default_object_types` (`CsvStrList`, default `list(DEFAULT_OBJECT_TYPES)` i.e. `["host", "network", "address-range", "group", "dns-domain"]`, env alias `ARODONATA_DEFAULT_OBJECT_TYPES`), accepting CSV strings, JSON arrays, or Python sequences with `normalize_object_type()` alias normalization and deduplication while rejecting explicit empty lists or service/asset types with `ConfigurationError`.
+
+#### Scenario: SCN-CONFIG-013-1 — Default object types resolve to core network types and accept env/constructor overrides with alias normalization
+
+- **GIVEN** an unset or blank `ARODONATA_DEFAULT_OBJECT_TYPES` vs CSV/JSON values containing aliases (e.g., `"host, network, range, group, dns, app-site, site-category, site-group, host"`)
+- **WHEN** `ArodonataSettings()` resolves defaults from `os.environ` or explicit `default_object_types=[...]` constructor keyword arguments
+- **THEN** unset or blank `ARODONATA_DEFAULT_OBJECT_TYPES` SHALL resolve to `["host", "network", "address-range", "group", "dns-domain"]` (excluding `APPLICATION_SITE_OBJECT_TYPES`)
+- **AND** CSV, JSON array, and keyword overrides SHALL normalize aliases (`range` -> `address-range`, `dns` -> `dns-domain`, `app-site` -> `application-site`, `site-category` -> `application-site-category`, `site-group` -> `application-site-group`) and deduplicate while preserving order, with constructor kwargs overriding `os.environ` without reading `.env` files
+
+#### Scenario: SCN-CONFIG-013-2 — Explicit empty list or non-object types in default_object_types fail validation
+
+- **WHEN** `ArodonataSettings` receives `default_object_types=[]`, JSON `"[]"`, comma-only `" , , "`, or non-object types such as `"service-tcp"` or `"gateway"`
+- **THEN** settings initialization SHALL fail immediately with `ConfigurationError`

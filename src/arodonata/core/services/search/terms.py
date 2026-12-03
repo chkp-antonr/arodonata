@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import (
+    APPLICATION_SITE_OBJECT_TYPES,
     DEFAULT_OBJECT_TYPES,
     CacheMode,
     partition_entity_types,
@@ -367,9 +368,15 @@ async def search_objects_impl(
     matched_objects: list[CPObject] = []
 
     if want_objects:
-        sync_types = list(obj_types) if obj_types is not None else list(DEFAULT_OBJECT_TYPES)
-        if max_depth > 0 and "group" not in sync_types:
-            sync_types.append("group")
+        default_types = list(getattr(svc._object_service, "default_object_types", DEFAULT_OBJECT_TYPES))
+        sync_types = list(obj_types) if obj_types is not None else default_types
+        if max_depth > 0:
+            if "group" not in sync_types:
+                sync_types.append("group")
+            if any(t in APPLICATION_SITE_OBJECT_TYPES for t in sync_types):
+                for app_parent_type in ("application-site-category", "application-site-group"):
+                    if app_parent_type not in sync_types:
+                        sync_types.append(app_parent_type)
 
         if cache_mode != "cache":
             await svc._object_service.refresh_objects(

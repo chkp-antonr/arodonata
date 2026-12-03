@@ -18,6 +18,7 @@ from arodonata.core.errors import (
     ConfigurationError,
     MissingConfigurationError,
 )
+from arodonata.core.models.common import DEFAULT_OBJECT_TYPES, partition_entity_types
 from arodonata.core.models.scripts import CpridScriptMode
 from arodonata.core.telemetry import apply_trace_modules, parse_trace_modules
 
@@ -591,6 +592,10 @@ class ArodonataSettings(BaseSettings):
         ge=100,
         validation_alias=AliasChoices("ARODONATA_MAX_CACHE_SCAN_ROWS"),
     )
+    default_object_types: CsvStrList = Field(
+        default_factory=lambda: list(DEFAULT_OBJECT_TYPES),
+        validation_alias=AliasChoices("ARODONATA_DEFAULT_OBJECT_TYPES"),
+    )
 
     # TLS identity verification
     tls_trust: TlsTrustMode = Field(
@@ -670,6 +675,27 @@ class ArodonataSettings(BaseSettings):
     @classmethod
     def _parse_csv_list(cls, value: Any) -> list[str]:
         return _split_csv(value)
+
+    @field_validator("default_object_types", mode="before")
+    @classmethod
+    def _parse_default_object_types(cls, value: Any) -> list[str]:
+        if value is None:
+            return list(DEFAULT_OBJECT_TYPES)
+        if isinstance(value, str) and not value.strip():
+            return list(DEFAULT_OBJECT_TYPES)
+        raw_tokens = _split_csv(value)
+        if not raw_tokens:
+            raise ConfigurationError("default_object_types must not be empty.")
+        part = partition_entity_types(raw_tokens)
+        rejected = [*part.service_types, *part.asset_types]
+        if rejected:
+            raise ConfigurationError(
+                "default_object_types only accepts network/object types, not service or asset types: "
+                f"{', '.join(rejected)}."
+            )
+        if not part.object_types:
+            raise ConfigurationError("default_object_types must contain at least one valid object type.")
+        return part.object_types
 
     @field_validator("cprid_repository_script_name", mode="after")
     @classmethod

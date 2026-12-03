@@ -3712,3 +3712,80 @@ async def test_failed_api_call_logout_still_cleans_up_and_cross_worker_plan_word
             rej_text = rej_w2.content[0].text
             assert "process-local" in rej_text
             assert "cross-worker" in rej_text
+
+
+@pytest.mark.spec("SCN-CACHE-006-3")
+@pytest.mark.asyncio
+async def test_mcp_list_objects_uses_settings_default_object_types() -> None:
+    """SCN-CACHE-006-3: MCP list_objects(types=None) honors ArodonataSettings.default_object_types."""
+    from arodonata import APPLICATION_SITE_OBJECT_TYPES, DEFAULT_OBJECT_TYPES
+
+    class _AppSiteMcpApi(MCPFakeApi):
+        async def api_query(
+            self,
+            mgmt_name: str,
+            command: str,
+            *,
+            domain: str | None = None,
+            details_level: str = "standard",
+            payload: dict[str, Any] | None = None,
+            sid: str | None = None,
+            server_ip: str | None = None,
+            limit: int = 300,
+        ) -> ApiQueryResult:
+            if command == "show-application-sites":
+                self.queries.append((mgmt_name, command, domain))
+                return ApiQueryResult(
+                    success=True,
+                    objects=[
+                        {
+                            "uid": "site-mcp-1",
+                            "name": "MCP_Win_Update",
+                            "type": "application-site",
+                            "primary-category": "Custom_Application_Site",
+                            "url-list": [r"\.windowsupdate\.com"],
+                            "urls-defined-as-regular-expression": True,
+                        }
+                    ],
+                    total=1,
+                )
+            return await super().api_query(
+                mgmt_name,
+                command,
+                domain=domain,
+                details_level=details_level,
+                payload=payload,
+                sid=sid,
+                server_ip=server_ip,
+                limit=limit,
+            )
+
+    fake_api = _AppSiteMcpApi()
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="secret",
+        default_object_types=[*DEFAULT_OBJECT_TYPES, *APPLICATION_SITE_OBJECT_TYPES],
+    )
+    async with ArodonataClient(settings, api=fake_api) as client:
+        server = create_mcp_server(client, auth_mode="host")
+
+        # 1. smart mode with types=None syncs configured default_object_types including application-site*
+        smart_env = _parse_tool_json(
+            await server.call_tool("list_objects", {"mgmt_name": "mds1", "domain": "Corp", "cache_mode": "smart"})
+        )
+        smart_names = {item["name"] for item in smart_env["objects"]}
+        assert "MCP_Win_Update" in smart_names
+        queried_cmds = {cmd for _, cmd, _ in fake_api.queries}
+        assert "show-application-sites" in queried_cmds
+        assert "show-application-site-categories" in queried_cmds
+        assert "show-application-site-groups" in queried_cmds
+
+        # 2. live mode with types=None also queries configured default_object_types
+        fake_api.queries.clear()
+        live_env = _parse_tool_json(
+            await server.call_tool("list_objects", {"mgmt_name": "mds1", "domain": "Corp", "cache_mode": "live"})
+        )
+        assert live_env["source"] == "live"
+        assert "MCP_Win_Update" in {item["name"] for item in live_env["objects"]}
+        assert any(cmd == "show-application-sites" for _, cmd, _ in fake_api.queries)

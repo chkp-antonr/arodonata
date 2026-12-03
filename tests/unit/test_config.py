@@ -420,3 +420,60 @@ def test_readonly_transport_retries_and_sync_lock_wait_timeout_settings(
     for bad_wait in (-0.1, 600.1):
         with pytest.raises(PydanticValidationError):
             ArodonataSettings(sync_lock_wait_timeout=bad_wait)
+
+
+@pytest.mark.spec("SCN-CONFIG-013-1", "SCN-CONFIG-013-2")
+def test_default_object_types_env_kwarg_normalization_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-CONFIG-013-1 / SCN-CONFIG-013-2: default_object_types env/kwarg parsing, aliases, and validation."""
+    from arodonata import APPLICATION_SITE_OBJECT_TYPES, DEFAULT_OBJECT_TYPES
+
+    monkeypatch.delenv("ARODONATA_DEFAULT_OBJECT_TYPES", raising=False)
+
+    defaults = ArodonataSettings()
+    assert defaults.default_object_types == list(DEFAULT_OBJECT_TYPES)
+    for app_type in APPLICATION_SITE_OBJECT_TYPES:
+        assert app_type not in defaults.default_object_types
+
+    for blank in ("", "   "):
+        monkeypatch.setenv("ARODONATA_DEFAULT_OBJECT_TYPES", blank)
+        assert ArodonataSettings().default_object_types == list(DEFAULT_OBJECT_TYPES)
+
+    monkeypatch.setenv(
+        "ARODONATA_DEFAULT_OBJECT_TYPES",
+        "host, network, range, group, dns, app-site, site-category, site-group, host",
+    )
+    from_csv = ArodonataSettings()
+    assert from_csv.default_object_types == [
+        "host",
+        "network",
+        "address-range",
+        "group",
+        "dns-domain",
+        "application-site",
+        "application-site-category",
+        "application-site-group",
+    ]
+
+    monkeypatch.setenv("ARODONATA_DEFAULT_OBJECT_TYPES", '["host", "group", "application-site"]')
+    from_json = ArodonataSettings()
+    assert from_json.default_object_types == ["host", "group", "application-site"]
+
+    from_kwargs = ArodonataSettings(default_object_types=["host", "dns"])
+    assert from_kwargs.default_object_types == ["host", "dns-domain"]
+
+    with pytest.raises(ConfigurationError, match="must not be empty"):
+        ArodonataSettings(default_object_types=[])
+
+    monkeypatch.setenv("ARODONATA_DEFAULT_OBJECT_TYPES", "[]")
+    with pytest.raises(ConfigurationError, match="must not be empty"):
+        ArodonataSettings()
+
+    monkeypatch.setenv("ARODONATA_DEFAULT_OBJECT_TYPES", " , , ")
+    with pytest.raises(ConfigurationError, match="must not be empty"):
+        ArodonataSettings()
+
+    for bad_type in ("service-tcp", "gateway"):
+        with pytest.raises(ConfigurationError, match="network/object types"):
+            ArodonataSettings(default_object_types=["host", bad_type])

@@ -70,6 +70,8 @@ from arodonata.core.errors import (
     ValidationError,
 )
 from arodonata.core.models import (
+    APPLICATION_SITE_OBJECT_TYPES,
+    DEFAULT_OBJECT_TYPES,
     EXECUTION_TARGET_ROLES,
     LIVE_ROUTE_SOURCES,
     POLICY_TARGET_ROLES,
@@ -249,6 +251,7 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "AMgmtClient",
+    "APPLICATION_SITE_OBJECT_TYPES",
     "ActionResult",
     "AffectedGatewayCandidate",
     "AmbiguousLayerName",
@@ -287,6 +290,7 @@ __all__ = [
     "ConflictPolicy",
     "CpridScriptMode",
     "DEFAULT_API_VERSION",
+    "DEFAULT_OBJECT_TYPES",
     "DEFAULT_ROUTE_COLLECT_REPOSITORY_SCRIPT_NAME",
     "DiffSafetyError",
     "DirtySessionError",
