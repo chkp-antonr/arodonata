@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **config,sync,mcp**: Added `ArodonataSettings.default_object_types` (`ARODONATA_DEFAULT_OBJECT_TYPES`, CSV/JSON/sequence with alias normalization and `ConfigurationError` validation rejecting empty lists or service/asset types; `REQ-CONFIG-013`), `APPLICATION_SITE_OBJECT_TYPES` constant alongside top-level `arodonata` exports (`DEFAULT_OBJECT_TYPES`, `APPLICATION_SITE_OBJECT_TYPES`), and propagation across `ObjectService`, `SearchService` (also auto-including `application-site-category` and `application-site-group` when `max_depth > 0`), and MCP `list_objects` (`REQ-CACHE-006`).
+
+### Changed
+
+- **sync,models**: Restricted `DEFAULT_OBJECT_TYPES` back to the five core network object types `("host", "network", "address-range", "group", "dns-domain")` so default object syncs stay fast while keeping built-in-heavy `application-site*` types opt-in via `ARODONATA_DEFAULT_OBJECT_TYPES` or explicit `types=[...]`.
+
 ## v2.7.5 (2026-12-01)
 
 ### Feat

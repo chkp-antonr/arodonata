@@ -20,6 +20,9 @@ DEFAULT_OBJECT_TYPES: tuple[str, ...] = (
     "address-range",
     "group",
     "dns-domain",
+)
+
+APPLICATION_SITE_OBJECT_TYPES: tuple[str, ...] = (
     "application-site",
     "application-site-category",
     "application-site-group",

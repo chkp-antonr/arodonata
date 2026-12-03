@@ -125,7 +125,7 @@ The SQL persistence layer SHALL support PostgreSQL (`asyncpg`) and SQLite (`aios
 **Intent**: Synchronize network objects accurately using head-stamp comparisons and incremental diffs without leaving partial state on error.\
 **Non-goals**: On-demand `application-site` objects (`REQ-CACHE-006`) or service tables (`REQ-CACHE-007`).
 
-`ObjectService` SHALL support four `CacheMode` values (`"cache"`, `"smart"`, `"smart-fast"`, and `"force"`), default to syncing `("host", "network", "address-range", "group", "dns-domain")` into `arodonata_objects`, track revision state per `(mgmt_name, domain_name, scope, item_type)` in `arodonata_domain_sync_state` within the same atomic transaction using dialect `ON CONFLICT` upserts, and expose `refresh_objects` and `stream_refresh_objects`.
+`ObjectService` SHALL support four `CacheMode` values (`"cache"`, `"smart"`, `"smart-fast"`, and `"force"`), default to syncing `settings.default_object_types` (defaulting to `("host", "network", "address-range", "group", "dns-domain")`) into `arodonata_objects`, track revision state per `(mgmt_name, domain_name, scope, item_type)` in `arodonata_domain_sync_state` within the same atomic transaction using dialect `ON CONFLICT` upserts, and expose `refresh_objects` and `stream_refresh_objects`.
 
 #### Scenario: SCN-CACHE-005-1 — Smart/Check refresh reloads only stale domains atomically and handles never-published domains
 
@@ -148,7 +148,7 @@ The SQL persistence layer SHALL support PostgreSQL (`asyncpg`) and SQLite (`aios
 **Intent**: Cache Check Point `application-site` URL lists and regex flags on demand without bloating default network-object syncs.\
 **Non-goals**: Declarative CPCRUD `application-site` planning and patching (`REQ-CPCRUD-006`, `REQ-CPCRUD-007`).
 
-`CPObject` and `ObjectService` SHALL support Check Point `application-site` objects on demand via `show-application-sites` (bulk sync) and universal `show-object` (single-UID incremental sync), while `HybridStateReader` queries `show-application-site`, hydrating `primary_category`, `url_list`, and `urls_defined_as_regular_expression`.
+`CPObject` and `ObjectService` SHALL support `APPLICATION_SITE_OBJECT_TYPES` (`application-site`, `application-site-category`, `application-site-group`) on demand via `types=[...]` or opt-in `ArodonataSettings.default_object_types` using bulk `show-application-site*` and incremental `show-object` queries, while `HybridStateReader` queries `show-application-site`, hydrating `primary_category`, `url_list`, and `urls_defined_as_regular_expression`.
 
 #### Scenario: SCN-CACHE-006-1 — CPObject hydrates application-site URL list and regex flag from Check Point dict and DB cache
 
@@ -161,6 +161,13 @@ The SQL persistence layer SHALL support PostgreSQL (`asyncpg`) and SQLite (`aios
 - **WHEN** `refresh_objects(types=["application-site"])`, `get_objects(types=["application-site"])`, or incremental `smart-fast` refresh runs
 - **THEN** `ObjectService` SHALL use `show-application-sites` for full reload and `show-object` for single-UID incremental `smart-fast` updates
 - **AND** it SHALL persist rows in `arodonata_objects` with `item_type="application-site"` in `arodonata_domain_sync_state` and return hydrated `CPObject` entries
+
+#### Scenario: SCN-CACHE-006-3 — Custom settings.default_object_types propagates to object sync, search, and MCP list_objects
+
+- **GIVEN** `ArodonataSettings(default_object_types=...)` (or `ARODONATA_DEFAULT_OBJECT_TYPES`) configured with `APPLICATION_SITE_OBJECT_TYPES` or a custom subset of object types
+- **WHEN** `ObjectService.refresh_objects(types=None)`, `ObjectService.get_objects(types=None)`, `SearchService.search_objects(..., types=None)`, or MCP `list_objects(types=None)` executes
+- **THEN** each path SHALL synchronize and inspect `settings.default_object_types` (while explicit `types=[...]` overrides the setting)
+- **AND** `SearchService.search_objects(..., max_depth > 0)` SHALL automatically include `application-site-category` and `application-site-group` when syncing any `APPLICATION_SITE_OBJECT_TYPES` entry for membership traversal
 
 ### Requirement: Dedicated Service Cache Table and Selective Refresh
 
@@ -291,10 +298,10 @@ Shared `arodonata_rulebase_*` cache tables SHALL be written exclusively under `D
 - **THEN** `ObjectService` SHALL strip asset/service types (`"gateway"`, etc.) before calling Check Point `show-*` object endpoints so `arodonata_objects` refreshes without `"Requested API type: not found"`
 - **AND** `SearchService.search_objects()` SHALL refresh and match gateway/cluster/VSX assets (primary `ipv4_address` and interface IPs) from `arodonata_assets`
 
-#### Scenario: SCN-CACHE-013-4 — Application-site types sync, hydrate categories/URLs, match raw and regex-unescaped terms, and traverse category/site-group memberships
+#### Scenario: SCN-CACHE-013-4 — Application-site types sync opt-in, hydrate categories/URLs, match raw and regex-unescaped terms, and traverse category/site-group memberships
 
-- **GIVEN** cached `application-site`, `application-site-category`, and `application-site-group` objects with `primary_category`, `additional_categories`, `description`, and regex-escaped `url_list` entries (e.g., `\.windowsupdate\.com`)
-- **WHEN** `DEFAULT_OBJECT_TYPES` / `normalize_object_type()` / `resolve_object_query_command()` resolve application-site types, `CPObject` round-trips through SQLite/PostgreSQL cache mappers, and `matches_classified_term()` / `resolve_group_memberships()` run
+- **GIVEN** `DEFAULT_OBJECT_TYPES` stays restricted to core network types `("host", "network", "address-range", "group", "dns-domain")` (excluding built-in-heavy `application-site*` from default sync/warm-up) and cached `application-site`, `application-site-category`, and `application-site-group` objects carry `primary_category`, `additional_categories`, `description`, and regex-escaped `url_list` entries (e.g., `\.windowsupdate\.com`)
+- **WHEN** `APPLICATION_SITE_OBJECT_TYPES` / explicit `types=[...]`, `normalize_object_type()`, and `resolve_object_query_command()` resolve application-site types, `CPObject` round-trips through SQLite/PostgreSQL cache mappers, and `matches_classified_term()` / `resolve_group_memberships()` run
 - **THEN** aliases (`app-site`, `site-category`, `app-site-group`) SHALL map to `show-application-sites`, `show-application-site-categories`, and `show-application-site-groups`, and cache round-trip SHALL preserve `primary_category`, `additional_categories`, `url_list`, `urls_defined_as_regular_expression`, `description`, and `groups`
 - **AND** search matching SHALL match raw and regex-unescaped URLs and categories (exact, wildcard, substring) plus `description` (wildcard/substring only), and membership resolution SHALL traverse both `application-site-category` and `application-site-group` parent edges
 

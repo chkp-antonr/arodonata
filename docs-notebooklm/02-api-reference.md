@@ -222,6 +222,7 @@ cache_ttl: int = Field(default=300, ge=0, validation_alias=AliasChoices('ARODONA
 domain_list_ttl: int = Field(default=3600, ge=0, validation_alias=AliasChoices('ARODONATA_DOMAIN_LIST_TTL'))
 max_incremental_changes: int = Field(default=500, ge=1, validation_alias=AliasChoices('ARODONATA_MAX_INCREMENTAL_CHANGES'))
 max_cache_scan_rows: int = Field(default=100000, ge=100, validation_alias=AliasChoices('ARODONATA_MAX_CACHE_SCAN_ROWS'))
+default_object_types: CsvStrList = Field(default_factory=lambda: list(DEFAULT_OBJECT_TYPES), validation_alias=AliasChoices('ARODONATA_DEFAULT_OBJECT_TYPES'))
 tls_trust: TlsTrustMode = Field(default='tofu', validation_alias=AliasChoices('ARODONATA_TLS_TRUST'))
 tls_known_hosts_path: str = Field(default_factory=lambda: str(Path.home() / '.config' / 'arodonata' / 'tls_known_hosts.json'), validation_alias=AliasChoices('ARODONATA_TLS_KNOWN_HOSTS_PATH'))
 tls_fingerprints: str = Field(default='', validation_alias=AliasChoices('ARODONATA_TLS_FINGERPRINTS'))
@@ -2850,7 +2851,8 @@ Network object cache synchronization service (`ObjectService`).
 Provides:
 - Paired `await refresh_objects(...)` and `stream_refresh_objects(...)` methods.
 - Canonical `CacheMode` support (`"cache"`, `"smart"`, `"smart-fast"`, `"force"`).
-- Default tracked object types `DEFAULT_OBJECT_TYPES = ("host", "network", "address-range", "group", "dns-domain")`.
+- Default tracked object types `DEFAULT_OBJECT_TYPES = ("host", "network", "address-range", "group", "dns-domain")`
+  (fallback default when `ArodonataSettings.default_object_types` is not overridden).
 - Type-scoped atomic replacement in `arodonata_objects` (`CachePort.replace_domain_objects`).
 - `"smart-fast"` incremental sync via `show-changes`: deletes removed UIDs directly, re-fetches
   added/modified tracked objects in full (`show-object` with `details-level="full"`), and falls back
@@ -2872,6 +2874,13 @@ Synchronizes and queries cached network objects (`arodonata_objects`).
 ###### `def __init__(self, *, settings: ArodonataSettings, api: ApiPort, cache: _ObjectServiceCachePort, coordinator: DomainSyncCoordinator, now_fn: Callable[[], datetime] = utc_now) -> None`
 
 _No docstring._
+
+###### `def default_object_types(self) -> tuple[str, ...]`
+
+```python
+@property
+```
+Configured default object types for sync/read calls when `types` is omitted.
 
 ###### `async def stream_refresh_objects(self, *, mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, types: Sequence[str] | None = None, include_global: bool = False, mode: CacheMode = 'smart', cache_ttl: float | None = None) -> AsyncIterator[SyncProgressEvent]`
 

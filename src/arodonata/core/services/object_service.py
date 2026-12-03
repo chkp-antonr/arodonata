@@ -3,7 +3,8 @@
 Provides:
 - Paired `await refresh_objects(...)` and `stream_refresh_objects(...)` methods.
 - Canonical `CacheMode` support (`"cache"`, `"smart"`, `"smart-fast"`, `"force"`).
-- Default tracked object types `DEFAULT_OBJECT_TYPES = ("host", "network", "address-range", "group", "dns-domain")`.
+- Default tracked object types `DEFAULT_OBJECT_TYPES = ("host", "network", "address-range", "group", "dns-domain")`
+  (fallback default when `ArodonataSettings.default_object_types` is not overridden).
 - Type-scoped atomic replacement in `arodonata_objects` (`CachePort.replace_domain_objects`).
 - `"smart-fast"` incremental sync via `show-changes`: deletes removed UIDs directly, re-fetches
   added/modified tracked objects in full (`show-object` with `details-level="full"`), and falls back
@@ -102,9 +103,17 @@ class ObjectService:
         self._coordinator = coordinator
         self._now: Callable[[], datetime] = lambda: to_naive_utc(now_fn())
 
+    @property
+    def default_object_types(self) -> tuple[str, ...]:
+        """Configured default object types for sync/read calls when `types` is omitted."""
+        configured = getattr(self._settings, "default_object_types", None)
+        if configured:
+            return tuple(configured)
+        return DEFAULT_OBJECT_TYPES
+
     def _normalize_types(self, types: Sequence[str] | None) -> list[str]:
         if types is None:
-            return list(DEFAULT_OBJECT_TYPES)
+            return list(self.default_object_types)
         return partition_entity_types(types).object_types
 
     async def stream_refresh_objects(
@@ -244,7 +253,7 @@ class ObjectService:
         norm_types = self._normalize_types(types) if types is not None else None
         if norm_types is not None and not norm_types:
             return []
-        target_types = list(norm_types) if norm_types is not None else list(DEFAULT_OBJECT_TYPES)
+        target_types = list(norm_types) if norm_types is not None else list(self.default_object_types)
         if cache_mode != "cache":
             await self.refresh_objects(
                 mgmt_name=mgmt_name,
