@@ -26,9 +26,14 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel
 
 from arodonata.adapters.storage import tables as _tables  # noqa: F401
-from arodonata.adapters.storage.tables import ARODONATA_TABLE_NAMES, SchemaVersionRecord
+from arodonata.adapters.storage.tables import (
+    ARODONATA_TABLE_NAMES,
+    SchemaVersionRecord,
+    TopologyNetworkExclusionRecord,
+)
 from arodonata.core.errors import CacheError
 from arodonata.core.models.common import utc_now
+from arodonata.core.models.topology import build_default_topology_network_exclusions
 from arodonata.core.telemetry import span_attrs, traced
 
 DEFAULT_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
@@ -520,6 +525,8 @@ class DatabaseManager:
                 except DatabaseError as exc:
                     if not _is_benign_concurrent_ddl_error(exc):
                         raise
+                if table_name == TopologyNetworkExclusionRecord.__tablename__:
+                    self._seed_default_network_exclusions_sync(sync_conn, table)
                 continue
 
             # If this is an Arodonata cache table with an incompatible schema, recreate it
@@ -558,6 +565,38 @@ class DatabaseManager:
                     except DatabaseError as exc:
                         if not _is_benign_concurrent_ddl_error(exc):
                             raise
+
+    @staticmethod
+    def _seed_default_network_exclusions_sync(sync_conn: Connection, table: Table) -> None:
+        """Seed built-in default global network exclusions once upon initial table creation."""
+        defaults = build_default_topology_network_exclusions()
+        if not defaults:
+            return
+        rows = [
+            {
+                "id": item.id,
+                "scope": item.scope,
+                "mgmt_name": item.mgmt_name,
+                "domain_name": item.domain_name,
+                "gateway_uid": item.gateway_uid,
+                "gateway_name": item.gateway_name,
+                "cidr_or_range": item.cidr_or_range,
+                "ip_first_int": int(item.ip_first_int),
+                "ip_last_int": int(item.ip_last_int),
+                "enabled": bool(item.enabled),
+                "comment": item.comment,
+                "updated_at": item.updated_at,
+            }
+            for item in defaults
+        ]
+        try:
+            with sync_conn.begin_nested():
+                existing = sync_conn.execute(select(table.c.id).limit(1)).first()
+                if existing is None:
+                    sync_conn.execute(table.insert(), rows)
+        except (IntegrityError, DatabaseError) as exc:
+            if not _is_benign_concurrent_ddl_error(exc) and not isinstance(exc, IntegrityError):
+                raise
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:

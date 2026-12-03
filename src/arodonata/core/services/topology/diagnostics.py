@@ -19,10 +19,15 @@ from arodonata.core.models.topology import (
     TopologyDiagnostic,
     TopologyDiagnosticCode,
     TopologyDiagnosticSeverity,
+    TopologyNetworkExclusion,
     TopologySourceType,
     TopologyZone,
 )
 from arodonata.core.ports import RulebaseRefreshPort
+from arodonata.core.services.topology._exclusions import (
+    filter_excluded_topology_entries,
+    load_enabled_network_exclusions,
+)
 from arodonata.core.services.topology._shared import (
     _matches_gateway_filter,
     _normalize_gateway_filter_tokens,
@@ -55,6 +60,7 @@ async def get_gateway_topology(
     gateway: str | None = None,
     topology_zone: TopologyZone | None = None,
     source_types: Sequence[TopologySourceType | str] | None = None,
+    include_excluded: bool = False,
     cache_mode: CacheMode = "smart",
     cache_ttl: float | None = None,
 ) -> list[GatewayTopologyEntry]:
@@ -75,6 +81,13 @@ async def get_gateway_topology(
         topology_zone=topology_zone,
         source_types=list(source_types) if source_types is not None else None,
     )
+    if not include_excluded and entries:
+        exclusions = await load_enabled_network_exclusions(
+            cache,
+            mgmt_name=mgmt_name,
+            domain_name=domain,
+        )
+        entries = filter_excluded_topology_entries(entries, exclusions)
     if gateway:
         gw_clean = gateway.strip().lower()
         entries = [
@@ -524,3 +537,83 @@ async def delete_topology_annotations(
     if not matching:
         return 0
     return await cache.delete_topology_annotations([a.id for a in matching])
+
+
+async def get_topology_network_exclusions(
+    cache: _TopologyServiceCachePort,
+    mgmt_name: str | None = None,
+    domain: str | None = None,
+    *,
+    scope: str | None = None,
+    gateway: str | None = None,
+    enabled_only: bool = False,
+    include_global: bool = True,
+) -> list[TopologyNetworkExclusion]:
+    """Return persistent `TopologyNetworkExclusion` records from `arodonata_topology_network_exclusions`."""
+    exclusions = await cache.get_topology_network_exclusions(
+        mgmt_name=mgmt_name,
+        domain_name=domain,
+        scope=scope,
+        enabled_only=enabled_only,
+        include_global=include_global,
+    )
+    if gateway and gateway.strip():
+        gw_clean = gateway.strip().lower()
+        filtered: list[TopologyNetworkExclusion] = []
+        for exc in exclusions:
+            if exc.scope == "global":
+                if include_global:
+                    filtered.append(exc)
+                continue
+            tokens = {
+                exc.gateway_uid.lower(),
+                f"{exc.mgmt_name}:{exc.domain_name}:{exc.gateway_uid}".lower(),
+            }
+            if exc.gateway_name:
+                tokens.add(exc.gateway_name.lower())
+                tokens.add(f"{exc.mgmt_name}:{exc.domain_name}:{exc.gateway_name}".lower())
+            if gw_clean in tokens:
+                filtered.append(exc)
+        return filtered
+    return exclusions
+
+
+async def upsert_topology_network_exclusions(
+    cache: _TopologyServiceCachePort,
+    exclusions: Sequence[TopologyNetworkExclusion | dict[str, Any]] | TopologyNetworkExclusion | dict[str, Any],
+) -> list[TopologyNetworkExclusion]:
+    """Insert or update persistent `TopologyNetworkExclusion` records and return normalized models."""
+    items: Sequence[TopologyNetworkExclusion | dict[str, Any]] = (
+        [exclusions] if isinstance(exclusions, (TopologyNetworkExclusion, dict)) else exclusions
+    )
+    normalized: list[TopologyNetworkExclusion] = [
+        item if isinstance(item, TopologyNetworkExclusion) else TopologyNetworkExclusion.model_validate(item)
+        for item in items
+    ]
+    await cache.upsert_topology_network_exclusions(normalized)
+    return normalized
+
+
+async def delete_topology_network_exclusions(
+    cache: _TopologyServiceCachePort,
+    exclusion_ids: Sequence[str] | str | None = None,
+    *,
+    scope: str | None = None,
+    mgmt_name: str | None = None,
+    domain: str | None = None,
+    gateway_uid: str | None = None,
+) -> int:
+    """Delete persistent `TopologyNetworkExclusion` records by ID or filter."""
+    if exclusion_ids is not None:
+        ids = [exclusion_ids] if isinstance(exclusion_ids, str) else list(exclusion_ids)
+        return await cache.delete_topology_network_exclusions(ids)
+    matching = await cache.get_topology_network_exclusions(
+        mgmt_name=mgmt_name,
+        domain_name=domain,
+        scope=scope,
+        gateway_uids=[gateway_uid] if gateway_uid else None,
+        include_global=(scope != "gateway"),
+    )
+    if not matching:
+        return 0
+    return await cache.delete_topology_network_exclusions([item.id for item in matching])

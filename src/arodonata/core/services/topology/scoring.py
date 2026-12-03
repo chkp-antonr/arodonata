@@ -23,6 +23,10 @@ from arodonata.core.models.topology import (
 from arodonata.core.ports import TopologyCachePort
 from arodonata.core.primitives import parse_cidr_or_range_bounds
 from arodonata.core.services.search_service import classify_search_term
+from arodonata.core.services.topology._exclusions import (
+    filter_excluded_topology_entries,
+    load_enabled_network_exclusions,
+)
 from arodonata.core.services.topology._shared import (
     _InterfaceMatch,
     _normalize_gateway_filter_tokens,
@@ -778,6 +782,7 @@ async def export_topology_prefixes(
     gateway: str | None = None,
     include_external: bool = False,
     include_ignored: bool = False,
+    include_excluded: bool = False,
     cache_mode: CacheMode = "smart",
     cache_ttl: float | None = None,
 ) -> list[ExportedTopologyPrefix]:
@@ -795,6 +800,10 @@ async def export_topology_prefixes(
         )
 
     topo_entries = await cache.get_gateway_topology(mgmt_name=mgmt_name, domain_name=domain)
+    if not include_excluded and topo_entries:
+        exclusions = await load_enabled_network_exclusions(cache, mgmt_name=mgmt_name, domain_name=domain)
+        if exclusions:
+            topo_entries = filter_excluded_topology_entries(topo_entries, exclusions)
     annotations = await cache.get_topology_annotations(mgmt_name=mgmt_name, domain_name=domain)
     gw_tokens = set(_normalize_gateway_filter_tokens(eff_gateways))
 

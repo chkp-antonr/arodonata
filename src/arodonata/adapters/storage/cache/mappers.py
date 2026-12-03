@@ -13,6 +13,7 @@ from arodonata.adapters.storage.tables import (
     GatewayTopologyRecord,
     SIDCacheRecord,
     TopologyAnnotationRecord,
+    TopologyNetworkExclusionRecord,
     _ensure_utc,
 )
 from arodonata.core.models.assets import Asset
@@ -20,7 +21,11 @@ from arodonata.core.models.common import utc_now
 from arodonata.core.models.domains import DomainInfo, DomainSyncState, SIDCacheEntry
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
-from arodonata.core.models.topology import GatewayTopologyEntry, TopologyAnnotation
+from arodonata.core.models.topology import (
+    GatewayTopologyEntry,
+    TopologyAnnotation,
+    TopologyNetworkExclusion,
+)
 
 
 def _record_to_domain(rec: DomainRecord) -> DomainInfo:
@@ -440,4 +445,38 @@ def _topology_annotation_to_row(ann: TopologyAnnotation) -> dict[str, Any]:
         "comment": ann.comment,
         "custom_metadata": dict(ann.custom_metadata),
         "updated_at": _ensure_utc(ann.updated_at) or utc_now(),
+    }
+
+
+def _record_to_topology_network_exclusion(rec: TopologyNetworkExclusionRecord) -> TopologyNetworkExclusion:
+    return TopologyNetworkExclusion(
+        id=rec.id,
+        scope=rec.scope,  # type: ignore[arg-type]
+        mgmt_name=rec.mgmt_name,
+        domain_name=rec.domain_name,
+        gateway_uid=rec.gateway_uid,
+        gateway_name=rec.gateway_name,
+        cidr_or_range=rec.cidr_or_range,
+        ip_first_int=int(rec.ip_first_int),
+        ip_last_int=int(rec.ip_last_int),
+        enabled=bool(rec.enabled),
+        comment=rec.comment,
+        updated_at=_ensure_utc(rec.updated_at) or utc_now(),
+    )
+
+
+def _topology_network_exclusion_to_row(exc: TopologyNetworkExclusion) -> dict[str, Any]:
+    return {
+        "id": exc.id,
+        "scope": exc.scope,
+        "mgmt_name": exc.mgmt_name,
+        "domain_name": exc.domain_name,
+        "gateway_uid": exc.gateway_uid,
+        "gateway_name": exc.gateway_name,
+        "cidr_or_range": exc.cidr_or_range,
+        "ip_first_int": int(exc.ip_first_int),
+        "ip_last_int": int(exc.ip_last_int),
+        "enabled": bool(exc.enabled),
+        "comment": exc.comment,
+        "updated_at": _ensure_utc(exc.updated_at) or utc_now(),
     }

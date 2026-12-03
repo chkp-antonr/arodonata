@@ -632,6 +632,28 @@ class TopologyAnnotationRecord(SQLModel, table=True):
     )
 
 
+class TopologyNetworkExclusionRecord(SQLModel, table=True):
+    """Persistent global or per-gateway IPv4 network exclusion in `arodonata_topology_network_exclusions`."""
+
+    __tablename__ = "arodonata_topology_network_exclusions"
+
+    id: str = Field(primary_key=True)
+    scope: str = Field(default="global", index=True)
+    mgmt_name: str = Field(default="*", index=True)
+    domain_name: str = Field(default="*", index=True)
+    gateway_uid: str = Field(default="*", index=True)
+    gateway_name: str = Field(default="", index=True)
+    cidr_or_range: str = Field(index=True)
+    ip_first_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
+    ip_last_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
+    enabled: bool = Field(default=True, index=True)
+    comment: str = Field(default="")
+    updated_at: datetime = Field(
+        default_factory=utc_now,
+        sa_column=Column(DateTime(timezone=False), nullable=False),
+    )
+
+
 ARODONATA_TABLE_NAMES: frozenset[str] = frozenset(
     {
         SchemaVersionRecord.__tablename__,
@@ -651,5 +673,6 @@ ARODONATA_TABLE_NAMES: frozenset[str] = frozenset(
         ThreatRuleRecord.__tablename__,
         GatewayTopologyRecord.__tablename__,
         TopologyAnnotationRecord.__tablename__,
+        TopologyNetworkExclusionRecord.__tablename__,
     }
 )

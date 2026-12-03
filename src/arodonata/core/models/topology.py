@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from datetime import datetime
 from typing import Any, Literal
 
@@ -9,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from arodonata.core.errors import redact_sid
 from arodonata.core.models.common import to_naive_utc, utc_now
-from arodonata.core.primitives import format_composite_id
+from arodonata.core.primitives import MAX_IPV4_INT, format_composite_id, parse_cidr_or_range_bounds
 
 TopologySourceType = Literal[
     "interface_connected",
@@ -418,6 +419,113 @@ class TopologyAnnotation(BaseModel):
                 self.cidr_or_range,
             )
         self.updated_at = to_naive_utc(self.updated_at) or utc_now()
+
+
+TopologyExclusionScope = Literal["global", "gateway"]
+
+DEFAULT_TOPOLOGY_EXCLUDED_CIDRS: tuple[tuple[str, str], ...] = (
+    (
+        "192.0.2.0/24",
+        "Default Check Point Maestro / ElasticXL / VSX internal SGM network (RFC 5737 TEST-NET-1)",
+    ),
+)
+
+
+def _canonicalize_exclusion_cidr_or_range(raw: str) -> tuple[str, int, int]:
+    """Validate and canonicalize an IPv4 CIDR, host IP, or start-end range into `(canonical, lo, hi)`."""
+    clean = (raw or "").strip()
+    if not clean or clean == "*" or clean.lower() == "default":
+        raise ValueError("Network exclusion CIDR or IPv4 range must be a concrete IPv4 prefix, host, or range.")
+
+    if "-" in clean and "/" not in clean:
+        bounds = parse_cidr_or_range_bounds(clean)
+        if bounds is None:
+            raise ValueError(f"Invalid IPv4 range for network exclusion: {raw!r}")
+        lo, hi, _ = bounds
+        canonical = f"{ipaddress.IPv4Address(lo)}-{ipaddress.IPv4Address(hi)}"
+    else:
+        try:
+            net = ipaddress.ip_network(clean, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"Invalid IPv4 CIDR or address for network exclusion: {raw!r}") from exc
+        if not isinstance(net, ipaddress.IPv4Network):
+            raise ValueError(f"Only IPv4 networks and ranges are supported for network exclusions: {raw!r}")
+        lo = int(net.network_address)
+        hi = int(net.broadcast_address)
+        canonical = str(net)
+
+    if lo == 0 and hi == MAX_IPV4_INT:
+        raise ValueError("Cannot exclude 0.0.0.0/0 (entire IPv4 address space).")
+    return canonical, lo, hi
+
+
+class TopologyNetworkExclusion(BaseModel):
+    """Persistent global or per-gateway IPv4 network exclusion with CIDR containment matching."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    id: str = ""
+    scope: TopologyExclusionScope = "global"
+    mgmt_name: str = "*"
+    domain_name: str = "*"
+    gateway_uid: str = "*"
+    gateway_name: str = ""
+    cidr_or_range: str
+    ip_first_int: int = 0
+    ip_last_int: int = 0
+    enabled: bool = True
+    comment: str = ""
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    def model_post_init(self, __context: Any) -> None:
+        canonical, lo, hi = _canonicalize_exclusion_cidr_or_range(self.cidr_or_range)
+        self.cidr_or_range = canonical
+        self.ip_first_int = lo
+        self.ip_last_int = hi
+
+        if self.scope == "global":
+            self.mgmt_name = "*"
+            self.domain_name = "*"
+            self.gateway_uid = "*"
+            self.gateway_name = ""
+        else:
+            self.mgmt_name = (self.mgmt_name or "").strip() or "*"
+            self.domain_name = (self.domain_name or "").strip()
+            self.gateway_uid = (self.gateway_uid or "").strip()
+            self.gateway_name = (self.gateway_name or "").strip()
+            if not self.domain_name or self.domain_name == "*":
+                raise ValueError("Gateway-scoped network exclusions require a non-empty domain_name.")
+            if (not self.gateway_uid or self.gateway_uid == "*") and (
+                not self.gateway_name or self.gateway_name == "*"
+            ):
+                raise ValueError("Gateway-scoped network exclusions require a non-empty gateway_uid or gateway_name.")
+            if not self.gateway_uid or self.gateway_uid == "*":
+                self.gateway_uid = self.gateway_name
+            if not self.gateway_name or self.gateway_name == "*":
+                self.gateway_name = self.gateway_uid
+
+        if not self.id:
+            self.id = format_composite_id(
+                self.scope,
+                self.mgmt_name,
+                self.domain_name,
+                self.gateway_uid,
+                self.cidr_or_range,
+            )
+        self.updated_at = to_naive_utc(self.updated_at) or utc_now()
+
+
+def build_default_topology_network_exclusions() -> list[TopologyNetworkExclusion]:
+    """Return the built-in default global topology network exclusions seeded on initial schema creation."""
+    return [
+        TopologyNetworkExclusion(
+            scope="global",
+            cidr_or_range=cidr,
+            enabled=True,
+            comment=comment,
+        )
+        for cidr, comment in DEFAULT_TOPOLOGY_EXCLUDED_CIDRS
+    ]
 
 
 class ExportedTopologyPrefix(BaseModel):
