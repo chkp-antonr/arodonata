@@ -1,6 +1,6 @@
 # Arodonata v2 — Concepts, Architecture & User Guide
 
-This document is the consolidated narrative guide to **Arodonata v2 (`2.7.5`)**: hexagonal architecture, the 17 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
+This document is the consolidated narrative guide to **Arodonata v2 (`2.7.6`)**: hexagonal architecture, the 17 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
 
 
 ---
@@ -2918,7 +2918,7 @@ Operational rules and field-proven edge cases for building Check Point automatio
 
 ---
 
-## Project Changelog (v2.7.5)
+## Project Changelog (v2.7.6)
 
 *(source: `docs/CHANGELOG.md`)*
 
@@ -2929,7 +2929,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## v2.7.6 (2026-12-03)
+
+### Feat
+
+- **config,sync,mcp**: keep application-site types opt-in via ARODONATA_DEFAULT_OBJECT_TYPES (#129)
 
 ### Added
 
