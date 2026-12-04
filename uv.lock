@@ -202,14 +202,14 @@ wheels = [
 
 [[package]]
 name = "arlogi"
-version = "0.611.3"
+version = "0.612.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "rich" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/28/b0/255da82d01b3bff8b50f3b9a2a1f3f295e7396c715cf64779c86d3d8a34b/arlogi-0.611.3.tar.gz", hash = "sha256:cf21970cb6d8859ffafefa6e31a456440f12ac23694c23dfcbca566a5cc00cfc", size = 605229, upload-time = "2026-10-02T19:31:24.747Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8d/00/ecf5ef2d96fbee40ba8557b2d24c1841da5a7498d23b50c6c21af6fb925c/arlogi-0.612.3.tar.gz", hash = "sha256:2343acea3bc7716b95f31999c54afe86f91e380a1398c838084ac5224ed5a03b", size = 75741, upload-time = "2026-12-04T16:20:45.669Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a8/4e/6acb314425e0fe7d7b5afcdcce9f4f2ba8ca2dd65a3b903c4060ed28f9f9/arlogi-0.611.3-py3-none-any.whl", hash = "sha256:73bb9b243e06fcad3ce05d5b81717b800285997681baaf43e2bd4daf7e6c037e", size = 29955, upload-time = "2026-10-02T19:31:23.504Z" },
+    { url = "https://files.pythonhosted.org/packages/06/e9/fbbc98e18ac2e02272a6165a3d4b94ece0e08bf8c6ff872340858c53942e/arlogi-0.612.3-py3-none-any.whl", hash = "sha256:0e9352e5c0f8022f8a68fa93db3c7206bca9ac2189621f33c21464de63541a0b", size = 41462, upload-time = "2026-12-04T16:20:44.75Z" },
 ]
 
 [package.optional-dependencies]
