@@ -94,8 +94,13 @@ erDiagram
         string domain_name "INDEX"
         string original_domain "INDEX"
         string ipv4_address "INDEX"
+        string ipv6_address "INDEX"
         string subnet4 "INDEX"
         int mask_length4
+        string subnet6 "INDEX"
+        int mask_length6
+        string ipv6_address_first
+        string ipv6_address_last
         string fqdn "INDEX"
         json members
     }
@@ -104,7 +109,7 @@ erDiagram
         string service_id "INDEX: mgmt_name:domain_name:name"
         string uid "INDEX"
         string name "INDEX"
-        string type "INDEX: service-tcp|service-udp|service-icmp|service-group|..."
+        string type "INDEX: service-tcp|service-udp|service-icmp|service-icmp6|service-group|..."
         string mgmt_name "INDEX"
         string domain_name "INDEX"
         string original_domain "INDEX"
@@ -121,6 +126,7 @@ erDiagram
         string mgmt_name "INDEX"
         string domain_name "INDEX"
         string ipv4_address "INDEX"
+        string ipv6_address "INDEX"
         string parent_uid "INDEX"
         string parent_id "INDEX: mgmt_name:parent_domain:parent_uid"
         string parent_asset_id "INDEX: mgmt_name:parent_domain:parent_name"
@@ -362,9 +368,11 @@ Cached network objects (`host`, `network`, `address-range`, `group`, `dns-domain
 | `type` | `str` | `INDEX` | Canonical object type (`"host"`, `"network"`, `"address-range"`, `"group"`, `"dns-domain"`, `"application-site"`) |
 | `mgmt_name`, `domain_name` | `str` | `INDEX` | Server and domain context |
 | `original_domain` | `str \| None` | `INDEX` | Owning domain reported by Check Point (`domain.name` inside `raw_data`, distinguishing local vs `Global` objects) |
-| `ipv4_address`, `ipv6_address` | `str \| None` | `INDEX` (`ipv4`) | Host IPv4 / IPv6 address |
-| `subnet4`, `mask_length4`, `subnet_mask` | `str / int` | `INDEX` (`subnet4`) | Network CIDR subnet and mask |
-| `ipv4_address_first`, `ipv4_address_last` | `str \| None` | — | Address range bounds |
+| `ipv4_address`, `ipv6_address` | `str \| None` | `INDEX` (`ipv4_address`, `ipv6_address`) | Host IPv4 / IPv6 address |
+| `subnet4`, `mask_length4`, `subnet_mask` | `str / int` | `INDEX` (`subnet4`) | IPv4 network CIDR subnet and mask (`0..32`) |
+| `subnet6`, `mask_length6` | `str / int \| None` | `INDEX` (`subnet6`) | IPv6 network CIDR subnet and mask (`0..128`) |
+| `ipv4_address_first`, `ipv4_address_last` | `str \| None` | — | IPv4 address range bounds |
+| `ipv6_address_first`, `ipv6_address_last` | `str \| None` | — | IPv6 address range bounds |
 | `fqdn`, `is_sub_domain` | `str / bool` | `INDEX` (`fqdn`) | DNS domain FQDN and subdomain flag |
 | `members` | `list[str]` (JSON) | `NOT NULL` | Member UIDs for `group` objects |
 | `comments`, `color`, `tags`, `nat_settings` | `str / JSON` | `NOT NULL` (`comments`, `tags`, `nat_settings`) | Metadata, tag names, and automatic NAT settings |
@@ -372,7 +380,7 @@ Cached network objects (`host`, `network`, `address-range`, `group`, `dns-domain
 
 #### 7. `arodonata_services` (`CPServiceRecord`)
 
-Dedicated cache table for service objects (`service-tcp`, `service-udp`, `service-icmp`, `service-group`, and on-demand `service-other`, `service-sctp`, `service-dce-rpc`, `service-rpc`, `service-icmp6`, `service-citrix-tcp`, `service-compound-tcp`, `service-gtp`).
+Dedicated cache table for service objects (`service-tcp`, `service-udp`, `service-icmp`, `service-icmp6`, `service-group`, and on-demand `service-other`, `service-sctp`, `service-dce-rpc`, `service-rpc`, `service-citrix-tcp`, `service-compound-tcp`, `service-gtp`).
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
@@ -396,7 +404,7 @@ Cached gateways, clusters, cluster members, VSX gateways/clusters/virtual system
 | `asset_id` | `str` | `INDEX` | Human-readable composite key `"{mgmt_name}:{domain_name}:{name}"` |
 | `uid`, `name`, `type` | `str` | `INDEX` | Asset UID, name, and type (`simple-gateway`, `CpmiGatewayCluster`, `CpmiClusterMember`, `vsx-gateway`, `vsx-cluster-netobj`, `virtual-system`, etc.) |
 | `mgmt_name`, `domain_name` | `str` | `INDEX` | Server and domain context |
-| `ipv4_address`, `ipv6_address` | `str \| None` | `INDEX` (`ipv4`) | Management IPv4 / IPv6 address |
+| `ipv4_address`, `ipv6_address` | `str \| None` | `INDEX` (`ipv4`, `ipv6`) | Management IPv4 / IPv6 address |
 | `version`, `os_name`, `hardware`, `sic_status` | `str \| None` | — | Check Point version (e.g. `"R82"`), Gaia OS, appliance model, and SIC trust status |
 | `parent_uid`, `parent_name` | `str \| None` | `INDEX` (`parent_uid`) | Parent cluster or VSX container UID and name |
 | `parent_id`, `parent_asset_id` | `str \| None` | `INDEX` | Parent composite UID key (`"{mgmt_name}:{parent_domain}:{parent_uid}"`) and human-readable key (`"{mgmt_name}:{parent_domain}:{parent_name}"`) |

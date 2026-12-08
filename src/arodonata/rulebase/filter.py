@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -27,7 +28,12 @@ from arodonata.core.models.sentinels import (
     normalize_nat_original_sentinel,
 )
 from arodonata.core.models.services import CPService
-from arodonata.core.primitives import escape_markdown_cell, escape_markdown_code, object_ipv4_bounds
+from arodonata.core.primitives import (
+    canonicalize_ipv6,
+    escape_markdown_cell,
+    escape_markdown_code,
+    object_ip_bounds,
+)
 from arodonata.rulebase.models import (
     FilteredRulebaseResult,
     NumberedLayerRulebase,
@@ -37,13 +43,20 @@ from arodonata.rulebase.models import (
     RuleFormat,
 )
 
+_ICMP_FILTER_TOKEN_RE = re.compile(r"^(icmp6|icmpv6|icmp)(?:/(\d+))?$")
 
-def _parse_ip_query(query_term: str) -> tuple[bool, ipaddress.IPv4Network | ipaddress.IPv4Address] | None:
-    """Pre-parse an IPv4 address or CIDR filter term once."""
+
+def _parse_ip_query(
+    query_term: str,
+) -> tuple[bool, ipaddress.IPv4Network | ipaddress.IPv6Network | ipaddress.IPv4Address | ipaddress.IPv6Address] | None:
+    """Pre-parse an IPv4 or IPv6 address or CIDR filter term once."""
+    clean = query_term.strip()
+    if clean.startswith("[") and clean.endswith("]") and "/" not in clean:
+        clean = clean[1:-1].strip()
     try:
-        if "/" in query_term:
-            return True, ipaddress.IPv4Network(query_term, strict=False)
-        return False, ipaddress.IPv4Address(query_term)
+        if "/" in clean:
+            return True, ipaddress.ip_network(clean, strict=False)
+        return False, ipaddress.ip_address(clean)
     except ValueError:
         return None
 
@@ -52,25 +65,28 @@ def _object_matches_ip_or_subnet(
     obj: CPObject,
     query_term: str,
     *,
-    parsed_query: tuple[bool, ipaddress.IPv4Network | ipaddress.IPv4Address] | None = None,
+    parsed_query: (
+        tuple[bool, ipaddress.IPv4Network | ipaddress.IPv6Network | ipaddress.IPv4Address | ipaddress.IPv6Address]
+        | None
+    ) = None,
 ) -> bool:
-    """Return `True` if `obj` matches an IPv4 address or CIDR query."""
+    """Return `True` if `obj` matches an IPv4/IPv6 address or CIDR query within the same address family."""
     eff_query = parsed_query if parsed_query is not None else _parse_ip_query(query_term)
     if eff_query is None:
         return False
-    bounds = object_ipv4_bounds(obj)
-    if bounds is None:
-        return False
-    first_int, last_int = bounds
     is_cidr, parsed = eff_query
+    target_ver = parsed.version
+    intervals = [iv for iv in object_ip_bounds(obj) if iv.ip_version == target_ver]
+    if not intervals:
+        return False
     if is_cidr:
-        assert isinstance(parsed, ipaddress.IPv4Network)
+        assert isinstance(parsed, (ipaddress.IPv4Network, ipaddress.IPv6Network))
         q_first = int(parsed.network_address)
         q_last = int(parsed.broadcast_address)
-        return first_int <= q_last and q_first <= last_int
-    assert isinstance(parsed, ipaddress.IPv4Address)
+        return any(iv.lo <= q_last and q_first <= iv.hi for iv in intervals)
+    assert isinstance(parsed, (ipaddress.IPv4Address, ipaddress.IPv6Address))
     ip_int = int(parsed)
-    return first_int <= ip_int <= last_int
+    return any(iv.lo <= ip_int <= iv.hi for iv in intervals)
 
 
 def _port_matches_str(port_str: str, candidate: str) -> bool:
@@ -86,7 +102,17 @@ def _port_matches_str(port_str: str, candidate: str) -> bool:
 
 
 def _service_matches_term(svc: CPService, term_lower: str) -> bool:
-    """Return `True` if `svc` matches a service name, UID, type, port, or protocol term."""
+    """Return `True` if `svc` matches a service name, UID, type, port, protocol, or ICMP/ICMPv6 token."""
+    icmp_m = _ICMP_FILTER_TOKEN_RE.fullmatch(term_lower)
+    if icmp_m is not None:
+        proto_tok, type_tok = icmp_m.group(1), icmp_m.group(2)
+        expected_type = "service-icmp" if proto_tok == "icmp" else "service-icmp6"
+        if svc.type != expected_type:
+            return False
+        if type_tok is not None:
+            return svc.icmp_type == int(type_tok)
+        return True
+
     if term_lower in svc.name.lower() or term_lower == svc.uid.lower() or term_lower == svc.type.lower():
         return True
     eff_proto = (
@@ -169,14 +195,30 @@ def _build_matching_object_identifiers(
     matched_identifiers: set[str] = set()
 
     for obj in objects:
-        if (
-            term_lower in obj.name.lower()
-            or term_lower == obj.uid.lower()
-            or (obj.ipv4_address and term_lower in obj.ipv4_address.lower())
-            or (obj.subnet4 and term_lower in obj.subnet4.lower())
-            or (obj.fqdn and term_lower in obj.fqdn.lower())
-            or _object_matches_ip_or_subnet(obj, term_clean, parsed_query=parsed_query)
-        ):
+        if parsed_query is not None:
+            is_match = (
+                term_lower in obj.name.lower()
+                or term_lower == obj.uid.lower()
+                or _object_matches_ip_or_subnet(obj, term_clean, parsed_query=parsed_query)
+            )
+        else:
+            v6_candidates = (
+                obj.ipv6_address or "",
+                canonicalize_ipv6(obj.ipv6_address) or "",
+                obj.subnet6 or "",
+                canonicalize_ipv6(obj.subnet6) or "",
+                obj.ipv6_address_first or "",
+                obj.ipv6_address_last or "",
+            )
+            is_match = (
+                term_lower in obj.name.lower()
+                or term_lower == obj.uid.lower()
+                or (obj.ipv4_address is not None and term_lower in obj.ipv4_address.lower())
+                or (obj.subnet4 is not None and term_lower in obj.subnet4.lower())
+                or (obj.fqdn is not None and term_lower in obj.fqdn.lower())
+                or any(c and term_lower in c.lower() for c in v6_candidates)
+            )
+        if is_match:
             direct_uids.add(obj.uid)
             matched_identifiers.add(obj.name.lower())
             matched_identifiers.add(obj.uid.lower())
@@ -405,10 +447,17 @@ def rule_matches_filter(
         elif qual in ("svc", "service"):
             refs = _rule_ref_values(rule, "service")
             svc_ids = _svc_ids(val)
-            if not any(v_low in r or r in svc_ids for r in refs):
+            is_icmp_tok = _ICMP_FILTER_TOKEN_RE.fullmatch(v_low) is not None
+            has_svc_catalog = bool(services) or (_precomputed is not None and bool(_precomputed.svc_matches_by_term))
+            if is_icmp_tok and has_svc_catalog:
+                if not any(r in svc_ids for r in refs):
+                    return False
+            elif not any(v_low in r or r in svc_ids for r in refs):
                 return False
         else:
             # Unqualified token: match rule number, uid, name, comments, action/method, source, destination, service, or resolved objects/services
+            is_icmp_tok = _ICMP_FILTER_TOKEN_RE.fullmatch(v_low) is not None
+            has_svc_catalog = bool(services) or (_precomputed is not None and bool(_precomputed.svc_matches_by_term))
             haystack_parts = [
                 rule.uid.lower(),
                 rule.name.lower(),
@@ -420,7 +469,7 @@ def rule_matches_filter(
                 (rule.section_name or "").lower(),
                 *_rule_ref_values(rule, "source"),
                 *_rule_ref_values(rule, "destination"),
-                *_rule_ref_values(rule, "service"),
+                *([] if (is_icmp_tok and has_svc_catalog) else _rule_ref_values(rule, "service")),
                 *(inst.lower() for inst in rule.install_on),
             ]
             if any(v_low in part for part in haystack_parts if part):

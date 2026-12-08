@@ -200,6 +200,18 @@
           "type": "string",
           "minLength": 1
         },
+        "icmp6": {
+          "type": "string",
+          "minLength": 1
+        },
+        "service_icmp6": {
+          "type": "string",
+          "minLength": 1
+        },
+        "service-icmp6": {
+          "type": "string",
+          "minLength": 1
+        },
         "app_site": {
           "type": "string",
           "minLength": 1
@@ -372,6 +384,10 @@
           "type": "string",
           "minLength": 1
         },
+        "subnet6": {
+          "type": "string",
+          "minLength": 1
+        },
         "subnet": {
           "type": "string",
           "minLength": 1
@@ -385,6 +401,26 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 32
+        },
+        "mask_length6": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128
+        },
+        "mask-length6": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128
+        },
+        "mask_length": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128
+        },
+        "mask-length": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128
         },
         "subnet_mask": {
           "type": "string",
@@ -407,6 +443,38 @@
           "minLength": 1
         },
         "ipv4-address-last": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ipv6_address_first": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ipv6-address-first": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ipv6_address_last": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ipv6-address-last": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ip_address_first": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ip-address-first": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ip_address_last": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ip-address-last": {
           "type": "string",
           "minLength": 1
         },

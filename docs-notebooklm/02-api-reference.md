@@ -8,12 +8,12 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 64 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 29 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
-- **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 23 module(s)
+- **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 24 module(s)
 - **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 12 module(s)
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 18 module(s)
 - **api_reference** — 4 module(s)
 - **client** — 7 module(s)
-- **testing** — 32 module(s)
+- **testing** — 33 module(s)
 
 
 ---
@@ -130,6 +130,7 @@ group_suffix: str = ''
 tcp: str = 'TCP_'
 udp: str = 'UDP_'
 icmp: str = 'ICMP_'
+icmp6: str = 'ICMP6_'
 app_site: str = 'Site_'
 app_site_wildcard_marker: str = '_'
 ```
@@ -173,6 +174,10 @@ Generate convention-compliant UDP service name (`UDP_<port>`).
 ###### `def format_icmp(self, icmp_type: int | str, icmp_code: int | None = None) -> str`
 
 Generate convention-compliant ICMP service name (`ICMP_<type>` or `ICMP_<type>_<code>`).
+
+###### `def format_icmp6(self, icmp_type: int | str, icmp_code: int | None = None) -> str`
+
+Generate convention-compliant ICMPv6 service name (`ICMP6_<type>` or `ICMP6_<type>_<code>`).
 
 ###### `def format_app_site(self, domain: str, *, is_wildcard: bool = False) -> str`
 
@@ -1260,6 +1265,10 @@ mask_length4: int | None = Field(default=None, validation_alias=AliasChoices('ma
 subnet_mask: str | None = Field(default=None, validation_alias=AliasChoices('subnet_mask', 'subnet-mask'))
 ipv4_address_first: str | None = Field(default=None, validation_alias=AliasChoices('ipv4_address_first', 'ipv4-address-first'))
 ipv4_address_last: str | None = Field(default=None, validation_alias=AliasChoices('ipv4_address_last', 'ipv4-address-last'))
+subnet6: str | None = None
+mask_length6: int | None = Field(default=None, validation_alias=AliasChoices('mask_length6', 'mask-length6'))
+ipv6_address_first: str | None = Field(default=None, validation_alias=AliasChoices('ipv6_address_first', 'ipv6-address-first'))
+ipv6_address_last: str | None = Field(default=None, validation_alias=AliasChoices('ipv6_address_last', 'ipv6-address-last'))
 fqdn: str | None = None
 is_sub_domain: bool | None = Field(default=None, validation_alias=AliasChoices('is_sub_domain', 'is-sub-domain'))
 primary_category: str | None = Field(default=None, validation_alias=AliasChoices('primary_category', 'primary-category'))
@@ -2533,7 +2542,7 @@ Close transport connections and optionally log out active sessions.
 
 ### `arodonata/core/primitives.py`
 
-Shared pure core primitives for UUID matching, composite IDs, string sequences, and IPv4 bounds.
+Shared pure core primitives for UUID matching, composite IDs, string sequences, and IP bounds.
 
 #### Module-Level Functions
 
@@ -2548,6 +2557,14 @@ Return `True` only for strictly idempotent read-only `show-*` commands safe to r
 ##### `def validate_command_name(command: str) -> str`
 
 Validate and normalize a Check Point Web API command name against `^[a-z0-9]+(-[a-z0-9]+)*$`.
+
+##### `def canonicalize_ipv6(value: str | None) -> str | None`
+
+Return RFC-5952 compressed lowercase IPv6 literal, or `None` if invalid/empty.
+
+##### `def canonicalize_ip_str(value: str | None) -> str`
+
+Normalize IPv6 to RFC-5952 compressed lowercase, IPv4 to standard dotted-quad, else stripped string.
 
 ##### `def canonicalize_host(host: str) -> str`
 
@@ -2573,29 +2590,41 @@ Split a colon-delimited composite identifier into `expected_parts` non-empty seg
 
 Normalize a string, CSV string, or sequence of strings into a clean list of non-empty tokens.
 
-##### `def mask_to_prefix_len(mask_val: str | int | float | None, *, allow_hostmask: bool = False, allow_prefix_int: bool = True) -> int | None`
+##### `def mask_to_prefix_len(mask_val: str | int | float | None, *, allow_hostmask: bool = False, allow_prefix_int: bool = True, max_prefix_len: int = 32) -> int | None`
 
-Convert a dotted-quad netmask or prefix length (`0..32`) into an integer prefix length.
+Convert a dotted-quad IPv4 netmask or prefix length (`0..max_prefix_len`) into an integer prefix length.
 
 By default only contiguous IPv4 netmasks (e.g. `'255.255.255.0'`) and prefix lengths `0..32`
 are accepted; wildcard/hostmasks such as `'0.0.0.255'` return `None` unless `allow_hostmask=True`.
+Pass `max_prefix_len=128` for IPv6 prefix lengths (`0..128`); dotted-quad netmasks are only
+accepted when `max_prefix_len == 32`.
 Integral floats (e.g. `24.0`) are accepted when `allow_prefix_int=True`.
 
 ##### `def prefix_len_to_mask(prefix_len: int | str | None) -> str | None`
 
 Convert an integer prefix length (`0..32`) into a dotted-quad IPv4 subnet mask string.
 
-##### `def effective_range_prefix_len(ip_first_int: int, ip_last_int: int) -> int`
+##### `def effective_range_prefix_len(ip_first_int: int, ip_last_int: int, *, bits: int = 32) -> int`
 
-Compute an effective specificity (`0..32`) from an IPv4 integer interval span.
+Compute an effective specificity (`0..bits`) from an IPv4 or IPv6 integer interval span.
+
+##### `def object_ip_bounds(obj: CPObject) -> list[IPInterval]`
+
+Return address-family-tagged `IPInterval` bounds for IPv4, IPv6, or dual-stack `CPObject` entries.
 
 ##### `def object_ipv4_bounds(obj: CPObject) -> tuple[int, int] | None`
 
-Return `(min_ip_int, max_ip_int)` for a `host`, `network`, or `address-range` `CPObject`.
+Return `(min_ip_int, max_ip_int)` for an IPv4 `host`, `network`, or `address-range` `CPObject`.
 
-##### `def parse_cidr_or_range_bounds(cidr_or_range: str) -> tuple[int, int, int] | None`
+##### `def parse_ip_interval(cidr_or_range: str) -> IPInterval | None`
 
-Parse a CIDR (`10.0.0.0/24`), single IPv4 (`10.0.0.1`), or range (`10.0.0.1-10.0.0.10`) into `(lo, hi, prefix_len)`.
+Parse an IPv4 or IPv6 address, CIDR, or `first-last` range into an AF-tagged `IPInterval`.
+
+##### `def parse_cidr_or_range_bounds(cidr_or_range: str, *, allow_ipv6: bool = False) -> tuple[int, int, int] | None`
+
+Parse a CIDR (`10.0.0.0/24`), single IP (`10.0.0.1`), or range (`10.0.0.1-10.0.0.10`) into `(lo, hi, prefix_len)`.
+
+IPv6 is rejected unless `allow_ipv6=True` so IPv4-only topology callers never mix 32-bit and 128-bit spaces.
 
 ##### `def escape_markdown_cell(val: Any) -> str`
 
@@ -2605,6 +2634,21 @@ Escape HTML tags, newlines, backslashes, pipes, and Markdown link/code delimiter
 
 Neutralize newlines, backticks, and GFM table pipes inside inline Markdown code spans without mangling paths.
 
+#### class `IPInterval`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Address-family-tagged integer IP interval `(lo, hi)` with effective prefix length.
+
+##### Fields / Class Variables
+
+```python
+ip_version: Literal[4, 6]
+lo: int
+hi: int
+prefix_len: int
+```
 ### `arodonata/core/services/__init__.py`
 
 Core domain services for Arodonata v2 (`DomainService`, `DomainSyncCoordinator`,
@@ -3187,7 +3231,7 @@ Search term classification, term matching, and BFS group-membership resolution.
 
 ##### `def classify_search_term(term: str) -> ClassifiedSearchTerm`
 
-Classify a single search term into `"ipv4"`, `"cidr"`, `"range"`, `"wildcard"`, `"uid"`, or `"name"`.
+Classify a single search term into `"ipv4"`, `"ipv6"`, `"cidr"`, `"range"`, `"wildcard"`, `"uid"`, or `"name"`.
 
 ##### `def unescape_cp_regex_url(url: str) -> str`
 
@@ -3203,7 +3247,7 @@ Build reverse member-to-group/category index per `(mgmt_name, domain_name)` and 
 
 ##### `def asset_matches_classified_term(asset: Asset, term: ClassifiedSearchTerm, *, exact_match: bool = False) -> bool`
 
-Return `True` if `asset`'s primary attributes or interface IPv4 addresses match `term`.
+Return `True` if `asset`'s primary attributes or interface IPv4/IPv6 addresses match `term`.
 
 ##### `async def search_objects_impl(svc: Any, query: str, *, classified_terms: list[ClassifiedSearchTerm], mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, types: Sequence[str] | None = None, include_global: bool = False, max_depth: int = 2, exact_match: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> SearchResult`
 
@@ -3215,7 +3259,7 @@ Parsed representation of a single search term.
 
 ##### Methods
 
-###### `def __init__(self, raw: str, kind: SearchTermKind, *, ip: ipaddress.IPv4Address | None = None, network: ipaddress.IPv4Network | None = None, range_bounds: tuple[int, int] | None = None) -> None`
+###### `def __init__(self, raw: str, kind: SearchTermKind, *, ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None, network: ipaddress.IPv4Network | ipaddress.IPv6Network | None = None, range_bounds: tuple[int, int] | None = None, ip_version: Literal[4, 6] | None = None) -> None`
 
 _No docstring._
 
@@ -3231,7 +3275,7 @@ Dedicated service object cache synchronization service (`ServiceCacheService`).
 
 Provides:
 - Paired `await refresh_services(...)` and `stream_refresh_services(...)` methods for `arodonata_services`.
-- Default tracked service types `DEFAULT_SERVICE_TYPES = ("service-tcp", "service-udp", "service-icmp", "service-group")`.
+- Default tracked service types `DEFAULT_SERVICE_TYPES = ("service-tcp", "service-udp", "service-icmp", "service-icmp6", "service-group")`.
 - On-demand syncing of additional types via `types=[...]` (e.g. `types=["service-other"]`) using
   type-scoped replacement (`CachePort.replace_domain_services`) without wiping other cached service types.
 - `"smart-fast"` incremental sync via `show-changes` with automatic fallback to type-scoped reload.
@@ -5700,12 +5744,16 @@ mgmt_name: str = Field(index=True)
 domain_name: str = Field(index=True)
 original_domain: str | None = Field(default=None, index=True)
 ipv4_address: str | None = Field(default=None, index=True)
-ipv6_address: str | None = Field(default=None)
+ipv6_address: str | None = Field(default=None, index=True)
 subnet4: str | None = Field(default=None, index=True)
 mask_length4: int | None = Field(default=None)
 subnet_mask: str | None = Field(default=None)
 ipv4_address_first: str | None = Field(default=None)
 ipv4_address_last: str | None = Field(default=None)
+subnet6: str | None = Field(default=None, index=True)
+mask_length6: int | None = Field(default=None)
+ipv6_address_first: str | None = Field(default=None)
+ipv6_address_last: str | None = Field(default=None)
 fqdn: str | None = Field(default=None, index=True)
 is_sub_domain: bool | None = Field(default=None)
 members: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
@@ -5759,7 +5807,7 @@ type: str = Field(index=True)
 mgmt_name: str = Field(index=True)
 domain_name: str = Field(index=True)
 ipv4_address: str | None = Field(default=None, index=True)
-ipv6_address: str | None = Field(default=None)
+ipv6_address: str | None = Field(default=None, index=True)
 version: str | None = Field(default=None)
 os_name: str | None = Field(default=None)
 hardware: str | None = Field(default=None)
@@ -6661,6 +6709,12 @@ Shared constants, reference extractors, prior-state builders, and payload builde
 
 _No public classes or functions in this module._
 
+### `arodonata/cpcrud/_planner_object_matching.py`
+
+IP/subnet/URL value-matching and dual-stack conflict resolution for entity planning.
+
+_No public classes or functions in this module._
+
 ### `arodonata/cpcrud/_planner_rule_steps.py`
 
 Rulebase step planning helper (`arodonata.cpcrud._planner_rule_steps`).
@@ -6691,12 +6745,24 @@ Return canonical comparison key for an `application-site` URL entry (case-folded
 
 Return `True` when `(uid, name, entity_type)` resolves as virtually deleted in overlay state.
 
-##### `def normalize_mask_length(mask_length: int | float | str | None, subnet_mask: str | None = None, *, strict: bool = False) -> int | None`
+##### `def normalize_mask_length(mask_length: int | float | str | None, subnet_mask: str | None = None, *, strict: bool = False, ip_version: Literal[4, 6] = 4) -> int | None`
 
-Normalize a mask length or dotted-quad subnet mask into an integer prefix length (0..32).
+Normalize a mask length (`0..32` IPv4, `0..128` IPv6) or dotted-quad IPv4 netmask into an int prefix length.
 
 When `strict=True`, explicitly supplied invalid `mask_length` or `subnet_mask` values raise
 `ValidationError` instead of silently returning `None`.
+
+##### `def extract_host_ips(spec: Mapping[str, Any]) -> tuple[str | None, str | None]`
+
+Extract `(ipv4, ipv6)` from explicit or generic `ip-address` host spec fields, canonicalizing IPv6.
+
+##### `def extract_network_subnets(spec: Mapping[str, Any], *, existing: CPObject | None = None, strict_mask: bool = True) -> tuple[str | None, int | None, str | None, int | None]`
+
+Extract `(subnet4, mask_length4, subnet6, mask_length6)` from explicit or generic network spec fields.
+
+##### `def extract_range_bounds(spec: Mapping[str, Any]) -> tuple[str | None, str | None, str | None, str | None]`
+
+Extract `(ipv4_first, ipv4_last, ipv6_first, ipv6_last)` from explicit or generic range fields.
 
 #### class `StateLookupError(ArodonataError)`
 
@@ -6836,7 +6902,7 @@ Convert `*domain` or `*.domain` into Check Point `url-list` regex patterns `[r'\
 
 ##### `def parse_range_token(token: str, *, prefixes: NamingPrefixes | None = None) -> tuple[str, str]`
 
-Parse full or compressed IPv4 range expressions (`10.1.1.1-9`, `Range_10.1.1.1_9`, `10.1.1.1-10.1.1.9`).
+Parse full or compressed IPv4 or full IPv6 range expressions into `(first_ip, last_ip)`.
 
 ##### `def parse_app_site_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]`
 
@@ -9594,6 +9660,12 @@ Entity CRUD, group membership synchronization, and rename propagation for the re
 ##### `def handle_entity_crud(command: str, req: Mapping[str, Any], *, dom_name: str, dom_files: dict[str, Any], global_files: Mapping[str, Any], all_domains_effective: Mapping[str, Mapping[str, Any]], uid_allocator: Callable[[str], str], now_ms: int, user_name: str, locked_uids_out: set[str]) -> tuple[ApiCallResult, str | None] | None`
 
 Execute `show-*`, `add-*`, `set-*`, `delete-*` for all 12 `ENTITY_SPECS` types.
+
+### `arodonata/testing/_emulator_entity_fields.py`
+
+Entity field application, subnet/IPv6 normalization, and group membership sync for the replay emulator.
+
+_No public classes or functions in this module._
 
 ### `arodonata/testing/_emulator_lookup.py`
 

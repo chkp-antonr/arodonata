@@ -349,8 +349,8 @@ In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, 
 - Database-backed caching across **17 `arodonata_*`-prefixed SQLModel tables** (PostgreSQL `asyncpg` and SQLite `aiosqlite`) with SHA-256 schema hash auto-migration, naive UTC timestamp uniformity (`tzinfo=None`), and distributed locks (`arodonata_distributed_locks`).
 - Incremental (`show-changes`) and full synchronization across domains, objects, services, assets (gateways/clusters/VSX), and rulebases with typed streaming progress events (`SyncProgressEvent`).
 - Isolated write sessions (`WriteSession`) with `contextvars`-bound `SessionOverlay` for read-your-own-writes isolation prior to `publish`.
-- Declarative Policy-as-Code (`CPCRUDService`): offline JSON Schema validation, `HybridStateReader`, two-axis conflict policies (`NameConflictPolicy` × `IpConflictPolicy`), pre-publish staleness verification (`DomainStamp`), staged session handoff (`take-over-session`), compensating rollback generation (`inverse`), and full lifecycle support for network objects, services, `application-site` custom URL/regex objects, groups, and rules.
-- Normalized 6-table rulebase cache with exact SmartConsole hierarchical rule numbering (`1`, `2.1`, `3`), reverse UID lookup (`locate_rules`), and local rulebase filtering (`filter_rulebase`, including `output_format="cpcrud"`).
+- Declarative Policy-as-Code (`CPCRUDService`): offline JSON Schema validation, `HybridStateReader`, two-axis conflict policies (`NameConflictPolicy` × `IpConflictPolicy`), dual-stack and IPv6 object/service/NAT (`nat64`/`nat46`) planning, pre-publish staleness verification (`DomainStamp`), staged session handoff (`take-over-session`), compensating rollback generation (`inverse`), and full lifecycle support for IPv4/IPv6 network objects, services (`service-tcp`, `service-udp`, `service-icmp`, `service-icmp6`), `application-site` custom URL/regex objects, groups, and rules.
+- Normalized 7-table rulebase cache with exact SmartConsole hierarchical rule numbering (`1`, `2.1`, `3`), reverse UID lookup (`locate_rules`), and local IPv4/IPv6/ICMP/ICMPv6 rulebase filtering (`filter_rulebase`, including `output_format="cpcrud"`).
 - Auditable change evidence collection and offline multi-format rendering (`HTML`, `Markdown`, `JSON`).
 - Consolidated Model Context Protocol (`arodonata.mcp`) server with 13 cache-aligned core tools and 5 tamper-proof HMAC-signed CPCRUD tools.
 
@@ -422,7 +422,7 @@ async for event in client.stream_refresh_objects(domains=["Domain4"], mode="smar
    - `find_object()`, `get_group_members()`, `search_objects()`, and `query_objects()` accept raw UIDs, object names, or composite identifiers (e.g., `"mds:Domain4:hWebHost"` or `"mds:VSX:VSX-Cluster-01"`).
 2. **Exact vs Substring Search**: Pass `exact_match=True` to `await client.search_objects(".example.com", exact_match=True)` when validating whether an exact FQDN or object name exists without matching subdomains (`sub.example.com`). Each `GroupMembershipNode` in `SearchResult.memberships` includes `id`, `object_id`, `parent_uids`, and `parent_object_ids`.
 3. **Cross-Domain Structured Queries (`query_objects`)**: Use `await client.query_objects(types=["host", "network"], group_by=["domain_name", "type"], aggregate="count")` to build dashboard summaries or filter across domains (`scope_origin="local" | "global" | "all"`, plus `object_id`, `service_id`, `asset_id`, `parent_id`, `parent_asset_id`) without writing raw SQL against cache tables.
-4. **Exporting Existing Rules to CPCRUD (`output_format="cpcrud"`)**: Use `await client.filter_rulebase(mgmt, domain, layer="Standard Network", filter_query="10.1.10.50", output_format="cpcrud")` or `rule_to_cpcrud_operation(rule)` to convert cached rules directly into schema-valid CPCRUD rule dicts for modification or migration.
+4. **Exporting Existing Rules to CPCRUD (`output_format="cpcrud"`)**: Use `await client.filter_rulebase(mgmt, domain, layer="Standard Network", filter_query="10.1.10.50", output_format="cpcrud")` (or IPv6/CIDR/protocol queries such as `"2001:db8::/64"` or `"icmp6/128"`) or `rule_to_cpcrud_operation(rule)` to convert cached rules directly into schema-valid CPCRUD rule dicts for modification or migration.
 
 ### 3.4 Staged CPCRUD Sessions for Approval Workflows
 
@@ -760,8 +760,13 @@ erDiagram
         string domain_name "INDEX"
         string original_domain "INDEX"
         string ipv4_address "INDEX"
+        string ipv6_address "INDEX"
         string subnet4 "INDEX"
         int mask_length4
+        string subnet6 "INDEX"
+        int mask_length6
+        string ipv6_address_first
+        string ipv6_address_last
         string fqdn "INDEX"
         json members
     }
@@ -770,7 +775,7 @@ erDiagram
         string service_id "INDEX: mgmt_name:domain_name:name"
         string uid "INDEX"
         string name "INDEX"
-        string type "INDEX: service-tcp|service-udp|service-icmp|service-group|..."
+        string type "INDEX: service-tcp|service-udp|service-icmp|service-icmp6|service-group|..."
         string mgmt_name "INDEX"
         string domain_name "INDEX"
         string original_domain "INDEX"
@@ -787,6 +792,7 @@ erDiagram
         string mgmt_name "INDEX"
         string domain_name "INDEX"
         string ipv4_address "INDEX"
+        string ipv6_address "INDEX"
         string parent_uid "INDEX"
         string parent_id "INDEX: mgmt_name:parent_domain:parent_uid"
         string parent_asset_id "INDEX: mgmt_name:parent_domain:parent_name"
@@ -1028,9 +1034,11 @@ Cached network objects (`host`, `network`, `address-range`, `group`, `dns-domain
 | `type` | `str` | `INDEX` | Canonical object type (`"host"`, `"network"`, `"address-range"`, `"group"`, `"dns-domain"`, `"application-site"`) |
 | `mgmt_name`, `domain_name` | `str` | `INDEX` | Server and domain context |
 | `original_domain` | `str \| None` | `INDEX` | Owning domain reported by Check Point (`domain.name` inside `raw_data`, distinguishing local vs `Global` objects) |
-| `ipv4_address`, `ipv6_address` | `str \| None` | `INDEX` (`ipv4`) | Host IPv4 / IPv6 address |
-| `subnet4`, `mask_length4`, `subnet_mask` | `str / int` | `INDEX` (`subnet4`) | Network CIDR subnet and mask |
-| `ipv4_address_first`, `ipv4_address_last` | `str \| None` | — | Address range bounds |
+| `ipv4_address`, `ipv6_address` | `str \| None` | `INDEX` (`ipv4_address`, `ipv6_address`) | Host IPv4 / IPv6 address |
+| `subnet4`, `mask_length4`, `subnet_mask` | `str / int` | `INDEX` (`subnet4`) | IPv4 network CIDR subnet and mask (`0..32`) |
+| `subnet6`, `mask_length6` | `str / int \| None` | `INDEX` (`subnet6`) | IPv6 network CIDR subnet and mask (`0..128`) |
+| `ipv4_address_first`, `ipv4_address_last` | `str \| None` | — | IPv4 address range bounds |
+| `ipv6_address_first`, `ipv6_address_last` | `str \| None` | — | IPv6 address range bounds |
 | `fqdn`, `is_sub_domain` | `str / bool` | `INDEX` (`fqdn`) | DNS domain FQDN and subdomain flag |
 | `members` | `list[str]` (JSON) | `NOT NULL` | Member UIDs for `group` objects |
 | `comments`, `color`, `tags`, `nat_settings` | `str / JSON` | `NOT NULL` (`comments`, `tags`, `nat_settings`) | Metadata, tag names, and automatic NAT settings |
@@ -1038,7 +1046,7 @@ Cached network objects (`host`, `network`, `address-range`, `group`, `dns-domain
 
 #### 7. `arodonata_services` (`CPServiceRecord`)
 
-Dedicated cache table for service objects (`service-tcp`, `service-udp`, `service-icmp`, `service-group`, and on-demand `service-other`, `service-sctp`, `service-dce-rpc`, `service-rpc`, `service-icmp6`, `service-citrix-tcp`, `service-compound-tcp`, `service-gtp`).
+Dedicated cache table for service objects (`service-tcp`, `service-udp`, `service-icmp`, `service-icmp6`, `service-group`, and on-demand `service-other`, `service-sctp`, `service-dce-rpc`, `service-rpc`, `service-citrix-tcp`, `service-compound-tcp`, `service-gtp`).
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
@@ -1062,7 +1070,7 @@ Cached gateways, clusters, cluster members, VSX gateways/clusters/virtual system
 | `asset_id` | `str` | `INDEX` | Human-readable composite key `"{mgmt_name}:{domain_name}:{name}"` |
 | `uid`, `name`, `type` | `str` | `INDEX` | Asset UID, name, and type (`simple-gateway`, `CpmiGatewayCluster`, `CpmiClusterMember`, `vsx-gateway`, `vsx-cluster-netobj`, `virtual-system`, etc.) |
 | `mgmt_name`, `domain_name` | `str` | `INDEX` | Server and domain context |
-| `ipv4_address`, `ipv6_address` | `str \| None` | `INDEX` (`ipv4`) | Management IPv4 / IPv6 address |
+| `ipv4_address`, `ipv6_address` | `str \| None` | `INDEX` (`ipv4`, `ipv6`) | Management IPv4 / IPv6 address |
 | `version`, `os_name`, `hardware`, `sic_status` | `str \| None` | — | Check Point version (e.g. `"R82"`), Gaia OS, appliance model, and SIC trust status |
 | `parent_uid`, `parent_name` | `str \| None` | `INDEX` (`parent_uid`) | Parent cluster or VSX container UID and name |
 | `parent_id`, `parent_asset_id` | `str \| None` | `INDEX` | Parent composite UID key (`"{mgmt_name}:{parent_domain}:{parent_uid}"`) and human-readable key (`"{mgmt_name}:{parent_domain}:{parent_name}"`) |
@@ -1219,12 +1227,12 @@ sequenceDiagram
 
 ## 3. Search, Structured Queries & Recursive Group Membership (`SearchService`)
 
-`await client.search_objects(query, ..., exact_match=False, max_depth=2)` classifies each comma-separated term via `classify_search_term()` into `"ipv4"`, `"cidr"`, `"range"`, `"wildcard"`, `"uid"`, or `"name"` and searches across `arodonata_objects` (plus `arodonata_assets` including interface IPv4s when asset types are specified, and any active `WriteSession` overlay):
+`await client.search_objects(query, ..., exact_match=False, max_depth=2)` classifies each comma-separated term via `classify_search_term()` into `"ipv4"`, `"ipv6"`, `"cidr"`, `"range"`, `"wildcard"`, `"uid"`, or `"name"` (canonicalizing IPv6 terms per RFC 5952 and enforcing strict address-family isolation between IPv4 and IPv6) and searches across `arodonata_objects` (plus `arodonata_assets` including interface IPv4/IPv6 addresses when asset types are specified, and any active `WriteSession` overlay):
 
-1. **IPv4 Address (`10.1.10.50`)**: Matches hosts with that IPv4 address, networks whose CIDR subnet contains the IP, and address ranges whose `[first..last]` bounds include the IP.
-2. **CIDR Subnet (`10.1.10.0/24`)**: Matches networks with that subnet/mask and hosts/subnets contained within it (with containment excluded when `exact_match=True`).
-3. **IPv4 Range (`10.1.10.1-10.1.10.20`)**: Matches overlapping `address-range` objects and contained hosts.
-4. **Wildcard Pattern (`*.corp.example`, `web-*`)**: Evaluates case-insensitive anchored `fnmatchcase` across `name`, `uid`, `object_id`, `id`, `fqdn`, `ipv4_address`, `subnet4`, and `comments`.
+1. **IPv4 / IPv6 Address (`10.1.10.50`, `2001:db8::10`)**: Matches hosts (including dual-stack hosts) with that IP address, networks whose CIDR subnet contains the IP in the same address family, and address ranges whose `[first..last]` bounds include the IP.
+2. **CIDR Subnet (`10.1.10.0/24`, `2001:db8::/64`)**: Matches networks with that subnet/mask and hosts/subnets contained within it (with containment excluded when `exact_match=True`).
+3. **IPv4 / IPv6 Range (`10.1.10.1-10.1.10.20`, `2001:db8::1-2001:db8::20`)**: Matches overlapping `address-range` objects and contained hosts in the same address family.
+4. **Wildcard Pattern (`*.corp.example`, `web-*`, `2001:db8:*`)**: Evaluates case-insensitive anchored `fnmatchcase` across `name`, `uid`, `object_id`, `id`, `fqdn`, `ipv4_address`, `ipv6_address`, `subnet4`, `subnet6`, and `comments`.
 5. **UUID Identifier (`<uid>`)**: Matches `CPObject.uid` or composite `id` directly.
 6. **Exact or Substring Name (`exact_match=True` vs `False`)**:
    - When `exact_match=False` (default), matches case-insensitive substrings in `name`, `fqdn`, `object_id`, `id`, and `comments`.
@@ -1233,7 +1241,7 @@ sequenceDiagram
 
 `SearchService` also provides:
 
-- `describe_objects()` and `query_objects()` for cross-domain SQL-backed filtering (`scope_origin="local"|"global"|"all"`, `ip_subnet`, `port`, `protocol`, `tags`), `group_by` aggregation with CPMI type aliases, and `aggregate="count" | "list" | "describe"`.
+- `describe_objects()` and `query_objects()` for cross-domain SQL-backed filtering (`scope_origin="local"|"global"|"all"`, `ip_subnet` supporting both IPv4 and IPv6 CIDRs, `subnet4`/`subnet6`, `mask_length4`/`mask_length6`, `port`, `protocol`, `tags`), `group_by` aggregation with CPMI type aliases, and `aggregate="count" | "list" | "describe"`.
 - `get_cache_status()` inspecting `arodonata_domain_sync_state` per `(mgmt_name, domain_name, scope, item_type)`.
 - `get_group_members()` / `resolve_group_with_members()` resolving recursive group, service-group, cluster, and cross-domain VSX members while raising `AmbiguousObjectError` if an unqualified name matches multiple cached domains.
 
@@ -1376,7 +1384,7 @@ Before inspecting any objects or rules, `Planner` queries `show-last-published-s
 
 `HybridStateReader` serves object, service, and rule lookups using a tiered strategy:
 
-- **Cache Hit (Fast Path) & Inherited `Global` Fallback**: If `arodonata_domain_sync_state` for `(mgmt_name, domain, scope, item_type)` matches the planner's `DomainStamp` (`last_published_at` and `last_session_uid`), lookups (`host`, `network`, `address-range`, `group`, `dns-domain`, `application-site`, `service-tcp`, `service-udp`, `service-icmp`, etc.) resolve directly from `arodonata_objects` and `arodonata_services` in local SQL. For local MDSM domains (`domain` non-empty and not `"Global"` / `"System Data"`), a fresh local cache miss automatically falls back to inherited `"Global"` entities (via fresh `"Global"` cache or live local-domain lookup) so inherited objects are recognized instead of duplicated.
+- **Cache Hit (Fast Path) & Inherited `Global` Fallback**: If `arodonata_domain_sync_state` for `(mgmt_name, domain, scope, item_type)` matches the planner's `DomainStamp` (`last_published_at` and `last_session_uid`), lookups (`host`, `network`, `address-range`, `group`, `dns-domain`, `application-site`, `service-tcp`, `service-udp`, `service-icmp`, `service-icmp6`, etc.) resolve directly from `arodonata_objects` and `arodonata_services` in local SQL. For local MDSM domains (`domain` non-empty and not `"Global"` / `"System Data"`), a fresh local cache miss automatically falls back to inherited `"Global"` entities (via fresh `"Global"` cache or live local-domain lookup) so inherited objects are recognized instead of duplicated.
 - **Targeted Cold-Cache API Lookup**: When local cache is cold or stale, `HybridStateReader` first issues targeted `show-objects` queries (`filter` + `ip-only=True`)—with `application-site` value-matching using normalized `url-list` keys (`normalize_app_site_url_key`)—before falling back to full paginated `api_query` (`show-hosts`, `show-services-tcp`, etc.) only when necessary (e.g., `generic_err_command_not_recognized` or ICMP type/code lookups).
 - **Intra-Plan Virtual State Overlay**: Each `plan()` call instantiates a fresh `HybridStateReader` whose virtual overlay tracks objects, services, and groups planned earlier in the same template so downstream groups and rules see newly planned members immediately.
 - **Fail-Closed Lookup Errors**: Transport or API errors during state lookup raise `StateLookupError` and produce `Outcome.ERROR` (plus `Outcome.SKIPPED_DEPENDENCY` on dependent groups/rules) rather than falsely assuming an object is missing and planning a duplicate `CREATE`.
@@ -1391,9 +1399,9 @@ When planning an object or service:
   - If fields differ and `on_name_conflict="update"` → `Outcome.UPDATE` with field-level `FieldChange` diffs (unless the target is a read-only inherited `Global` object in a local domain, which fails closed with `Outcome.ERROR`).
   - If fields differ and `on_name_conflict="error"` → `Outcome.ERROR`.
 - **`on_ip_conflict: "reuse" | "create_new" | "error"`**:
-  - Evaluated when no object has the requested `name`, but an existing object in the domain already owns the same IPv4/IPv6 value, CIDR subnet, IP range, port/ICMP tuple, DNS FQDN, or `application-site` URL set:
-  - `"reuse"` (default): Plans `Outcome.REUSE` and records `requested_name -> existing_name` in `Plan.name_resolutions`, automatically rewriting references in subsequent groups and rules.
-  - `"create_new"`: Generates a convention name via `NamingPrefixes` (`Host_<ip>`, `Net_<subnet>_<mask>`, `IPR_<first>-<last>` or compressed same-`/24`, `TCP_<port>`, `UDP_<port>`, `ICMP_<type>[_<code>]`, `grp<name><suffix>`, `Site_[marker]<domain>`) and plans `Outcome.CREATE` (or reuses if that canonical name already exists).
+  - Evaluated when no object has the requested `name`, but an existing object in the domain already owns the same IPv4/IPv6 address (or complementary-AF dual-stack upgrade under `on_ip_conflict="reuse"`), CIDR subnet (`subnet4`/`subnet6`), IP range, port/ICMP/ICMPv6 tuple, DNS FQDN, or `application-site` URL set (conflicting-AF or split-object matches fail closed):
+  - `"reuse"` (default): Plans `Outcome.REUSE` (or `Outcome.UPDATE` when adding a complementary IPv4/IPv6 address/subnet/range onto an existing single-stack object without conflicting fields) and records `requested_name -> existing_name` in `Plan.name_resolutions`, automatically rewriting references in subsequent groups and rules.
+  - `"create_new"`: Generates a convention name via `NamingPrefixes` (`Host_<ip>`, `Net_<subnet>_<mask>`, `IPR_<first>-<last>` or compressed same-`/24`, colon-sanitized `_` for IPv6 addresses, `TCP_<port>`, `UDP_<port>`, `ICMP_<type>[_<code>]`, `ICMP6_<type>[_<code>]`, `grp<name><suffix>`, `Site_[marker]<domain>`) and plans `Outcome.CREATE` (or reuses if that canonical name already exists).
   - `"error"`: Plans `Outcome.ERROR` and skips dependent actions.
 
 ### 4. Rule Identity & Cleanup-Aware Positioning (`rule_identity.py` & `position_helper.py`)
@@ -1413,7 +1421,7 @@ When `await client.cpcrud.apply(plan, force=False)` runs:
 
 ### 6. Shorthand Expression Parser (`expressions.py`)
 
-`arodonata.cpcrud.expressions` parses concise operator strings into normalized Check Point object/service dictionaries using `NamingPrefixes` or explicit `<CustomName>:<Value>` overrides (e.g., `MyHost:10.1.1.1`, `MyRange:192.168.1.1-3`, `MyNet:10.1.1.0/24`, `MySite:*example.com`, `MyHTTPS:tcp/8443`, `MyPing:icmp/8/0`, with collision guards preserving IPv6 literals, `tcp:443`/`udp:53`/`icmp:8:0`, URLs, and colon-containing existing references): `parse_object_expression()`, `parse_service_expression()`, `parse_group_expression()`, `expand_group_expression()`, `parse_app_site_expression()`, `parse_range_token()`, `normalize_wildcard_domain()`, and `wildcard_domain_to_cp_regex_urls()` (covering hosts, CIDRs, short IP ranges like `10.1.1.1-9`, `tcp/udp/icmp` tokens, DNS sub-domains, wildcard `application-site` regex URLs, and nested group trees).
+`arodonata.cpcrud.expressions` parses concise operator strings into normalized Check Point IPv4/IPv6 object/service dictionaries using `NamingPrefixes` or explicit `<CustomName>:<Value>` overrides (e.g., `MyHost:10.1.1.1`, `MyV6Host:2001:db8::1`, `MyRange:192.168.1.1-3`, `MyNet:10.1.1.0/24`, `MyV6Net:2001:db8::/64`, `MySite:*example.com`, `MyHTTPS:tcp/8443`, `MyPing:icmp/8/0`, `MyPing6:icmp6/128/0`, with collision guards preserving bare IPv6 literals/CIDRs/ranges, `tcp:443`/`udp:53`/`icmp:8:0`/`icmp6:128:0`/`icmpv6:128`, URLs, and colon-containing existing references): `parse_object_expression()`, `parse_service_expression()`, `parse_group_expression()`, `expand_group_expression()`, `parse_app_site_expression()`, `parse_range_token()`, `normalize_wildcard_domain()`, and `wildcard_domain_to_cp_regex_urls()` (covering IPv4/IPv6 hosts, CIDRs, ranges like `10.1.1.1-9` and `2001:db8::1-2001:db8::ff`, `tcp/udp/icmp/icmp6` tokens, DNS sub-domains, wildcard `application-site` regex URLs, and nested group trees).
 
 ### 7. Incremental Group & Rule Cell Deltas (`DiffSafetyError`)
 
@@ -1656,12 +1664,12 @@ Controls what happens when an object with the requested `name` already exists wi
 
 ### `on_ip_conflict`
 
-Controls what happens when no object has the requested `name`, but another object already owns the same IPv4/subnet/range or service port:
+Controls what happens when no object has the requested `name`, but another object already owns the same IPv4/IPv6 address, subnet (`subnet4`/`subnet6`), range, or service port/ICMP tuple (including dual-stack complementary-AF upgrades under `reuse`):
 
 | Value | Behavior |
 | --- | --- |
-| `reuse` (default) | Plans `Outcome.REUSE` and maps `requested_name -> resolved_name` in `Plan.name_resolutions` so downstream groups and rules reference the existing object |
-| `create_new` | Plans `Outcome.CREATE` using convention-compliant `NamingPrefixes` (`Host_<ip>`, `Net_<subnet>_<mask>`, `IPR_<first>-<last>`, `TCP_<port>`, `UDP_<port>`) |
+| `reuse` (default) | Plans `Outcome.REUSE` (or complementary-AF `Outcome.UPDATE` on single-stack objects) and maps `requested_name -> resolved_name` in `Plan.name_resolutions` so downstream groups and rules reference the existing object |
+| `create_new` | Plans `Outcome.CREATE` using convention-compliant `NamingPrefixes` (`Host_<ip>`, `Net_<subnet>_<mask>`, `IPR_<first>-<last>`, `TCP_<port>`, `UDP_<port>`, `ICMP_<type>[_<code>]`, `ICMP6_<type>[_<code>]`, with `:` normalized to `_` for IPv6) |
 | `error` | Plans `Outcome.ERROR` and skips dependent actions |
 
 ## Shorthand Expressions (`arodonata.cpcrud.expressions`)
@@ -1670,15 +1678,17 @@ Controls what happens when no object has the requested `name`, but another objec
 
 | Expression | Resolved Type | Resulting Name | Notes |
 | --- | --- | --- | --- |
-| `10.1.1.1` / `10.1.1.0/24` / `10.1.1.1-9` | `host` / `network` / `address-range` | Generated from `NamingPrefixes` | Standard auto-named network objects |
-| `MyHost:10.1.1.1` | `host` | `MyHost` | Explicit custom-named host (`<CustomName>:<Value>`) |
-| `MyNet:10.1.1.0/24` | `network` | `MyNet` | Explicit custom-named network |
-| `MyRange:192.168.1.1-3` | `address-range` | `MyRange` | Explicit custom-named range (`192.168.1.1`–`192.168.1.3`) |
+| `10.1.1.1` / `2001:db8::1` | `host` | Generated from `NamingPrefixes` | Auto-named IPv4 or RFC-5952 IPv6 host (`Host_2001_db8__1`) |
+| `10.1.1.0/24` / `2001:db8::/64` | `network` | Generated from `NamingPrefixes` | Auto-named IPv4 or IPv6 CIDR network (`Net_2001_db8___64`) |
+| `10.1.1.1-9` / `2001:db8::1-2001:db8::ff` | `address-range` | Generated from `NamingPrefixes` | Auto-named IPv4 or IPv6 address range |
+| `MyHost:10.1.1.1` / `MyV6Host:2001:db8::1` | `host` | `MyHost` / `MyV6Host` | Explicit custom-named host (`<CustomName>:<Value>`) |
+| `MyNet:10.1.1.0/24` / `MyV6Net:2001:db8::/64` | `network` | `MyNet` / `MyV6Net` | Explicit custom-named network |
+| `MyRange:192.168.1.1-3` / `MyV6Rng:2001:db8::1-2001:db8::10` | `address-range` | `MyRange` / `MyV6Rng` | Explicit custom-named IPv4 or IPv6 range |
 | `MySite:*example.com` | `application-site` | `MySite` | Explicit custom-named regex Application/Site |
-| `MyHTTPS:tcp/8443` / `MyPing:icmp/8/0` | `service-tcp` / `service-icmp` | `MyHTTPS` / `MyPing` | Explicit custom-named service (`tcp_8443` also supported) |
+| `MyHTTPS:tcp/8443` / `MyPing:icmp/8/0` / `MyPing6:icmp6/128/0` | `service-tcp` / `service-icmp` / `service-icmp6` | `MyHTTPS` / `MyPing` / `MyPing6` | Explicit custom-named service (`tcp_8443`, `icmpv6:128` also supported) |
 | `AppGrp(MyRange:192.168.1.1-3, Existing_Host, .baidu.com)` | `group` | `AppGrp` | `expand_group_expression()` expands inline custom-named/shorthand dependencies and preserves existing object references |
 
-- **Collision guards**: IPv6 literals (`2001:db8::1`), protocol tokens (`tcp:443`, `udp:53`, `icmp:8`, `icmp:8:0`), URLs (`https://...`), and colon-containing existing object references (whose right-hand side is not a valid IP/CIDR/range/wildcard/service expression) are never misparsed as `<CustomName>:<Value>`.
+- **Collision guards**: Bare IPv6 literals (`2001:db8::1`), IPv6 CIDRs/ranges, protocol tokens (`tcp:443`, `udp:53`, `icmp:8`, `icmp:8:0`, `icmp6:128`, `icmpv6:128:0`), URLs (`https://...`), and colon-containing existing object references (whose right-hand side is not a valid IP/CIDR/range/wildcard/service expression) are never misparsed as `<CustomName>:<Value>`.
 - **Value-first reuse**: Custom-named expressions still honor `on_ip_conflict="reuse"` during planning — if another object already owns the exact IP, subnet, range, port, or URL list, the planner reuses that existing object.
 
 ## Staleness Protection & Execution Options
@@ -2928,6 +2938,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- **primitives,cache,search**: Added IPv6/dual-stack IP interval bounds, RFC-5952 canonicalization (`canonicalize_ipv6`, `canonicalize_ip_str`, `object_ip_bounds`, `parse_ip_interval`), `CPObject`/`CPObjectRecord` persistence for `subnet6`, `mask_length6`, `ipv6_address_first`, and `ipv6_address_last` with additive schema migration and indexes (`ipv6_address`, `subnet6`, `AssetRecord.ipv6_address`), and address-family-isolated IPv6/CIDR/range search and `query_objects`/`describe_objects` filtering (`REQ-CACHE-026`).
+- **cpcrud**: Added full IPv6 and dual-stack `host`/`network`/`address-range` lifecycle support (`subnet6`, `mask-length6`, `ipv6-address-first`/`last`, generic `ip-address`/`subnet` routing), `NamingPrefixes.icmp6` (`"ICMP6_"`) and `format_icmp6()`, IPv6/ICMPv6 shorthand parsing (`parse_object_expression`, `parse_range_token`, `parse_service_expression`, `expand_group_expression`), RFC-5952 value-conflict matching with dual-stack complementary-AF `UPDATE` upgrades (failing closed on conflicting AF or split objects), `nat64`/`nat46` rule support, and compensating `inverse()` rollback (`REQ-CPCRUD-027`, `REQ-CPCRUD-028`).
+- **rulebase,reports,testing**: Added AF-isolated local rulebase IPv6 address/CIDR matching and `icmp`/`icmp6`/`icmpv6`/`icmp/<type>`/`icmp6/<type>` service filtering (`REQ-RULE-014`), `nat-settings.ipv6-address` reference resolution in change reports, and IPv6/dual-stack/`service-icmp6` replay emulator CRUD handling.
+
+### Changed
+
+- **services**: Added `"service-icmp6"` to `DEFAULT_SERVICE_TYPES` so default `refresh_services()` calls synchronize ICMPv6 services alongside `service-tcp`, `service-udp`, `service-icmp`, and `service-group` (`REQ-CACHE-007`).
 
 ## v2.7.7 (2026-12-03)
 

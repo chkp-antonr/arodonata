@@ -25,8 +25,12 @@ from arodonata.cpcrud._planner_helpers import (
     _make_error_action,
     _normalize_verb,
 )
+from arodonata.cpcrud._planner_object_matching import (
+    _find_object_value_matches,
+    _resolve_dual_or_single_value_conflict,
+)
 from arodonata.cpcrud.models import ConflictPolicy, NamingPrefixes, Outcome, PlannedAction
-from arodonata.cpcrud.state_reader import HybridStateReader, StateLookupError, normalize_mask_length
+from arodonata.cpcrud.state_reader import HybridStateReader, StateLookupError
 
 
 @dataclass(slots=True)
@@ -200,67 +204,6 @@ async def _plan_delete_with_where_used(
     )
 
 
-async def _find_object_value_matches(
-    *,
-    mgmt_name: str,
-    domain_name: str,
-    obj_type: str,
-    spec: Mapping[str, Any],
-    prefixes: NamingPrefixes,
-    reader: HybridStateReader,
-) -> tuple[list[CPObject], str | None]:
-    if obj_type == "host":
-        ip_val = (
-            spec.get("ipv4_address")
-            or spec.get("ipv4-address")
-            or spec.get("ip_address")
-            or spec.get("ip-address")
-            or spec.get("ipv6_address")
-            or spec.get("ipv6-address")
-        )
-        if isinstance(ip_val, str) and ip_val.strip():
-            clean_ip = ip_val.strip()
-            matches = await reader.find_objects_by_value(mgmt_name, domain_name, obj_type="host", ip_address=clean_ip)
-            return matches, prefixes.format_host(clean_ip)
-    elif obj_type == "network":
-        sub_val = spec.get("subnet4") or spec.get("subnet")
-        mask_raw = spec.get("mask_length4") if "mask_length4" in spec else spec.get("mask-length4")
-        submask_raw = spec.get("subnet_mask") or spec.get("subnet-mask")
-        norm_mask = normalize_mask_length(mask_raw, submask_raw, strict=True)
-        if isinstance(sub_val, str) and sub_val.strip() and norm_mask is not None:
-            clean_sub = sub_val.strip()
-            matches = await reader.find_objects_by_value(
-                mgmt_name, domain_name, obj_type="network", subnet4=clean_sub, mask_length4=norm_mask
-            )
-            return matches, prefixes.format_network(clean_sub, norm_mask)
-    elif obj_type == "address-range":
-        f_val = spec.get("ipv4_address_first") or spec.get("ipv4-address-first")
-        l_val = spec.get("ipv4_address_last") or spec.get("ipv4-address-last")
-        if isinstance(f_val, str) and f_val.strip() and isinstance(l_val, str) and l_val.strip():
-            f_clean, l_clean = f_val.strip(), l_val.strip()
-            matches = await reader.find_objects_by_value(
-                mgmt_name, domain_name, obj_type="address-range", first_ip=f_clean, last_ip=l_clean
-            )
-            return matches, prefixes.format_address_range(f_clean, l_clean)
-    elif obj_type == "application-site":
-        url_vals = _extract_add_url_list(spec)
-        raw_regex = (
-            spec.get("urls-defined-as-regular-expression")
-            if "urls-defined-as-regular-expression" in spec
-            else spec.get("urls_defined_as_regular_expression")
-        )
-        if url_vals:
-            matches = await reader.find_objects_by_value(
-                mgmt_name,
-                domain_name,
-                obj_type="application-site",
-                url_list=url_vals,
-                urls_defined_as_regular_expression=bool(raw_regex),
-            )
-            return matches, None
-    return [], None
-
-
 async def plan_object_step(
     *,
     action_id: str,
@@ -324,7 +267,7 @@ async def plan_object_step(
                 spec=spec,
             )
 
-        ip_matches, auto_name = await _find_object_value_matches(
+        val_res = await _find_object_value_matches(
             mgmt_name=mgmt_name,
             domain_name=domain_name,
             obj_type=obj_type,
@@ -332,20 +275,22 @@ async def plan_object_step(
             prefixes=prefixes,
             reader=reader,
         )
+        auto_name = val_res.auto_name
         target_create_name = req_name
         extra_create_flags: dict[str, Any] = {}
-        if ip_matches:
-            conflict_act = _plan_value_conflict_action(
+        has_any_match = bool(val_res.v4_matches or val_res.v6_matches or val_res.other_matches)
+        if has_any_match:
+            conflict_act = _resolve_dual_or_single_value_conflict(
                 action_id=action_id,
                 mgmt_name=mgmt_name,
                 domain_name=domain_name,
                 verb=verb,
-                entity_type=obj_type,
+                obj_type=obj_type,
                 req_name=req_name,
-                matched=ip_matches[0],
-                conflict_label="IP/subnet",
+                val_res=val_res,
                 policy=policy,
                 spec=spec,
+                reader=reader,
                 res_map=res_map,
             )
             if conflict_act is not None:
@@ -499,7 +444,12 @@ async def plan_service_step(
                 port_matches = await reader.find_icmp_service(
                     mgmt_name, domain_name, svc_type, icmp_t, icmp_c if isinstance(icmp_c, int) else None
                 )
-                auto_name = prefixes.format_icmp(icmp_t, icmp_c if isinstance(icmp_c, int) else None)
+                icmp_code_opt = icmp_c if isinstance(icmp_c, int) else None
+                auto_name = (
+                    prefixes.format_icmp6(icmp_t, icmp_code_opt)
+                    if svc_type == "service-icmp6"
+                    else prefixes.format_icmp(icmp_t, icmp_code_opt)
+                )
 
         target_create_name = req_name
         extra_flags: dict[str, Any] = {}

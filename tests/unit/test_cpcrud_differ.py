@@ -638,3 +638,79 @@ def test_compute_object_diff_dns_domain_none_is_sub_domain_produces_no_spurious_
     )
     assert "is-sub-domain" in diffs_raw
     assert payload_raw == {"is-sub-domain": True}
+
+
+@pytest.mark.spec("SCN-CPCRUD-027-1", "SCN-CPCRUD-027-2")
+def test_compute_object_diff_ipv6_rfc5952_and_generic_routing() -> None:
+    """SCN-CPCRUD-027-1 & SCN-CPCRUD-027-2: Differ handles IPv6/dual-stack networks/ranges, generic fields, and RFC-5952 normalization."""
+    from arodonata.core.errors import ValidationError
+
+    host6 = CPObject(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="h6-1",
+        name="Host6",
+        type="host",
+        ipv6_address="2001:db8::1",
+    )
+    # Expanded lowercase/uppercase notation matches stored RFC-5952 compressed form with zero diff
+    diffs_h6_same, payload_h6_same = compute_object_diff(
+        {"type": "host", "name": "Host6", "ip-address": "2001:0DB8:0000:0000:0000:0000:0000:0001"},
+        host6,
+    )
+    assert diffs_h6_same == {}
+    assert payload_h6_same == {}
+
+    net6 = CPObject(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="n6-1",
+        name="Net6",
+        type="network",
+        subnet6="2001:db8::",
+        mask_length6=32,
+    )
+    diffs_n6_same, payload_n6_same = compute_object_diff(
+        {"type": "network", "name": "Net6", "subnet": "2001:0DB8::", "mask-length": 32},
+        net6,
+    )
+    assert diffs_n6_same == {}
+    assert payload_n6_same == {}
+
+    diffs_n6_chg, payload_n6_chg = compute_object_diff(
+        {"type": "network", "name": "Net6", "subnet6": "2001:0DB8:1::", "mask-length6": 64},
+        net6,
+    )
+    assert set(diffs_n6_chg.keys()) == {"subnet6", "mask-length6"}
+    assert payload_n6_chg == {"subnet6": "2001:db8:1::", "mask-length6": 64}
+
+    with pytest.raises(ValidationError, match="mask_length6"):
+        compute_object_diff({"type": "network", "name": "Net6", "subnet6": "2001:db8::", "mask-length6": 129}, net6)
+
+    rng6 = CPObject(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="r6-1",
+        name="Range6",
+        type="address-range",
+        ipv6_address_first="2001:db8::1",
+        ipv6_address_last="2001:db8::ff",
+    )
+    diffs_r6_same, payload_r6_same = compute_object_diff(
+        {
+            "type": "address-range",
+            "name": "Range6",
+            "ip-address-first": "2001:0DB8::1",
+            "ip-address-last": "2001:0db8::00ff",
+        },
+        rng6,
+    )
+    assert diffs_r6_same == {}
+    assert payload_r6_same == {}
+
+    diffs_r6_chg, payload_r6_chg = compute_object_diff(
+        {"type": "address-range", "name": "Range6", "ipv6-address-last": "2001:0db8::01ff"},
+        rng6,
+    )
+    assert set(diffs_r6_chg.keys()) == {"ipv6-address-last"}
+    assert payload_r6_chg == {"ipv6-address-last": "2001:db8::1ff"}

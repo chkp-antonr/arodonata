@@ -7,6 +7,7 @@ making any network or database calls.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 from pathlib import Path
 from typing import Any
@@ -146,7 +147,21 @@ def _validate_semantic_rules(parsed: dict[str, Any]) -> list[str]:
                 elif "services" in path_prefix:
                     item_type = "service-tcp"
             verb = _resolve_rule_semantic_verb(item)
-            if item_type == "application-site":
+            if item_type == "network":
+                gen_mask = item.get("mask_length") if "mask_length" in item else item.get("mask-length")
+                if isinstance(gen_mask, int) and not isinstance(gen_mask, bool) and gen_mask > 32:
+                    has_v6_sub = bool(str(item.get("subnet6") or "").strip())
+                    raw_gen_sub = str(item.get("subnet") or "").strip()
+                    is_v4_only = bool(str(item.get("subnet4") or "").strip()) and not has_v6_sub
+                    if raw_gen_sub and not has_v6_sub:
+                        try:
+                            if ipaddress.ip_address(raw_gen_sub).version == 4:
+                                is_v4_only = True
+                        except ValueError:
+                            pass
+                    if is_v4_only:
+                        errors.append(f"{path_prefix}[{idx}]: IPv4 network prefix length {gen_mask} exceeds 32.")
+            elif item_type == "application-site":
                 if verb == "add":
                     raw_urls = item.get("url-list") if "url-list" in item else item.get("url_list")
                     if isinstance(raw_urls, list):

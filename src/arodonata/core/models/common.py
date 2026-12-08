@@ -32,6 +32,7 @@ DEFAULT_SERVICE_TYPES: tuple[str, ...] = (
     "service-tcp",
     "service-udp",
     "service-icmp",
+    "service-icmp6",
     "service-group",
 )
 

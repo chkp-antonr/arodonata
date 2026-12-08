@@ -731,3 +731,99 @@ async def test_hybrid_state_reader_fresh_local_cache_falls_back_to_global_cache_
         assert any(cmd == "show-dns-domain" and dom == "Corp" for _, cmd, _, dom in api.calls)
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-027-2", "SCN-CPCRUD-027-3")
+@pytest.mark.asyncio
+async def test_hybrid_state_reader_ipv6_value_lookups_and_mask_validation() -> None:
+    """SCN-CPCRUD-027-2 & SCN-CPCRUD-027-3: Cold IPv6 value lookups canonicalize RFC-5952 before querying and match stored records."""
+    from arodonata.core.errors import ValidationError
+
+    assert normalize_mask_length(64, ip_version=6) == 64
+    assert normalize_mask_length("128", ip_version=6) == 128
+    with pytest.raises(ValidationError, match="mask_length6"):
+        normalize_mask_length(129, strict=True, ip_version=6)
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = ReaderFakeApi()
+    orig_query = api.api_query
+
+    async def ipv6_query(
+        mgmt_name: str,
+        command: str,
+        *,
+        domain: str | None = None,
+        details_level: str = "standard",
+        payload: dict[str, Any] | None = None,
+        sid: str | None = None,
+        server_ip: str | None = None,
+        limit: int = 300,
+    ) -> ApiQueryResult:
+        api.queries.append((mgmt_name, command, domain))
+        api.query_payloads.append(dict(payload or {}))
+        if command == "show-objects":
+            obj_type = (payload or {}).get("type")
+            flt = str((payload or {}).get("filter") or "")
+            if obj_type == "host" and flt == "2001:db8::1":
+                return ApiQueryResult(
+                    success=True,
+                    objects=[{"uid": "h6-1", "name": "Host6_1", "type": "host", "ipv6-address": "2001:db8::1"}],
+                    total=1,
+                )
+            if obj_type == "network" and flt == "2001:db8::":
+                return ApiQueryResult(
+                    success=True,
+                    objects=[
+                        {
+                            "uid": "n6-1",
+                            "name": "Net6_1",
+                            "type": "network",
+                            "subnet6": "2001:db8::",
+                            "mask-length6": 32,
+                        }
+                    ],
+                    total=1,
+                )
+            if obj_type == "address-range" and flt == "2001:db8::10":
+                return ApiQueryResult(
+                    success=True,
+                    objects=[
+                        {
+                            "uid": "r6-1",
+                            "name": "Rng6_1",
+                            "type": "address-range",
+                            "ipv6-address-first": "2001:db8::10",
+                            "ipv6-address-last": "2001:db8::20",
+                        }
+                    ],
+                    total=1,
+                )
+        return await orig_query(
+            mgmt_name,
+            command,
+            domain=domain,
+            details_level=details_level,
+            payload=payload,
+            sid=sid,
+            server_ip=server_ip,
+            limit=limit,
+        )
+
+    api.api_query = ipv6_query  # type: ignore[method-assign]
+    reader = HybridStateReader(api=api, cache=cache)
+    try:
+        h_hit = await reader.find_host_by_ip("mds1", "Corp", "2001:0DB8:0000::1")
+        assert [h.name for h in h_hit] == ["Host6_1"]
+        assert api.query_payloads[-1]["filter"] == "2001:db8::1"
+
+        n_hit = await reader.find_network_by_subnet6("mds1", "Corp", "2001:0db8::0", 32)
+        assert [n.name for n in n_hit] == ["Net6_1"]
+        assert api.query_payloads[-1]["filter"] == "2001:db8::"
+
+        r_hit = await reader.find_address_range_by_bounds("mds1", "Corp", "2001:0DB8::10", "2001:0db8::20")
+        assert [r.name for r in r_hit] == ["Rng6_1"]
+        assert api.query_payloads[-1]["filter"] == "2001:db8::10"
+    finally:
+        await db.close()

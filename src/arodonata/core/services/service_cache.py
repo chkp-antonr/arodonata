@@ -2,7 +2,7 @@
 
 Provides:
 - Paired `await refresh_services(...)` and `stream_refresh_services(...)` methods for `arodonata_services`.
-- Default tracked service types `DEFAULT_SERVICE_TYPES = ("service-tcp", "service-udp", "service-icmp", "service-group")`.
+- Default tracked service types `DEFAULT_SERVICE_TYPES = ("service-tcp", "service-udp", "service-icmp", "service-icmp6", "service-group")`.
 - On-demand syncing of additional types via `types=[...]` (e.g. `types=["service-other"]`) using
   type-scoped replacement (`CachePort.replace_domain_services`) without wiping other cached service types.
 - `"smart-fast"` incremental sync via `show-changes` with automatic fallback to type-scoped reload.

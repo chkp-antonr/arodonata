@@ -180,7 +180,7 @@ async def _seed_fresh_cache(
                 status="ok",
             )
         )
-    for svc_type in ("service-tcp", "service-udp", "service-icmp", "service-group"):
+    for svc_type in ("service-tcp", "service-udp", "service-icmp", "service-icmp6", "service-group"):
         await cache.upsert_sync_state(
             DomainSyncState(
                 mgmt_name="mds1",
@@ -3059,5 +3059,383 @@ async def test_planner_recognizes_inherited_global_dns_domain_when_local_cache_i
         assert plan_upd.actions[0].outcome == Outcome.ERROR
         assert plan_upd.actions[0].command is None
         assert "read-only inherited Global" in (plan_upd.actions[0].error or "")
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-027-1", "SCN-CPCRUD-027-2")
+@pytest.mark.asyncio
+async def test_planner_ipv6_generic_routing_virtual_overlay_rfc5952_and_inverse() -> None:
+    """SCN-CPCRUD-027-1 & SCN-CPCRUD-027-2: Generic routing, intra-plan virtual overlay, RFC-5952 UNCHANGED/value match, and inverse."""
+    from arodonata.cpcrud.inverse import build_inverse_template
+    from arodonata.cpcrud.validator import validate_template
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+
+    existing_objs = [
+        CPObject.from_cp_dict(
+            "mds1",
+            "Corp",
+            {
+                "uid": "u-h6-exist",
+                "name": "Existing_Host6",
+                "type": "host",
+                "ipv6-address": "2001:db8::1",
+            },
+        ),
+        CPObject.from_cp_dict(
+            "mds1",
+            "Corp",
+            {
+                "uid": "u-n6-exist",
+                "name": "Existing_Net6",
+                "type": "network",
+                "subnet6": "2001:db8::",
+                "mask-length6": 32,
+            },
+        ),
+        CPObject.from_cp_dict(
+            "mds1",
+            "Corp",
+            {
+                "uid": "u-r6-exist",
+                "name": "Existing_Rng6",
+                "type": "address-range",
+                "ipv6-address-first": "2001:db8::10",
+                "ipv6-address-last": "2001:db8::20",
+            },
+        ),
+    ]
+    await _seed_fresh_cache(cache, objects=existing_objs, session_uid=api.published_uid)
+    planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")
+
+    try:
+        tpl = {
+            "version": 1,
+            "mgmt_name": "mds1",
+            "domain": "Corp",
+            "on_ip_conflict": "reuse",
+            "objects": [
+                # Expanded RFC-5952 name-matched -> UNCHANGED
+                {"type": "host", "name": "Existing_Host6", "ip-address": "2001:0DB8:0000::1"},
+                {"type": "network", "name": "Existing_Net6", "subnet": "2001:0DB8::0", "mask-length": 32},
+                # Expanded value-conflict match -> REUSE
+                {"type": "host", "name": "Alias_Host6", "ipv6-address": "2001:0db8::0001"},
+                {
+                    "type": "address-range",
+                    "name": "Alias_Rng6",
+                    "ip-address-first": "2001:0DB8::10",
+                    "ip-address-last": "2001:0db8::0020",
+                },
+                # Create via generic fields, then update in same template via virtual overlay
+                {
+                    "type": "network",
+                    "name": "New_Gen_Net6",
+                    "subnet": "2001:0db8:99::",
+                    "mask-length": 48,
+                },
+                {
+                    "operation": "set",
+                    "type": "network",
+                    "name": "New_Gen_Net6",
+                    "subnet": "2001:0DB8:99::0",
+                    "mask-length": 48,
+                    "comments": "unchanged-ip-only-comment",
+                },
+                {
+                    "type": "address-range",
+                    "name": "New_Gen_Rng6",
+                    "ip-address-first": "2001:0DB8:5::1",
+                    "ip-address-last": "2001:0DB8:5::ff",
+                },
+            ],
+        }
+        assert validate_template(tpl) == []
+        plan = await planner.decide(tpl)
+        a_h6, a_n6, a_alias_h6, a_alias_r6, a_create_n6, a_set_n6, a_create_r6 = plan.actions
+
+        assert a_h6.outcome == Outcome.UNCHANGED
+        assert a_n6.outcome == Outcome.UNCHANGED
+        assert a_alias_h6.outcome == Outcome.REUSE
+        assert a_alias_h6.resolved_name == "Existing_Host6"
+        assert a_alias_r6.outcome == Outcome.REUSE
+        assert a_alias_r6.resolved_name == "Existing_Rng6"
+
+        assert a_create_n6.outcome == Outcome.CREATE
+        assert a_create_n6.payload["subnet6"] == "2001:db8:99::"
+        assert a_create_n6.payload["mask-length6"] == 48
+
+        # Virtual overlay preserved subnet6/mask-length6 so set only diffs comments
+        assert a_set_n6.outcome == Outcome.UPDATE
+        assert list(a_set_n6.diffs.keys()) == ["comments"]
+        assert a_set_n6.prior_state is not None
+        assert a_set_n6.prior_state["subnet6"] == "2001:db8:99::"
+        assert a_set_n6.prior_state["mask-length6"] == 48
+
+        assert a_create_r6.outcome == Outcome.CREATE
+        assert a_create_r6.payload["ipv6-address-first"] == "2001:db8:5::1"
+        assert a_create_r6.payload["ipv6-address-last"] == "2001:db8:5::ff"
+
+        inv = build_inverse_template(plan)
+        assert validate_template(inv) == []
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-027-3", "SCN-CPCRUD-028-2")
+@pytest.mark.asyncio
+async def test_planner_dual_stack_complementary_af_upgrade_and_service_icmp6_naming() -> None:
+    """SCN-CPCRUD-027-3 & SCN-CPCRUD-028-2: Dual-stack value match upgrades empty complementary AF, fails closed on conflict/split, and auto-names service-icmp6 with ICMP6_."""
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+
+    seeded_objs = [
+        CPObject.from_cp_dict(
+            "mds1",
+            "Corp",
+            {"uid": "u-h-v4", "name": "Host_v4Only", "type": "host", "ipv4-address": "10.10.1.1"},
+        ),
+        CPObject.from_cp_dict(
+            "mds1",
+            "Corp",
+            {
+                "uid": "u-n-v6",
+                "name": "Net_v6Only",
+                "type": "network",
+                "subnet6": "2001:db8:10::",
+                "mask-length6": 48,
+            },
+        ),
+        CPObject.from_cp_dict(
+            "mds1",
+            "Corp",
+            {
+                "uid": "u-r-v4",
+                "name": "Rng_v4Only",
+                "type": "address-range",
+                "ipv4-address-first": "10.10.2.1",
+                "ipv4-address-last": "10.10.2.50",
+            },
+        ),
+        # Object already holding conflicting IPv6
+        CPObject.from_cp_dict(
+            "mds1",
+            "Corp",
+            {
+                "uid": "u-h-conflict",
+                "name": "Host_Conflict",
+                "type": "host",
+                "ipv4-address": "10.10.3.1",
+                "ipv6-address": "2001:db8:3::99",
+            },
+        ),
+        # Split match across two distinct objects
+        CPObject.from_cp_dict(
+            "mds1",
+            "Corp",
+            {"uid": "u-split-v4", "name": "Split_v4", "type": "host", "ipv4-address": "10.10.4.1"},
+        ),
+        CPObject.from_cp_dict(
+            "mds1",
+            "Corp",
+            {"uid": "u-split-v6", "name": "Split_v6", "type": "host", "ipv6-address": "2001:db8:4::1"},
+        ),
+        # Inherited Global object viewed from Corp
+        CPObject.from_cp_dict(
+            "mds1",
+            "Corp",
+            {
+                "uid": "u-glob-v4",
+                "name": "Glob_Host_v4",
+                "type": "host",
+                "ipv4-address": "10.250.0.1",
+                "domain": {"name": "Global"},
+            },
+        ),
+    ]
+    seeded_svcs = [
+        CPService.from_cp_dict(
+            "mds1",
+            "Corp",
+            {
+                "uid": "u-icmp6-orig",
+                "name": "Existing_Ping6",
+                "type": "service-icmp6",
+                "icmp-type": 128,
+                "icmp-code": 0,
+            },
+        )
+    ]
+    await _seed_fresh_cache(cache, objects=seeded_objs, services=seeded_svcs, session_uid=api.published_uid)
+    planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")
+
+    try:
+        # 1. Dual-stack upgrades on host (v4->dual), network (v6->dual), address-range (v4->dual) + res_map in group
+        plan_up = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_ip_conflict": "reuse",
+                "on_name_conflict": "update",
+                "objects": [
+                    {
+                        "type": "host",
+                        "name": "Requested_DS_Host",
+                        "new-name": "Host_DualUpgraded",
+                        "ipv4-address": "10.10.1.1",
+                        "ipv6-address": "2001:0DB8:1::1",
+                        "comments": "upgraded",
+                        "color": "blue",
+                    },
+                    {
+                        "type": "network",
+                        "name": "Requested_DS_Net",
+                        "subnet4": "10.10.10.0",
+                        "mask-length4": 24,
+                        "subnet6": "2001:db8:10::",
+                        "mask-length6": 48,
+                    },
+                    {
+                        "type": "address-range",
+                        "name": "Requested_DS_Rng",
+                        "ipv4-address-first": "10.10.2.1",
+                        "ipv4-address-last": "10.10.2.50",
+                        "ipv6-address-first": "2001:db8:2::1",
+                        "ipv6-address-last": "2001:db8:2::50",
+                    },
+                ],
+                "groups": [
+                    {
+                        "type": "group",
+                        "name": "DualGrp",
+                        "members": ["Requested_DS_Host", "Requested_DS_Net", "Requested_DS_Rng"],
+                    }
+                ],
+            }
+        )
+        act_h, act_n, act_r, act_g = plan_up.actions
+        assert act_h.outcome == Outcome.UPDATE
+        assert act_h.command == "set-host"
+        assert act_h.payload["uid"] == "u-h-v4"
+        assert act_h.payload["new-name"] == "Host_DualUpgraded"
+        assert act_h.payload["ipv6-address"] == "2001:db8:1::1"
+        assert act_h.payload["comments"] == "upgraded"
+        assert act_h.payload["color"] == "blue"
+        assert act_h.prior_state is not None and act_h.prior_state["name"] == "Host_v4Only"
+
+        assert act_n.outcome == Outcome.UPDATE
+        assert act_n.command == "set-network"
+        assert act_n.payload["subnet4"] == "10.10.10.0"
+        assert act_n.payload["mask-length4"] == 24
+
+        assert act_r.outcome == Outcome.UPDATE
+        assert act_r.command == "set-address-range"
+        assert act_r.payload["ipv6-address-first"] == "2001:db8:2::1"
+        assert act_r.payload["ipv6-address-last"] == "2001:db8:2::50"
+
+        assert act_g.outcome == Outcome.CREATE
+        assert act_g.payload["members"] == ["Host_DualUpgraded", "Net_v6Only", "Rng_v4Only"]
+
+        # 2. Respects on_name_conflict="reuse" / "error" and Global read-only protection
+        plan_reuse_name = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_ip_conflict": "reuse",
+                "on_name_conflict": "reuse",
+                "objects": [
+                    {
+                        "type": "host",
+                        "name": "Requested_DS_Host2",
+                        "ipv4-address": "10.10.1.1",
+                        "ipv6-address": "2001:db8:1::2",
+                    }
+                ],
+            }
+        )
+        assert plan_reuse_name.actions[0].outcome == Outcome.REUSE
+
+        plan_err_name = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_ip_conflict": "reuse",
+                "on_name_conflict": "error",
+                "objects": [
+                    {
+                        "type": "host",
+                        "name": "Requested_DS_Host3",
+                        "ipv4-address": "10.10.1.1",
+                        "ipv6-address": "2001:db8:1::2",
+                    }
+                ],
+            }
+        )
+        assert plan_err_name.actions[0].outcome == Outcome.ERROR
+
+        plan_glob = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_ip_conflict": "reuse",
+                "on_name_conflict": "update",
+                "objects": [
+                    {
+                        "type": "host",
+                        "name": "Requested_Glob_DS",
+                        "ipv4-address": "10.250.0.1",
+                        "ipv6-address": "2001:db8:250::1",
+                    }
+                ],
+            }
+        )
+        assert plan_glob.actions[0].outcome == Outcome.ERROR
+        assert "Global" in (plan_glob.actions[0].error or "")
+
+        # 3. Conflicting non-empty complementary AF and split-object match fail closed
+        plan_fail = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_ip_conflict": "reuse",
+                "objects": [
+                    {
+                        "type": "host",
+                        "name": "Try_Conflict",
+                        "ipv4-address": "10.10.3.1",
+                        "ipv6-address": "2001:db8:3::1",
+                    },
+                    {
+                        "type": "host",
+                        "name": "Try_Split",
+                        "ipv4-address": "10.10.4.1",
+                        "ipv6-address": "2001:db8:4::1",
+                    },
+                ],
+            }
+        )
+        assert plan_fail.actions[0].outcome == Outcome.ERROR
+        assert "conflicting IPv6" in (plan_fail.actions[0].error or "")
+        assert plan_fail.actions[1].outcome == Outcome.ERROR
+        assert "distinct" in (plan_fail.actions[1].error or "")
+
+        # 4. service-icmp6 conflict under create_new auto-names with ICMP6_
+        plan_icmp6 = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_ip_conflict": "create_new",
+                "services": [
+                    {"type": "service-icmp6", "name": "Custom_Ping6", "icmp-type": 128, "icmp-code": 0},
+                ],
+            }
+        )
+        assert plan_icmp6.actions[0].outcome == Outcome.CREATE
+        assert plan_icmp6.actions[0].resolved_name == "ICMP6_128_0"
     finally:
         await db.close()

@@ -19,6 +19,14 @@ from arodonata.core.models.rulebase import (
     ThreatRuleEntry,
 )
 from arodonata.core.models.services import CPService
+from arodonata.core.primitives import canonicalize_ip_str
+from arodonata.cpcrud._state_reader_constants import (
+    extract_host_ips,
+    extract_network_subnets,
+    extract_range_bounds,
+    normalize_app_site_url_key,
+    normalize_mask_length,
+)
 from arodonata.cpcrud.models import FieldChange
 from arodonata.cpcrud.rule_identity import (
     RuleEntryUnion,
@@ -28,7 +36,6 @@ from arodonata.cpcrud.rule_identity import (
     normalize_nat_traffic_ref,
     normalize_traffic_list,
 )
-from arodonata.cpcrud.state_reader import normalize_app_site_url_key, normalize_mask_length
 
 
 class DiffSafetyError(ValidationError):
@@ -114,32 +121,24 @@ def _diff_host(
     diffs: dict[str, FieldChange],
     update_payload: dict[str, Any],
 ) -> None:
-    req_ipv4 = (
-        desired.get("ipv4_address")
-        or desired.get("ipv4-address")
-        or desired.get("ip_address")
-        or desired.get("ip-address")
-    )
-    if isinstance(req_ipv4, str) and req_ipv4.strip():
-        clean_ip = req_ipv4.strip()
-        if clean_ip != existing.ipv4_address:
-            diffs["ipv4-address"] = FieldChange(
-                field="ipv4-address",
-                old_value=existing.ipv4_address,
-                new_value=clean_ip,
-            )
-            update_payload["ipv4-address"] = clean_ip
+    req_ipv4, req_ipv6 = extract_host_ips(desired)
+    if req_ipv4 is not None and req_ipv4 != existing.ipv4_address:
+        diffs["ipv4-address"] = FieldChange(
+            field="ipv4-address",
+            old_value=existing.ipv4_address,
+            new_value=req_ipv4,
+        )
+        update_payload["ipv4-address"] = req_ipv4
 
-    req_ipv6 = desired.get("ipv6_address") or desired.get("ipv6-address")
-    if isinstance(req_ipv6, str) and req_ipv6.strip():
-        clean_ip6 = req_ipv6.strip()
-        if clean_ip6 != existing.ipv6_address:
+    if req_ipv6 is not None:
+        exist_ip6 = canonicalize_ip_str(existing.ipv6_address) or None
+        if req_ipv6 != exist_ip6:
             diffs["ipv6-address"] = FieldChange(
                 field="ipv6-address",
                 old_value=existing.ipv6_address,
-                new_value=clean_ip6,
+                new_value=req_ipv6,
             )
-            update_payload["ipv6-address"] = clean_ip6
+            update_payload["ipv6-address"] = req_ipv6
 
 
 def _diff_network(
@@ -148,28 +147,46 @@ def _diff_network(
     diffs: dict[str, FieldChange],
     update_payload: dict[str, Any],
 ) -> None:
-    req_sub = desired.get("subnet4") or desired.get("subnet")
-    if isinstance(req_sub, str) and req_sub.strip():
-        clean_sub = req_sub.strip()
-        if clean_sub != existing.subnet4:
-            diffs["subnet4"] = FieldChange(
-                field="subnet4",
-                old_value=existing.subnet4,
-                new_value=clean_sub,
-            )
-            update_payload["subnet4"] = clean_sub
+    req_sub4, norm_req_m4, req_sub6, norm_req_m6 = extract_network_subnets(
+        desired,
+        existing=existing,
+        strict_mask=True,
+    )
+    if req_sub4 is not None and req_sub4 != existing.subnet4:
+        diffs["subnet4"] = FieldChange(
+            field="subnet4",
+            old_value=existing.subnet4,
+            new_value=req_sub4,
+        )
+        update_payload["subnet4"] = req_sub4
 
-    req_mask = desired.get("mask_length4") if "mask_length4" in desired else desired.get("mask-length4")
-    req_submask = desired.get("subnet_mask") or desired.get("subnet-mask")
-    norm_req_mask = normalize_mask_length(req_mask, req_submask, strict=True)
-    norm_exist_mask = normalize_mask_length(existing.mask_length4, existing.subnet_mask)
-    if norm_req_mask is not None and norm_req_mask != norm_exist_mask:
+    norm_exist_m4 = normalize_mask_length(existing.mask_length4, existing.subnet_mask)
+    if norm_req_m4 is not None and norm_req_m4 != norm_exist_m4:
         diffs["mask-length4"] = FieldChange(
             field="mask-length4",
-            old_value=norm_exist_mask,
-            new_value=norm_req_mask,
+            old_value=norm_exist_m4,
+            new_value=norm_req_m4,
         )
-        update_payload["mask-length4"] = norm_req_mask
+        update_payload["mask-length4"] = norm_req_m4
+
+    if req_sub6 is not None:
+        exist_sub6 = canonicalize_ip_str(existing.subnet6) or None
+        if req_sub6 != exist_sub6:
+            diffs["subnet6"] = FieldChange(
+                field="subnet6",
+                old_value=existing.subnet6,
+                new_value=req_sub6,
+            )
+            update_payload["subnet6"] = req_sub6
+
+    norm_exist_m6 = normalize_mask_length(existing.mask_length6, ip_version=6)
+    if norm_req_m6 is not None and norm_req_m6 != norm_exist_m6:
+        diffs["mask-length6"] = FieldChange(
+            field="mask-length6",
+            old_value=norm_exist_m6,
+            new_value=norm_req_m6,
+        )
+        update_payload["mask-length6"] = norm_req_m6
 
 
 def _diff_address_range(
@@ -178,27 +195,42 @@ def _diff_address_range(
     diffs: dict[str, FieldChange],
     update_payload: dict[str, Any],
 ) -> None:
-    req_first = desired.get("ipv4_address_first") or desired.get("ipv4-address-first")
-    if isinstance(req_first, str) and req_first.strip():
-        clean_first = req_first.strip()
-        if clean_first != existing.ipv4_address_first:
-            diffs["ipv4-address-first"] = FieldChange(
-                field="ipv4-address-first",
-                old_value=existing.ipv4_address_first,
-                new_value=clean_first,
-            )
-            update_payload["ipv4-address-first"] = clean_first
+    req_first4, req_last4, req_first6, req_last6 = extract_range_bounds(desired)
+    if req_first4 is not None and req_first4 != existing.ipv4_address_first:
+        diffs["ipv4-address-first"] = FieldChange(
+            field="ipv4-address-first",
+            old_value=existing.ipv4_address_first,
+            new_value=req_first4,
+        )
+        update_payload["ipv4-address-first"] = req_first4
 
-    req_last = desired.get("ipv4_address_last") or desired.get("ipv4-address-last")
-    if isinstance(req_last, str) and req_last.strip():
-        clean_last = req_last.strip()
-        if clean_last != existing.ipv4_address_last:
-            diffs["ipv4-address-last"] = FieldChange(
-                field="ipv4-address-last",
-                old_value=existing.ipv4_address_last,
-                new_value=clean_last,
+    if req_last4 is not None and req_last4 != existing.ipv4_address_last:
+        diffs["ipv4-address-last"] = FieldChange(
+            field="ipv4-address-last",
+            old_value=existing.ipv4_address_last,
+            new_value=req_last4,
+        )
+        update_payload["ipv4-address-last"] = req_last4
+
+    if req_first6 is not None:
+        exist_first6 = canonicalize_ip_str(existing.ipv6_address_first) or None
+        if req_first6 != exist_first6:
+            diffs["ipv6-address-first"] = FieldChange(
+                field="ipv6-address-first",
+                old_value=existing.ipv6_address_first,
+                new_value=req_first6,
             )
-            update_payload["ipv4-address-last"] = clean_last
+            update_payload["ipv6-address-first"] = req_first6
+
+    if req_last6 is not None:
+        exist_last6 = canonicalize_ip_str(existing.ipv6_address_last) or None
+        if req_last6 != exist_last6:
+            diffs["ipv6-address-last"] = FieldChange(
+                field="ipv6-address-last",
+                old_value=existing.ipv6_address_last,
+                new_value=req_last6,
+            )
+            update_payload["ipv6-address-last"] = req_last6
 
 
 def _diff_application_site(

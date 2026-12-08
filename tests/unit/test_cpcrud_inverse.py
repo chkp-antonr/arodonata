@@ -663,3 +663,61 @@ def test_inverse_restores_empty_description_and_additional_categories_on_update(
     assert rev["operation"] == "set"
     assert rev["description"] == ""
     assert rev["additional-categories"] == []
+
+
+@pytest.mark.spec("SCN-CPCRUD-027-1")
+def test_inverse_preserves_ipv6_network_and_range_fields() -> None:
+    """SCN-CPCRUD-027-1: build_inverse_template preserves subnet6, mask-length6, and ipv6-address-first/last on rollback."""
+    from arodonata.cpcrud.inverse import build_inverse_template
+    from arodonata.cpcrud.models import Outcome, Plan, PlannedAction
+
+    plan = Plan(
+        actions=[
+            PlannedAction(
+                action_id="act-upd-net6",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                operation="set",
+                object_type="network",
+                name="Net6",
+                target_uid="u-n6",
+                outcome=Outcome.UPDATE,
+                payload={"uid": "u-n6", "subnet6": "2001:db8:2::", "mask-length6": 64},
+                prior_state={
+                    "uid": "u-n6",
+                    "name": "Net6",
+                    "type": "network",
+                    "subnet4": "10.1.0.0",
+                    "mask-length4": 24,
+                    "subnet6": "2001:db8:1::",
+                    "mask-length6": 48,
+                },
+            ),
+            PlannedAction(
+                action_id="act-del-rng6",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                operation="delete",
+                object_type="address-range",
+                name="Rng6",
+                target_uid="u-r6",
+                outcome=Outcome.DELETE,
+                payload={"uid": "u-r6"},
+                prior_state={
+                    "uid": "u-r6",
+                    "name": "Rng6",
+                    "type": "address-range",
+                    "ipv6-address-first": "2001:db8::1",
+                    "ipv6-address-last": "2001:db8::ff",
+                },
+            ),
+        ]
+    )
+
+    inv = build_inverse_template(plan)
+    assert validate_template(inv) == []
+    by_type = {op["type"]: op for op in inv["objects"]}
+    assert by_type["network"]["subnet6"] == "2001:db8:1::"
+    assert by_type["network"]["mask-length6"] == 48
+    assert by_type["address-range"]["ipv6-address-first"] == "2001:db8::1"
+    assert by_type["address-range"]["ipv6-address-last"] == "2001:db8::ff"

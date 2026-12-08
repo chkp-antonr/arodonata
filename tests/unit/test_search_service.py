@@ -2028,3 +2028,285 @@ async def test_local_cache_query_sql_pushdown_exists_probe_and_scan_cap() -> Non
             await search.describe_objects(mgmt_name="mds1")
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-026-2")
+@pytest.mark.asyncio
+async def test_search_objects_ipv6_dual_stack_assets_and_af_isolation() -> None:
+    """SCN-CACHE-026-2: Search matches IPv6 hosts/CIDRs/ranges/wildcards/assets with RFC-5952 normalization and strict AF isolation."""
+    assert classify_search_term("2001:0DB8::1").kind == "ipv6"
+    assert classify_search_term("[2001:db8::1]").kind == "ipv6"
+    assert classify_search_term("2001:db8::/32").kind == "cidr"
+    assert classify_search_term("2001:db8::1-2001:db8::ff").kind == "range"
+    assert classify_search_term("10.0.0.1-2001:db8::1").kind == "name"
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    api = SearchFakeApi()
+
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    domain_service = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+    domain_service.tracker.mark_refreshed("mds1")
+    await cache.upsert_domains(
+        [DomainInfo(mgmt_name="mds1", uid="d1", name="Corp", active_ip="10.1.0.1", active_mds_ip="10.0.0.1")]
+    )
+
+    coordinator = DomainSyncCoordinator(
+        settings=settings,
+        api=api,
+        cache=cache,
+        lock_port=lock_port,
+        domain_service=domain_service,
+    )
+    obj_service = ObjectService(settings=settings, api=api, cache=cache, coordinator=coordinator)
+    svc_service = ServiceCacheService(settings=settings, api=api, cache=cache, coordinator=coordinator)
+    search_service = SearchService(cache=cache, object_service=obj_service, service_cache=svc_service)
+
+    await cache.replace_domain_objects(
+        "mds1",
+        "Corp",
+        [
+            CPObject(
+                uid="u-h4",
+                name="Host_v4_Only",
+                type="host",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                ipv4_address="10.0.0.1",
+            ),
+            CPObject(
+                uid="u-h6",
+                name="Host_v6_Only",
+                type="host",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                ipv6_address="2001:db8::1",
+            ),
+            CPObject(
+                uid="u-hds",
+                name="Host_Dual",
+                type="host",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                ipv4_address="10.0.0.2",
+                ipv6_address="2001:db8::2",
+            ),
+            CPObject(
+                uid="u-n6",
+                name="Net_v6",
+                type="network",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                subnet6="2001:db8::",
+                mask_length6=32,
+            ),
+            CPObject(
+                uid="u-n96",
+                name="Net_v6_Slash96",
+                type="network",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                subnet6="::",
+                mask_length6=96,
+            ),
+            CPObject(
+                uid="u-r6",
+                name="Range_v6",
+                type="address-range",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                ipv6_address_first="2001:db8::10",
+                ipv6_address_last="2001:db8::20",
+            ),
+        ],
+        types=["host", "network", "address-range"],
+    )
+    await cache.replace_domain_assets(
+        "mds1",
+        "Corp",
+        [
+            Asset(
+                uid="gw-v6",
+                name="GW_IPv6",
+                type="simple-gateway",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                ipv4_address="192.0.2.1",
+                interfaces=[
+                    {"name": "eth0", "ipv4-address": "192.0.2.1"},
+                    {"name": "eth1", "ipv6-address": "2001:db8:cafe::1"},
+                ],
+            )
+        ],
+    )
+
+    try:
+        # Expanded IPv6 query matches compressed host, containing net6, and NOT IPv4 objects
+        res_exp = await search_service.search_objects(
+            "2001:0DB8:0000:0000:0000:0000:0000:0001",
+            mgmt_name="mds1",
+            domains=["Corp"],
+            cache_mode="cache",
+        )
+        assert {m.name for m in res_exp.matches} == {"Host_v6_Only", "Net_v6"}
+
+        # exact_match=True matches only the exact host/IPv6 literal, not containing /32 network
+        res_exact = await search_service.search_objects(
+            "2001:0DB8::1",
+            mgmt_name="mds1",
+            domains=["Corp"],
+            exact_match=True,
+            cache_mode="cache",
+        )
+        assert {m.name for m in res_exact.matches} == {"Host_v6_Only"}
+
+        # IPv6 CIDR matches IPv6 host, dual-stack host, net6, range6
+        res_cidr = await search_service.search_objects(
+            "2001:db8::/32",
+            mgmt_name="mds1",
+            domains=["Corp"],
+            cache_mode="cache",
+        )
+        assert {m.name for m in res_cidr.matches} == {"Host_v6_Only", "Host_Dual", "Net_v6", "Range_v6"}
+
+        # IPv6 range matches overlapping net6 and range6
+        res_rng = await search_service.search_objects(
+            "2001:db8::15-2001:db8::18",
+            mgmt_name="mds1",
+            domains=["Corp"],
+            cache_mode="cache",
+        )
+        assert {m.name for m in res_rng.matches} == {"Net_v6", "Range_v6"}
+
+        # Wildcard matches IPv6 string fields
+        res_wild = await search_service.search_objects(
+            "2001:db8::*",
+            mgmt_name="mds1",
+            domains=["Corp"],
+            cache_mode="cache",
+        )
+        assert {"Host_v6_Only", "Host_Dual", "Net_v6", "Range_v6"} <= {m.name for m in res_wild.matches}
+
+        # Asset interface ipv6-address search
+        res_asset = await search_service.search_objects(
+            "2001:0db8:cafe::1",
+            mgmt_name="mds1",
+            domains=["Corp"],
+            types=["gateway"],
+            cache_mode="cache",
+        )
+        assert [m.name for m in res_asset.matches] == ["GW_IPv6"]
+
+        # Strict AF isolation: 10.0.0.1 must NEVER match ::/96, and 2001:db8::1 must NEVER match IPv4 objects
+        res_af_v4 = await search_service.search_objects(
+            "10.0.0.1",
+            mgmt_name="mds1",
+            domains=["Corp"],
+            cache_mode="cache",
+        )
+        assert {m.name for m in res_af_v4.matches} == {"Host_v4_Only"}
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-026-3")
+@pytest.mark.asyncio
+async def test_query_objects_ipv6_subnet_filter_group_by_and_describe_fields() -> None:
+    """SCN-CACHE-026-3: query_objects filters via IPv6 ip_subnet, groups by subnet6/mask_length6, and describe_objects exposes IPv6 fields."""
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    api = SearchFakeApi()
+
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    domain_service = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+    domain_service.tracker.mark_refreshed("mds1")
+    await cache.upsert_domains(
+        [DomainInfo(mgmt_name="mds1", uid="d1", name="Corp", active_ip="10.1.0.1", active_mds_ip="10.0.0.1")]
+    )
+
+    coordinator = DomainSyncCoordinator(
+        settings=settings,
+        api=api,
+        cache=cache,
+        lock_port=lock_port,
+        domain_service=domain_service,
+    )
+    obj_service = ObjectService(settings=settings, api=api, cache=cache, coordinator=coordinator)
+    svc_service = ServiceCacheService(settings=settings, api=api, cache=cache, coordinator=coordinator)
+    search_service = SearchService(cache=cache, object_service=obj_service, service_cache=svc_service)
+
+    await cache.replace_domain_objects(
+        "mds1",
+        "Corp",
+        [
+            CPObject(
+                uid="n6-a",
+                name="Net6_A",
+                type="network",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                subnet6="2001:db8:1::",
+                mask_length6=48,
+            ),
+            CPObject(
+                uid="n6-b",
+                name="Net6_B",
+                type="network",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                subnet6="2001:db8:2::",
+                mask_length6=48,
+            ),
+            CPObject(
+                uid="h-ds",
+                name="Host_DS",
+                type="host",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                ipv4_address="10.5.0.1",
+                ipv6_address="2001:db8:1::10",
+            ),
+            CPObject(
+                uid="h-v4",
+                name="Host_v4",
+                type="host",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                ipv4_address="10.5.0.2",
+            ),
+        ],
+        types=["host", "network"],
+    )
+
+    try:
+        q_sub = await search_service.query_objects(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            ip_subnet="2001:db8::/32",
+            cache_mode="cache",
+        )
+        assert q_sub["total"] == 3
+        assert {o["name"] for o in q_sub["objects"]} == {"Net6_A", "Net6_B", "Host_DS"}
+
+        q_grp = await search_service.query_objects(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            types=["network"],
+            group_by=["subnet6", "mask_length6"],
+            cache_mode="cache",
+        )
+        assert q_grp["total"] == 2
+        assert q_grp["group_by"] == ["subnet6", "mask_length6"]
+        assert {(g["subnet6"], g["mask_length6"], g["count"]) for g in q_grp["groups"]} == {
+            ("2001:db8:1::", 48, 1),
+            ("2001:db8:2::", 48, 1),
+        }
+
+        desc = await search_service.describe_objects(mgmt_name="mds1", domain_name="Corp")
+        assert {"ipv6_address", "subnet6", "mask_length6"} <= set(desc["filterable_fields"])
+    finally:
+        await db.close()

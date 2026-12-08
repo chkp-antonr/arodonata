@@ -6,6 +6,8 @@ import copy
 from collections import deque
 from typing import Any
 
+from arodonata.core.primitives import canonicalize_ipv6
+
 from ._emulator_projection import (
     ACCESS_CELL_LIST_FIELDS,
     HTTPS_CELL_LIST_FIELDS,
@@ -72,9 +74,11 @@ def matches_show_objects_filter(item: dict[str, Any], *, filter_needle: str, ip_
         return any(item.get(field) not in (None, "") for field in SHOW_OBJECTS_IP_FIELDS)
 
     candidate_fields = SHOW_OBJECTS_IP_FIELDS if ip_only else SHOW_OBJECTS_TEXT_FIELDS
+    canon_v6 = canonicalize_ipv6(filter_needle)
+    effective_needle = canon_v6.lower() if canon_v6 is not None else filter_needle
     for field in candidate_fields:
         val = item.get(field)
-        if val is not None and filter_needle in str(val).lower():
+        if val is not None and effective_needle in str(val).lower():
             return True
     if not ip_only:
         url_list = item.get("url-list")

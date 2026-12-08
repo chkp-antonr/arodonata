@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **primitives,cache,search**: Added IPv6/dual-stack IP interval bounds, RFC-5952 canonicalization (`canonicalize_ipv6`, `canonicalize_ip_str`, `object_ip_bounds`, `parse_ip_interval`), `CPObject`/`CPObjectRecord` persistence for `subnet6`, `mask_length6`, `ipv6_address_first`, and `ipv6_address_last` with additive schema migration and indexes (`ipv6_address`, `subnet6`, `AssetRecord.ipv6_address`), and address-family-isolated IPv6/CIDR/range search and `query_objects`/`describe_objects` filtering (`REQ-CACHE-026`).
+- **cpcrud**: Added full IPv6 and dual-stack `host`/`network`/`address-range` lifecycle support (`subnet6`, `mask-length6`, `ipv6-address-first`/`last`, generic `ip-address`/`subnet` routing), `NamingPrefixes.icmp6` (`"ICMP6_"`) and `format_icmp6()`, IPv6/ICMPv6 shorthand parsing (`parse_object_expression`, `parse_range_token`, `parse_service_expression`, `expand_group_expression`), RFC-5952 value-conflict matching with dual-stack complementary-AF `UPDATE` upgrades (failing closed on conflicting AF or split objects), `nat64`/`nat46` rule support, and compensating `inverse()` rollback (`REQ-CPCRUD-027`, `REQ-CPCRUD-028`).
+- **rulebase,reports,testing**: Added AF-isolated local rulebase IPv6 address/CIDR matching and `icmp`/`icmp6`/`icmpv6`/`icmp/<type>`/`icmp6/<type>` service filtering (`REQ-RULE-014`), `nat-settings.ipv6-address` reference resolution in change reports, and IPv6/dual-stack/`service-icmp6` replay emulator CRUD handling.
+
+### Changed
+
+- **services**: Added `"service-icmp6"` to `DEFAULT_SERVICE_TYPES` so default `refresh_services()` calls synchronize ICMPv6 services alongside `service-tcp`, `service-udp`, `service-icmp`, and `service-group` (`REQ-CACHE-007`).
+
 ## v2.7.7 (2026-12-03)
 
 ### Feat
