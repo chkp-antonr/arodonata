@@ -159,6 +159,7 @@ class NamingPrefixes(BaseModel):
     tcp: str = "TCP_"
     udp: str = "UDP_"
     icmp: str = "ICMP_"
+    icmp6: str = "ICMP6_"
     app_site: str = "Site_"
     app_site_wildcard_marker: str = "_"
 
@@ -182,6 +183,9 @@ class NamingPrefixes(BaseModel):
             ("service-udp", "udp"),
             ("service_icmp", "icmp"),
             ("service-icmp", "icmp"),
+            ("service_icmp6", "icmp6"),
+            ("service-icmp6", "icmp6"),
+            ("icmpv6", "icmp6"),
         )
         for src_key, dst_key in alias_pairs:
             if src_key in norm:
@@ -213,18 +217,20 @@ class NamingPrefixes(BaseModel):
 
     def format_address_range(self, first_ip: str, last_ip: str) -> str:
         """Generate convention-compliant address range name (`IPR_<first>-<last>` or compressed same-`/24`)."""
-        f_clean = first_ip.strip()
-        l_clean = last_ip.strip()
+        f_raw = first_ip.strip()
+        l_raw = last_ip.strip()
         if self.compress_range_same_subnet:
             try:
-                f_addr = ipaddress.IPv4Address(f_clean)
-                l_addr = ipaddress.IPv4Address(l_clean)
+                f_addr = ipaddress.IPv4Address(f_raw)
+                l_addr = ipaddress.IPv4Address(l_raw)
                 f_octets = f_addr.exploded.split(".")
                 l_octets = l_addr.exploded.split(".")
                 if f_octets[:3] == l_octets[:3]:
                     return f"{self.address_range}{f_addr.exploded}{self.range_separator}{l_octets[3]}"
             except ValueError:
                 pass
+        f_clean = f_raw.replace(":", "_")
+        l_clean = l_raw.replace(":", "_")
         return f"{self.address_range}{f_clean}{self.range_separator}{l_clean}"
 
     def format_group(self, base_name: str) -> str:
@@ -249,6 +255,12 @@ class NamingPrefixes(BaseModel):
         if icmp_code is not None:
             return f"{self.icmp}{icmp_type}_{icmp_code}"
         return f"{self.icmp}{icmp_type}"
+
+    def format_icmp6(self, icmp_type: int | str, icmp_code: int | None = None) -> str:
+        """Generate convention-compliant ICMPv6 service name (`ICMP6_<type>` or `ICMP6_<type>_<code>`)."""
+        if icmp_code is not None:
+            return f"{self.icmp6}{icmp_type}_{icmp_code}"
+        return f"{self.icmp6}{icmp_type}"
 
     def format_app_site(self, domain: str, *, is_wildcard: bool = False) -> str:
         """Generate Check Point-safe application-site name (replacing wildcard `*` with marker)."""
@@ -343,6 +355,17 @@ _CPCRUD_NAMING_STRING_ENV_VARS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "ARODONATA_CPCRUD_AUTO_NAME_PREFIX_SERVICE_ICMP",
             "CPCRUD_AUTO_NAME_PREFIX_ICMP",
             "CPCRUD_AUTO_NAME_PREFIX_SERVICE_ICMP",
+        ),
+    ),
+    (
+        "icmp6",
+        (
+            "ARODONATA_CPCRUD_AUTO_NAME_PREFIX_ICMP6",
+            "ARODONATA_CPCRUD_AUTO_NAME_PREFIX_SERVICE_ICMP6",
+            "ARODONATA_CPCRUD_PREFIX_ICMP6",
+            "CPCRUD_AUTO_NAME_PREFIX_ICMP6",
+            "CPCRUD_AUTO_NAME_PREFIX_SERVICE_ICMP6",
+            "CPCRUD_PREFIX_ICMP6",
         ),
     ),
     (

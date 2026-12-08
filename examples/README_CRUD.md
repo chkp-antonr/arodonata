@@ -74,12 +74,12 @@ Controls what happens when an object with the requested `name` already exists wi
 
 ### `on_ip_conflict`
 
-Controls what happens when no object has the requested `name`, but another object already owns the same IPv4/subnet/range or service port:
+Controls what happens when no object has the requested `name`, but another object already owns the same IPv4/IPv6 address, subnet (`subnet4`/`subnet6`), range, or service port/ICMP tuple (including dual-stack complementary-AF upgrades under `reuse`):
 
 | Value | Behavior |
 | --- | --- |
-| `reuse` (default) | Plans `Outcome.REUSE` and maps `requested_name -> resolved_name` in `Plan.name_resolutions` so downstream groups and rules reference the existing object |
-| `create_new` | Plans `Outcome.CREATE` using convention-compliant `NamingPrefixes` (`Host_<ip>`, `Net_<subnet>_<mask>`, `IPR_<first>-<last>`, `TCP_<port>`, `UDP_<port>`) |
+| `reuse` (default) | Plans `Outcome.REUSE` (or complementary-AF `Outcome.UPDATE` on single-stack objects) and maps `requested_name -> resolved_name` in `Plan.name_resolutions` so downstream groups and rules reference the existing object |
+| `create_new` | Plans `Outcome.CREATE` using convention-compliant `NamingPrefixes` (`Host_<ip>`, `Net_<subnet>_<mask>`, `IPR_<first>-<last>`, `TCP_<port>`, `UDP_<port>`, `ICMP_<type>[_<code>]`, `ICMP6_<type>[_<code>]`, with `:` normalized to `_` for IPv6) |
 | `error` | Plans `Outcome.ERROR` and skips dependent actions |
 
 ## Shorthand Expressions (`arodonata.cpcrud.expressions`)
@@ -88,15 +88,17 @@ Controls what happens when no object has the requested `name`, but another objec
 
 | Expression | Resolved Type | Resulting Name | Notes |
 | --- | --- | --- | --- |
-| `10.1.1.1` / `10.1.1.0/24` / `10.1.1.1-9` | `host` / `network` / `address-range` | Generated from `NamingPrefixes` | Standard auto-named network objects |
-| `MyHost:10.1.1.1` | `host` | `MyHost` | Explicit custom-named host (`<CustomName>:<Value>`) |
-| `MyNet:10.1.1.0/24` | `network` | `MyNet` | Explicit custom-named network |
-| `MyRange:192.168.1.1-3` | `address-range` | `MyRange` | Explicit custom-named range (`192.168.1.1`–`192.168.1.3`) |
+| `10.1.1.1` / `2001:db8::1` | `host` | Generated from `NamingPrefixes` | Auto-named IPv4 or RFC-5952 IPv6 host (`Host_2001_db8__1`) |
+| `10.1.1.0/24` / `2001:db8::/64` | `network` | Generated from `NamingPrefixes` | Auto-named IPv4 or IPv6 CIDR network (`Net_2001_db8___64`) |
+| `10.1.1.1-9` / `2001:db8::1-2001:db8::ff` | `address-range` | Generated from `NamingPrefixes` | Auto-named IPv4 or IPv6 address range |
+| `MyHost:10.1.1.1` / `MyV6Host:2001:db8::1` | `host` | `MyHost` / `MyV6Host` | Explicit custom-named host (`<CustomName>:<Value>`) |
+| `MyNet:10.1.1.0/24` / `MyV6Net:2001:db8::/64` | `network` | `MyNet` / `MyV6Net` | Explicit custom-named network |
+| `MyRange:192.168.1.1-3` / `MyV6Rng:2001:db8::1-2001:db8::10` | `address-range` | `MyRange` / `MyV6Rng` | Explicit custom-named IPv4 or IPv6 range |
 | `MySite:*example.com` | `application-site` | `MySite` | Explicit custom-named regex Application/Site |
-| `MyHTTPS:tcp/8443` / `MyPing:icmp/8/0` | `service-tcp` / `service-icmp` | `MyHTTPS` / `MyPing` | Explicit custom-named service (`tcp_8443` also supported) |
+| `MyHTTPS:tcp/8443` / `MyPing:icmp/8/0` / `MyPing6:icmp6/128/0` | `service-tcp` / `service-icmp` / `service-icmp6` | `MyHTTPS` / `MyPing` / `MyPing6` | Explicit custom-named service (`tcp_8443`, `icmpv6:128` also supported) |
 | `AppGrp(MyRange:192.168.1.1-3, Existing_Host, .baidu.com)` | `group` | `AppGrp` | `expand_group_expression()` expands inline custom-named/shorthand dependencies and preserves existing object references |
 
-- **Collision guards**: IPv6 literals (`2001:db8::1`), protocol tokens (`tcp:443`, `udp:53`, `icmp:8`, `icmp:8:0`), URLs (`https://...`), and colon-containing existing object references (whose right-hand side is not a valid IP/CIDR/range/wildcard/service expression) are never misparsed as `<CustomName>:<Value>`.
+- **Collision guards**: Bare IPv6 literals (`2001:db8::1`), IPv6 CIDRs/ranges, protocol tokens (`tcp:443`, `udp:53`, `icmp:8`, `icmp:8:0`, `icmp6:128`, `icmpv6:128:0`), URLs (`https://...`), and colon-containing existing object references (whose right-hand side is not a valid IP/CIDR/range/wildcard/service expression) are never misparsed as `<CustomName>:<Value>`.
 - **Value-first reuse**: Custom-named expressions still honor `on_ip_conflict="reuse"` during planning — if another object already owns the exact IP, subnet, range, port, or URL list, the planner reuses that existing object.
 
 ## Staleness Protection & Execution Options

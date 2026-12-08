@@ -16,10 +16,16 @@ from arodonata.core.models.common import (
     partition_entity_types,
 )
 from arodonata.core.models.objects import CPObject, GroupMembershipNode, SearchResult
-from arodonata.core.primitives import is_uuid, normalize_str_sequence, object_ipv4_bounds
+from arodonata.core.primitives import (
+    canonicalize_ip_str,
+    canonicalize_ipv6,
+    is_uuid,
+    normalize_str_sequence,
+    object_ip_bounds,
+)
 from arodonata.core.services.object_service import ObjectService
 
-SearchTermKind = Literal["ipv4", "cidr", "range", "wildcard", "uid", "name"]
+SearchTermKind = Literal["ipv4", "ipv6", "cidr", "range", "wildcard", "uid", "name"]
 
 
 class ClassifiedSearchTerm:
@@ -30,47 +36,62 @@ class ClassifiedSearchTerm:
         raw: str,
         kind: SearchTermKind,
         *,
-        ip: ipaddress.IPv4Address | None = None,
-        network: ipaddress.IPv4Network | None = None,
+        ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None,
+        network: ipaddress.IPv4Network | ipaddress.IPv6Network | None = None,
         range_bounds: tuple[int, int] | None = None,
+        ip_version: Literal[4, 6] | None = None,
     ) -> None:
         self.raw = raw
         self.kind = kind
         self.ip = ip
         self.network = network
         self.range_bounds = range_bounds
+        if ip_version is not None:
+            self.ip_version: Literal[4, 6] | None = ip_version
+        elif ip is not None:
+            self.ip_version = 6 if ip.version == 6 else 4
+        elif network is not None:
+            self.ip_version = 6 if network.version == 6 else 4
+        else:
+            self.ip_version = None
 
 
 def classify_search_term(term: str) -> ClassifiedSearchTerm:
-    """Classify a single search term into `"ipv4"`, `"cidr"`, `"range"`, `"wildcard"`, `"uid"`, or `"name"`."""
+    """Classify a single search term into `"ipv4"`, `"ipv6"`, `"cidr"`, `"range"`, `"wildcard"`, `"uid"`, or `"name"`."""
     cleaned = term.strip()
     if is_uuid(cleaned):
         return ClassifiedSearchTerm(cleaned, "uid")
 
     if "/" in cleaned and "*" not in cleaned and "?" not in cleaned:
         try:
-            net = ipaddress.IPv4Network(cleaned, strict=False)
-            return ClassifiedSearchTerm(cleaned, "cidr", network=net)
+            net = ipaddress.ip_network(cleaned, strict=False)
+            ver: Literal[4, 6] = 6 if net.version == 6 else 4
+            return ClassifiedSearchTerm(cleaned, "cidr", network=net, ip_version=ver)
         except ValueError:
             pass
 
     if "-" in cleaned and cleaned.count("-") == 1 and "*" not in cleaned and "?" not in cleaned:
         left, right = cleaned.split("-", 1)
         try:
-            ip_start = ipaddress.IPv4Address(left.strip())
-            ip_end = ipaddress.IPv4Address(right.strip())
-            lo = min(int(ip_start), int(ip_end))
-            hi = max(int(ip_start), int(ip_end))
-            return ClassifiedSearchTerm(cleaned, "range", range_bounds=(lo, hi))
+            ip_start = ipaddress.ip_address(left.strip())
+            ip_end = ipaddress.ip_address(right.strip())
+            if ip_start.version == ip_end.version:
+                lo = min(int(ip_start), int(ip_end))
+                hi = max(int(ip_start), int(ip_end))
+                ver = 6 if ip_start.version == 6 else 4
+                return ClassifiedSearchTerm(cleaned, "range", range_bounds=(lo, hi), ip_version=ver)
         except ValueError:
             pass
 
     if "*" in cleaned or "?" in cleaned:
         return ClassifiedSearchTerm(cleaned, "wildcard")
 
+    ip_probe = cleaned[1:-1].strip() if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
     try:
-        ip_addr = ipaddress.IPv4Address(cleaned)
-        return ClassifiedSearchTerm(cleaned, "ipv4", ip=ip_addr)
+        ip_addr = ipaddress.ip_address(ip_probe)
+        ver = 6 if ip_addr.version == 6 else 4
+        kind: SearchTermKind = "ipv6" if ver == 6 else "ipv4"
+        return ClassifiedSearchTerm(cleaned, kind, ip=ip_addr, ip_version=ver)
     except ValueError:
         pass
 
@@ -111,43 +132,48 @@ def matches_classified_term(
     if term.kind == "uid":
         return obj.uid.lower() == term.raw.lower()
 
-    if term.kind == "ipv4" and term.ip is not None:
+    if term.kind in ("ipv4", "ipv6") and term.ip is not None:
+        target_ver: Literal[4, 6] = 6 if term.ip.version == 6 else 4
         target_int = int(term.ip)
-        bounds = object_ipv4_bounds(obj)
+        intervals = [iv for iv in object_ip_bounds(obj) if iv.ip_version == target_ver]
+        same_af_ip = canonicalize_ip_str(obj.ipv6_address) if target_ver == 6 else (obj.ipv4_address or "").strip()
+        target_norm = term.ip.compressed if target_ver == 6 else str(term.ip)
         if exact_match:
-            if bounds is not None:
-                lo, hi = bounds
-                if lo == target_int and hi == target_int:
-                    return True
-            return term.raw == (obj.ipv4_address or "")
-        if bounds is not None:
-            lo, hi = bounds
-            if lo <= target_int <= hi:
+            if any(iv.lo == target_int and iv.hi == target_int for iv in intervals):
                 return True
-        return term.raw in (obj.ipv4_address or "", obj.name)
+            return bool(same_af_ip and target_norm == same_af_ip)
+        if any(iv.lo <= target_int <= iv.hi for iv in intervals):
+            return True
+        return (bool(same_af_ip and target_norm == same_af_ip)) or term.raw == obj.name
 
     if term.kind == "cidr" and term.network is not None:
+        target_ver = 6 if term.network.version == 6 else 4
         q_lo = int(term.network.network_address)
         q_hi = int(term.network.broadcast_address)
-        bounds = object_ipv4_bounds(obj)
-        if bounds is not None:
-            o_lo, o_hi = bounds
-            if exact_match:
-                return o_lo >= q_lo and o_hi <= q_hi
-            return not (o_hi < q_lo or o_lo > q_hi)
-        return False
+        intervals = [iv for iv in object_ip_bounds(obj) if iv.ip_version == target_ver]
+        if exact_match:
+            return any(iv.lo >= q_lo and iv.hi <= q_hi for iv in intervals)
+        return any(not (iv.hi < q_lo or iv.lo > q_hi) for iv in intervals)
 
     if term.kind == "range" and term.range_bounds is not None:
+        target_ver = term.ip_version or 4
         q_lo, q_hi = term.range_bounds
-        bounds = object_ipv4_bounds(obj)
-        if bounds is not None:
-            o_lo, o_hi = bounds
-            if exact_match:
-                return o_lo >= q_lo and o_hi <= q_hi
-            return not (o_hi < q_lo or o_lo > q_hi)
-        return False
+        intervals = [iv for iv in object_ip_bounds(obj) if iv.ip_version == target_ver]
+        if exact_match:
+            return any(iv.lo >= q_lo and iv.hi <= q_hi for iv in intervals)
+        return any(not (iv.hi < q_lo or iv.lo > q_hi) for iv in intervals)
 
     url_cat_candidates = _url_and_category_candidates(obj)
+    ipv6_candidates = [
+        obj.ipv6_address or "",
+        canonicalize_ipv6(obj.ipv6_address) or "",
+        obj.subnet6 or "",
+        canonicalize_ipv6(obj.subnet6) or "",
+        obj.ipv6_address_first or "",
+        canonicalize_ipv6(obj.ipv6_address_first) or "",
+        obj.ipv6_address_last or "",
+        canonicalize_ipv6(obj.ipv6_address_last) or "",
+    ]
 
     if term.kind == "wildcard":
         pattern = term.raw.lower()
@@ -159,6 +185,7 @@ def matches_classified_term(
             obj.fqdn or "",
             obj.ipv4_address or "",
             obj.subnet4 or "",
+            *ipv6_candidates,
             obj.comments or "",
             getattr(obj, "description", "") or "",
             *url_cat_candidates,
@@ -175,6 +202,7 @@ def matches_classified_term(
             obj.fqdn or "",
             obj.ipv4_address or "",
             obj.subnet4 or "",
+            *ipv6_candidates,
             *url_cat_candidates,
         ]
         return any(c.lower() == needle for c in exact_candidates if c)
@@ -187,6 +215,7 @@ def matches_classified_term(
         obj.fqdn or "",
         obj.ipv4_address or "",
         obj.subnet4 or "",
+        *ipv6_candidates,
         obj.comments or "",
         getattr(obj, "description", "") or "",
         *url_cat_candidates,
@@ -315,17 +344,23 @@ def asset_matches_classified_term(
     *,
     exact_match: bool = False,
 ) -> bool:
-    """Return `True` if `asset`'s primary attributes or interface IPv4 addresses match `term`."""
+    """Return `True` if `asset`'s primary attributes or interface IPv4/IPv6 addresses match `term`."""
     probe = _asset_to_probe_object(asset)
     if matches_classified_term(probe, term, exact_match=exact_match):
         return True
     if asset.interfaces:
         for iface in asset.interfaces:
-            iface_ip = str(iface.get("ipv4-address") or iface.get("ipv4_address") or "").strip()
-            if not iface_ip:
+            iface_ip4 = str(iface.get("ipv4-address") or iface.get("ipv4_address") or "").strip()
+            iface_ip6 = str(iface.get("ipv6-address") or iface.get("ipv6_address") or "").strip()
+            if not iface_ip4 and not iface_ip6:
                 continue
             if matches_classified_term(
-                probe.model_copy(update={"ipv4_address": iface_ip}),
+                probe.model_copy(
+                    update={
+                        "ipv4_address": iface_ip4 or None,
+                        "ipv6_address": iface_ip6 or None,
+                    }
+                ),
                 term,
                 exact_match=exact_match,
             ):

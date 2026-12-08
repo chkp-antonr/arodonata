@@ -542,3 +542,55 @@ def test_validate_template_accepts_on_name_conflict_reuse_at_all_levels() -> Non
     }
     bad_errs = validate_template(bad_tpl)
     assert any("on_name_conflict" in err for err in bad_errs)
+
+
+@pytest.mark.spec("SCN-CPCRUD-028-2")
+def test_validate_template_ipv6_objects_icmp6_and_naming_prefixes() -> None:
+    """SCN-CPCRUD-028-2: Schema validates IPv6/dual-stack object keys, generic mask_length/ip_address_first/last, and icmp6 prefix keys."""
+    tpl: dict[str, Any] = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Corp",
+        "naming_prefixes": {
+            "icmp6": "ICMP6_",
+            "service_icmp6": "ICMP6_",
+            "service-icmp6": "ICMP6_",
+        },
+        "objects": [
+            {"type": "host", "name": "h-ds", "ipv4-address": "10.1.0.1", "ipv6-address": "2001:db8::1"},
+            {"type": "network", "name": "n6", "subnet6": "2001:db8::", "mask-length6": 64},
+            {"type": "network", "name": "n6-gen", "subnet": "2001:db8:1::", "mask-length": 128},
+            {
+                "type": "address-range",
+                "name": "r6",
+                "ipv6-address-first": "2001:db8::1",
+                "ipv6-address-last": "2001:db8::ff",
+            },
+            {
+                "type": "address-range",
+                "name": "r6-gen",
+                "ip-address-first": "2001:db8:2::1",
+                "ip-address-last": "2001:db8:2::ff",
+            },
+        ],
+        "services": [
+            {"type": "service-icmp6", "name": "ICMP6_128_0", "icmp-type": 128, "icmp-code": 0},
+        ],
+    }
+    assert validate_template(tpl) == []
+
+    bad_mask6 = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Corp",
+        "objects": [{"type": "network", "name": "bad-n6", "subnet6": "2001:db8::", "mask-length6": 129}],
+    }
+    assert validate_template(bad_mask6)
+
+    bad_mask4_gen = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Corp",
+        "objects": [{"type": "network", "name": "bad-n4", "subnet4": "10.0.0.0", "mask-length": 64}],
+    }
+    assert any("exceeds 32" in err for err in validate_template(bad_mask4_gen))

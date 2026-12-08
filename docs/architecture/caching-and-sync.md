@@ -55,12 +55,12 @@ sequenceDiagram
 
 ## 3. Search, Structured Queries & Recursive Group Membership (`SearchService`)
 
-`await client.search_objects(query, ..., exact_match=False, max_depth=2)` classifies each comma-separated term via `classify_search_term()` into `"ipv4"`, `"cidr"`, `"range"`, `"wildcard"`, `"uid"`, or `"name"` and searches across `arodonata_objects` (plus `arodonata_assets` including interface IPv4s when asset types are specified, and any active `WriteSession` overlay):
+`await client.search_objects(query, ..., exact_match=False, max_depth=2)` classifies each comma-separated term via `classify_search_term()` into `"ipv4"`, `"ipv6"`, `"cidr"`, `"range"`, `"wildcard"`, `"uid"`, or `"name"` (canonicalizing IPv6 terms per RFC 5952 and enforcing strict address-family isolation between IPv4 and IPv6) and searches across `arodonata_objects` (plus `arodonata_assets` including interface IPv4/IPv6 addresses when asset types are specified, and any active `WriteSession` overlay):
 
-1. **IPv4 Address (`10.1.10.50`)**: Matches hosts with that IPv4 address, networks whose CIDR subnet contains the IP, and address ranges whose `[first..last]` bounds include the IP.
-2. **CIDR Subnet (`10.1.10.0/24`)**: Matches networks with that subnet/mask and hosts/subnets contained within it (with containment excluded when `exact_match=True`).
-3. **IPv4 Range (`10.1.10.1-10.1.10.20`)**: Matches overlapping `address-range` objects and contained hosts.
-4. **Wildcard Pattern (`*.corp.example`, `web-*`)**: Evaluates case-insensitive anchored `fnmatchcase` across `name`, `uid`, `object_id`, `id`, `fqdn`, `ipv4_address`, `subnet4`, and `comments`.
+1. **IPv4 / IPv6 Address (`10.1.10.50`, `2001:db8::10`)**: Matches hosts (including dual-stack hosts) with that IP address, networks whose CIDR subnet contains the IP in the same address family, and address ranges whose `[first..last]` bounds include the IP.
+2. **CIDR Subnet (`10.1.10.0/24`, `2001:db8::/64`)**: Matches networks with that subnet/mask and hosts/subnets contained within it (with containment excluded when `exact_match=True`).
+3. **IPv4 / IPv6 Range (`10.1.10.1-10.1.10.20`, `2001:db8::1-2001:db8::20`)**: Matches overlapping `address-range` objects and contained hosts in the same address family.
+4. **Wildcard Pattern (`*.corp.example`, `web-*`, `2001:db8:*`)**: Evaluates case-insensitive anchored `fnmatchcase` across `name`, `uid`, `object_id`, `id`, `fqdn`, `ipv4_address`, `ipv6_address`, `subnet4`, `subnet6`, and `comments`.
 5. **UUID Identifier (`<uid>`)**: Matches `CPObject.uid` or composite `id` directly.
 6. **Exact or Substring Name (`exact_match=True` vs `False`)**:
    - When `exact_match=False` (default), matches case-insensitive substrings in `name`, `fqdn`, `object_id`, `id`, and `comments`.
@@ -69,7 +69,7 @@ sequenceDiagram
 
 `SearchService` also provides:
 
-- `describe_objects()` and `query_objects()` for cross-domain SQL-backed filtering (`scope_origin="local"|"global"|"all"`, `ip_subnet`, `port`, `protocol`, `tags`), `group_by` aggregation with CPMI type aliases, and `aggregate="count" | "list" | "describe"`.
+- `describe_objects()` and `query_objects()` for cross-domain SQL-backed filtering (`scope_origin="local"|"global"|"all"`, `ip_subnet` supporting both IPv4 and IPv6 CIDRs, `subnet4`/`subnet6`, `mask_length4`/`mask_length6`, `port`, `protocol`, `tags`), `group_by` aggregation with CPMI type aliases, and `aggregate="count" | "list" | "describe"`.
 - `get_cache_status()` inspecting `arodonata_domain_sync_state` per `(mgmt_name, domain_name, scope, item_type)`.
 - `get_group_members()` / `resolve_group_with_members()` resolving recursive group, service-group, cluster, and cross-domain VSX members while raising `AmbiguousObjectError` if an unqualified name matches multiple cached domains.
 

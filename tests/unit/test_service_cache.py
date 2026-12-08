@@ -35,6 +35,9 @@ class ServiceFakeApi:
             "show-services-icmp": [
                 {"uid": "si1", "name": "echo-request", "type": "service-icmp", "icmp-type": 8, "icmp-code": 0},
             ],
+            "show-services-icmp6": [
+                {"uid": "si6-1", "name": "echo-request6", "type": "service-icmp6", "icmp-type": 128, "icmp-code": 0},
+            ],
             "show-service-groups": [
                 {"uid": "sg1", "name": "web-services", "type": "service-group", "members": ["st1", "su1"]},
             ],
@@ -111,7 +114,7 @@ class ServiceFakeApi:
 @pytest.mark.spec("SCN-CACHE-007-1", "SCN-CACHE-007-2")
 @pytest.mark.asyncio
 async def test_service_cache_default_types_and_selective_on_demand_refresh() -> None:
-    """`ServiceCacheService` syncs the 4 default service types and syncs `service-other` on demand without wiping `service-tcp`."""
+    """`ServiceCacheService` syncs the 5 default service types (including `service-icmp6`) and syncs `service-other` on demand without wiping `service-tcp`."""
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
@@ -139,11 +142,17 @@ async def test_service_cache_default_types_and_selective_on_demand_refresh() -> 
         coordinator=coordinator,
     )
 
-    # 1. Default refresh loads ("service-tcp", "service-udp", "service-icmp", "service-group")
+    # 1. Default refresh loads ("service-tcp", "service-udp", "service-icmp", "service-icmp6", "service-group")
+    assert "service-icmp6" in DEFAULT_SERVICE_TYPES
     outcome = await svc_service.refresh_services(mgmt_name="mds1", mode="smart")
     assert outcome.refreshed_domains == ["mds1:Corp"]
-    assert outcome.total_items == 5
+    assert outcome.total_items == 6
     assert "show-services-other" not in api.queried_commands
+    assert "show-services-icmp6" in api.queried_commands
+
+    icmp6_rows = await cache.get_services("mds1", "Corp", types=["service-icmp6"])
+    assert len(icmp6_rows) == 1
+    assert icmp6_rows[0].icmp_type == 128
 
     for s_type in DEFAULT_SERVICE_TYPES:
         st = await cache.get_sync_state("mds1", "Corp", "services", s_type)

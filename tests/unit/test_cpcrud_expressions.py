@@ -424,3 +424,123 @@ def test_custom_name_shorthand_collision_guards_and_invalid_names() -> None:
     ):
         with pytest.raises(ValidationError):
             parse_service_expression(bad_svc)
+
+
+@pytest.mark.spec("SCN-CPCRUD-028-1")
+def test_ipv6_cidr_range_custom_names_and_inline_groups() -> None:
+    """SCN-CPCRUD-028-1: Shorthand parsers handle IPv6 CIDRs, IPv6 ranges, custom names, and inline groups without colon collisions."""
+    assert parse_object_expression("2001:db8::/32") == {
+        "type": "network",
+        "name": "Net_2001_db8___32",
+        "subnet6": "2001:db8::",
+        "mask-length6": 32,
+    }
+    assert parse_object_expression("Net_2001_db8___32") == {
+        "type": "network",
+        "name": "Net_2001_db8___32",
+        "subnet6": "2001:db8::",
+        "mask-length6": 32,
+    }
+    assert parse_range_token("2001:db8::1-2001:db8::ff") == ("2001:db8::1", "2001:db8::ff")
+    assert parse_range_token("IPR_2001_db8__1-2001_db8__ff") == ("2001:db8::1", "2001:db8::ff")
+    assert parse_object_expression("2001:db8::1-2001:db8::ff") == {
+        "type": "address-range",
+        "name": "IPR_2001_db8__1-2001_db8__ff",
+        "ipv6-address-first": "2001:db8::1",
+        "ipv6-address-last": "2001:db8::ff",
+    }
+
+    assert parse_object_expression("MyNet6:2001:db8::/32") == {
+        "type": "network",
+        "name": "MyNet6",
+        "subnet6": "2001:db8::",
+        "mask-length6": 32,
+    }
+    assert parse_object_expression("MyRange6:2001:db8::1-2001:db8::ff") == {
+        "type": "address-range",
+        "name": "MyRange6",
+        "ipv6-address-first": "2001:db8::1",
+        "ipv6-address-last": "2001:db8::ff",
+    }
+
+    members, grp = expand_group_expression("Grp6(2001:db8::/32, MyHost6:2001:db8::1)")
+    assert grp == {"type": "group", "name": "grpGrp6", "members": ["Net_2001_db8___32", "MyHost6"]}
+    assert members == [
+        {"type": "network", "name": "Net_2001_db8___32", "subnet6": "2001:db8::", "mask-length6": 32},
+        {"type": "host", "name": "MyHost6", "ipv6-address": "2001:db8::1"},
+    ]
+
+    for bad_v6 in ("2001:db8::ff-2001:db8::1", "2001:db8::1/32", "2001:db8::1-9"):
+        with pytest.raises(ValidationError):
+            parse_object_expression(bad_v6)
+
+
+@pytest.mark.spec("SCN-CPCRUD-028-2")
+def test_naming_prefixes_ipv6_sanitization_and_icmp6_env_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SCN-CPCRUD-028-2: NamingPrefixes sanitizes IPv6 colons in ranges and configures icmp6 prefix/aliases/env vars."""
+    from arodonata.core.config import ArodonataSettings
+
+    prefixes = NamingPrefixes()
+    assert prefixes.icmp6 == "ICMP6_"
+    assert prefixes.format_host("2001:db8::1") == "Host_2001_db8__1"
+    assert prefixes.format_network("2001:db8::", 32) == "Net_2001_db8___32"
+    assert prefixes.format_address_range("2001:db8::1", "2001:db8::ff") == "IPR_2001_db8__1-2001_db8__ff"
+    assert prefixes.format_icmp6(128) == "ICMP6_128"
+    assert prefixes.format_icmp6(128, 0) == "ICMP6_128_0"
+
+    mapped = NamingPrefixes.from_mapping({"service-icmp6": "V6ICMP_"})
+    assert mapped.icmp6 == "V6ICMP_"
+    assert mapped.format_icmp6(128, 0) == "V6ICMP_128_0"
+
+    monkeypatch.setenv("ARODONATA_CPCRUD_AUTO_NAME_PREFIX_ICMP6", "ENV_ICMP6_")
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+    assert settings.cpcrud_naming_prefixes.icmp6 == "ENV_ICMP6_"
+
+
+@pytest.mark.spec("SCN-CPCRUD-028-3")
+def test_service_shorthand_icmp6_and_reserved_keywords() -> None:
+    """SCN-CPCRUD-028-3: parse_service_expression parses icmp6/icmpv6 shorthands and rejects reserved custom names."""
+    assert parse_service_expression("icmp6/128") == {
+        "type": "service-icmp6",
+        "name": "ICMP6_128",
+        "icmp-type": 128,
+    }
+    assert parse_service_expression("icmp6/128/0") == {
+        "type": "service-icmp6",
+        "name": "ICMP6_128_0",
+        "icmp-type": 128,
+        "icmp-code": 0,
+    }
+    assert parse_service_expression("icmp6:128") == {
+        "type": "service-icmp6",
+        "name": "ICMP6_128",
+        "icmp-type": 128,
+    }
+    assert parse_service_expression("icmp6:128:0") == {
+        "type": "service-icmp6",
+        "name": "ICMP6_128_0",
+        "icmp-type": 128,
+        "icmp-code": 0,
+    }
+    assert parse_service_expression("icmpv6/128/0") == {
+        "type": "service-icmp6",
+        "name": "ICMP6_128_0",
+        "icmp-type": 128,
+        "icmp-code": 0,
+    }
+    assert parse_service_expression("ICMP6_128_0") == {
+        "type": "service-icmp6",
+        "name": "ICMP6_128_0",
+        "icmp-type": 128,
+        "icmp-code": 0,
+    }
+    assert parse_service_expression("MyPing6:icmp6/128/0") == {
+        "type": "service-icmp6",
+        "name": "MyPing6",
+        "icmp-type": 128,
+        "icmp-code": 0,
+    }
+
+    for bad_svc6 in ("icmp6:tcp/443", "icmpv6:tcp/443", "icmp6/256", "icmp6_bad"):
+        with pytest.raises(ValidationError):
+            parse_service_expression(bad_svc6)

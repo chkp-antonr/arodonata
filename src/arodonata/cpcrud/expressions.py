@@ -16,7 +16,7 @@ from arodonata.cpcrud.models import NamingPrefixes
 
 _DOMAIN_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _PARENS_EXPR_RE = re.compile(r"^([^(]+)\((.*)\)$")
-_RESERVED_CUSTOM_NAME_KEYWORDS: frozenset[str] = frozenset({"tcp", "udp", "icmp"})
+_RESERVED_CUSTOM_NAME_KEYWORDS: frozenset[str] = frozenset({"tcp", "udp", "icmp", "icmp6", "icmpv6"})
 _INVALID_CUSTOM_NAME_CHARS: frozenset[str] = frozenset({"/", "*", "(", ")", ":"})
 _CUSTOM_NAME_OBJECT_TYPES: frozenset[str] = frozenset({"host", "network", "address-range", "application-site"})
 
@@ -68,8 +68,42 @@ def wildcard_domain_to_cp_regex_urls(token: str) -> list[str]:
     return [f"\\/{escaped}", f"\\.{escaped}"]
 
 
+def _parse_ipv6_range_body(
+    body: str,
+    *,
+    eff: NamingPrefixes,
+    had_range_prefix: bool,
+    raw_token: str,
+) -> tuple[str, str] | None:
+    """Parse an IPv6 `first-last` range body (no compressed tail for IPv6), raising on inverted bounds."""
+    seps = sorted(
+        {s for s in ("-", eff.range_separator) if s and s not in (":", "_")},
+        key=len,
+        reverse=True,
+    )
+    for sep in seps:
+        if body.count(sep) != 1:
+            continue
+        left_raw, right_raw = (part.strip() for part in body.split(sep, 1))
+        if not left_raw or not right_raw:
+            continue
+        pairs: list[tuple[str, str]] = [(left_raw, right_raw)]
+        if had_range_prefix and ":" not in body and left_raw.count("_") >= 2 and right_raw.count("_") >= 2:
+            pairs.append((left_raw.replace("_", ":"), right_raw.replace("_", ":")))
+        for cand_l, cand_r in pairs:
+            try:
+                first6 = ipaddress.IPv6Address(cand_l)
+                last6 = ipaddress.IPv6Address(cand_r)
+            except ValueError:
+                continue
+            if int(first6) > int(last6):
+                raise ValidationError(f"Address range start {first6} exceeds end {last6} in {raw_token!r}.")
+            return first6.compressed, last6.compressed
+    return None
+
+
 def parse_range_token(token: str, *, prefixes: NamingPrefixes | None = None) -> tuple[str, str]:
-    """Parse full or compressed IPv4 range expressions (`10.1.1.1-9`, `Range_10.1.1.1_9`, `10.1.1.1-10.1.1.9`)."""
+    """Parse full or compressed IPv4 or full IPv6 range expressions into `(first_ip, last_ip)`."""
     if not isinstance(token, str):
         raise ValidationError(f"Address range expression must be a string, got {type(token).__name__}.")
     eff = prefixes or NamingPrefixes()
@@ -83,10 +117,12 @@ def parse_range_token(token: str, *, prefixes: NamingPrefixes | None = None) -> 
             raise ValidationError(f"Expression {token!r} is not an address range.")
 
     body = clean
+    had_range_prefix = False
     range_prefixes = sorted({p for p in (eff.address_range, "Range_", "IPR_") if p}, key=len, reverse=True)
     for r_prefix in range_prefixes:
         if body.startswith(r_prefix):
             body = body[len(r_prefix) :]
+            had_range_prefix = True
             break
 
     seps = sorted({s for s in ("-", "_", eff.range_separator) if s}, key=len, reverse=True)
@@ -96,6 +132,14 @@ def parse_range_token(token: str, *, prefixes: NamingPrefixes | None = None) -> 
         body,
     )
     if match is None:
+        v6_pair = _parse_ipv6_range_body(
+            body,
+            eff=eff,
+            had_range_prefix=had_range_prefix,
+            raw_token=token,
+        )
+        if v6_pair is not None:
+            return v6_pair
         raise ValidationError(f"Invalid address range expression {token!r}.")
 
     first_raw, last_raw = match.group(1), match.group(2)
@@ -238,6 +282,40 @@ def _parse_service_value(clean: str, *, eff: NamingPrefixes, raw_expr: str) -> d
     if clean.lower().startswith("udp_"):
         port_str = _validate_port_spec(clean[4:], raw_expr=raw_expr)
         return {"type": "service-udp", "name": eff.format_udp(port_str), "port": port_str}
+
+    # ICMPv6: icmp6/128, icmp6/128/0, icmp6:128, icmp6:128:0, icmpv6/128/0, ICMP6_128_0, icmp6_128_0, icmpv6_128_0
+    icmp6_match = re.fullmatch(r"(?:icmp6|icmpv6)[/:](\d+)(?:[/:](\d+))?", clean, flags=re.IGNORECASE)
+    if icmp6_match is None:
+        for prefix in sorted({p for p in (eff.icmp6, "ICMP6_") if p}, key=len, reverse=True):
+            if clean.startswith(prefix):
+                icmp6_match = re.fullmatch(r"(\d+)(?:_(\d+))?", clean[len(prefix) :])
+                if icmp6_match is not None:
+                    break
+                raise ValidationError(f"Invalid ICMPv6 service expression {raw_expr!r}.")
+    if icmp6_match is None:
+        low_clean = clean.lower()
+        for lower_pref in ("icmp6_", "icmpv6_"):
+            if low_clean.startswith(lower_pref):
+                icmp6_match = re.fullmatch(r"(\d+)(?:_(\d+))?", clean[len(lower_pref) :])
+                if icmp6_match is not None:
+                    break
+                raise ValidationError(f"Invalid ICMPv6 service expression {raw_expr!r}.")
+
+    if icmp6_match is not None:
+        icmp_type = int(icmp6_match.group(1))
+        icmp_code = int(icmp6_match.group(2)) if icmp6_match.group(2) is not None else None
+        if not (0 <= icmp_type <= 255):
+            raise ValidationError(f"ICMPv6 type {icmp_type} out of range 0..255 in {raw_expr!r}.")
+        if icmp_code is not None and not (0 <= icmp_code <= 255):
+            raise ValidationError(f"ICMPv6 code {icmp_code} out of range 0..255 in {raw_expr!r}.")
+        spec6: dict[str, Any] = {
+            "type": "service-icmp6",
+            "name": eff.format_icmp6(icmp_type, icmp_code),
+            "icmp-type": icmp_type,
+        }
+        if icmp_code is not None:
+            spec6["icmp-code"] = icmp_code
+        return spec6
 
     # ICMP: icmp/8, icmp/8/0, icmp:8, icmp:8:0, ICMP_8, icmp_8, ICMP_8_0, icmp_8_0
     icmp_match = re.fullmatch(r"icmp[/:](\d+)(?:[/:](\d+))?", clean, flags=re.IGNORECASE)
@@ -430,6 +508,43 @@ def parse_group_expression(expr: str, *, prefixes: NamingPrefixes | None = None)
     return group_spec
 
 
+def _is_bare_ipv6_expression(clean: str, eff: NamingPrefixes) -> bool:
+    """Return `True` if `clean` is a bare/prefixed IPv6 address, CIDR, or range (preventing custom-name split)."""
+    host_probe = clean
+    for h_prefix in sorted({p for p in (eff.host, "Host_") if p}, key=len, reverse=True):
+        if host_probe.startswith(h_prefix):
+            host_probe = host_probe[len(h_prefix) :]
+            break
+    try:
+        ipaddress.IPv6Address(host_probe)
+        return True
+    except ValueError:
+        pass
+
+    if "/" in clean:
+        try:
+            ipaddress.IPv6Network(clean, strict=False)
+            return True
+        except ValueError:
+            pass
+
+    rng_probe = clean
+    for r_prefix in sorted({p for p in (eff.address_range, "Range_", "IPR_") if p}, key=len, reverse=True):
+        if rng_probe.startswith(r_prefix):
+            rng_probe = rng_probe[len(r_prefix) :]
+            break
+    for sep in sorted({s for s in ("-", eff.range_separator) if s and s not in (":", "_")}, key=len, reverse=True):
+        if rng_probe.count(sep) == 1:
+            left_p, right_p = (part.strip() for part in rng_probe.split(sep, 1))
+            try:
+                ipaddress.IPv6Address(left_p)
+                ipaddress.IPv6Address(right_p)
+                return True
+            except ValueError:
+                pass
+    return False
+
+
 def _parse_object_expression_inner(
     clean: str,
     *,
@@ -465,62 +580,29 @@ def _parse_object_expression_inner(
             "is_sub_domain": True,
         }
 
-    # 4. Explicit `<CustomName>:<Value>` shorthand (guarded against IPv6 literals and URLs)
-    if allow_custom_name and ":" in clean and "://" not in clean:
-        ipv6_probe = clean
-        for h_prefix in sorted({p for p in (eff.host, "Host_") if p}, key=len, reverse=True):
-            if ipv6_probe.startswith(h_prefix):
-                ipv6_probe = ipv6_probe[len(h_prefix) :]
-                break
-        is_bare_ip = False
-        try:
-            ipaddress.ip_address(ipv6_probe)
-            is_bare_ip = True
-        except ValueError:
-            is_bare_ip = False
+    # 4. Explicit `<CustomName>:<Value>` shorthand (guarded against IPv6 addresses, CIDRs, ranges, and URLs)
+    if allow_custom_name and ":" in clean and "://" not in clean and not _is_bare_ipv6_expression(clean, eff):
+        custom_name, raw_value = clean.split(":", 1)
+        _validate_custom_name(custom_name, raw_expr=raw_expr)
+        if not raw_value or raw_value != raw_value.strip():
+            raise ValidationError(f"Invalid custom-named value in shorthand expression {raw_expr!r}.")
+        parsed = _parse_object_expression_inner(
+            raw_value,
+            eff=eff,
+            raw_expr=raw_expr,
+            allow_custom_name=False,
+        )
+        if parsed.get("type") not in _CUSTOM_NAME_OBJECT_TYPES:
+            raise ValidationError(f"Custom-name shorthand is not supported for {parsed.get('type')!r} in {raw_expr!r}.")
+        return {**parsed, "name": custom_name}
 
-        if not is_bare_ip:
-            custom_name, raw_value = clean.split(":", 1)
-            _validate_custom_name(custom_name, raw_expr=raw_expr)
-            if not raw_value or raw_value != raw_value.strip():
-                raise ValidationError(f"Invalid custom-named value in shorthand expression {raw_expr!r}.")
-            parsed = _parse_object_expression_inner(
-                raw_value,
-                eff=eff,
-                raw_expr=raw_expr,
-                allow_custom_name=False,
-            )
-            if parsed.get("type") not in _CUSTOM_NAME_OBJECT_TYPES:
-                raise ValidationError(
-                    f"Custom-name shorthand is not supported for {parsed.get('type')!r} in {raw_expr!r}."
-                )
-            return {**parsed, "name": custom_name}
-
-    # 5. Network CIDR (`10.1.1.0/24`) or prefixed network (`Net_10.1.1.0_24`)
+    # 5. Network CIDR (`10.1.1.0/24`, `2001:db8::/32`) or prefixed network (`Net_10.1.1.0_24`, `Net_2001_db8___32`)
     if "/" in clean:
         try:
-            net = ipaddress.IPv4Network(clean, strict=True)
+            net = ipaddress.ip_network(clean, strict=True)
         except ValueError as exc:
-            raise ValidationError(f"Invalid IPv4 network CIDR expression {raw_expr!r}: {exc}") from exc
-        subnet_str = str(net.network_address)
-        return {
-            "type": "network",
-            "name": eff.format_network(subnet_str, net.prefixlen),
-            "subnet4": subnet_str,
-            "mask-length4": net.prefixlen,
-        }
-
-    net_prefixes = sorted({p for p in (eff.network, "Net_") if p and p != eff.address_range}, key=len, reverse=True)
-    for n_prefix in net_prefixes:
-        if clean.startswith(n_prefix):
-            net_body = clean[len(n_prefix) :]
-            net_match = re.fullmatch(r"(\d{1,3}(?:\.\d{1,3}){3})_(\d{1,2})", net_body)
-            if net_match is None:
-                raise ValidationError(f"Invalid prefixed network expression {raw_expr!r}.")
-            try:
-                net = ipaddress.IPv4Network(f"{net_match.group(1)}/{net_match.group(2)}", strict=True)
-            except ValueError as exc:
-                raise ValidationError(f"Invalid IPv4 network expression {raw_expr!r}: {exc}") from exc
+            raise ValidationError(f"Invalid network CIDR expression {raw_expr!r}: {exc}") from exc
+        if net.version == 4:
             subnet_str = str(net.network_address)
             return {
                 "type": "network",
@@ -528,13 +610,66 @@ def _parse_object_expression_inner(
                 "subnet4": subnet_str,
                 "mask-length4": net.prefixlen,
             }
+        subnet6_str = net.network_address.compressed
+        return {
+            "type": "network",
+            "name": eff.format_network(subnet6_str, net.prefixlen),
+            "subnet6": subnet6_str,
+            "mask-length6": net.prefixlen,
+        }
 
-    # 6. Address range (`10.1.1.1-9`, `10.1.1.1-10.1.1.9`, `Range_10.1.1.1_9`, `IPR_10.1.1.1-10.1.1.9`)
+    net_prefixes = sorted({p for p in (eff.network, "Net_") if p and p != eff.address_range}, key=len, reverse=True)
+    for n_prefix in net_prefixes:
+        if clean.startswith(n_prefix):
+            net_body = clean[len(n_prefix) :]
+            net_match = re.fullmatch(r"(\d{1,3}(?:\.\d{1,3}){3})_(\d{1,2})", net_body)
+            if net_match is not None:
+                try:
+                    net4 = ipaddress.IPv4Network(f"{net_match.group(1)}/{net_match.group(2)}", strict=True)
+                except ValueError as exc:
+                    raise ValidationError(f"Invalid IPv4 network expression {raw_expr!r}: {exc}") from exc
+                subnet_str = str(net4.network_address)
+                return {
+                    "type": "network",
+                    "name": eff.format_network(subnet_str, net4.prefixlen),
+                    "subnet4": subnet_str,
+                    "mask-length4": net4.prefixlen,
+                }
+            if "_" in net_body:
+                sub_raw, plen_raw = net_body.rsplit("_", 1)
+                if plen_raw.isdigit() and sub_raw.count("_") >= 2:
+                    try:
+                        net6 = ipaddress.IPv6Network(f"{sub_raw.replace('_', ':')}/{plen_raw}", strict=True)
+                    except ValueError as exc:
+                        raise ValidationError(f"Invalid IPv6 network expression {raw_expr!r}: {exc}") from exc
+                    subnet6_str = net6.network_address.compressed
+                    return {
+                        "type": "network",
+                        "name": eff.format_network(subnet6_str, net6.prefixlen),
+                        "subnet6": subnet6_str,
+                        "mask-length6": net6.prefixlen,
+                    }
+            raise ValidationError(f"Invalid prefixed network expression {raw_expr!r}.")
+
+    # 6. Address range (`10.1.1.1-9`, `10.1.1.1-10.1.1.9`, `2001:db8::1-2001:db8::ff`, `IPR_...`)
     range_prefixes = tuple(p for p in (eff.address_range, "Range_", "IPR_") if p)
     seps = sorted({s for s in ("-", "_", eff.range_separator) if s}, key=len, reverse=True)
     sep_pattern = "|".join(re.escape(s) for s in seps)
-    if clean.startswith(range_prefixes) or re.fullmatch(rf"\d+(?:\.\d+){{3}}(?:{sep_pattern})\d+(?:\.\d+)*", clean):
+    v6_seps = [s for s in ("-", eff.range_separator) if s and s not in (":", "_")]
+    is_v6_range_candidate = ":" in clean and any(s in clean for s in v6_seps)
+    if (
+        clean.startswith(range_prefixes)
+        or re.fullmatch(rf"\d+(?:\.\d+){{3}}(?:{sep_pattern})\d+(?:\.\d+)*", clean)
+        or is_v6_range_candidate
+    ):
         first_ip, last_ip = parse_range_token(clean, prefixes=eff)
+        if ipaddress.ip_address(first_ip).version == 6:
+            return {
+                "type": "address-range",
+                "name": eff.format_address_range(first_ip, last_ip),
+                "ipv6-address-first": first_ip,
+                "ipv6-address-last": last_ip,
+            }
         return {
             "type": "address-range",
             "name": eff.format_address_range(first_ip, last_ip),

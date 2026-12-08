@@ -15,6 +15,11 @@ from arodonata.core.models.rulebase import (
     ThreatRuleEntry,
 )
 from arodonata.core.models.services import CPService
+from arodonata.cpcrud._state_reader_constants import (
+    extract_host_ips,
+    extract_network_subnets,
+    extract_range_bounds,
+)
 from arodonata.cpcrud.differ import (
     DiffSafetyError,
     _resolve_existing_member_names,
@@ -259,11 +264,20 @@ def _build_prior_object_state(obj: CPObject) -> dict[str, Any]:
         mask = normalize_mask_length(obj.mask_length4, obj.subnet_mask)
         if mask is not None:
             state["mask-length4"] = mask
+        if obj.subnet6:
+            state["subnet6"] = obj.subnet6
+        mask6 = normalize_mask_length(obj.mask_length6, ip_version=6)
+        if mask6 is not None:
+            state["mask-length6"] = mask6
     elif obj.type == "address-range":
         if obj.ipv4_address_first:
             state["ipv4-address-first"] = obj.ipv4_address_first
         if obj.ipv4_address_last:
             state["ipv4-address-last"] = obj.ipv4_address_last
+        if obj.ipv6_address_first:
+            state["ipv6-address-first"] = obj.ipv6_address_first
+        if obj.ipv6_address_last:
+            state["ipv6-address-last"] = obj.ipv6_address_last
     elif obj.type == "dns-domain":
         if obj.is_sub_domain is not None:
             state["is-sub-domain"] = obj.is_sub_domain
@@ -459,30 +473,31 @@ def _build_add_object_payload(
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"name": name}
     if obj_type == "host":
-        ipv4 = spec.get("ipv4_address") or spec.get("ipv4-address") or spec.get("ip_address") or spec.get("ip-address")
-        ipv6 = spec.get("ipv6_address") or spec.get("ipv6-address")
-        if isinstance(ipv4, str) and ipv4.strip():
-            payload["ipv4-address"] = ipv4.strip()
-        if isinstance(ipv6, str) and ipv6.strip():
-            payload["ipv6-address"] = ipv6.strip()
+        ipv4, ipv6 = extract_host_ips(spec)
+        if ipv4 is not None:
+            payload["ipv4-address"] = ipv4
+        if ipv6 is not None:
+            payload["ipv6-address"] = ipv6
     elif obj_type == "network":
-        sub = spec.get("subnet4") or spec.get("subnet")
-        if isinstance(sub, str) and sub.strip():
-            payload["subnet4"] = sub.strip()
-        mask = normalize_mask_length(
-            spec.get("mask_length4") if "mask_length4" in spec else spec.get("mask-length4"),
-            spec.get("subnet_mask") or spec.get("subnet-mask"),
-            strict=True,
-        )
-        if mask is not None:
-            payload["mask-length4"] = mask
+        sub4, mask4, sub6, mask6 = extract_network_subnets(spec, strict_mask=True)
+        if sub4 is not None:
+            payload["subnet4"] = sub4
+        if mask4 is not None:
+            payload["mask-length4"] = mask4
+        if sub6 is not None:
+            payload["subnet6"] = sub6
+        if mask6 is not None:
+            payload["mask-length6"] = mask6
     elif obj_type == "address-range":
-        first_ip = spec.get("ipv4_address_first") or spec.get("ipv4-address-first")
-        last_ip = spec.get("ipv4_address_last") or spec.get("ipv4-address-last")
-        if isinstance(first_ip, str) and first_ip.strip():
-            payload["ipv4-address-first"] = first_ip.strip()
-        if isinstance(last_ip, str) and last_ip.strip():
-            payload["ipv4-address-last"] = last_ip.strip()
+        first4, last4, first6, last6 = extract_range_bounds(spec)
+        if first4 is not None:
+            payload["ipv4-address-first"] = first4
+        if last4 is not None:
+            payload["ipv4-address-last"] = last4
+        if first6 is not None:
+            payload["ipv6-address-first"] = first6
+        if last6 is not None:
+            payload["ipv6-address-last"] = last6
     elif obj_type == "dns-domain":
         is_sub = spec.get("is_sub_domain") if "is_sub_domain" in spec else spec.get("is-sub-domain")
         payload["is-sub-domain"] = bool(is_sub) if is_sub is not None else False

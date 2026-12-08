@@ -377,7 +377,7 @@ def _build_object_change_entry(
     members = _extract_ref_list(core.get("members"), known_names, bare_uids_out)
     nat_settings = core.get("nat-settings") or core.get("nat_settings")
     if isinstance(nat_settings, dict):
-        for nk in ("ipv4-address", "install-on", "hide-behind-ip"):
+        for nk in ("ipv4-address", "ipv6-address", "install-on", "hide-behind-ip"):
             if nk in nat_settings:
                 _extract_ref_str_or_uid(nat_settings[nk], known_names, bare_uids_out)
 

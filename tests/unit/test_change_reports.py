@@ -3190,3 +3190,37 @@ async def test_report_owned_session_fallback_consolidation_and_redaction() -> No
     await ctx.call_with_readonly_fallback(_owned_denied_then_ok, operation_label="show-changes for sess-1")
     assert calls == [None]
     assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_build_object_change_entry_collects_nat_settings_ipv6_uid_ref() -> None:
+    """`_build_object_change_entry` records bare UIDs in `nat-settings.ipv6-address` for UID resolution."""
+    from arodonata.reports._collector_changes import _build_object_change_entry
+
+    known_names: dict[str, str] = {}
+    bare_uids: set[str] = set()
+    uid_ref = "550e8400-e29b-41d4-a716-446655440099"
+    raw = {
+        "uid": "obj-1",
+        "name": "Net6_NAT",
+        "type": "network",
+        "subnet6": "2001:db8::",
+        "mask-length6": 64,
+        "nat-settings": {"auto-rule": True, "ipv6-address": uid_ref},
+    }
+    entry = _build_object_change_entry(
+        raw,
+        raw,
+        {},
+        op="added",
+        uid="obj-1",
+        name="Net6_NAT",
+        obj_type="network",
+        f_diffs=[],
+        existing_diff_fields=set(),
+        known_names=known_names,
+        bare_uids_out=bare_uids,
+        fallback_index=1,
+    )
+    assert entry.object_type == "network"
+    assert uid_ref in bare_uids

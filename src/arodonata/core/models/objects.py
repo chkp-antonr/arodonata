@@ -75,6 +75,14 @@ class CPObject(BaseModel):
     ipv4_address_last: str | None = Field(
         default=None, validation_alias=AliasChoices("ipv4_address_last", "ipv4-address-last")
     )
+    subnet6: str | None = None
+    mask_length6: int | None = Field(default=None, validation_alias=AliasChoices("mask_length6", "mask-length6"))
+    ipv6_address_first: str | None = Field(
+        default=None, validation_alias=AliasChoices("ipv6_address_first", "ipv6-address-first")
+    )
+    ipv6_address_last: str | None = Field(
+        default=None, validation_alias=AliasChoices("ipv6_address_last", "ipv6-address-last")
+    )
     fqdn: str | None = None
     is_sub_domain: bool | None = Field(default=None, validation_alias=AliasChoices("is_sub_domain", "is-sub-domain"))
     primary_category: str | None = Field(
@@ -134,6 +142,12 @@ class CPObject(BaseModel):
         if raw_mask4 == "":
             raw_mask4 = None
 
+        raw_mask6 = data.get("mask-length6")
+        if raw_mask6 is None or raw_mask6 == "":
+            raw_mask6 = data.get("mask_length6")
+        if raw_mask6 == "":
+            raw_mask6 = None
+
         raw_additional_cats = (
             data.get("additional-categories") if "additional-categories" in data else data.get("additional_categories")
         )
@@ -156,6 +170,10 @@ class CPObject(BaseModel):
             subnet_mask=data.get("subnet-mask") or data.get("subnet_mask"),
             ipv4_address_first=data.get("ipv4-address-first") or data.get("ipv4_address_first"),
             ipv4_address_last=data.get("ipv4-address-last") or data.get("ipv4_address_last"),
+            subnet6=data.get("subnet6"),
+            mask_length6=raw_mask6,
+            ipv6_address_first=data.get("ipv6-address-first") or data.get("ipv6_address_first"),
+            ipv6_address_last=data.get("ipv6-address-last") or data.get("ipv6_address_last"),
             fqdn=fqdn,
             is_sub_domain=data.get("is-sub-domain") if "is-sub-domain" in data else data.get("is_sub_domain"),
             primary_category=data.get("primary-category") or data.get("primary_category"),

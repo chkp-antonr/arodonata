@@ -1,4 +1,4 @@
-"""Shared pure core primitives for UUID matching, composite IDs, string sequences, and IPv4 bounds."""
+"""Shared pure core primitives for UUID matching, composite IDs, string sequences, and IP bounds."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import html
 import ipaddress
 import re
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Final
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from arodonata.core.errors import ValidationError
 
@@ -18,6 +19,18 @@ UUID_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 MAX_IPV4_INT: Final[int] = 4294967295
+MAX_IPV6_INT: Final[int] = (1 << 128) - 1
+
+
+@dataclass(frozen=True, slots=True)
+class IPInterval:
+    """Address-family-tagged integer IP interval `(lo, hi)` with effective prefix length."""
+
+    ip_version: Literal[4, 6]
+    lo: int
+    hi: int
+    prefix_len: int
+
 
 READONLY_EXACT_COMMANDS: Final[frozenset[str]] = frozenset(
     {
@@ -62,6 +75,41 @@ def validate_command_name(command: str) -> str:
             f"Invalid Check Point Web API command {command!r}: must match '^[a-z0-9]+(-[a-z0-9]+)*$'."
         )
     return raw
+
+
+def canonicalize_ipv6(value: str | None) -> str | None:
+    """Return RFC-5952 compressed lowercase IPv6 literal, or `None` if invalid/empty."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return None
+    try:
+        return ipaddress.IPv6Address(cleaned).compressed
+    except ValueError:
+        return None
+
+
+def canonicalize_ip_str(value: str | None) -> str:
+    """Normalize IPv6 to RFC-5952 compressed lowercase, IPv4 to standard dotted-quad, else stripped string."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        unwrapped = cleaned[1:-1].strip()
+        try:
+            addr6 = ipaddress.IPv6Address(unwrapped)
+            return addr6.compressed
+        except ValueError:
+            pass
+    try:
+        return ipaddress.ip_address(cleaned).compressed
+    except ValueError:
+        return cleaned
 
 
 def canonicalize_host(host: str) -> str:
@@ -151,22 +199,25 @@ def mask_to_prefix_len(
     *,
     allow_hostmask: bool = False,
     allow_prefix_int: bool = True,
+    max_prefix_len: int = 32,
 ) -> int | None:
-    """Convert a dotted-quad netmask or prefix length (`0..32`) into an integer prefix length.
+    """Convert a dotted-quad IPv4 netmask or prefix length (`0..max_prefix_len`) into an integer prefix length.
 
     By default only contiguous IPv4 netmasks (e.g. `'255.255.255.0'`) and prefix lengths `0..32`
     are accepted; wildcard/hostmasks such as `'0.0.0.255'` return `None` unless `allow_hostmask=True`.
+    Pass `max_prefix_len=128` for IPv6 prefix lengths (`0..128`); dotted-quad netmasks are only
+    accepted when `max_prefix_len == 32`.
     Integral floats (e.g. `24.0`) are accepted when `allow_prefix_int=True`.
     """
     if mask_val is None or mask_val == "" or isinstance(mask_val, bool):
         return None
     if isinstance(mask_val, int):
-        return mask_val if allow_prefix_int and 0 <= mask_val <= 32 else None
+        return mask_val if allow_prefix_int and 0 <= mask_val <= max_prefix_len else None
     if isinstance(mask_val, float):
         if not allow_prefix_int or not mask_val.is_integer():
             return None
         plen = int(mask_val)
-        return plen if 0 <= plen <= 32 else None
+        return plen if 0 <= plen <= max_prefix_len else None
     clean = str(mask_val).strip()
     if not clean:
         return None
@@ -174,7 +225,9 @@ def mask_to_prefix_len(
         if not allow_prefix_int:
             return None
         plen = int(clean)
-        return plen if 0 <= plen <= 32 else None
+        return plen if 0 <= plen <= max_prefix_len else None
+    if max_prefix_len != 32:
+        return None
     try:
         mask_int = int(ipaddress.IPv4Address(clean))
     except ValueError:
@@ -201,21 +254,20 @@ def prefix_len_to_mask(prefix_len: int | str | None) -> str | None:
     return ".".join(str((mask_int >> shift) & 0xFF) for shift in (24, 16, 8, 0))
 
 
-def effective_range_prefix_len(ip_first_int: int, ip_last_int: int) -> int:
-    """Compute an effective specificity (`0..32`) from an IPv4 integer interval span."""
+def effective_range_prefix_len(ip_first_int: int, ip_last_int: int, *, bits: int = 32) -> int:
+    """Compute an effective specificity (`0..bits`) from an IPv4 or IPv6 integer interval span."""
     span = max(0, ip_last_int - ip_first_int)
     if span == 0:
-        return 32
-    bits = span.bit_length()
-    return max(0, 32 - bits)
+        return bits
+    return max(0, bits - span.bit_length())
 
 
-def object_ipv4_bounds(obj: CPObject) -> tuple[int, int] | None:
-    """Return `(min_ip_int, max_ip_int)` for a `host`, `network`, or `address-range` `CPObject`."""
+def _object_ipv4_interval(obj: CPObject) -> IPInterval | None:
+    """Extract an IPv4 `IPInterval` from `obj` if valid IPv4 host/network/range attributes are present."""
     if obj.ipv4_address:
         try:
             val = int(ipaddress.IPv4Address(obj.ipv4_address.strip()))
-            return val, val
+            return IPInterval(ip_version=4, lo=val, hi=val, prefix_len=32)
         except ValueError:
             return None
 
@@ -230,7 +282,12 @@ def object_ipv4_bounds(obj: CPObject) -> tuple[int, int] | None:
             cidr_str = obj.subnet4.strip()
         try:
             net = ipaddress.IPv4Network(cidr_str, strict=False)
-            return int(net.network_address), int(net.broadcast_address)
+            return IPInterval(
+                ip_version=4,
+                lo=int(net.network_address),
+                hi=int(net.broadcast_address),
+                prefix_len=net.prefixlen,
+            )
         except ValueError:
             return None
 
@@ -238,35 +295,135 @@ def object_ipv4_bounds(obj: CPObject) -> tuple[int, int] | None:
         try:
             first_int = int(ipaddress.IPv4Address(obj.ipv4_address_first.strip()))
             last_int = int(ipaddress.IPv4Address(obj.ipv4_address_last.strip()))
-            return min(first_int, last_int), max(first_int, last_int)
+            lo = min(first_int, last_int)
+            hi = max(first_int, last_int)
+            return IPInterval(ip_version=4, lo=lo, hi=hi, prefix_len=effective_range_prefix_len(lo, hi, bits=32))
         except ValueError:
             return None
 
     return None
 
 
-def parse_cidr_or_range_bounds(cidr_or_range: str) -> tuple[int, int, int] | None:
-    """Parse a CIDR (`10.0.0.0/24`), single IPv4 (`10.0.0.1`), or range (`10.0.0.1-10.0.0.10`) into `(lo, hi, prefix_len)`."""
+def _object_ipv6_interval(obj: CPObject) -> IPInterval | None:
+    """Extract an IPv6 `IPInterval` from `obj` if valid IPv6 host/network/range attributes are present."""
+    if obj.ipv6_address:
+        try:
+            val = int(ipaddress.IPv6Address(obj.ipv6_address.strip()))
+            return IPInterval(ip_version=6, lo=val, hi=val, prefix_len=128)
+        except ValueError:
+            return None
+
+    subnet6 = getattr(obj, "subnet6", None)
+    if subnet6:
+        mask6 = getattr(obj, "mask_length6", None)
+        if mask6 is not None:
+            plen6 = mask_to_prefix_len(mask6, max_prefix_len=128)
+            if plen6 is None:
+                return None
+            cidr_str = f"{str(subnet6).strip()}/{plen6}"
+        else:
+            cidr_str = str(subnet6).strip()
+        try:
+            net6 = ipaddress.IPv6Network(cidr_str, strict=False)
+            return IPInterval(
+                ip_version=6,
+                lo=int(net6.network_address),
+                hi=int(net6.broadcast_address),
+                prefix_len=net6.prefixlen,
+            )
+        except ValueError:
+            return None
+
+    first6 = getattr(obj, "ipv6_address_first", None)
+    last6 = getattr(obj, "ipv6_address_last", None)
+    if first6 and last6:
+        try:
+            first_int = int(ipaddress.IPv6Address(str(first6).strip()))
+            last_int = int(ipaddress.IPv6Address(str(last6).strip()))
+            lo = min(first_int, last_int)
+            hi = max(first_int, last_int)
+            return IPInterval(ip_version=6, lo=lo, hi=hi, prefix_len=effective_range_prefix_len(lo, hi, bits=128))
+        except ValueError:
+            return None
+
+    return None
+
+
+def object_ip_bounds(obj: CPObject) -> list[IPInterval]:
+    """Return address-family-tagged `IPInterval` bounds for IPv4, IPv6, or dual-stack `CPObject` entries."""
+    intervals: list[IPInterval] = []
+    v4 = _object_ipv4_interval(obj)
+    if v4 is not None:
+        intervals.append(v4)
+    v6 = _object_ipv6_interval(obj)
+    if v6 is not None:
+        intervals.append(v6)
+    return intervals
+
+
+def object_ipv4_bounds(obj: CPObject) -> tuple[int, int] | None:
+    """Return `(min_ip_int, max_ip_int)` for an IPv4 `host`, `network`, or `address-range` `CPObject`."""
+    iv4 = _object_ipv4_interval(obj)
+    return (iv4.lo, iv4.hi) if iv4 is not None else None
+
+
+def parse_ip_interval(cidr_or_range: str) -> IPInterval | None:
+    """Parse an IPv4 or IPv6 address, CIDR, or `first-last` range into an AF-tagged `IPInterval`."""
     clean = cidr_or_range.strip()
     if not clean or clean == "*":
         return None
     if clean.lower() == "default" or clean == "0.0.0.0/0":
-        return 0, MAX_IPV4_INT, 0
+        return IPInterval(ip_version=4, lo=0, hi=MAX_IPV4_INT, prefix_len=0)
+    if clean == "::/0":
+        return IPInterval(ip_version=6, lo=0, hi=MAX_IPV6_INT, prefix_len=0)
     if "-" in clean and "/" not in clean:
         parts = clean.split("-", 1)
+        left, right = parts[0].strip(), parts[1].strip()
         try:
-            ip1 = ipaddress.IPv4Address(parts[0].strip())
-            ip2 = ipaddress.IPv4Address(parts[1].strip())
+            ip1 = ipaddress.ip_address(left)
+            ip2 = ipaddress.ip_address(right)
+            if ip1.version != ip2.version:
+                return None
             lo = min(int(ip1), int(ip2))
             hi = max(int(ip1), int(ip2))
-            return lo, hi, effective_range_prefix_len(lo, hi)
+            bits = 128 if ip1.version == 6 else 32
+            ver: Literal[4, 6] = 6 if ip1.version == 6 else 4
+            return IPInterval(
+                ip_version=ver,
+                lo=lo,
+                hi=hi,
+                prefix_len=effective_range_prefix_len(lo, hi, bits=bits),
+            )
         except ValueError:
             return None
     try:
-        net = ipaddress.IPv4Network(clean, strict=False) if "/" in clean else ipaddress.IPv4Network(f"{clean}/32")
-        return int(net.network_address), int(net.broadcast_address), net.prefixlen
+        net = ipaddress.ip_network(clean, strict=False)
+        ver = 6 if net.version == 6 else 4
+        return IPInterval(
+            ip_version=ver,
+            lo=int(net.network_address),
+            hi=int(net.broadcast_address),
+            prefix_len=net.prefixlen,
+        )
     except ValueError:
         return None
+
+
+def parse_cidr_or_range_bounds(
+    cidr_or_range: str,
+    *,
+    allow_ipv6: bool = False,
+) -> tuple[int, int, int] | None:
+    """Parse a CIDR (`10.0.0.0/24`), single IP (`10.0.0.1`), or range (`10.0.0.1-10.0.0.10`) into `(lo, hi, prefix_len)`.
+
+    IPv6 is rejected unless `allow_ipv6=True` so IPv4-only topology callers never mix 32-bit and 128-bit spaces.
+    """
+    interval = parse_ip_interval(cidr_or_range)
+    if interval is None:
+        return None
+    if interval.ip_version == 6 and not allow_ipv6:
+        return None
+    return interval.lo, interval.hi, interval.prefix_len
 
 
 def escape_markdown_cell(val: Any) -> str:
@@ -296,10 +453,14 @@ def escape_markdown_code(val: Any) -> str:
 
 
 __all__ = [
+    "IPInterval",
     "MAX_IPV4_INT",
+    "MAX_IPV6_INT",
     "READONLY_EXACT_COMMANDS",
     "UUID_RE",
     "canonicalize_host",
+    "canonicalize_ip_str",
+    "canonicalize_ipv6",
     "effective_range_prefix_len",
     "escape_markdown_cell",
     "escape_markdown_code",
@@ -310,9 +471,11 @@ __all__ = [
     "is_uuid",
     "mask_to_prefix_len",
     "normalize_str_sequence",
+    "object_ip_bounds",
     "object_ipv4_bounds",
     "parse_cidr_or_range_bounds",
     "parse_composite_id",
+    "parse_ip_interval",
     "prefix_len_to_mask",
     "validate_command_name",
 ]

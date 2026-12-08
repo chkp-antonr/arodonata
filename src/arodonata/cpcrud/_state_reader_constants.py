@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from arodonata.core.context import SYSTEM_DOMAIN_KEY
 from arodonata.core.errors import ArodonataError, ValidationError
@@ -12,7 +12,7 @@ from arodonata.core.models.common import to_naive_utc
 from arodonata.core.models.domains import DomainSyncState
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
-from arodonata.core.primitives import mask_to_prefix_len
+from arodonata.core.primitives import canonicalize_ip_str, mask_to_prefix_len
 from arodonata.cpcrud.models import DomainStamp
 
 OBJECT_ITEM_TYPES: frozenset[str] = frozenset(
@@ -146,12 +146,23 @@ def normalize_mask_length(
     subnet_mask: str | None = None,
     *,
     strict: bool = False,
+    ip_version: Literal[4, 6] = 4,
 ) -> int | None:
-    """Normalize a mask length or dotted-quad subnet mask into an integer prefix length (0..32).
+    """Normalize a mask length (`0..32` IPv4, `0..128` IPv6) or dotted-quad IPv4 netmask into an int prefix length.
 
     When `strict=True`, explicitly supplied invalid `mask_length` or `subnet_mask` values raise
     `ValidationError` instead of silently returning `None`.
     """
+    if ip_version == 6:
+        if mask_length is not None:
+            parsed6 = mask_to_prefix_len(mask_length, max_prefix_len=128)
+            if parsed6 is not None:
+                return parsed6
+            if strict:
+                raise ValidationError(
+                    f"Invalid IPv6 mask_length6 value {mask_length!r}: expected prefix length 0..128."
+                )
+        return None
     if mask_length is not None:
         parsed = mask_to_prefix_len(mask_length)
         if parsed is not None:
@@ -169,6 +180,124 @@ def normalize_mask_length(
                 f"Invalid IPv4 subnet_mask value {subnet_mask!r}: expected contiguous dotted-quad netmask."
             )
     return None
+
+
+def _clean_opt_str(val: Any) -> str | None:
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
+def extract_host_ips(spec: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """Extract `(ipv4, ipv6)` from explicit or generic `ip-address` host spec fields, canonicalizing IPv6."""
+    import ipaddress
+
+    ipv4 = _clean_opt_str(spec.get("ipv4_address") or spec.get("ipv4-address"))
+    raw_ipv6 = _clean_opt_str(spec.get("ipv6_address") or spec.get("ipv6-address"))
+    ipv6 = canonicalize_ip_str(raw_ipv6) if raw_ipv6 is not None else None
+
+    gen = _clean_opt_str(spec.get("ip_address") or spec.get("ip-address"))
+    if gen is not None:
+        try:
+            addr = ipaddress.ip_address(gen.strip("[]").strip())
+            if addr.version == 6:
+                if ipv6 is None:
+                    ipv6 = addr.compressed
+            elif ipv4 is None:
+                ipv4 = str(addr)
+        except ValueError:
+            if ipv4 is None:
+                ipv4 = gen
+
+    return ipv4, ipv6
+
+
+def extract_network_subnets(
+    spec: Mapping[str, Any],
+    *,
+    existing: CPObject | None = None,
+    strict_mask: bool = True,
+) -> tuple[str | None, int | None, str | None, int | None]:
+    """Extract `(subnet4, mask_length4, subnet6, mask_length6)` from explicit or generic network spec fields."""
+    import ipaddress
+
+    sub4 = _clean_opt_str(spec.get("subnet4"))
+    raw_sub6 = _clean_opt_str(spec.get("subnet6"))
+    sub6 = canonicalize_ip_str(raw_sub6) if raw_sub6 is not None else None
+
+    gen_sub = _clean_opt_str(spec.get("subnet"))
+    if gen_sub is not None:
+        try:
+            addr = ipaddress.ip_address(gen_sub.strip("[]").strip())
+            if addr.version == 6:
+                if sub6 is None:
+                    sub6 = addr.compressed
+            elif sub4 is None:
+                sub4 = str(addr)
+        except ValueError:
+            if sub4 is None:
+                sub4 = gen_sub
+
+    raw_m4 = spec.get("mask_length4") if "mask_length4" in spec else spec.get("mask-length4")
+    raw_submask = spec.get("subnet_mask") or spec.get("subnet-mask")
+    raw_m6 = spec.get("mask_length6") if "mask_length6" in spec else spec.get("mask-length6")
+    raw_gen_m = spec.get("mask_length") if "mask_length" in spec else spec.get("mask-length")
+
+    if raw_gen_m is not None:
+        route_to_v6 = (sub6 is not None and sub4 is None) or (
+            sub6 is None
+            and sub4 is None
+            and existing is not None
+            and bool(existing.subnet6)
+            and not bool(existing.subnet4)
+        )
+        if route_to_v6:
+            if raw_m6 is None:
+                raw_m6 = raw_gen_m
+        elif raw_m4 is None:
+            raw_m4 = raw_gen_m
+
+    m4 = normalize_mask_length(raw_m4, raw_submask, strict=strict_mask, ip_version=4)
+    m6 = normalize_mask_length(raw_m6, None, strict=strict_mask, ip_version=6)
+    return sub4, m4, sub6, m6
+
+
+def extract_range_bounds(spec: Mapping[str, Any]) -> tuple[str | None, str | None, str | None, str | None]:
+    """Extract `(ipv4_first, ipv4_last, ipv6_first, ipv6_last)` from explicit or generic range fields."""
+    import ipaddress
+
+    f4 = _clean_opt_str(spec.get("ipv4_address_first") or spec.get("ipv4-address-first"))
+    l4 = _clean_opt_str(spec.get("ipv4_address_last") or spec.get("ipv4-address-last"))
+    raw_f6 = _clean_opt_str(spec.get("ipv6_address_first") or spec.get("ipv6-address-first"))
+    raw_l6 = _clean_opt_str(spec.get("ipv6_address_last") or spec.get("ipv6-address-last"))
+    f6 = canonicalize_ip_str(raw_f6) if raw_f6 is not None else None
+    l6 = canonicalize_ip_str(raw_l6) if raw_l6 is not None else None
+
+    for raw_gen, is_first in (
+        (_clean_opt_str(spec.get("ip_address_first") or spec.get("ip-address-first")), True),
+        (_clean_opt_str(spec.get("ip_address_last") or spec.get("ip-address-last")), False),
+    ):
+        if raw_gen is None:
+            continue
+        try:
+            addr = ipaddress.ip_address(raw_gen.strip("[]").strip())
+            if addr.version == 6:
+                if is_first and f6 is None:
+                    f6 = addr.compressed
+                elif not is_first and l6 is None:
+                    l6 = addr.compressed
+            else:
+                if is_first and f4 is None:
+                    f4 = str(addr)
+                elif not is_first and l4 is None:
+                    l4 = str(addr)
+        except ValueError:
+            if is_first and f4 is None:
+                f4 = raw_gen
+            elif not is_first and l4 is None:
+                l4 = raw_gen
+
+    return f4, l4, f6, l6
 
 
 def _is_local_mdsm_domain(domain_name: str) -> bool:
