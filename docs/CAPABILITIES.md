@@ -1,6 +1,6 @@
 # Arodonata v2: Capabilities & Downstream Integration Guide
 
-**Version:** 2.0.0 · **Status:** Canonical Architecture Specification · **Date:** October 2026
+**Version:** 2.7.7 · **Status:** Canonical Architecture Specification · **Date:** December 2026
 
 ## 1. Executive Summary & Architectural Role
 
@@ -9,13 +9,13 @@
 In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, and AI agent platforms), **Arodonata acts as the single authoritative engine for all Check Point interactions**:
 
 - Native `aiohttp` transport, post-handshake SHA-256 certificate verification (`pinned`, `tofu`, `lab-memory`), per-MDS-member rate limiting, and `70s` login throttle recovery (`LoginGate`).
-- Database-backed caching across **17 `arodonata_*`-prefixed SQLModel tables** (PostgreSQL `asyncpg` and SQLite `aiosqlite`) with SHA-256 schema hash auto-migration, naive UTC timestamp uniformity (`tzinfo=None`), and distributed locks (`arodonata_distributed_locks`).
+- Database-backed caching across **18 `arodonata_*`-prefixed SQLModel tables** (PostgreSQL `asyncpg` and SQLite `aiosqlite`) with SHA-256 schema hash auto-migration, naive UTC timestamp uniformity (`tzinfo=None`), and distributed locks (`arodonata_distributed_locks`).
 - Incremental (`show-changes`) and full synchronization across domains, objects, services, assets (gateways/clusters/VSX), and rulebases with typed streaming progress events (`SyncProgressEvent`).
 - Isolated write sessions (`WriteSession`) with `contextvars`-bound `SessionOverlay` for read-your-own-writes isolation prior to `publish`.
 - Declarative Policy-as-Code (`CPCRUDService`): offline JSON Schema validation, `HybridStateReader`, two-axis conflict policies (`NameConflictPolicy` × `IpConflictPolicy`), dual-stack and IPv6 object/service/NAT (`nat64`/`nat46`) planning, pre-publish staleness verification (`DomainStamp`), staged session handoff (`take-over-session`), compensating rollback generation (`inverse`), and full lifecycle support for IPv4/IPv6 network objects, services (`service-tcp`, `service-udp`, `service-icmp`, `service-icmp6`), `application-site` custom URL/regex objects, groups, and rules.
 - Normalized 7-table rulebase cache with exact SmartConsole hierarchical rule numbering (`1`, `2.1`, `3`), reverse UID lookup (`locate_rules`), and local IPv4/IPv6/ICMP/ICMPv6 rulebase filtering (`filter_rulebase`, including `output_format="cpcrud"`).
 - Auditable change evidence collection and offline multi-format rendering (`HTML`, `Markdown`, `JSON`).
-- Consolidated Model Context Protocol (`arodonata.mcp`) server with 13 cache-aligned core tools and 5 tamper-proof HMAC-signed CPCRUD tools.
+- Consolidated Model Context Protocol (`arodonata.mcp`) server with 15 cache-aligned core tools and 5 tamper-proof HMAC-signed CPCRUD tools (20 total).
 
 ### Core Architectural Principle for Downstream Consumers
 
@@ -47,7 +47,7 @@ In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, 
 Host applications (such as FastAPI backends using SQLAlchemy/SQLModel) can pass their existing `AsyncEngine` directly to `ArodonataClient(engine=host_engine)`.
 
 - **Non-Destructive Ownership (`owns_engine=False`)**: When an external `AsyncEngine` is passed, `await client.close()` closes Arodonata's HTTP transport and background tasks **without** disposing the host application's `AsyncEngine`.
-- **Strict Table Namespace Isolation (`arodonata_*`)**: All 17 Arodonata tables are prefixed with `arodonata_` (`ARODONATA_TABLE_NAMES`). `DatabaseManager.initialize()` inspects and migrates only `arodonata_*` tables, completely ignoring any host application tables registered in `SQLModel.metadata` (even if the host app has tables named `assets`, `domains`, or `distributed_locks`).
+- **Strict Table Namespace Isolation (`arodonata_*`)**: All 18 Arodonata tables are prefixed with `arodonata_` (`ARODONATA_TABLE_NAMES`). `DatabaseManager.initialize()` inspects and migrates only `arodonata_*` tables, completely ignoring any host application tables registered in `SQLModel.metadata` (even if the host app has tables named `assets`, `domains`, or `distributed_locks`).
 - **Naive UTC Timestamp Uniformity**: All Arodonata models and database columns use naive UTC (`DateTime(timezone=False)`, `tzinfo=None` via `to_naive_utc()` and `utc_now()`), eliminating `asyncpg` offset-naive vs offset-aware `DataError` crashes on PostgreSQL.
 
 ```python

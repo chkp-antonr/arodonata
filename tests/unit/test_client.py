@@ -1106,3 +1106,106 @@ async def test_warmup_coordinator_service_merge_failure_and_eviction() -> None:
             refresh_services_fn=_svc_ok,
         )
     assert len(coord.get_warmup_status()) <= 128
+
+
+@pytest.mark.spec("SCN-TRANS-013-3")
+async def test_failover_and_expired_sid_preserve_readonly_retry_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-TRANS-013-3: Failover and expired-SID retries preserve bounded readonly fresh-socket retry protection."""
+    from arodonata.adapters.checkpoint.client import AMgmtClient
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.errors import TransportError
+    from arodonata.core.models.common import ApiCallResult
+
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="secret",
+        tls_trust="lab-memory",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'ro_retry.db'}",
+    )
+    monkeypatch.setenv("ARODONATA_LAB", "1")
+    client = AMgmtClient(settings)
+    await client._db.initialize()
+    try:
+        # 1. Expired RO SID triggers re-login and uses _execute_with_readonly_retry (recovers from retryable read glitch)
+        call_seq: list[tuple[str, str | None, bool]] = []
+        sid_counter = 0
+
+        async def _fake_exec(host: str, command: str, payload: Any = None, **kw: Any) -> ApiCallResult:
+            nonlocal sid_counter
+            if command == "login":
+                sid_counter += 1
+                return ApiCallResult(success=True, status_code=200, data={"sid": f"ro-sid-{sid_counter}", "uid": "u1"})
+            if command == "show-domains":
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "objects": [
+                            {
+                                "uid": "d1",
+                                "name": "Corp",
+                                "domain-type": "domain",
+                                "servers": [{"ipv4-address": "10.0.0.11", "active": True}],
+                            }
+                        ]
+                    },
+                )
+            sid = kw.get("sid")
+            fresh = bool(kw.get("force_fresh_connection"))
+            call_seq.append((command, sid, fresh))
+            if sid == "ro-sid-1":
+                return ApiCallResult(
+                    success=False,
+                    status_code=401,
+                    error_code="generic_err_invalid_session_id",
+                    error_message="expired",
+                )
+            if sid == "ro-sid-2" and not fresh:
+                raise TransportError("reset", phase="read", request_sent=True, retryable_readonly_read=True)
+            return ApiCallResult(success=True, status_code=200, data={"objects": []})
+
+        monkeypatch.setattr(client.transport, "execute", _fake_exec)
+        res = await client.api_call("mds1", "show-hosts", domain="Corp")
+        assert res.success is True
+        assert ("show-hosts", "ro-sid-2", False) in call_seq
+        assert ("show-hosts", "ro-sid-2", True) in call_seq
+
+        # 2. Domain failover uses _execute_with_readonly_retry as well
+        failover_calls: list[tuple[str, bool]] = []
+
+        async def _failover_exec(host: str, command: str, payload: Any = None, **kw: Any) -> ApiCallResult:
+            if command == "login":
+                return ApiCallResult(success=True, status_code=200, data={"sid": "ro-sid-3", "uid": "u1"})
+            if command == "show-domains":
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "objects": [
+                            {
+                                "uid": "d1",
+                                "name": "Corp",
+                                "domain-type": "domain",
+                                "servers": [{"ipv4-address": "10.0.0.12", "active": True}],
+                            }
+                        ]
+                    },
+                )
+            fresh = bool(kw.get("force_fresh_connection"))
+            failover_calls.append((host, fresh))
+            if host in ("10.0.0.1", "10.0.0.11"):
+                raise TransportError("connect fail", phase="connect", request_sent=False)
+            if host == "10.0.0.12" and not fresh:
+                raise TransportError("reset", phase="read", request_sent=True, retryable_readonly_read=True)
+            return ApiCallResult(success=True, status_code=200, data={"objects": []})
+
+        monkeypatch.setattr(client.transport, "execute", _failover_exec)
+        res2 = await client.api_call("mds1", "show-hosts", domain="Corp")
+        assert res2.success is True
+        assert ("10.0.0.12", False) in failover_calls
+        assert ("10.0.0.12", True) in failover_calls
+    finally:
+        await client.close()

@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
 from arodonata.core.errors import ServerIdentityError, ValidationError
-from arodonata.core.models.common import SyncScope, parse_cp_publish_timestamp
+from arodonata.core.models.common import SyncScope
 from arodonata.core.models.domains import DomainSyncState as DomainSyncState
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
@@ -32,8 +32,13 @@ from arodonata.cpcrud._state_reader_constants import (
 from arodonata.cpcrud._state_reader_constants import (
     _apply_live_entity_overlay,
     _is_local_mdsm_domain,
+    _live_single_lookup_api,
+    _lookup_virtual_entity_by_names,
+    _lookup_virtual_entity_by_uid,
     _match_cached_names,
     _merge_entity_overlay,
+    _merge_entity_overlays_for_domain,
+    _query_filtered_objects_live,
     _record_virtual_entity,
     _record_virtual_entity_delete,
 )
@@ -42,6 +47,9 @@ from arodonata.cpcrud._state_reader_constants import (
 )
 from arodonata.cpcrud._state_reader_constants import (
     _sync_state_matches_stamp as _sync_state_matches_stamp,
+)
+from arodonata.cpcrud._state_reader_constants import (
+    fetch_domain_stamp as fetch_domain_stamp,
 )
 from arodonata.cpcrud._state_reader_constants import (
     is_not_found_error as is_not_found_error,
@@ -138,26 +146,7 @@ class _HybridStateReaderBase:
 
     async def _probe_global_domain_stamp(self, mgmt_name: str) -> DomainStamp:
         """Lazily read `show-last-published-session` for `(mgmt_name, 'Global')` internal to this reader."""
-        try:
-            res = await self._api.api_call(mgmt_name, "show-last-published-session", {}, domain="Global")
-        except ServerIdentityError:
-            raise
-        except Exception as exc:
-            return DomainStamp(mgmt_name=mgmt_name, domain_name="Global", readable=False, error=str(exc))
-        if not res.success:
-            err_msg = res.error_message or res.error_code or f"HTTP {res.status_code}"
-            return DomainStamp(mgmt_name=mgmt_name, domain_name="Global", readable=False, error=err_msg)
-        data = res.data if isinstance(res.data, dict) else {}
-        pub_at = parse_cp_publish_timestamp(data.get("publish-time") or data.get("last-modify-time"))
-        uid_raw = data.get("uid")
-        session_uid = str(uid_raw).strip() if isinstance(uid_raw, str) and uid_raw.strip() else None
-        return DomainStamp(
-            mgmt_name=mgmt_name,
-            domain_name="Global",
-            last_session_uid=session_uid,
-            last_published_at=pub_at,
-            readable=True,
-        )
+        return await fetch_domain_stamp(self._api, mgmt_name, "Global")
 
     async def _is_global_slice_cache_fresh(self, mgmt_name: str, scope: SyncScope, item_type: str) -> bool:
         """Check whether `Global` cache slice is fresh, lazily probing `Global` head only when synced."""
@@ -367,40 +356,15 @@ class _HybridStateReaderBase:
         ip_only: bool = False,
     ) -> list[dict[str, Any]] | None:
         """Query `show-objects` for cold-cache value lookups; returns `None` on `command_not_recognized`."""
-        memo_key = (mgmt_name, domain_name, obj_type, filter_text, ip_only)
-        if memo_key in self._filtered_objects_memo:
-            return list(self._filtered_objects_memo[memo_key])
-
-        query_payload: dict[str, Any] = {"type": obj_type, "filter": filter_text}
-        if ip_only:
-            query_payload["ip-only"] = True
-
-        try:
-            q_res = await self._api.api_query(
-                mgmt_name,
-                "show-objects",
-                domain=domain_name or None,
-                details_level="standard",
-                payload=query_payload,
-            )
-        except ServerIdentityError:
-            raise
-        except Exception as exc:
-            raise StateLookupError(f"Live API query (show-objects) failed in {mgmt_name}:{domain_name}: {exc}") from exc
-
-        if not q_res.success:
-            if _is_command_not_recognized(q_res.code, q_res.error_message):
-                return None
-            reason = q_res.error_message or q_res.code or "show-objects query failed"
-            raise StateLookupError(f"Live API query (show-objects) failed in {mgmt_name}:{domain_name}: {reason}")
-
-        if q_res.code == "paging_inconsistent":
-            reason = q_res.error_message or q_res.code
-            raise StateLookupError(f"Live API query (show-objects) failed in {mgmt_name}:{domain_name}: {reason}")
-
-        raw_items = [raw for raw in q_res.objects if isinstance(raw, dict)]
-        self._filtered_objects_memo[memo_key] = list(raw_items)
-        return raw_items
+        return await _query_filtered_objects_live(
+            self._api,
+            mgmt_name,
+            domain_name,
+            obj_type=obj_type,
+            filter_text=filter_text,
+            ip_only=ip_only,
+            memo=self._filtered_objects_memo,
+        )
 
     async def _live_single_lookup(
         self,
@@ -411,23 +375,7 @@ class _HybridStateReaderBase:
         label: str,
     ) -> dict[str, Any] | None:
         """Invoke `show-<type>` with single-key `payload`; returns `None` on not-found."""
-        cmd = TYPE_TO_SHOW_SINGLE_CMD[entity_type]
-        try:
-            res = await self._api.api_call(mgmt_name, cmd, payload, domain=domain_name or None)
-        except ServerIdentityError:
-            raise
-        except Exception as exc:
-            raise StateLookupError(
-                f"Live API lookup ({cmd}) failed for {label} in {mgmt_name}:{domain_name}: {exc}"
-            ) from exc
-        if not res.success:
-            if is_not_found_error(res.status_code, res.error_code, res.error_message):
-                return None
-            raise StateLookupError(
-                f"Live API lookup ({cmd}) failed for {label} in {mgmt_name}:{domain_name}: "
-                f"{res.error_message or res.error_code or f'HTTP {res.status_code}'}"
-            )
-        return res.data if isinstance(res.data, dict) and res.data else None
+        return await _live_single_lookup_api(self._api, mgmt_name, domain_name, entity_type, payload, label)
 
     async def _get_entity_by_name[T: (CPObject, CPService)](
         self,
@@ -477,11 +425,11 @@ class _HybridStateReaderBase:
             if not _is_local_mdsm_domain(domain_name) or global_cache_fetch_by_names is None:
                 return None
 
-            for target_name in lookup_names:
-                if f"name:{entity_type}:{target_name}" in global_del_set:
-                    return None
-                if (g_virt := global_virt_map.get(f"name:{entity_type}:{target_name}")) is not None:
-                    return g_virt
+            g_hit, g_entity = _lookup_virtual_entity_by_names(
+                entity_type, lookup_names, global_del_set, global_virt_map
+            )
+            if g_hit:
+                return g_entity
 
             if await self._is_global_slice_cache_fresh(mgmt_name, scope, entity_type):
                 try:
@@ -502,6 +450,12 @@ class _HybridStateReaderBase:
                 return dot_virt
             raw = await self._live_single_lookup(mgmt_name, domain_name, entity_type, {"name": dot_name}, f".{name!r}")
         if raw is None:
+            if _is_local_mdsm_domain(domain_name):
+                g_hit, g_entity = _lookup_virtual_entity_by_names(
+                    entity_type, lookup_names, global_del_set, global_virt_map
+                )
+                if g_hit:
+                    return g_entity
             return None
         return _apply_live_entity_overlay(
             entity_type, domain_name, parser(raw), del_set, virt_map, global_del_set, global_virt_map
@@ -551,10 +505,9 @@ class _HybridStateReaderBase:
             if not _is_local_mdsm_domain(domain_name) or global_cache_fetch_by_uid is None:
                 return None
 
-            if f"uid:{uid}" in global_del_set:
-                return None
-            if (g_virt := global_virt_map.get(f"uid:{uid}")) is not None and g_virt.type == entity_type:
-                return g_virt
+            g_hit, g_entity = _lookup_virtual_entity_by_uid(entity_type, uid, global_del_set, global_virt_map)
+            if g_hit:
+                return g_entity
 
             if await self._is_global_slice_cache_fresh(mgmt_name, scope, entity_type):
                 try:
@@ -569,10 +522,53 @@ class _HybridStateReaderBase:
 
         raw = await self._live_single_lookup(mgmt_name, domain_name, entity_type, {"uid": uid}, f"{uid!r}")
         if raw is None:
+            if _is_local_mdsm_domain(domain_name):
+                g_hit, g_entity = _lookup_virtual_entity_by_uid(entity_type, uid, global_del_set, global_virt_map)
+                if g_hit:
+                    return g_entity
             return None
         return _apply_live_entity_overlay(
             entity_type, domain_name, parser(raw), del_set, virt_map, global_del_set, global_virt_map
         )
+
+    def _merge_entity_overlays_for_domain[T: (CPObject, CPService)](
+        self,
+        mgmt_name: str,
+        domain_name: str,
+        entity_type: str,
+        base_list: list[T],
+        deleted_store: dict[tuple[str, str], set[str]],
+        virtual_store: dict[tuple[str, str], dict[str, T]],
+        *,
+        global_base_list: list[T] | None = None,
+    ) -> list[T]:
+        """Apply optional `Global` (for MDSM local domains) and local intra-plan overlays cleanly."""
+        dom_key = (mgmt_name, domain_name)
+        g_key = (mgmt_name, "Global")
+        return _merge_entity_overlays_for_domain(
+            domain_name,
+            entity_type,
+            base_list,
+            deleted_store.get(dom_key, set()),
+            virtual_store.get(dom_key, {}),
+            deleted_store.get(g_key, set()),
+            virtual_store.get(g_key, {}),
+            global_base_list=global_base_list,
+        )
+
+    async def _is_entity_slices_fresh_for_domain(
+        self,
+        mgmt_name: str,
+        domain_name: str,
+        scope: SyncScope,
+        entity_type: str,
+    ) -> bool:
+        """Return `True` when local slice is fresh AND (for MDSM local domains) `Global` slice is also fresh."""
+        if not await self.is_slice_cache_fresh(mgmt_name, domain_name, scope, entity_type):
+            return False
+        if _is_local_mdsm_domain(domain_name):
+            return await self._is_global_slice_cache_fresh(mgmt_name, scope, entity_type)
+        return True
 
     async def _candidates_for_entity_value_lookup[T: (CPObject, CPService)](
         self,
@@ -595,7 +591,7 @@ class _HybridStateReaderBase:
         if entity_type not in valid_types:
             raise ValidationError(f"Unsupported CPCRUD {invalid_type_label} type: {entity_type!r}")
         if (
-            await self.is_slice_cache_fresh(mgmt_name, domain_name, scope, entity_type)
+            await self._is_entity_slices_fresh_for_domain(mgmt_name, domain_name, scope, entity_type)
             or (mgmt_name, domain_name, entity_type) in live_memo
         ):
             return await list_all()
@@ -611,12 +607,13 @@ class _HybridStateReaderBase:
             return await list_all()
 
         base_list = [parser(raw) for raw in raw_items]
-        dom_key = (mgmt_name, domain_name)
-        return self._merge_entity_overlay(
+        return self._merge_entity_overlays_for_domain(
+            mgmt_name,
+            domain_name,
             entity_type,
             base_list,
-            deleted_store.get(dom_key, set()),
-            virtual_store.get(dom_key, {}),
+            deleted_store,
+            virtual_store,
         )
 
     async def _list_entities_of_type[T: (CPObject, CPService)](
@@ -633,15 +630,23 @@ class _HybridStateReaderBase:
         virtual_store: dict[tuple[str, str], dict[str, T]],
         cache_list: Callable[[], Awaitable[list[T]]],
         parser: Callable[[dict[str, Any]], T],
+        global_cache_list: Callable[[], Awaitable[list[T]]] | None = None,
     ) -> list[T]:
         """Shared full type listing from fresh cache or memoized live `api_query` with overlay."""
         if entity_type not in valid_types:
             raise ValidationError(f"Unsupported CPCRUD {invalid_type_label} type: {entity_type!r}")
 
         base_list: list[T]
-        if await self.is_slice_cache_fresh(mgmt_name, domain_name, scope, entity_type):
+        global_base_list: list[T] | None = None
+        is_local_mdsm = _is_local_mdsm_domain(domain_name) and global_cache_list is not None
+        slices_fresh = await self.is_slice_cache_fresh(mgmt_name, domain_name, scope, entity_type) and (
+            not is_local_mdsm or await self._is_global_slice_cache_fresh(mgmt_name, scope, entity_type)
+        )
+        if slices_fresh:
             try:
                 base_list = await cache_list()
+                if is_local_mdsm and global_cache_list is not None:
+                    global_base_list = await global_cache_list()
             except Exception as exc:
                 raise StateLookupError(
                     f"Cache listing failed for {entity_type} in {mgmt_name}:{domain_name}: {exc}"
@@ -675,10 +680,12 @@ class _HybridStateReaderBase:
                 base_list = [parser(raw) for raw in q_res.objects if isinstance(raw, dict)]
                 live_memo[memo_key] = list(base_list)
 
-        dom_key = (mgmt_name, domain_name)
-        return self._merge_entity_overlay(
+        return self._merge_entity_overlays_for_domain(
+            mgmt_name,
+            domain_name,
             entity_type,
             base_list,
-            deleted_store.get(dom_key, set()),
-            virtual_store.get(dom_key, {}),
+            deleted_store,
+            virtual_store,
+            global_base_list=global_base_list,
         )

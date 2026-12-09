@@ -1547,3 +1547,103 @@ def test_snapshot_numbering_index_uidless_entries_and_layer_lookup_branches() ->
     assert [r.uid for r in nat_rb.flat_rules] == ["nr-u1"]
     locs = num_mod.locate_rules_in_snapshot(snap, rule_uids=["ar-u1", "hr-u1", "tr-u1", "nr-u1"])
     assert isinstance(locs.rule_locations, dict)
+
+
+@pytest.mark.spec("SCN-RULE-015-1")
+def test_same_name_distinct_uid_layers_synthetic_registration_and_location_pruning() -> None:
+    """SCN-RULE-015-1: Same-name distinct-UID layers register synthetically and are all visited on name pruning."""
+    from arodonata.rulebase import numbering as num_mod
+
+    snap = DomainRulebaseSnapshot(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layers=[
+            RulebaseLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="l-net-1",
+                name="Network",
+                rulebase_type="access",
+            ),
+            RulebaseLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="l-net-4",
+                name="Network",
+                rulebase_type="access",
+            ),
+        ],
+        package_layers=[
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-1",
+                package_name="Pkg1",
+                rulebase_type="access",
+                layer_uid="l-net-1",
+                layer_name="Network",
+                position=1,
+            ),
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-2",
+                package_name="Pkg2",
+                rulebase_type="access",
+                layer_uid="l-net-2",
+                layer_name="Network",
+                position=1,
+            ),
+        ],
+        access_rules=[
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-net-1",
+                layer_name="Network",
+                uid="r-1",
+                position=1,
+                rule_number="1",
+                name="allow-1",
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-net-2",
+                layer_name="Network",
+                uid="r-2",
+                position=1,
+                rule_number="1",
+                name="allow-2",
+            ),
+            # Standalone synthetic layer sharing the same name "Network" with distinct UID
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-net-3",
+                layer_name="Network",
+                uid="r-3",
+                position=1,
+                rule_number="1",
+                name="allow-synthetic",
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-net-4",
+                layer_name="Network",
+                uid="r-4",
+                position=1,
+                rule_number="1",
+                name="allow-standalone",
+            ),
+        ],
+    )
+
+    idx = num_mod._SnapshotNumberingIndex.from_snapshot(snap)
+    all_net_layers = idx.find_all_layers("Network", "access")
+    assert {layer.uid for layer in all_net_layers} == {"l-net-1", "l-net-2", "l-net-3", "l-net-4"}
+
+    locs = num_mod.locate_rules_in_snapshot(snap, layer_uids=["Network"])
+    found_layer_uids = {loc.layer_uid for loc in locs.layer_prefixes["Network"]}
+    assert found_layer_uids == {"l-net-1", "l-net-2", "l-net-4"}

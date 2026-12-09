@@ -982,9 +982,22 @@ async def test_transport_execute_and_show_task_socket_read_timeout_calculation(
     """SCN-CONFIG-004-1: `ApiTransport` and `show-task` compute `read_timeout = max(api_timeout, login_timeout) + 5`."""
     recorded_timeouts: list[aiohttp.ClientTimeout] = []
 
+    class _FakeContent:
+        def __init__(self) -> None:
+            self._done = False
+
+        async def read(self, _n: int = -1) -> bytes:
+            if self._done:
+                return b""
+            self._done = True
+            return b'{"message":"OK"}'
+
     class _FakeResp:
         status = 200
         headers: dict[str, str] = {}
+
+        def __init__(self) -> None:
+            self.content = _FakeContent()
 
         async def __aenter__(self) -> _FakeResp:
             return self

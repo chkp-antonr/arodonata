@@ -463,6 +463,27 @@ class ApiTransport:
         )
         return _parse_cp_json_response(raw_resp.status, raw_resp.body)
 
+    def _abort_oversize_response(
+        self,
+        *,
+        response: Any,
+        host: str,
+        port: int,
+        known_sids: tuple[str, ...] | None,
+        message: str,
+    ) -> TransportError:
+        """Close response and host socket and return a fail-closed `TransportError` for oversized payloads."""
+        close_resp = getattr(response, "close", None)
+        if callable(close_resp):
+            close_resp()
+        self._pool.close_host(host, port)
+        return TransportError(
+            message,
+            phase="read",
+            request_sent=True,
+            known_sids=known_sids,
+        )
+
     async def _execute_with_aiohttp(
         self,
         *,
@@ -522,55 +543,42 @@ class ApiTransport:
                         if isinstance(raw_cl, str) and raw_cl.strip().isdigit():
                             declared_len = int(raw_cl.strip())
                     if declared_len is not None and declared_len > limit:
-                        close_resp = getattr(response, "close", None)
-                        if callable(close_resp):
-                            close_resp()
-                        self._pool.close_host(host, port)
-                        raise TransportError(
-                            f"HTTP response Content-Length ({declared_len} bytes) from {host}:{port} on "
-                            f"{command!r} exceeds max_response_bytes ({limit} bytes). Request was NOT re-sent.",
-                            phase="read",
-                            request_sent=True,
+                        raise self._abort_oversize_response(
+                            response=response,
+                            host=host,
+                            port=port,
                             known_sids=known_sids,
+                            message=(
+                                f"HTTP response Content-Length ({declared_len} bytes) from {host}:{port} on "
+                                f"{command!r} exceeds max_response_bytes ({limit} bytes). Request was NOT re-sent."
+                            ),
                         )
 
                     stream = getattr(response, "content", None)
-                    if stream is not None and callable(getattr(stream, "read", None)):
-                        chunks: list[bytes] = []
-                        total_bytes = 0
-                        while True:
-                            chunk = await stream.read(min(65536, (limit + 1) - total_bytes))
-                            if not chunk:
-                                break
-                            total_bytes += len(chunk)
-                            if total_bytes > limit:
-                                close_resp = getattr(response, "close", None)
-                                if callable(close_resp):
-                                    close_resp()
-                                self._pool.close_host(host, port)
-                                raise TransportError(
-                                    f"HTTP response body from {host}:{port} on {command!r} exceeded max_response_bytes "
-                                    f"({limit} bytes). Request was NOT re-sent.",
-                                    phase="read",
-                                    request_sent=True,
-                                    known_sids=known_sids,
-                                )
-                            chunks.append(chunk)
-                        raw_body = b"".join(chunks)
-                    else:
-                        raw_body = await response.read()
-                        if len(raw_body) > limit:
-                            close_resp = getattr(response, "close", None)
-                            if callable(close_resp):
-                                close_resp()
-                            self._pool.close_host(host, port)
-                            raise TransportError(
-                                f"HTTP response body from {host}:{port} on {command!r} exceeded max_response_bytes "
-                                f"({limit} bytes). Request was NOT re-sent.",
-                                phase="read",
-                                request_sent=True,
+                    if stream is None or not callable(getattr(stream, "read", None)):
+                        raise ConfigurationError(
+                            f"HTTP response object for {command!r} on {host}:{port} lacks a streaming content reader."
+                        )
+                    chunks: list[bytes] = []
+                    total_bytes = 0
+                    while True:
+                        chunk = await stream.read(min(65536, (limit + 1) - total_bytes))
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > limit:
+                            raise self._abort_oversize_response(
+                                response=response,
+                                host=host,
+                                port=port,
                                 known_sids=known_sids,
+                                message=(
+                                    f"HTTP response body from {host}:{port} on {command!r} exceeded max_response_bytes "
+                                    f"({limit} bytes). Request was NOT re-sent."
+                                ),
                             )
+                        chunks.append(chunk)
+                    raw_body = b"".join(chunks)
         except ServerIdentityError:
             raise
         except aiohttp.ConnectionTimeoutError as exc:

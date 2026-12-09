@@ -123,6 +123,20 @@ def canonicalize_host(host: str) -> str:
         return cleaned.lower()
 
 
+def is_ip_literal(host: str) -> bool:
+    """Return `True` if `host` is a valid IPv4 or IPv6 literal (with optional brackets)."""
+    cleaned = host.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return False
+    try:
+        ipaddress.ip_address(cleaned)
+        return True
+    except ValueError:
+        return False
+
+
 def format_host_attr_for_url(host: str) -> str:
     """Wrap raw IPv6 literal in brackets `[...]` for URL/key construction."""
     cleaned = host.strip()
@@ -466,6 +480,7 @@ __all__ = [
     "escape_markdown_code",
     "format_composite_id",
     "format_host_attr_for_url",
+    "is_ip_literal",
     "is_readonly_command",
     "is_retryable_readonly_command",
     "is_uuid",

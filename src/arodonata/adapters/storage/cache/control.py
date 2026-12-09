@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select, update
 from sqlmodel import col
 
 from arodonata.adapters.storage.cache._base import SqlCacheBase
@@ -16,7 +17,7 @@ from arodonata.adapters.storage.cache.mappers import (
     _sid_entry_to_row,
 )
 from arodonata.adapters.storage.tables import DomainRecord, DomainSyncStateRecord, SIDCacheRecord
-from arodonata.core.models.common import SyncScope
+from arodonata.core.models.common import SyncScope, to_naive_utc
 from arodonata.core.models.domains import DomainInfo, DomainSyncState, SIDCacheEntry
 from arodonata.core.telemetry import span_attrs, traced
 
@@ -206,3 +207,55 @@ class ControlCacheMixin(SqlCacheBase):
         async with self._db.session() as session:
             await self._upsert_sync_states_in_session(session, [state])
             await session.commit()
+
+    @traced
+    async def touch_sync_state_verified(
+        self,
+        mgmt_name: str,
+        domain_name: str,
+        scope: SyncScope,
+        item_type: str,
+        *,
+        verified_at: datetime,
+        expected_status: str,
+        expected_published_at: datetime | None,
+        expected_session_uid: str | None,
+        new_published_at: datetime | None = None,
+        new_session_uid: str | None = None,
+    ) -> bool:
+        """Conditionally advance `synced_at` only if the row still matches the pre-probe snapshot."""
+        row_id = DomainSyncState.make_id(mgmt_name, domain_name, scope, item_type)
+        naive_verified = to_naive_utc(verified_at)
+        naive_exp_pub = to_naive_utc(expected_published_at)
+        naive_new_pub = to_naive_utc(new_published_at) if new_published_at is not None else naive_exp_pub
+        eff_new_uid = new_session_uid if new_session_uid is not None else expected_session_uid
+
+        pub_col = col(DomainSyncStateRecord.last_published_at)
+        uid_col = col(DomainSyncStateRecord.last_session_uid)
+        synced_col = col(DomainSyncStateRecord.synced_at)
+
+        pub_matches = pub_col.is_(None) if naive_exp_pub is None else (pub_col == naive_exp_pub)
+        uid_matches = uid_col.is_(None) if expected_session_uid is None else (uid_col == expected_session_uid)
+
+        stmt = (
+            update(DomainSyncStateRecord)
+            .where(
+                col(DomainSyncStateRecord.id) == row_id,
+                col(DomainSyncStateRecord.status) == expected_status,
+                pub_matches,
+                uid_matches,
+                or_(synced_col.is_(None), synced_col < naive_verified),
+            )
+            .values(
+                synced_at=naive_verified,
+                status="ok",
+                last_error=None,
+                last_published_at=naive_new_pub,
+                last_session_uid=eff_new_uid,
+            )
+        )
+        span_attrs(mgmt_name=mgmt_name, domain=domain_name, scope=scope, item_type=item_type)
+        async with self._db.session() as session:
+            result = await session.execute(stmt)
+            await session.commit()
+            return bool(result.rowcount and result.rowcount > 0)  # type: ignore[attr-defined]

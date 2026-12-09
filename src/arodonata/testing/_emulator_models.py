@@ -209,6 +209,15 @@ for _spec in ENTITY_SPECS:
 GROUP_SPEC_TYPES: frozenset[str] = frozenset(spec.obj_type for spec in ENTITY_SPECS if spec.is_group)
 
 
+def parent_group_spec_for(spec: EntitySpec) -> EntitySpec:
+    """Return the canonical parent group `EntitySpec` for `groups` fields on `spec`."""
+    if spec.is_service:
+        return OBJ_TYPE_TO_SPEC["service-group"]
+    if spec.obj_type in ("application-site", "application-site-group"):
+        return OBJ_TYPE_TO_SPEC["application-site-group"]
+    return OBJ_TYPE_TO_SPEC["group"]
+
+
 @dataclass
 class MutationRecord:
     """Recorded staged mutation for publish-time rebase replay."""

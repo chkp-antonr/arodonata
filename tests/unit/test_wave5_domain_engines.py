@@ -117,29 +117,31 @@ async def _seed_all_fresh(
     for obj_type in ("host", "network", "address-range", "dns-domain", "group", "application-site"):
         if cold_object_types and obj_type in cold_object_types:
             continue
-        await cache.upsert_sync_state(
-            DomainSyncState(
-                mgmt_name="mds1",
-                domain_name="Corp",
-                scope="objects",
-                item_type=obj_type,
-                last_session_uid=session_uid,
-                last_published_at=pub_at,
-                status="ok",
+        for dom_name in ("Corp", "Global"):
+            await cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1",
+                    domain_name=dom_name,
+                    scope="objects",
+                    item_type=obj_type,
+                    last_session_uid=session_uid,
+                    last_published_at=pub_at,
+                    status="ok",
+                )
             )
-        )
     for svc_type in ("service-tcp", "service-udp", "service-icmp", "service-icmp6", "service-other", "service-group"):
-        await cache.upsert_sync_state(
-            DomainSyncState(
-                mgmt_name="mds1",
-                domain_name="Corp",
-                scope="services",
-                item_type=svc_type,
-                last_session_uid=session_uid,
-                last_published_at=pub_at,
-                status="ok",
+        for dom_name in ("Corp", "Global"):
+            await cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1",
+                    domain_name=dom_name,
+                    scope="services",
+                    item_type=svc_type,
+                    last_session_uid=session_uid,
+                    last_published_at=pub_at,
+                    status="ok",
+                )
             )
-        )
 
 
 @pytest.mark.asyncio

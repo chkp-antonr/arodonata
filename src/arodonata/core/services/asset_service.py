@@ -338,6 +338,7 @@ class AssetRefreshService:
         include_global: bool = False,
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
+        limit: int | None = None,
     ) -> list[Asset]:
         """Ensure assets are fresh (unless `cache_mode="cache"`), then return cached `Asset` models."""
         expanded_types = expand_asset_types(types) if types is not None else None
@@ -361,6 +362,7 @@ class AssetRefreshService:
             mgmt_name=mgmt_name,
             domain_name=domain,
             types=expanded_types,
+            limit=limit,
         )
         if expanded_types is not None:
             lowered_set = {t.lower() for t in expanded_types}

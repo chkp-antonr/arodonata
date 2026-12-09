@@ -212,6 +212,23 @@ class SyncStatePort(Protocol):
         """Insert or update a `DomainSyncState` row in `arodonata_domain_sync_state`."""
         ...
 
+    async def touch_sync_state_verified(
+        self,
+        mgmt_name: str,
+        domain_name: str,
+        scope: SyncScope,
+        item_type: str,
+        *,
+        verified_at: datetime,
+        expected_status: str,
+        expected_published_at: datetime | None,
+        expected_session_uid: str | None,
+        new_published_at: datetime | None = None,
+        new_session_uid: str | None = None,
+    ) -> bool:
+        """Conditionally advance `synced_at` only if the row still matches the pre-probe snapshot."""
+        ...
+
 
 @runtime_checkable
 class ObjectCachePort(Protocol):
@@ -239,6 +256,16 @@ class ObjectCachePort(Protocol):
         domains: Sequence[str] | None = None,
     ) -> bool:
         """Return `True` if at least one cached network object matches the scope."""
+        ...
+
+    async def list_distinct_object_domains(
+        self,
+        mgmt_name: str,
+        *,
+        exclude_global: bool = True,
+        limit: int | None = None,
+    ) -> list[str]:
+        """Return distinct cached `domain_name` values for `mgmt_name` without hydrating objects."""
         ...
 
     async def get_object_by_uid(

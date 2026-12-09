@@ -20,6 +20,8 @@ from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
 from arodonata.core.services.object_service import ObjectService
 from arodonata.core.services.search.terms import (
+    _enforce_scan_cap,
+    _resolve_max_cache_scan_rows,
     asset_matches_classified_term,
     classify_search_term,
     matches_classified_term,
@@ -27,28 +29,6 @@ from arodonata.core.services.search.terms import (
 from arodonata.core.services.service_cache import ServiceCacheService
 
 _CANONICAL_ASSET_TYPES_LOWER: frozenset[str] = frozenset(t.lower() for t in CANONICAL_ASSET_TYPES)
-_DEFAULT_MAX_CACHE_SCAN_ROWS: int = 100_000
-
-
-def _resolve_max_cache_scan_rows(svc: Any) -> int:
-    """Resolve the configured local cache scan safety cap from `SearchService` or its `ObjectService` settings."""
-    settings = getattr(svc, "_settings", None)
-    if settings is None:
-        settings = getattr(getattr(svc, "_object_service", None), "_settings", None)
-    raw = getattr(settings, "max_cache_scan_rows", None)
-    if isinstance(raw, int) and raw >= 1:
-        return raw
-    return _DEFAULT_MAX_CACHE_SCAN_ROWS
-
-
-def _enforce_scan_cap(rows: Sequence[Any], cap: int, *, entity_label: str) -> None:
-    """Fail closed with an actionable `ValidationError` when a local cache scan exceeds `cap`."""
-    if len(rows) > cap:
-        raise ValidationError(
-            f"Local cache scan for {entity_label} exceeded max_cache_scan_rows ({cap}). "
-            "Narrow your query with mgmt_name, domain/domains, types, or asset filters "
-            "(or raise ARODONATA_MAX_CACHE_SCAN_ROWS)."
-        )
 
 
 ALLOWED_QUERY_GROUP_BY_FIELDS: frozenset[str] = frozenset(

@@ -207,12 +207,13 @@ async def _evaluate_gateway_candidate(
         gateway_asset=gw_asset,
     )
     gw_wide_ann = ann_by_if_wildcard.get("*")
-    if gw_wide_ann is not None and gw_wide_ann.disposition == "ignore":
-        return None
+    allow_policy_inferred = include_policy_inferred and not (
+        gw_wide_ann is not None and gw_wide_ann.disposition == "ignore"
+    )
     if allowed_source_types is not None:
         gw_entries = [e for e in gw_entries if e.source_type in allowed_source_types]
         has_live_routes = any(e.source_type in LIVE_ROUTE_SOURCES for e in gw_entries)
-    if not gw_entries and not (include_policy_inferred and gw_asset is not None):
+    if not gw_entries and not (allow_policy_inferred and gw_asset is not None):
         return None
 
     first_entry = gw_entries[0] if gw_entries else None
@@ -288,14 +289,13 @@ async def _evaluate_gateway_candidate(
     )
 
     gw_norm_ifs: list[_NormalizedInterface] | None = None
-    if gw_asset is not None and not matched_flows and include_policy_inferred:
+    if gw_asset is not None and not matched_flows and allow_policy_inferred:
         if gw_id not in norm_ifs_by_gw_id:
             norm_ifs_by_gw_id[gw_id] = _normalize_gateway_interfaces(gw_asset)
         gw_norm_ifs = norm_ifs_by_gw_id[gw_id]
 
     need_policy_check = bool(matched_flows) or (
-        include_policy_inferred
-        and _is_one_arm_or_incomplete_topology_gateway(gw_asset, gw_entries, norm_ifs=gw_norm_ifs)
+        allow_policy_inferred and _is_one_arm_or_incomplete_topology_gateway(gw_asset, gw_entries, norm_ifs=gw_norm_ifs)
     )
     if not need_policy_check:
         return None
@@ -335,7 +335,7 @@ async def _evaluate_gateway_candidate(
             min_confidence=min_confidence,
             match_types_seen=match_types_seen,
         )
-    elif include_policy_inferred and gw_rules:
+    elif allow_policy_inferred and gw_rules:
         matched_flows = _infer_one_arm_policy_flows(
             first_entry=first_entry,
             gw_norm_ifs=gw_norm_ifs,

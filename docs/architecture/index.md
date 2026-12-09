@@ -38,7 +38,7 @@ flowchart TB
     subgraph External["External Systems"]
         MDSM["Check Point SMS / MDSM Clusters (HTTPS Web API)"]
         Gateways["Check Point Gateways / VSX (SSH / cprid run-script)"]
-        SQL[("PostgreSQL (asyncpg) / SQLite (aiosqlite)\n17 arodonata_* Tables")]
+        SQL[("PostgreSQL (asyncpg) / SQLite (aiosqlite)\n18 arodonata_* Tables")]
     end
 
     SDK --> Client
@@ -74,7 +74,7 @@ flowchart TB
    - Business logic depends exclusively on typed Python `Protocol` interfaces (`ApiPort`, `CachePort`, `LockPort`, `AuthProvider`, `GatewayCliPort`).
    - Core modules never import `aiohttp`, `asyncpg`, `aiosqlite`, or HTTP transport primitives directly.
 2. **Database-First Synchronization & Multi-Worker Coordination**:
-   - All cached state lives in **17 `arodonata_*` SQLModel tables** ([Database Schema Reference](database-schema.md)).
+   - All cached state lives in **18 `arodonata_*` SQLModel tables** ([Database Schema Reference](database-schema.md)).
    - Schema initialization is serialized across worker processes (`pg_advisory_xact_lock` on PostgreSQL, `BEGIN IMMEDIATE` on SQLite) and tracked by SHA-256 metadata digest in `arodonata_schema_version`.
    - `arodonata_distributed_locks` coordinates cross-process critical sections with automatic background heartbeat renewal across domain syncs, domain list discovery, `LoginGate` serialization, and distributed `RateLimiter` slots.
 3. **Strict Read vs Write Session Separation**:

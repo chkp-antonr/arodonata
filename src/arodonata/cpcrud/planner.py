@@ -21,8 +21,8 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from arodonata.core.context import normalize_domain_key
-from arodonata.core.errors import ServerIdentityError, ValidationError, redact_sid
-from arodonata.core.models.common import parse_cp_publish_timestamp, utc_now
+from arodonata.core.errors import ValidationError
+from arodonata.core.models.common import utc_now
 from arodonata.core.ports import ApiPort, ObjectCachePort, ServiceCachePort, SidCachePort, SyncStatePort
 from arodonata.core.telemetry import span_attrs, traced
 from arodonata.cpcrud._planner_diff import _plan_existing_object_diff, _plan_existing_service_diff
@@ -53,6 +53,7 @@ from arodonata.cpcrud._planner_helpers import (
     _resolve_rulebase_type,
 )
 from arodonata.cpcrud._planner_rule_steps import plan_rule_step
+from arodonata.cpcrud._state_reader_constants import fetch_domain_stamp
 from arodonata.cpcrud.models import (
     ConflictPolicy,
     DomainStamp,
@@ -112,47 +113,12 @@ class Planner:
 
     async def _capture_domain_stamp(self, mgmt_name: str, domain_name: str) -> DomainStamp:
         """Read `show-last-published-session` for `(mgmt_name, domain_name)` BEFORE any domain lookups."""
-        try:
-            res = await self._api.api_call(
-                mgmt_name,
-                "show-last-published-session",
-                {},
-                domain=domain_name or None,
-            )
-        except ServerIdentityError:
-            raise
-        except Exception as exc:
-            known_sids = await self._collect_known_sids(mgmt_name)
-            return DomainStamp(
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                readable=False,
-                error=redact_sid(str(exc), known_sids=known_sids),
-                captured_at=self._now(),
-            )
-
-        if not res.success:
-            err_msg = res.error_message or res.error_code or f"HTTP {res.status_code}"
-            known_sids = await self._collect_known_sids(mgmt_name)
-            return DomainStamp(
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                readable=False,
-                error=redact_sid(err_msg, known_sids=known_sids),
-                captured_at=self._now(),
-            )
-
-        data = res.data if isinstance(res.data, dict) else {}
-        pub_at = parse_cp_publish_timestamp(data.get("publish-time") or data.get("last-modify-time"))
-        uid_raw = data.get("uid")
-        session_uid = str(uid_raw).strip() if isinstance(uid_raw, str) and uid_raw.strip() else None
-
-        return DomainStamp(
-            mgmt_name=mgmt_name,
-            domain_name=domain_name,
-            last_session_uid=session_uid,
-            last_published_at=pub_at,
-            readable=True,
+        known_sids = await self._collect_known_sids(mgmt_name)
+        return await fetch_domain_stamp(
+            self._api,
+            mgmt_name,
+            domain_name,
+            known_sids=known_sids,
             captured_at=self._now(),
         )
 

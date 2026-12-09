@@ -15,9 +15,11 @@ from arodonata.mcp.errors import (
     collect_known_sids,
     json_tool_result,
     mcp_tool_guard,
+    resolve_mgmt_name,
 )
 from arodonata.mcp.quota import MCPToolQuotaManager
 from arodonata.mcp.tools._common import (
+    _charge_force_fanout_quota,
     _compute_cache_age,
     _enforce_live_quota_if_sync_required,
     _is_live_cache_mode,
@@ -58,13 +60,25 @@ def register_topology_tools(
     ) -> CallToolResult:
         client = client_getter()
         mode, is_live = _normalize_cache_mode(cache_mode, default="smart")
+        pre_mgmt = (
+            resolve_mgmt_name(client, mgmt_name)
+            if mgmt_name and mgmt_name.strip()
+            else (client.settings.mgmt_names[0] if len(client.settings.mgmt_names) == 1 else None)
+        )
+        eff_mode: CacheMode = "force" if is_live else mode
+        if eff_mode == "force":
+            await _charge_force_fanout_quota(
+                client,
+                mgmt_name=pre_mgmt,
+                domain=domain,
+                include_global=True,
+            )
         eff_mgmt, eff_domain, _ = await resolve_and_validate_scope(
             client,
             mgmt_name,
             domain=domain,
             cache_mode=mode,
         )
-        eff_mode: CacheMode = "force" if is_live else mode
         await _enforce_live_quota_if_sync_required(client, eff_mgmt, eff_domain, "topology", eff_mode)
         candidates = await client.find_affected_gateways(
             sources=sources,

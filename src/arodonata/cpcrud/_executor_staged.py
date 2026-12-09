@@ -131,14 +131,28 @@ async def _inspect_and_verify_provenance(
     current_user: str = (
         resolved_auth.username.strip().lower() if resolved_auth is not None and resolved_auth.username else ""
     )
-    self_res = await api.api_call(
-        mgmt_name,
-        "show-session",
-        {},
-        domain=domain or None,
-        sid=fresh_sid,
-        server_ip=fresh_ip,
-    )
+    try:
+        self_res = await api.api_call(
+            mgmt_name,
+            "show-session",
+            {},
+            domain=domain or None,
+            sid=fresh_sid,
+            server_ip=fresh_ip,
+        )
+    except ServerIdentityError:
+        raise
+    except Exception as exc:
+        safe_err = redact_sid(str(exc), known_sids=known_sids)
+        return (
+            None,
+            ApiCallResult(
+                success=False,
+                status_code=500,
+                error_message=f"Failed to inspect helper session: {safe_err}",
+                error_code="session_inspect_failed",
+            ),
+        )
     if self_res.success and isinstance(self_res.data, dict):
         raw_init_uid = str(self_res.data.get("uid") or "").strip()
         if raw_init_uid:
@@ -146,6 +160,12 @@ async def _inspect_and_verify_provenance(
         raw_self_user = str(self_res.data.get("user-name") or self_res.data.get("user") or "").strip().lower()
         if raw_self_user:
             current_user = raw_self_user
+    elif not self_res.success:
+        safe_err = redact_sid(
+            self_res.error_message or self_res.error_code or "Unable to inspect helper session",
+            known_sids=known_sids,
+        )
+        return None, self_res.model_copy(update={"error_message": safe_err})
     try:
         info_res = await api.api_call(
             mgmt_name,

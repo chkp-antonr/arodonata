@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -1584,6 +1585,9 @@ async def test_search_service_group_by_validation_telemetry_range_exact_and_sing
         async def get_assets(self, **kwargs: Any) -> list[Asset]:
             return []
 
+        async def list_distinct_object_domains(self, *_a: Any, **_kw: Any) -> list[str]:
+            return []
+
     class _StubObjSvc:
         async def refresh_objects(self, **kwargs: Any) -> RefreshOutcome:
             refreshed_scopes.append("objects")
@@ -2308,5 +2312,100 @@ async def test_query_objects_ipv6_subnet_filter_group_by_and_describe_fields() -
 
         desc = await search_service.describe_objects(mgmt_name="mds1", domain_name="Corp")
         assert {"ipv6_address", "subnet6", "mask_length6"} <= set(desc["filterable_fields"])
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-027-3")
+@pytest.mark.asyncio
+async def test_local_search_and_lookup_push_sql_filters_and_enforce_scan_cap(tmp_path: Path) -> None:
+    """SCN-CACHE-027-3: search_objects/find_object/resolve_group push SQL filters, cap scans, and avoid full-table domain probes."""
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.services.object_service import ObjectService
+    from arodonata.core.services.search.service import SearchService
+
+    db = DatabaseManager(f"sqlite+aiosqlite:///{tmp_path / 'search_cap.db'}")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        max_cache_scan_rows=100,
+    )
+
+    class _NoopApi:
+        async def api_call(self, *_a: Any, **_kw: Any) -> Any:
+            return None
+
+    class _NoopCoord:
+        pass
+
+    obj_svc = ObjectService(api=_NoopApi(), cache=cache, coordinator=_NoopCoord(), settings=settings)  # type: ignore[arg-type]
+    search = SearchService(cache=cache, object_service=obj_svc, settings=settings)
+
+    dom_a = [
+        CPObject(
+            id=f"mds1:DomA:a-{i}",
+            mgmt_name="mds1",
+            domain_name="DomA",
+            uid=f"a-{i}",
+            name=f"HostA_{i}",
+            type="host",
+            ipv4_address=f"10.1.0.{i + 1}",
+        )
+        for i in range(60)
+    ]
+    dom_b = [
+        CPObject(
+            id=f"mds1:DomB:b-{i}",
+            mgmt_name="mds1",
+            domain_name="DomB",
+            uid=f"b-{i}",
+            name=f"HostB_{i}",
+            type="host",
+            ipv4_address=f"10.2.0.{i + 1}",
+        )
+        for i in range(60)
+    ]
+    await cache.upsert_objects([*dom_a, *dom_b])
+
+    obj_calls: list[dict[str, Any]] = []
+    orig_get_objects = cache.get_objects
+
+    async def _spied_get_objects(*args: Any, **kwargs: Any) -> list[CPObject]:
+        obj_calls.append({"args": args, "kwargs": dict(kwargs)})
+        return await orig_get_objects(*args, **kwargs)
+
+    cache.get_objects = _spied_get_objects  # type: ignore[method-assign]
+
+    try:
+        # 1. Domain-scoped search_objects pushes domain_name + limit=101 and succeeds (60 <= 100)
+        res_a = await search.search_objects(
+            "HostA_*",
+            mgmt_name="mds1",
+            domains=["DomA"],
+            types=["host"],
+            max_depth=0,
+            cache_mode="cache",
+        )
+        assert len(res_a.matches) == 60
+        assert obj_calls[-1]["kwargs"]["domain_name"] == "DomA"
+        assert obj_calls[-1]["kwargs"]["types"] == ["host"]
+        assert obj_calls[-1]["kwargs"]["limit"] == 101
+
+        # 2. Implicit domain detection uses list_distinct_object_domains rather than full get_objects scan
+        obj_calls.clear()
+        sync_dom, eff_mode = await search.resolve_implicit_domain_mode("mds1", None, "smart")
+        assert sync_dom is None and eff_mode == "cache"
+        assert obj_calls == []
+
+        # 3. Unscoped search_objects, find_object (CI fallback), and resolve_group_with_members enforce scan_cap (8 > 5)
+        with pytest.raises(ValidationError, match="max_cache_scan_rows"):
+            await search.search_objects("Host*", mgmt_name="mds1", max_depth=0, cache_mode="cache")
+        with pytest.raises(ValidationError, match="max_cache_scan_rows"):
+            await search.find_object("mds1", None, "NonExistent", cache_mode="cache")
+        with pytest.raises(ValidationError, match="max_cache_scan_rows"):
+            await search.resolve_group_with_members("mds1", None, "MissingGrp", cache_mode="cache")
     finally:
         await db.close()

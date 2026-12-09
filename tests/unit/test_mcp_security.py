@@ -1202,3 +1202,113 @@ async def test_host_auth_mode_defaults_stateless_and_isolates_multi_principal_as
         gen_b, _ = qm._get_buckets("TENANT_B:bob")
         assert len(gen_a) == 1
         assert len(gen_b) == 1
+
+
+@pytest.mark.spec("SCN-MCP-022-1")
+@pytest.mark.asyncio
+async def test_force_mode_fanout_quotas_and_upfront_list_caps_with_rollback() -> None:
+    """SCN-MCP-022-1: Force-mode search/query/list/locate charge proportional fan-out quota and enforce 50/20 caps."""
+    from arodonata.core.models.domains import DomainInfo
+
+    clock = [300.0]
+    qm = MCPToolQuotaManager(
+        rate_limit_per_minute=20,
+        live_rate_limit_per_minute=5,
+        monotonic_fn=lambda: clock[0],
+    )
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1")
+    client = ArodonataClient(settings=settings, engine="sqlite+aiosqlite:///:memory:", api=_QuotaDummyApi())
+    await client.initialize()
+    try:
+        await client.cache.upsert_domains(
+            [
+                DomainInfo(mgmt_name="mds1", uid="d1", name="Corp", active_ip="10.0.0.1"),
+                DomainInfo(mgmt_name="mds1", uid="d2", name="Branch", active_ip="10.0.0.1"),
+            ]
+        )
+        srv = create_mcp_server(client, auth_mode="none", quota_manager=qm)
+        cid = "FANOUT_CLIENT"
+        caller = f"{cid}:u1"
+        with user_context(user_id="u1", client_id=cid):
+            # 1. search_objects rejects >50 domains and >20 types with zero quota leak
+            over_doms = await srv.call_tool(
+                "search_objects",
+                {"query": "web", "domains": [f"Dom_{i}" for i in range(51)], "cache_mode": "force"},
+            )
+            assert over_doms.is_error is True
+            assert "at most 50" in over_doms.content[0].text  # type: ignore[union-attr]
+            gen_dq, live_dq = qm._get_buckets(caller)
+            assert len(gen_dq) == 0 and len(live_dq) == 0
+
+            over_types = await srv.call_tool(
+                "query_objects",
+                {"types": [f"host_{i}" for i in range(21)], "cache_mode": "force"},
+            )
+            assert over_types.is_error is True
+            assert "at most 20" in over_types.content[0].text  # type: ignore[union-attr]
+            assert qm.live_bucket_count(caller) == 0
+
+            over_asset_types = await srv.call_tool(
+                "list_assets",
+                {"types": [f"gw_{i}" for i in range(21)], "cache_mode": "force"},
+            )
+            assert over_asset_types.is_error is True
+            assert qm.live_bucket_count(caller) == 0
+
+            # 2. list_objects(cache_mode='force', types=[3 types]) charges proportional cost=3
+            ok_force = await srv.call_tool(
+                "list_objects",
+                {
+                    "mgmt_name": "mds1",
+                    "domain": "Corp",
+                    "types": ["host", "network", "group"],
+                    "cache_mode": "force",
+                },
+            )
+            assert ok_force.is_error is False
+            assert qm.live_bucket_count(caller) == 3
+
+            # Next force call with cost=3 (3 types) exceeds live limit 5 (3 + 3 = 6 > 5)
+            throttled = await srv.call_tool(
+                "list_objects",
+                {
+                    "mgmt_name": "mds1",
+                    "domain": "Corp",
+                    "types": ["host", "network", "group"],
+                    "cache_mode": "force",
+                },
+            )
+            assert throttled.is_error is True
+            err_payload = json.loads(throttled.content[0].text)  # type: ignore[union-attr]
+            assert err_payload["error_code"] == "rate_limit_exceeded"
+            assert qm.live_bucket_count(caller) == 3
+    finally:
+        await client.close()
+
+
+@pytest.mark.spec("SCN-MCP-022-3")
+def test_mcp_quota_capacity_eviction_preserves_active_rate_limits() -> None:
+    """SCN-MCP-022-3: Quota eviction reclaims only expired idle entries and never evicts active buckets."""
+    clock = [500.0]
+    qm = MCPToolQuotaManager(
+        rate_limit_per_minute=1,
+        live_rate_limit_per_minute=1,
+        window_seconds=60.0,
+        max_tracked_clients=2,
+        monotonic_fn=lambda: clock[0],
+    )
+
+    # Fill capacity (2 active tracked clients)
+    assert qm.check_and_consume("client-a", is_live=True).allowed is True
+    assert qm.check_and_consume("client-a", is_live=True).allowed is False
+    assert qm.check_and_consume("client-b", is_live=False).allowed is True
+
+    # Rotating a 3rd client while both slots are active fails closed WITHOUT evicting client-a
+    d3 = qm.check_and_consume("client-c", is_live=False)
+    assert d3.allowed is False
+    assert qm.check_and_consume("client-a", is_live=True).allowed is False
+    assert qm.live_bucket_count("client-a") == 1
+
+    # Once window expires, idle slots are reclaimed cleanly so client-c succeeds
+    clock[0] = 561.0
+    assert qm.check_and_consume("client-c", is_live=False).allowed is True

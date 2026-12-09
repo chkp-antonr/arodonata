@@ -13,6 +13,7 @@ from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import CANONICAL_ASSET_TYPES, CacheMode, normalize_any_type
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
+from arodonata.core.services.search.terms import _enforce_scan_cap, _resolve_max_cache_scan_rows
 
 _ASSET_TYPES_LOWER: frozenset[str] = frozenset(t.lower() for t in CANONICAL_ASSET_TYPES)
 
@@ -301,7 +302,8 @@ async def _find_across_domains(
     async def _fetch_all_assets() -> list[Asset]:
         if not (target.is_asset_type or clean_type is None):
             return []
-        return cast(
+        scan_cap = _resolve_max_cache_scan_rows(svc)
+        rows = cast(
             list[Asset],
             await svc._get_assets_for_find(
                 mgmt_name=mgmt_name,
@@ -310,10 +312,14 @@ async def _find_across_domains(
                 include_global=True,
                 cache_mode="cache",
                 cache_ttl=cache_ttl,
+                limit=scan_cap + 1,
             ),
         )
+        _enforce_scan_cap(rows, scan_cap, entity_label="assets")
+        return rows
 
     async def _collect_ci_matches(pass1_assets: Sequence[Asset]) -> list[CPObject | CPService | Asset]:
+        scan_cap = _resolve_max_cache_scan_rows(svc)
         all_objects: list[CPObject] = (
             []
             if (target.is_service_type or target.is_asset_type)
@@ -327,9 +333,11 @@ async def _find_across_domains(
                     include_global=True,
                     cache_mode="cache",
                     cache_ttl=cache_ttl,
+                    limit=scan_cap + 1,
                 ),
             )
         )
+        _enforce_scan_cap(all_objects, scan_cap, entity_label="objects")
         all_services: list[CPService] = (
             []
             if not (target.is_service_type or clean_type is None)
@@ -343,9 +351,11 @@ async def _find_across_domains(
                     include_global=True,
                     cache_mode="cache",
                     cache_ttl=cache_ttl,
+                    limit=scan_cap + 1,
                 ),
             )
         )
+        _enforce_scan_cap(all_services, scan_cap, entity_label="services")
         ci_matches: list[CPObject | CPService | Asset] = []
         for o in all_objects:
             if (

@@ -2257,3 +2257,141 @@ async def test_target_resolver_fails_closed_on_unresolvable_mds_hostname(monkeyp
             collect_hosts_fn=_collect,
             refresh_domain_fn=_refresh,
         )
+
+
+@pytest.mark.spec("SCN-SESS-021-1")
+async def test_post_send_login_failures_fail_closed_without_failover_or_retry(tmp_path: Path) -> None:
+    """SCN-SESS-021-1: Post-send login TransportError and read timeout fail closed without CMA failover or retry."""
+    from arodonata.core.errors import ApiTimeoutError
+
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    await client.db.initialize()
+    try:
+        # Seed cached customer domain active_ip on 10.0.0.11 so failover path would fire if unguarded
+        await client.cache.upsert_domains(
+            [
+                DomainInfo(
+                    id="mds1:Corp",
+                    mgmt_name="mds1",
+                    uid="dom-corp",
+                    name="Corp",
+                    active_ip="10.0.0.11",
+                    active_mds_ip="10.0.0.1",
+                )
+            ]
+        )
+
+        # 1. Post-send TransportError(request_sent=True) -> fails closed in 1 attempt with 0 sleeps
+        def _raise_post_send(_record: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            raise TransportError("connection reset after write", phase="read", request_sent=True)
+
+        server.handlers.append(_raise_post_send)
+        with pytest.raises(AuthenticationError, match="failed after transmitting request"):
+            await client.api_call("mds1", "show-hosts", domain="Corp")
+        assert len(server.calls) == 1
+        assert [c["command"] for c in server.calls] == ["login"]
+        assert rig.sleeps == []
+
+        # 2. ApiTimeoutError(phase="read") -> records cooldown and fails closed in 1 attempt with 0 sleeps
+        server.calls.clear()
+        rig.advance(10.0)
+
+        def _raise_read_timeout(_record: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            raise ApiTimeoutError("socket read timed out", phase="read", request_sent=True)
+
+        server.handlers.append(_raise_read_timeout)
+        with pytest.raises(AuthenticationError, match="failed after transmitting request"):
+            await client.api_call("mds1", "show-hosts", domain="Corp")
+        assert len(server.calls) == 1
+        assert rig.sleeps == []
+    finally:
+        await client.close()
+
+
+@pytest.mark.spec("SCN-SESS-021-3")
+async def test_keepalive_routes_customer_domain_and_session_cleaner_paginates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-SESS-021-3: Explicit keepalive routes via domain active_ip and SessionCleaner paginates beyond 100 sessions."""
+    from arodonata.adapters.checkpoint import session_cleaner as sc_mod
+
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    await client.db.initialize()
+    try:
+        # 1. Explicit customer-domain SID absent from sid_cache routes keepalive via cached active_ip (10.0.0.22)
+        await client.cache.upsert_domains(
+            [
+                DomainInfo(
+                    id="mds1:Corp",
+                    mgmt_name="mds1",
+                    uid="dom-corp",
+                    name="Corp",
+                    active_ip="10.0.0.22",
+                    active_mds_ip="10.0.0.1",
+                )
+            ]
+        )
+        ok = await client.login_coordinator.keepalive_sid("mds1", domain="Corp", sid="external-corp-sid")
+        assert ok is True
+        assert len(server.calls) == 1
+        assert server.calls[0]["command"] == "keepalive"
+        assert server.calls[0]["host"] == "10.0.0.22"
+
+        # 2. SessionCleaner paginates show-sessions beyond 100 sessions and discards page-2 idle Arodonata session
+        server.calls.clear()
+        page1_objs = [
+            {
+                "uid": f"other-uid-{i}",
+                "application": "SmartConsole",
+                "session-name": f"sc-{i}",
+                "changes": 0,
+                "locks": 0,
+            }
+            for i in range(100)
+        ]
+        page2_objs = [
+            {
+                "uid": "stale-page2-uid",
+                "application": "arodonata",
+                "session-name": "arodonata-stale-p2",
+                "changes": 0,
+                "locks": 0,
+            }
+        ]
+        server.handlers.extend(
+            [
+                (200, {"sid": "cleanup-sid-1", "uid": "cleanup-uid-1"}),
+                (200, {"objects": page1_objs, "total": 101}),
+                (200, {"objects": page2_objs, "total": 101}),
+                (200, {"message": "discarded"}),
+                (200, {"message": "logged out"}),
+            ]
+        )
+        cleaned = await client.session_cleaner.cleanup_server_sessions("mds1")
+        assert cleaned is True
+        show_calls = [c for c in server.calls if c["command"] == "show-sessions"]
+        assert [c["payload"]["offset"] for c in show_calls] == [0, 100]
+        discard_calls = [c for c in server.calls if c["command"] == "discard"]
+        assert [c["payload"]["uid"] for c in discard_calls] == ["stale-page2-uid"]
+
+        # 3. Duplicate/stalled page logs warning and returns False rather than silent True
+        warn_events: list[str] = []
+        monkeypatch.setattr(sc_mod.logger, "warning", lambda msg, **_kw: warn_events.append(str(msg)))
+        server.calls.clear()
+        server.handlers.extend(
+            [
+                (200, {"sid": "cleanup-sid-2", "uid": "cleanup-uid-2"}),
+                (200, {"objects": page1_objs, "total": 200}),
+                (200, {"objects": page1_objs, "total": 200}),
+                (200, {"message": "logged out"}),
+            ]
+        )
+        cleaned_stalled = await client.session_cleaner.cleanup_server_sessions("mds1")
+        assert cleaned_stalled is False
+        assert any("duplicate show-sessions page" in w for w in warn_events)
+    finally:
+        await client.close()

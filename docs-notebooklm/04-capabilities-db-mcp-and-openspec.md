@@ -9,7 +9,7 @@ This bundle combines the Downstream Integration Guide (`docs/CAPABILITIES.md`), 
 
 # Arodonata v2: Capabilities & Downstream Integration Guide
 
-**Version:** 2.0.0 · **Status:** Canonical Architecture Specification · **Date:** October 2026
+**Version:** 2.7.7 · **Status:** Canonical Architecture Specification · **Date:** December 2026
 
 ## 1. Executive Summary & Architectural Role
 
@@ -18,13 +18,13 @@ This bundle combines the Downstream Integration Guide (`docs/CAPABILITIES.md`), 
 In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, and AI agent platforms), **Arodonata acts as the single authoritative engine for all Check Point interactions**:
 
 - Native `aiohttp` transport, post-handshake SHA-256 certificate verification (`pinned`, `tofu`, `lab-memory`), per-MDS-member rate limiting, and `70s` login throttle recovery (`LoginGate`).
-- Database-backed caching across **17 `arodonata_*`-prefixed SQLModel tables** (PostgreSQL `asyncpg` and SQLite `aiosqlite`) with SHA-256 schema hash auto-migration, naive UTC timestamp uniformity (`tzinfo=None`), and distributed locks (`arodonata_distributed_locks`).
+- Database-backed caching across **18 `arodonata_*`-prefixed SQLModel tables** (PostgreSQL `asyncpg` and SQLite `aiosqlite`) with SHA-256 schema hash auto-migration, naive UTC timestamp uniformity (`tzinfo=None`), and distributed locks (`arodonata_distributed_locks`).
 - Incremental (`show-changes`) and full synchronization across domains, objects, services, assets (gateways/clusters/VSX), and rulebases with typed streaming progress events (`SyncProgressEvent`).
 - Isolated write sessions (`WriteSession`) with `contextvars`-bound `SessionOverlay` for read-your-own-writes isolation prior to `publish`.
 - Declarative Policy-as-Code (`CPCRUDService`): offline JSON Schema validation, `HybridStateReader`, two-axis conflict policies (`NameConflictPolicy` × `IpConflictPolicy`), dual-stack and IPv6 object/service/NAT (`nat64`/`nat46`) planning, pre-publish staleness verification (`DomainStamp`), staged session handoff (`take-over-session`), compensating rollback generation (`inverse`), and full lifecycle support for IPv4/IPv6 network objects, services (`service-tcp`, `service-udp`, `service-icmp`, `service-icmp6`), `application-site` custom URL/regex objects, groups, and rules.
 - Normalized 7-table rulebase cache with exact SmartConsole hierarchical rule numbering (`1`, `2.1`, `3`), reverse UID lookup (`locate_rules`), and local IPv4/IPv6/ICMP/ICMPv6 rulebase filtering (`filter_rulebase`, including `output_format="cpcrud"`).
 - Auditable change evidence collection and offline multi-format rendering (`HTML`, `Markdown`, `JSON`).
-- Consolidated Model Context Protocol (`arodonata.mcp`) server with 13 cache-aligned core tools and 5 tamper-proof HMAC-signed CPCRUD tools.
+- Consolidated Model Context Protocol (`arodonata.mcp`) server with 15 cache-aligned core tools and 5 tamper-proof HMAC-signed CPCRUD tools (20 total).
 
 ### Core Architectural Principle for Downstream Consumers
 
@@ -56,7 +56,7 @@ In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, 
 Host applications (such as FastAPI backends using SQLAlchemy/SQLModel) can pass their existing `AsyncEngine` directly to `ArodonataClient(engine=host_engine)`.
 
 - **Non-Destructive Ownership (`owns_engine=False`)**: When an external `AsyncEngine` is passed, `await client.close()` closes Arodonata's HTTP transport and background tasks **without** disposing the host application's `AsyncEngine`.
-- **Strict Table Namespace Isolation (`arodonata_*`)**: All 17 Arodonata tables are prefixed with `arodonata_` (`ARODONATA_TABLE_NAMES`). `DatabaseManager.initialize()` inspects and migrates only `arodonata_*` tables, completely ignoring any host application tables registered in `SQLModel.metadata` (even if the host app has tables named `assets`, `domains`, or `distributed_locks`).
+- **Strict Table Namespace Isolation (`arodonata_*`)**: All 18 Arodonata tables are prefixed with `arodonata_` (`ARODONATA_TABLE_NAMES`). `DatabaseManager.initialize()` inspects and migrates only `arodonata_*` tables, completely ignoring any host application tables registered in `SQLModel.metadata` (even if the host app has tables named `assets`, `domains`, or `distributed_locks`).
 - **Naive UTC Timestamp Uniformity**: All Arodonata models and database columns use naive UTC (`DateTime(timezone=False)`, `tzinfo=None` via `to_naive_utc()` and `utc_now()`), eliminating `asyncpg` offset-naive vs offset-aware `DataError` crashes on PostgreSQL.
 
 ```python
@@ -132,9 +132,9 @@ await client.publish_staged_session(mgmt, "Domain4", session_uid=staged_uid)
 
 ## Part 2: 18-Table Database Schema (`docs/architecture/database-schema.md`)
 
-# Database Schema Reference (17 `arodonata_*` Tables)
+# Database Schema Reference (18 `arodonata_*` Tables)
 
-Arodonata v2 persists all cached topology, shared sessions, distributed locks, objects, services, gateway/VSX assets, gateway topology intervals, administrator topology annotations, and normalized policy rulebases across **17 SQLModel tables** defined in `src/arodonata/adapters/storage/tables.py` (`ARODONATA_TABLE_NAMES`).
+Arodonata v2 persists all cached topology, shared sessions, distributed locks, objects, services, gateway/VSX assets, gateway topology intervals, administrator topology annotations, topology network exclusions, and normalized policy rulebases across **18 SQLModel tables** defined in `src/arodonata/adapters/storage/tables.py` (`ARODONATA_TABLE_NAMES`).
 
 Both **PostgreSQL (`postgresql+asyncpg://`)** and **SQLite (`sqlite+aiosqlite://`)** are first-class supported backends.
 
@@ -145,11 +145,11 @@ Both **PostgreSQL (`postgresql+asyncpg://`)** and **SQLite (`sqlite+aiosqlite://
 Arodonata v2 is engineered to share a single database and `SQLModel.metadata` registry safely with host applications (such as **FPCR v2**):
 
 1. **Strict `arodonata_` Table Namespace (`ARODONATA_TABLE_NAMES`)**:
-   - Every table owned by Arodonata is prefixed with `arodonata_` (all 17 tables in `ARODONATA_TABLE_NAMES`).
+   - Every table owned by Arodonata is prefixed with `arodonata_` (all 18 tables in `ARODONATA_TABLE_NAMES`).
    - `DatabaseManager.initialize()` inspects and migrates **only** tables in `ARODONATA_TABLE_NAMES`. Any host application tables in the same database or `SQLModel.metadata` (such as a host app's own `assets`, `domains`, or `sid_cache` table) are never touched, altered, or dropped.
 2. **SHA-256 Schema Hash Auto-Migration (`arodonata_schema_version`)**:
-   - `DatabaseManager` computes a deterministic SHA-256 digest (`compute_schema_hash()`) over the table names, column names, SQL types, primary keys, nullability, and indexes of all 17 `arodonata_*` tables.
-   - If the current `schema_hash` is already recorded in `arodonata_schema_version` and all 17 tables exist, startup skips column inspection and completes rapidly.
+   - `DatabaseManager` computes a deterministic SHA-256 digest (`compute_schema_hash()`) over the table names, column names, SQL types, primary keys, nullability, and indexes of all 18 `arodonata_*` tables.
+   - If the current `schema_hash` is already recorded in `arodonata_schema_version` and all 18 tables exist, startup skips column inspection and completes rapidly.
    - When the schema evolves, `_is_table_schema_incompatible()` checks for breaking structural drift: primary key mismatch, orphaned `NOT NULL` columns lacking defaults, legacy timezone-aware `TIMESTAMPTZ` columns, coarse column type family changes, or tightened/newly added `NOT NULL` columns without defaults. Compatible additions use savepoint-protected (`begin_nested()`) `ALTER TABLE` statements; incompatible cache tables are dropped and recreated before recording the new `schema_hash`.
 3. **Cross-Worker Migration Serialization**:
    - Multi-worker Uvicorn/Gunicorn startups are serialized using `SELECT pg_advisory_xact_lock(...)` on PostgreSQL and `BEGIN IMMEDIATE` on SQLite, with a double-check of `arodonata_schema_version` after acquiring the lock.
@@ -168,7 +168,7 @@ Arodonata v2 is engineered to share a single database and `SQLModel.metadata` re
 
 ---
 
-## 2. Entity-Relationship Diagram (17 Tables)
+## 2. Entity-Relationship Diagram (18 Tables)
 
 ```mermaid
 erDiagram
@@ -305,6 +305,20 @@ erDiagram
         string site
         json custom_metadata
     }
+    arodonata_topology_network_exclusions {
+        string id PK "scope:mgmt_name:domain_name:gw_uid:cidr"
+        string scope "INDEX"
+        string mgmt_name "INDEX"
+        string domain_name "INDEX"
+        string gateway_uid "INDEX"
+        string gateway_name "INDEX"
+        string cidr_or_range "INDEX"
+        bigint ip_first_int "INDEX"
+        bigint ip_last_int "INDEX"
+        boolean enabled "INDEX"
+        string comment
+        datetime updated_at
+    }
     arodonata_rulebase_package_layer {
         string id PK "mgmt_name:domain_name:package_uid:rulebase_type:layer_uid"
         string mgmt_name "INDEX"
@@ -395,6 +409,7 @@ erDiagram
     arodonata_domains ||--o{ arodonata_assets : "contains"
     arodonata_domains ||--o{ arodonata_gateway_topology : "contains"
     arodonata_domains ||--o{ arodonata_topology_annotations : "contains"
+    arodonata_domains ||--o{ arodonata_topology_network_exclusions : "scopes exclusions (or wildcard)"
     arodonata_assets ||--o{ arodonata_gateway_topology : "exposes interface intervals"
     arodonata_domains ||--o{ arodonata_rulebase_package_layer : "contains"
     arodonata_rulebase_package_layer }o--|| arodonata_rulebase_layer : "orders layer"
@@ -417,7 +432,7 @@ Tracks applied SQLModel metadata SHA-256 hashes so workers skip redundant table 
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
-| `schema_hash` | `str` | `PK` | 64-char SHA-256 hex digest of the 17 `arodonata_*` table schemas |
+| `schema_hash` | `str` | `PK` | 64-char SHA-256 hex digest of the 18 `arodonata_*` table schemas |
 | `applied_at` | `datetime` | `NOT NULL` | Naive UTC timestamp when the schema version was applied |
 
 #### 2. `arodonata_distributed_locks` (`DistributedLockRecord`)
@@ -629,6 +644,24 @@ Stores persistent administrator overrides (`ignore`, `standby_dynamic`), static-
 | `topology_zone` | `str \| None` | — | Optional zone override (`"internal"`, `"external"`, `"dmz"`) |
 | `zone`, `site`, `comment` | `str` | `NOT NULL` | Organizational zone/site metadata and administrator note |
 | `custom_metadata` | `dict` (JSON) | `NOT NULL` | Extensible JSON metadata exported alongside prefixes (`export_topology_prefixes()`) |
+| `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
+
+#### 18. `arodonata_topology_network_exclusions` (`TopologyNetworkExclusionRecord`)
+
+Stores persistent global or gateway-scoped IPv4 network exclusions (12 columns, 9 indexed fields) used during gateway location matching to ignore lab, documentation, or overlapping overlay CIDRs. Automatically seeded on fresh initialization or incompatible table recreation with RFC 5737 `192.0.2.0/24` (`scope="global"`, `mgmt_name="*"`, `domain_name="*"`, `gateway_uid="*"`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Composite exclusion key scoped by `scope`, `mgmt_name`, `domain_name`, `gateway_uid`, and `cidr_or_range` |
+| `scope` | `str` | `INDEX, NOT NULL` | Exclusion scope (`"global"` or `"gateway"`; default `"global"`) |
+| `mgmt_name` | `str` | `INDEX, NOT NULL` | Target management server or `"*"` wildcard (default `"*"`) |
+| `domain_name` | `str` | `INDEX, NOT NULL` | Target domain name or `"*"` wildcard (default `"*"`) |
+| `gateway_uid` | `str` | `INDEX, NOT NULL` | Target gateway UID or `"*"` wildcard (default `"*"`) |
+| `gateway_name` | `str` | `INDEX, NOT NULL` | Optional target gateway name (`""` when wildcard/unset) |
+| `cidr_or_range` | `str` | `INDEX, NOT NULL` | Excluded IPv4 CIDR or range string |
+| `ip_first_int`, `ip_last_int` | `int` (`BigInteger`) | `INDEX, NOT NULL` | Unsigned 32-bit IPv4 start/end stored as 64-bit integer for portable SQL interval queries |
+| `enabled` | `bool` | `INDEX, NOT NULL` | Whether the exclusion is active (default `True`) |
+| `comment` | `str` | `NOT NULL` | Administrator rationale or seeded default description (`""` default) |
 | `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
 
 
@@ -1333,7 +1366,7 @@ Arodonata v2 includes a production-hardened **Streamable-HTTP Model Context Prot
 
 ## 1. Consolidated Tool Surface Optimization (v2 Architecture)
 
-In Arodonata v2, the MCP tool surface was redesigned and consolidated into **13 cache-aligned core tools** (plus **5 opt-in tamper-proof CPCRUD tools** when `ARODONATA_MCP_CPCRUD=true`).
+In Arodonata v2, the MCP tool surface was redesigned and consolidated into **15 cache-aligned core tools** (plus **5 opt-in tamper-proof CPCRUD tools** when `ARODONATA_MCP_CPCRUD=true`, **20 tools total**).
 
 ### Why We Consolidated the MCP Tools
 
@@ -1358,8 +1391,10 @@ Arodonata v2 solves all three problems with **progressive disclosure**, **multi-
 | **Search & Membership** | `get_group_members` | Expands direct or recursive members of a network `group`, `service-group`, gateway cluster (`member_uids` / `member_asset_ids`), or VSX container (`virtual_system_uids` / `virtual_system_asset_ids`, including cross-domain Virtual Systems) by UID, name, or composite ID |
 | **Policy & Rulebase** | `show_rulebase` | **Catalog + Rulebase Hybrid**: when `package` and `layer` are omitted (or unmatched), returns the domain's cached packages and layers catalog! When specified, evaluates `filter` locally against cached rules/objects/services (`markdown`, `model_friendly`, `raw`, `cpcrud`) or switches to live API when `show_hits` / `cache_mode="live"` is used |
 | **Policy & Rulebase** | `locate_rules` | Resolves rule UIDs or layer UIDs into exact SmartConsole hierarchical rule numbers (`1`, `2.1`) and package/layer paths across a domain |
+| **Gateway Topology** | `locate_gateways` | Matches IP/CIDR targets against cached gateway topology intervals (`arodonata_gateway_topology`), annotations, and network exclusions |
 | **Audit & Compliance** | `change_report` | Collects and renders auditable session change reports (`SessionScope` or `RangeScope`) in `markdown`, `json`, or `html` with full `sid` redaction |
 | **Escape Hatch** | `api_call` | Executes direct Check Point Web API commands (`where-used`, `show-sessions`, `verify-policy`). Enforces a strict read-only command allowlist when `ARODONATA_MCP_ALLOW_WRITE_API=false`, and isolates allowed write calls in a dedicated session |
+| **API Reference** | `api_reference` | Inspects built-in Check Point Management Web API command schemas, required/optional parameters, and examples offline |
 | **Opt-in CPCRUD** | `cpcrud_validate` | Offline JSON Schema validation of declarative CPCRUD templates (`ARODONATA_MCP_CPCRUD=true`) |
 | **Opt-in CPCRUD** | `cpcrud_plan` | Generates a deterministic CPCRUD `Plan` signed with an in-memory **HMAC-SHA256** key (`plan_signature` + `plan_id`) |
 | **Opt-in CPCRUD** | `cpcrud_apply` | Verifies the `plan_id` or HMAC `plan_signature` (rejecting model-forged or modified plans), executes inside an isolated `WriteSession`, and supports staging (`no_publish=True, keep_session=True`) |
@@ -2388,6 +2423,32 @@ The sync coordinator SHALL cancel an in-flight domain sync immediately when lock
 - **WHEN** `query_objects(ip_subnet="2001:db8::/32")`, `query_objects(group_by=["subnet6", "mask_length6"])`, or `describe_objects()` is called
 - **THEN** `query_objects` SHALL filter matching IPv6/dual-stack objects via `ip_subnet` and group by `subnet6` and `mask_length6`
 - **AND** `describe_objects()` SHALL include `ipv6_address`, `subnet6`, and `mask_length6` in `filterable_fields`
+
+### Requirement: Multi-MDS Domain Set Resolution, Race-Safe Probe Refresh, Bounded Local Search, and Legacy Asset Parity
+
+**ID**: REQ-CACHE-027\
+**Intent**: Prevent missing-domain omissions on multi-MDS syncs, probe-race sync regressions, unbounded local search hydration, and dropped legacy migrated assets.\
+**Non-goals**: Changing remote Check Point sync pagination limits or adding new cache tables.
+
+Multi-MDS target domain resolution SHALL trigger forced discovery whenever any requested domain name is absent across matched domains, unlocked fresh-slice probe refreshes SHALL update sync timestamps conditionally without regressing concurrent worker state, and local search/lookup paths SHALL push filters to SQL and enforce `max_cache_scan_rows` while preserving filter parity for migrated legacy asset rows with NULL classification columns.
+
+#### Scenario: SCN-CACHE-027-1 — Multi-MDS target domain resolution triggers forced discovery whenever any requested domain name is absent
+
+- **GIVEN** two MDS servers both caching a shared domain name (`Global`) while a newly added domain is absent from cache
+- **WHEN** a smart sync targets both the shared domain name and the uncached domain name with `mgmt_name=None`
+- **THEN** target domain resolution SHALL detect the missing domain name by set membership and trigger `cache_mode="force"` discovery
+
+#### Scenario: SCN-CACHE-027-2 — Unlocked fresh-slice probe timestamp refresh never regresses a newer concurrent worker sync state
+
+- **GIVEN** an unlocked staleness probe observing a fresh slice while another worker concurrently completes a locked sync for a newer published session
+- **WHEN** the probe records its verified timestamp
+- **THEN** the conditional state update SHALL NOT overwrite the newer worker's `last_published_at`, `last_session_uid`, or `object_count`
+
+#### Scenario: SCN-CACHE-027-3 — Local search and lookup paths push filters to SQL and enforce max_cache_scan_rows while preserving migrated legacy asset filters
+
+- **GIVEN** a cache exceeding `max_cache_scan_rows` or containing legacy `arodonata_assets` rows migrated in place before classification columns existed
+- **WHEN** `search_objects()`, `find_object()`, `resolve_group_with_members()`, or `query_objects()` runs
+- **THEN** local search and lookup paths SHALL push domain/type filters to SQL, enforce `max_cache_scan_rows` fail-closed (using a lightweight distinct-domain probe for implicit domain detection), and return migrated legacy asset rows matching role/platform/target filters
 
 
 ---
@@ -4218,6 +4279,34 @@ When planning against a local MDSM domain (`domain_name` non-empty and not `"Glo
 - **THEN** valid ICMPv6 expressions SHALL return canonical `service-icmp6` dicts with `icmp-type`, optional `icmp-code`, and `ICMP6_...` or custom names
 - **AND** `icmp6` and `icmpv6` SHALL be rejected as reserved `<CustomName>` prefixes (`ValidationError`)
 
+### Requirement: Inherited Global Value-Conflict Parity, Integer Rule Anchors, Staged Safety, and Prefixed Service Shorthands
+
+**ID**: REQ-CPCRUD-029\
+**Intent**: Ensure MDSM Global inheritance parity in CPCRUD lookups, accurate integer rule placement, fail-safe staged cleanup, and prefixed custom service parsing.\
+**Non-goals**: Changing `on_ip_conflict` defaults or introducing new CPCRUD operation verbs.
+
+Local MDSM CPCRUD value-conflict and single lookups SHALL honor inherited `Global` entities and `Global` virtual overlays, integer rule positions SHALL anchor virtual rules at the requested 1-based slot, staged provenance checks and shielded discards SHALL preserve cancellation, TLS errors, and SID redaction, and `parse_service_expression()` SHALL accept `<PrefixedCustomName>:<Value>` shorthands.
+
+#### Scenario: SCN-CPCRUD-029-1 — Local MDSM value-conflict lookups and single lookups honor inherited Global entities and Global virtual overlays
+
+- **GIVEN** an MDSM local domain with fresh cache alongside a fresh or stale `Global` slice (or planned `Global` virtual objects/services)
+- **WHEN** `CPCRUDService.plan()` performs a value-conflict lookup or cold-cache single lookup in the local domain
+- **THEN** fresh local + fresh `Global` slices SHALL detect inherited `Global` value conflicts (`Outcome.REUSE`/`Outcome.ERROR`) and stale/cold `Global` slices SHALL fall back to live queries
+- **AND** cold-cache local lookups SHALL still resolve planned `Global` virtual entities
+
+#### Scenario: SCN-CPCRUD-029-2 — Integer rule position anchors place virtual rules at the requested 1-based slot
+
+- **GIVEN** a rulebase layer where Step 1 plans a rule with an integer `position: 1`
+- **WHEN** Step 2 plans a subsequent rule with `position: "bottom"` in the same plan
+- **THEN** the Step 1 virtual rule SHALL occupy 1-based index `0` (`position=1`) in the virtual rulebase so `"bottom"` anchors below existing rules rather than above Step 1
+
+#### Scenario: SCN-CPCRUD-029-3 — Staged provenance inspection and shielded discard preserve cancellation, TLS errors, and SID redaction, and prefixed custom service shorthands parse cleanly
+
+- **GIVEN** a transport failure during staged `show-session {}`, a cancellation or `ServerIdentityError` during `discard`, or a custom service expression prefixed with `TCP_`/`UDP_`/`ICMP_`/`ICMP6_`
+- **WHEN** `adopt_staged_session()`, `apply(no_publish=True)`, or `parse_service_expression()` executes
+- **THEN** staged `show-session {}` failures SHALL return a SID-redacted `ApiCallResult(success=False)` while propagating `ServerIdentityError`, and `discard` SHALL propagate `CancelledError` and `ServerIdentityError`
+- **AND** `parse_service_expression("TCP_App_HTTPS:tcp/8443")` and sibling prefixed custom names SHALL parse as custom-named services while rejecting bare invalid `TCP_70000`
+
 
 ---
 
@@ -4804,6 +4893,35 @@ The system SHALL persist `TopologyNetworkExclusion` rules (`scope` in `{"global"
 - **THEN** contained non-manual `192.0.2.0/24` and `192.0.2.2/32` entries SHALL be excluded across all gateways, `10.99.x.x` entries SHALL be excluded only on `gw-a`, while `manual` entries and `0.0.0.0/0` routes SHALL be preserved
 - **AND** calling `get_gateway_topology(include_excluded=True)` or `export_topology_prefixes(include_excluded=True)` SHALL return the unexcluded raw entries
 
+### Requirement: Scoped Exclusion Deletion, Gateway-Wide Ignore Precedence, and Uniform CLI SID Redaction
+
+**ID**: REQ-TOPO-028\
+**Intent**: Prevent accidental global exclusion wipes, align gateway-wide ignore precedence with SCN-TOPO-026-2, and ensure uniform SID redaction and VSX bundle failure integrity.\
+**Non-goals**: Adding IPv6 gateway topology or changing default 192.0.2.0/24 exclusion CIDR values.
+
+Filter-based `delete_topology_network_exclusions()` with gateway filters SHALL preserve global and wildcard exclusions (and incompatible schema recreation SHALL reseed defaults), gateway-wide `ignore` annotations SHALL suppress `policy_inferred` matching while honoring specific overrides, and gateway CLI execution SHALL scrub active and cached SIDs uniformly while keeping failed VSX bundles failed.
+
+#### Scenario: SCN-TOPO-028-1 — Gateway-filtered exclusion deletion preserves global and wildcard exclusions and incompatible recreation reseeds defaults
+
+- **GIVEN** global (`192.0.2.0/24`), wildcard (`mgmt_name="*"`), and gateway-specific exclusions in storage
+- **WHEN** `delete_topology_network_exclusions()` is called by gateway filter with `scope=None`, or `arodonata_topology_network_exclusions` is dropped and recreated on schema mismatch
+- **THEN** gateway-filtered deletion SHALL delete only matching gateway-scoped records for the specified `mgmt_name` and preserve global and wildcard rows
+- **AND** incompatible table recreation SHALL reseed the default global exclusion
+
+#### Scenario: SCN-TOPO-028-2 — Gateway-wide ignore suppresses policy_inferred while honoring more-specific confirmed or manual annotations
+
+- **GIVEN** a gateway carrying both a gateway-wide `('*', '*')` `disposition="ignore"` annotation and a more-specific `confirmed`, `manual`, or `standby_dynamic` interface/CIDR annotation
+- **WHEN** `find_affected_gateways()` evaluates candidate impact for a target CIDR
+- **THEN** `policy_inferred` matching SHALL remain suppressed while L3 matching honors the more-specific annotation entries
+- **AND** gateways with no remaining specific entries SHALL remain excluded
+
+#### Scenario: SCN-TOPO-028-3 — Gateway CLI results scrub active and cached SIDs uniformly and failed VSX bundles never promote followers to success
+
+- **GIVEN** SSH or `cprid` gateway CLI execution when active write or cached SIDs exist, or a failed VSX bundle execution with `error_code=None`
+- **WHEN** `execute_gateway_cli()` or `collect_gateway_routes()` returns or coalesces VSX bundle results
+- **THEN** `stdout`, `stderr`, `error_message`, and `bundle_stdout` SHALL redact both active and cached SIDs uniformly
+- **AND** failed VSX bundle slices SHALL resolve `error_code` to `vsx_bundle_run_failed` (never `vs_context_error`) so coalesced followers remain `success=False`
+
 
 ---
 
@@ -5330,6 +5448,27 @@ Continuous integration on `master_v2` pushes and pull requests SHALL run ruff li
 - **THEN** recovery SHALL refuse with an error naming the recorded scope instead of reverting foreign domains against the wrong management server
 - **AND** when the recorded scope matches the requested `(mgmt_name, domains)`, recovery SHALL restore the baseline and keep protecting the requested domains through exit
 
+### Requirement: Replay Application-Site Group Parity and Documentation-to-Code Synchronization
+
+**ID**: REQ-ITEST-026\
+**Intent**: Ensure the replay emulator mirrors Check Point application-site group/category semantics and prevent governance/capability doc drift.\
+**Non-goals**: Rewriting historical archived proposals or introducing new MkDocs theme plugins.
+
+`FileReplayApiMock` SHALL enforce name conflicts, `where-used`, deletion referential integrity, unused-object detection, and parent `groups` membership for `application-site-group` and `application-site-category`, and repository documentation SHALL remain synchronized with the shipped database table count, MCP tool count, and security middleware names.
+
+#### Scenario: SCN-ITEST-026-1 — Replay emulator enforces name conflicts, where-used, deletion references, unused cleanup, and parent group membership for application-site groups and categories
+
+- **GIVEN** a `FileReplayApiMock` containing an `application-site`, `application-site-category`, and `application-site-group`
+- **WHEN** `add-application-site-group(set-if-exists=True)`, `add-application-site(groups=[...])`, `where-used`, `delete-application-site`, or `delete-unused-objects` is invoked
+- **THEN** duplicate names and `set-if-exists` conflicts SHALL be detected across `application-site-group` and `application-site-category`
+- **AND** `where-used`, deletion blocking, unused filtering, and parent `groups` resolution SHALL recognize `application-site-group` memberships
+
+#### Scenario: SCN-ITEST-026-2 — Documentation table counts, MCP tool counts, and security docstrings stay synchronized with shipped code
+
+- **GIVEN** the repository's 18 `arodonata_*` tables, 20 MCP tools (`15` core + `5` CPCRUD), and `MCPBearerAuthMiddleware` implementation
+- **WHEN** documentation, governance files, and doc-parity tests are evaluated
+- **THEN** `docs/CAPABILITIES.md`, `docs/architecture/database-schema.md`, `README.md`, `AGENTS.md`, and generated `docs-notebooklm/*` bundles SHALL match the shipped table count, tool count, CI gates, and middleware symbols with zero drift
+
 
 ---
 
@@ -5796,6 +5935,34 @@ In `auth_mode="host"`, `create_asgi_app()` SHALL default to `stateless_http=True
 - **THEN** `api_call("logout")` SHALL still execute shielded `logout_sid()` on failure or exception rather than leaking the dedicated session
 - **AND** `_resolve_verified_plan()` rejection text and MCP documentation SHALL state clearly that CPCRUD plan HMAC keys, staged registries, and tool quotas are process-local (single-worker deployment contract)
 
+### Requirement: Force-Mode Fan-Out Quotas, Warm Global Isolation, Staged Cancellation Safety, and Quota-Preserving Eviction
+
+**ID**: REQ-MCP-022\
+**Intent**: Close MCP force-mode quota/cap bypasses, false Global staleness charges, pre-ownership live domain leaks, staged key leaks, and quota eviction resets.\
+**Non-goals**: Changing MCP tool signatures or introducing distributed cross-process MCP quota storage.
+
+Force-mode MCP collection and search tools SHALL enforce proportional multi-server, multi-domain, and multi-type live quota and list caps, warm `include_global=False` calls SHALL ignore stale `Global` sync states, staged-session validation SHALL reject foreign UIDs without live API calls, and MCP quota/staged cleanup SHALL preserve in-window rate limits and clear in-flight keys on cancellation.
+
+#### Scenario: SCN-MCP-022-1 — Force-mode MCP collection and search tools enforce proportional multi-server, multi-domain, and multi-type live quota and list caps
+
+- **GIVEN** an authenticated MCP caller invoking `list_objects`, `list_services`, `list_assets`, `search_objects`, `query_objects`, or `locate_gateways` with `cache_mode="force"` (or `"live"` mapped to force-refresh)
+- **WHEN** multiple servers, domains, or types are targeted or explicit lists exceed `domains <= 50` / `types <= 20`
+- **THEN** excessive explicit lists SHALL fail closed with `ToolFailure` before consuming quota and proportional fan-out live quota SHALL be charged across servers, domains, and types
+
+#### Scenario: SCN-MCP-022-2 — Warm include_global=False MCP calls ignore stale Global sync state and staged session validation rejects foreign UIDs without live API calls
+
+- **GIVEN** fresh local domains alongside a stale `Global` slice during warm `include_global=False` queries, or an unregistered/cross-caller `session_uid` passed to `cpcrud_staged_session`
+- **WHEN** `list_objects(cache_mode="smart")` or `cpcrud_staged_session()` executes
+- **THEN** warm `include_global=False` hits SHALL NOT consume live quota or report `Global` staleness in `cache_age_seconds`
+- **AND** `cpcrud_staged_session()` SHALL reject unregistered or cross-caller `session_uid` values before performing any live `show-domains` API call
+
+#### Scenario: SCN-MCP-022-3 — Staged-session cancellation clears in-flight keys, live show_object avoids name-as-uid payloads, and quota eviction preserves active in-window rate limits
+
+- **GIVEN** cancellation during `cpcrud_staged_session`, a non-UUID name passed to live `show_object`, or client-ID churn beyond `max_tracked_clients` within one rate-limit window
+- **WHEN** cleanup runs, `show_object` resolves the live lookup, or the quota tracker reaches capacity
+- **THEN** `in_flight_staged_keys` SHALL be cleared even if cancellation occurs before lock re-acquisition
+- **AND** `show_object` SHALL route name lookups through name-capable commands or fail closed before charging live quota, while quota capacity eviction SHALL evict only idle buckets and reject unknown clients with `rate_limit_exceeded` once all tracked buckets hold active consumption
+
 
 ---
 
@@ -6110,6 +6277,26 @@ Local rulebase filtering (`filter_rulebase`, `filter_numbered_rulebase`, `rule_m
 - **WHEN** `filter_numbered_rulebase()` or `rule_matches_filter()` evaluates `svc:icmp6`, `svc:icmpv6`, `svc:icmp6/128`, and `svc:icmp/8`
 - **THEN** each filter SHALL match the corresponding direct and `service-group`-wrapped rules accurately without cross-matching `service-icmp` vs. `service-icmp6`
 
+### Requirement: Same-Name Multi-Layer Indexing Parity and Pager SID Redaction
+
+**ID**: REQ-RULE-015\
+**Intent**: Prevent silent rule loss across same-named distinct-UID layers and eliminate bare-SID leaks from rulebase paging exceptions.\
+**Non-goals**: Altering SmartConsole numbering rules or changing Check Point rulebase API payloads.
+
+Rulebase snapshot indexing and pruning SHALL preserve every distinct-UID layer sharing a name across `layer_uids` lookups and synthetic layer registration, and rulebase paging helpers SHALL redact owned session SIDs from API error messages before raising `RuntimeError`.
+
+#### Scenario: SCN-RULE-015-1 — Layer-name pruning and synthetic layer registration preserve all distinct-UID layers sharing a name
+
+- **GIVEN** a rulebase snapshot with two distinct-UID layers sharing the same name (e.g., Global and Local `Network`, or two inline layers)
+- **WHEN** `locate_rules_in_snapshot(layer_uids=["Network"])` or synthetic layer registration runs
+- **THEN** every distinct-UID layer matching that name SHALL be indexed and retained in numbering and location outputs
+
+#### Scenario: SCN-RULE-015-2 — Rulebase pager and collection fallback redact owned session SIDs before raising RuntimeError
+
+- **GIVEN** a Check Point API error message echoing a bare session SID without a `sid=` prefix during `fetch_paged_rulebase()` or `list_collection_with_fallback()`
+- **WHEN** the paging call raises `RuntimeError`
+- **THEN** the error message SHALL have the owned session SID redacted prior to exception propagation and OpenTelemetry span recording
+
 
 ---
 
@@ -6240,16 +6427,16 @@ The client SHALL serialize logins per hosting MDS member (`active_mds_ip`, falli
 ### Requirement: Login Throttle Cooldown and Fast Credential Rejection
 
 **ID**: REQ-SESS-006\
-**Intent**: Coordinate login throttle cooldowns across queued callers while failing fast on wrong credentials or locked accounts.\
+**Intent**: Coordinate login throttle cooldowns across queued callers while failing fast on wrong credentials, locked accounts, or post-send read timeouts.\
 **Non-goals**: Per-MDS login lock release during CMA failover (`REQ-SESS-005`).
 
-The client SHALL enforce a shared per-MDS throttle cooldown inside the login gate with a `WARNING` log on login throttling or read-phase timeout, retry within `login_max_wait`, and raise `InvalidCredentialsError` immediately without retrying when credentials are rejected or an administrator account is locked.
+The client SHALL enforce a shared per-MDS throttle cooldown inside the login gate with a `WARNING` log on login throttling or read-phase timeout, retry HTTP 429 throttling within `login_max_wait`, fail closed without re-transmitting credentials on post-send read-phase timeouts, and raise `InvalidCredentialsError` immediately without retrying when credentials are rejected or an administrator account is locked.
 
 #### Scenario: SCN-SESS-006-1 — Throttled login waits out Check Point throttle window
 
 - **WHEN** a login attempt is rejected for Check Point login throttling or times out during the read phase
-- **THEN** the per-MDS login gate SHALL record the cooldown (`login_throttle_window`, default `70s`, or exponential read-timeout backoff) and log a `WARNING` with server IP, non-secret administrator principal (resolved from credentials or Check Point login response `'user-name'`, falling back to `'api_key'`), and cooldown duration
-- **AND** queued callers SHALL wait out the cooldown, and the caller SHALL release the gate before sleeping and retrying within `login_max_wait` (default `900s`)
+- **THEN** the per-MDS login gate SHALL record the cooldown (`login_throttle_window`, default `70s`, or `2.0s` read-timeout backoff) and log a `WARNING` with server IP, non-secret administrator principal (resolved from credentials or Check Point login response `'user-name'`, falling back to `'api_key'`), and cooldown duration
+- **AND** HTTP 429 throttled callers SHALL release the gate before sleeping and retrying within `login_max_wait` (default `900s`), whereas read-phase login timeouts SHALL fail closed with `AuthenticationError` without automatic credential re-transmission while queued or subsequent callers wait out the recorded cooldown
 
 #### Scenario: SCN-SESS-006-2 — Credential rejection or locked account fails fast with InvalidCredentialsError
 
@@ -6524,6 +6711,33 @@ HTTP-response domain failover during login MUST resolve switched targets through
 - **GIVEN** an MDS cluster with two distinct MDS members (`10.10.0.1` and `10.10.0.2`) resolved from `show-domains` or `show-mdss` hosting customer domains across both members
 - **WHEN** `DomainSyncCoordinator.ensure()` and `AMgmtClient` synchronize domains across the cluster
 - **THEN** domains hosted on `10.10.0.1` and `10.10.0.2` SHALL remain partitioned into distinct per-MDS-member groups with independent `domain_sync_concurrency`, `RateLimiter`, and `LoginGate` buckets
+
+### Requirement: Post-Send Login Fail-Closed Behavior, Partial Discovery Safety, and Paginated Session Cleanup
+
+**ID**: REQ-SESS-021\
+**Intent**: Eliminate post-send credential re-transmission, silent multi-page domain truncation, keepalive misrouting, and 100-session cleanup truncation.\
+**Non-goals**: Changing pre-send connect-phase login failover or adding new Check Point API login parameters.
+
+Post-send login failures SHALL fail closed without CMA failover or credential re-transmission, incomplete multi-page `show-domains` discovery SHALL record a failed discovery state without suppressing smart retries, explicit customer-domain `keepalive` calls SHALL route via cached domain active IPs, and automated session cleanup SHALL paginate beyond 100 sessions.
+
+#### Scenario: SCN-SESS-021-1 — Post-send login transport errors and read timeouts fail closed without failover or credential re-transmission
+
+- **GIVEN** a `login` request that has already transmitted credentials (`request_sent=True` or read-phase timeout)
+- **WHEN** the server responds with an oversized body, redirect, connection reset, or read timeout
+- **THEN** login SHALL fail closed immediately with the transport or timeout error without CMA failover or credential retry
+
+#### Scenario: SCN-SESS-021-2 — Mid-pagination show-domains failure marks discovery failed without suppressing smart retries
+
+- **GIVEN** an MDS server whose `show-domains` response spans multiple pages and page 2 or later fails or stalls
+- **WHEN** `get_domains()` completes domain discovery for that server
+- **THEN** discovery SHALL record a `failed` sync state without marking the server refreshed, preserving subsequent `cache_mode="smart"` retry eligibility
+
+#### Scenario: SCN-SESS-021-3 — Explicit customer-domain keepalive routes via cached domain active IP and SessionCleaner paginates beyond 100 sessions
+
+- **GIVEN** a cached customer domain with `active_ip` when an external SID absent from the SID cache runs `keepalive`, or a server with more than 100 visible sessions during session cleanup
+- **WHEN** `keepalive` executes or automated session cleanup runs
+- **THEN** `keepalive` SHALL resolve the domain's cached active IP rather than the MDS system IP
+- **AND** session cleanup SHALL paginate `show-sessions` beyond 100 entries and log a warning and return `False` if bounded pagination truncates
 
 
 ---
@@ -6835,3 +7049,31 @@ Host-less (bare) SHA-256 entries configured in `ARODONATA_TLS_FINGERPRINTS` SHAL
 - **WHEN** `AMgmtClient.api_call()` executes with `readonly_transport_retries=2` vs `readonly_transport_retries=0`
 - **THEN** `readonly_transport_retries=2` SHALL execute 3 total attempts (1 initial plus 2 fresh-socket retries) and raise `TransportError` with SIDs redacted in any retry warning logs
 - **AND** `readonly_transport_retries=0` SHALL execute exactly 1 attempt without retrying
+
+### Requirement: Symmetric TLS Pin Dual-Key Binding, Ancestor Validation, and Read-Only Failover Retries
+
+**ID**: REQ-TRANS-013\
+**Intent**: Prevent TOFU dual-key MITM gaps, unsafe parent directory creation, and lost read-only retry protection on failover.\
+**Non-goals**: Modifying pinned-mode read-only constraints or allowing retries on mutating commands.
+
+Explicit `ARODONATA_TLS_FINGERPRINTS` pins SHALL check unpinned counterpart keys for conflicts and symmetrically bind them in `tofu` or `lab-memory` mode, storage directory creation SHALL validate the nearest existing ancestor before creating missing parents, and read-only retry protection SHALL remain active across domain failover and expired-SID retries without unbounded fallback reads.
+
+#### Scenario: SCN-TRANS-013-1 — Explicit TLS pin validates and symmetrically binds unpinned counterpart in TOFU and lab-memory modes
+
+- **GIVEN** default `tofu` (or `lab-memory`) trust mode with an explicit pin for either the hostname or resolved IP
+- **WHEN** an initial TLS handshake succeeds against that explicit pin
+- **THEN** any conflicting entry for the unpinned counterpart SHALL raise `ServerIdentityError`
+- **AND** the unpinned counterpart key SHALL be bound symmetrically (persisted in `tofu` mode, in-memory in `lab-memory` mode, and skipped in `pinned` mode)
+
+#### Scenario: SCN-TRANS-013-2 — Nearest existing ancestor directory is validated before TrustStore or SQLite directory creation
+
+- **GIVEN** a `tls_known_hosts.json` or SQLite cache path whose immediate parent directories do not yet exist
+- **WHEN** Arodonata prepares to create the missing parent directory hierarchy
+- **THEN** Arodonata SHALL walk missing parents without following symlinks and validate security of the nearest existing ancestor before calling directory creation
+
+#### Scenario: SCN-TRANS-013-3 — Read-only retry protection is preserved across domain failover and expired-SID retries without unbounded fallback reads
+
+- **GIVEN** an idempotent `show-*` command experiencing domain failover or an expired read-only SID
+- **WHEN** the command is retried on the replacement session or target
+- **THEN** bounded fresh-socket retry protection SHALL apply identically to the initial call while mutating commands remain single-attempt
+- **AND** transport response reading SHALL enforce streaming byte caps with no unbounded buffered fallback path

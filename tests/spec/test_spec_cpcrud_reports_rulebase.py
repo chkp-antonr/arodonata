@@ -255,18 +255,19 @@ async def test_cpcrud_service_naming_prefixes_and_existing_auto_name_diff() -> N
             ],
             types=["host"],
         )
-        await cache.upsert_sync_state(
-            DomainSyncState(
-                mgmt_name="mds1",
-                domain_name="Corp",
-                scope="objects",
-                item_type="host",
-                last_session_uid="pub-head-1",
-                last_published_at=datetime(2026, 10, 24, 8, 0, 0),
-                status="ok",
-                object_count=2,
+        for dom_name in ("Corp", "Global"):
+            await cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1",
+                    domain_name=dom_name,
+                    scope="objects",
+                    item_type="host",
+                    last_session_uid="pub-head-1",
+                    last_published_at=datetime(2026, 10, 24, 8, 0, 0),
+                    status="ok",
+                    object_count=2 if dom_name == "Corp" else 0,
+                )
             )
-        )
         # Seed existing custom TCP 8080 and ICMP 8/0 services
         await cache.replace_domain_services(
             "mds1",
@@ -294,18 +295,19 @@ async def test_cpcrud_service_naming_prefixes_and_existing_auto_name_diff() -> N
             types=["service-udp", "service-icmp"],
         )
         for stype in ("service-udp", "service-icmp"):
-            await cache.upsert_sync_state(
-                DomainSyncState(
-                    mgmt_name="mds1",
-                    domain_name="Corp",
-                    scope="services",
-                    item_type=stype,
-                    last_session_uid="pub-head-1",
-                    last_published_at=datetime(2026, 10, 24, 8, 0, 0),
-                    status="ok",
-                    object_count=1,
+            for dom_name in ("Corp", "Global"):
+                await cache.upsert_sync_state(
+                    DomainSyncState(
+                        mgmt_name="mds1",
+                        domain_name=dom_name,
+                        scope="services",
+                        item_type=stype,
+                        last_session_uid="pub-head-1",
+                        last_published_at=datetime(2026, 10, 24, 8, 0, 0),
+                        status="ok",
+                        object_count=1 if dom_name == "Corp" else 0,
+                    )
                 )
-            )
 
         planner = Planner(
             api=api,

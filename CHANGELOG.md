@@ -17,6 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **examples,deps**: Upgraded `arlogi` to `0.612.3` in `uv.lock` and configured `arlogi.setup_logging(...)` in `examples/01_basic_queries.py` with explicit console formatting options including `show_path` (`ARODONATA_LOG_SHOW_PATH`), type-narrowed `path_position` (`ARODONATA_LOG_PATH_POSITION`: `"right"` | `"above"` | `"below"`), and `path_style="relative"`.
 - **services**: Added `"service-icmp6"` to `DEFAULT_SERVICE_TYPES` so default `refresh_services()` calls synchronize ICMPv6 services alongside `service-tcp`, `service-udp`, `service-icmp`, and `service-group` (`REQ-CACHE-007`).
+- **docs,governance**: Synchronized repository documentation (`database-schema.md` ER diagram + Section 18 for `arodonata_topology_network_exclusions`, `CAPABILITIES.md`, `README.md`, `docs/index.md`, `docs/mcp/index.md`, `AGENTS.md`, `pyproject.toml`, and `docs-notebooklm/*`) with the shipped `18`-table schema, `2.7.7` version, `20`-tool MCP surface (`15` core + `5` CPCRUD), `MCPBearerAuthMiddleware` symbol, and CI quality gates (`REQ-ITEST-026`).
+
+### Fixed
+
+- **transport,sessions**: Preserved bounded read-only retry protection across domain failover and expired-SID retries and enforced streaming response reader caps in `ApiTransport` (`REQ-TRANS-013`), marked incomplete multi-page `show-domains` discovery failed so smart retries are not suppressed, routed explicit customer-domain `keepalive_sid()` via cached active IPs, and paginated `SessionCleaner` beyond 100 sessions (`REQ-SESS-021`).
+- **cache,search**: Fixed multi-MDS `resolve_target_domains()` set-membership checks, added portable race-safe `touch_sync_state_verified()`, pushed filters to SQL with `max_cache_scan_rows` caps and lightweight `list_distinct_object_domains()`, and preserved migrated legacy NULL `arodonata_assets` classification parity with startup backfill (`REQ-CACHE-027`).
+- **topology**: Scoped gateway-filtered `delete_topology_network_exclusions()` to exact `mgmt_name` gateway rows and reseeded defaults on incompatible table recreation, preserved specific `confirmed`/`manual`/`standby_dynamic` overrides alongside gateway-wide `ignore`, and preserved `vsx_bundle_run_failed` error codes across coalesced VSX CLI slices (`REQ-TOPO-028`).
+- **rulebase,cpcrud**: Indexed all distinct-UID layers sharing a name in `rulebase/numbering.py` (`REQ-RULE-015`), enforced fresh `Global` slices and Global virtual overlays on MDSM local CPCRUD lookups, added 1-based integer `RulePosition` placement, replaced `suppress(BaseException)` with `shielded_best_effort()` in `_shielded_discard()`, and guarded prefixed service shorthands (`TCP_` / `UDP_` / `ICMP_` / `ICMP6_`) when paired with `:<Value>` (`REQ-CPCRUD-029`).
+- **mcp,testing**: Isolated warm `include_global=False` MCP queries from stale `Global` sync states, discarded `in_flight_staged_keys` synchronously before awaiting locks on cancellation, routed non-UUID live `show_object` lookups through `show-generic-objects` (`REQ-MCP-022`), and added `application-site-group`/`application-site-category` namespace, `where-used`, unused, and parent `groups` parity to `FileReplayApiMock` (`REQ-ITEST-026`).
+
+### Security
+
+- **tls,storage,sessions**: Validated and symmetrically bound unpinned host/IP TLS counterparts in `tofu`/`lab-memory` modes and validated the nearest existing ancestor directory before `mkdir` for `TrustStore` and SQLite caches (`REQ-TRANS-013`), and failed `login` closed after `request_sent=True` or read-phase timeouts without credential re-transmission (`REQ-SESS-006`, `REQ-SESS-021`).
+- **redaction,mcp**: Enforced uniform `known_sids` redaction across gateway SSH/`cprid` CLI outputs (`REQ-TOPO-028`), rulebase pager `RuntimeError` paths (`REQ-RULE-015`), and `DomainStamp` / staged `show-session {}` provenance errors (`REQ-CPCRUD-029`), plus proportional MCP force-mode fan-out quotas, list caps (`domains <= 50`, `types <= 20`), pre-ownership `cpcrud_staged_session` rejection without live API calls, and active-window-preserving quota eviction (`REQ-MCP-022`).
 
 ## v2.7.7 (2026-12-03)
 

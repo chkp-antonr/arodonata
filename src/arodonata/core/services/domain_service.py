@@ -34,6 +34,7 @@ from arodonata.core.models.domains import (
 )
 from arodonata.core.ports import ApiPort, DomainCachePort, LockPort, SyncStatePort
 from arodonata.core.services._domain_discovery import (
+    _raw_domains_need_mds_lookup,
     discover_mds_domains,
     fetch_global_domain_entry,
     fetch_mds_ip_map,
@@ -452,6 +453,33 @@ class DomainService:
             )
             discovered.append(global_dom)
 
+        if discovery.is_partial:
+            partial_msg = redact_sid(discovery.partial_error or "show-domains pagination incomplete")
+            logger.warning(
+                f"Partial domain discovery on '{mgmt_name}' ({default_host or mgmt_name}): {partial_msg}",
+                mgmt_name=mgmt_name,
+                host=default_host or mgmt_name,
+                error_message=partial_msg,
+            )
+            if discovered:
+                await self._cache.upsert_domains(discovered)
+            self._tracker.mark_failed(mgmt_name, now)
+            prior_state = await self._cache.get_sync_state(mgmt_name, SYSTEM_DOMAIN_KEY, "domains", "*")
+            await self._cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name=mgmt_name,
+                    domain_name=SYSTEM_DOMAIN_KEY,
+                    scope="domains",
+                    item_type="*",
+                    last_published_at=prior_state.last_published_at if prior_state is not None else None,
+                    synced_at=prior_state.synced_at if prior_state is not None else None,
+                    status="failed",
+                    object_count=prior_state.object_count if prior_state is not None else len(existing_domains),
+                    last_error=partial_msg,
+                )
+            )
+            return await self._cache.get_domains(mgmt_name, include_global=True)
+
         await self._cache.upsert_domains(discovered)
         refreshed_at = self._tracker.mark_refreshed(mgmt_name, now, target_seq=pre_discovery_seq)
         await self._cache.upsert_sync_state(
@@ -513,24 +541,7 @@ class DomainService:
             fallback_uid=True,
         )
         if dom is not None:
-            if (
-                not eff_mds_ips
-                and not eff_domain_mds_ips
-                and any(
-                    isinstance(srv, dict)
-                    and (
-                        isinstance(srv.get("multi-domain-server"), str)
-                        or (
-                            isinstance(srv.get("multi-domain-server"), dict)
-                            and not any(
-                                srv["multi-domain-server"].get(k)
-                                for k in ("ipv4-address", "ip-address", "ipv6-address", "ip")
-                            )
-                        )
-                    )
-                    for srv in dom.servers
-                )
-            ):
+            if not eff_mds_ips and not eff_domain_mds_ips and _raw_domains_need_mds_lookup([{"servers": dom.servers}]):
                 fetched_domain_mds: dict[str, str] = {}
                 fetched_ips = await self._fetch_mds_ip_map(mgmt_name, domain_mds_out=fetched_domain_mds)
                 if fetched_ips or fetched_domain_mds:

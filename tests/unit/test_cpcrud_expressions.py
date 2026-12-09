@@ -544,3 +544,43 @@ def test_service_shorthand_icmp6_and_reserved_keywords() -> None:
     for bad_svc6 in ("icmp6:tcp/443", "icmpv6:tcp/443", "icmp6/256", "icmp6_bad"):
         with pytest.raises(ValidationError):
             parse_service_expression(bad_svc6)
+
+
+@pytest.mark.spec("SCN-CPCRUD-029-3")
+def test_prefixed_custom_service_expressions_parse_cleanly_while_invalid_bare_rejected() -> None:
+    """SCN-CPCRUD-029-3: Prefixed custom names (`TCP_App:tcp/8443`, `ICMP6_...`) parse without triggering prefix validation."""
+    assert parse_service_expression("TCP_App_HTTPS:tcp/8443") == {
+        "type": "service-tcp",
+        "name": "TCP_App_HTTPS",
+        "port": "8443",
+    }
+    assert parse_service_expression("UDP_App_DNS:udp/53") == {
+        "type": "service-udp",
+        "name": "UDP_App_DNS",
+        "port": "53",
+    }
+    assert parse_service_expression("ICMP_Custom:icmp/8/0") == {
+        "type": "service-icmp",
+        "name": "ICMP_Custom",
+        "icmp-type": 8,
+        "icmp-code": 0,
+    }
+    assert parse_service_expression("ICMP6_Custom:icmp6/128/0") == {
+        "type": "service-icmp6",
+        "name": "ICMP6_Custom",
+        "icmp-type": 128,
+        "icmp-code": 0,
+    }
+    assert parse_service_expression("tcp_app:tcp/8080") == {
+        "type": "service-tcp",
+        "name": "tcp_app",
+        "port": "8080",
+    }
+    assert parse_service_expression("icmpv6_app:icmpv6/128/0") == {
+        "type": "service-icmp6",
+        "name": "icmpv6_app",
+        "icmp-type": 128,
+        "icmp-code": 0,
+    }
+    with pytest.raises(ValidationError):
+        parse_service_expression("TCP_70000")

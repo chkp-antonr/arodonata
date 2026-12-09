@@ -433,25 +433,25 @@ def register_cpcrud_tools(
         caller_id = resolve_mcp_caller_id()
         client = client_getter()
         eff_mgmt = resolve_mgmt_name(client, mgmt_name)
-        eff_domain = await validate_domain_or_fail(client, eff_mgmt, domain)
+        raw_domain = domain.strip() if domain and domain.strip() else None
         target_uid = session_uid.strip()
-        st_key = (caller_id, eff_mgmt, normalize_domain_key(eff_domain), target_uid)
+        st_key = (caller_id, eff_mgmt, normalize_domain_key(raw_domain), target_uid)
         async with staged_store_lock:
             if st_key in in_flight_staged_keys:
                 raise ToolFailure(
                     f"Staged session {target_uid!r} is already being finalized concurrently.",
                     mgmt_name=eff_mgmt,
-                    domain=eff_domain,
+                    domain=raw_domain,
                     error_code="staged_session_in_flight",
                 )
             stored_staged = staged_session_store.get(st_key)
             if stored_staged is None:
                 raise ToolFailure(
-                    f"Unknown or foreign staged session_uid {target_uid!r} on {eff_mgmt!r} ({eff_domain or 'System Data'}). "
+                    f"Unknown or foreign staged session_uid {target_uid!r} on {eff_mgmt!r} ({raw_domain or 'System Data'}). "
                     "cpcrud_staged_session only operates on sessions created by the active caller via "
                     "cpcrud_apply(..., no_publish=True, keep_session=True) on this MCP server.",
                     mgmt_name=eff_mgmt,
-                    domain=eff_domain,
+                    domain=raw_domain,
                 )
             in_flight_staged_keys.add(st_key)
 
@@ -464,6 +464,7 @@ def register_cpcrud_tools(
 
         completed = False
         try:
+            eff_domain = await validate_domain_or_fail(client, eff_mgmt, raw_domain)
             if action == "publish":
                 eff_timeout = min(float(timeout), MAX_MCP_API_TIMEOUT_SECONDS) if timeout and timeout > 0 else None
                 res = await client.cpcrud.publish_staged_session(
@@ -533,7 +534,7 @@ def register_cpcrud_tools(
                 known_sids=known_sids,
             )
         finally:
-            async with staged_store_lock:
-                in_flight_staged_keys.discard(st_key)
-                if completed:
-                    staged_session_store.pop(st_key, None)
+            # Discard in-flight tracking synchronously before any lock wait so cancellations never leak keys.
+            in_flight_staged_keys.discard(st_key)
+            if completed:
+                staged_session_store.pop(st_key, None)

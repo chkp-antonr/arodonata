@@ -12,7 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from arodonata.core.errors import is_script_permission_error, is_unsupported_script_command_error
+from arodonata.core.errors import is_script_permission_error, is_unsupported_script_command_error, redact_sid
 from arodonata.core.models.common import utc_now
 from arodonata.core.models.rulebase import (
     AccessRuleEntry,
@@ -623,6 +623,11 @@ class _RulebasePageAccumulator:
         return rules_seen_in_page, new_rules_in_page
 
 
+def _redacted_runtime_error(msg: str, *, sid: str | None = None) -> RuntimeError:
+    """Return `RuntimeError` with any pattern-matched or explicit `sid` scrubbed."""
+    return RuntimeError(redact_sid(msg, known_sids=[sid] if sid else None))
+
+
 def _materialize_paged_rulebase(
     acc: _RulebasePageAccumulator,
     *,
@@ -631,6 +636,7 @@ def _materialize_paged_rulebase(
     package_uid: str | None,
     package_name: str | None,
     total_reported: int | None,
+    sid: str | None = None,
 ) -> PagedRulebaseResult:
     """Materialize typed rules and final section ranges from a completed `_RulebasePageAccumulator`."""
     final_layer_uid = acc.resolved_layer_uid or target_layer_uid or (package_uid or "")
@@ -639,9 +645,10 @@ def _materialize_paged_rulebase(
     final_pkg_name = package_name or final_layer_name
 
     if total_reported is not None and len(acc.ordered_raw_rules) < total_reported:
-        raise RuntimeError(
+        raise _redacted_runtime_error(
             f"Incomplete rulebase pagination for {acc.rulebase_type} ({final_layer_name or final_layer_uid}): "
-            f"collected {len(acc.ordered_raw_rules)} of {total_reported} reported rules."
+            f"collected {len(acc.ordered_raw_rules)} of {total_reported} reported rules.",
+            sid=sid,
         )
 
     rule_pos_by_uid: dict[str, int] = {}
@@ -822,8 +829,9 @@ async def fetch_paged_rulebase(
 
     while True:
         if pages_fetched >= max_pages:
-            raise RuntimeError(
-                f"Rulebase pagination exceeded max_pages ({max_pages}) for {command} on {mgmt_name}:{eff_domain}."
+            raise _redacted_runtime_error(
+                f"Rulebase pagination exceeded max_pages ({max_pages}) for {command} on {mgmt_name}:{eff_domain}.",
+                sid=sid,
             )
         pages_fetched += 1
 
@@ -849,9 +857,10 @@ async def fetch_paged_rulebase(
             server_ip=server_ip,
         )
         if not res.success:
-            raise RuntimeError(
+            raise _redacted_runtime_error(
                 f"Failed to fetch {command} for {target_layer_name or target_layer_uid or package_name!r} "
-                f"on {mgmt_name}:{eff_domain}: {res.error_message or res.error_code or 'API error'}"
+                f"on {mgmt_name}:{eff_domain}: {res.error_message or res.error_code or 'API error'}",
+                sid=sid,
             )
 
         data = res.data if isinstance(res.data, dict) else {}
@@ -870,9 +879,10 @@ async def fetch_paged_rulebase(
                     did_trailing_probe = False
                     consecutive_zero_new_pages = 0
                     continue
-                raise RuntimeError(
+                raise _redacted_runtime_error(
                     f"Total rule count changed mid-fetch for {command} on {mgmt_name}:{eff_domain}: "
-                    f"expected {total_reported}, got {page_total} at offset {offset}."
+                    f"expected {total_reported}, got {page_total} at offset {offset}.",
+                    sid=sid,
                 )
 
         rules_seen_in_page, new_rules_in_page = acc.ingest_page(
@@ -882,22 +892,25 @@ async def fetch_paged_rulebase(
         )
 
         if len(acc.ordered_raw_rules) > max_objects:
-            raise RuntimeError(
-                f"Rulebase pagination exceeded max_objects ({max_objects}) for {command} on {mgmt_name}:{eff_domain}."
+            raise _redacted_runtime_error(
+                f"Rulebase pagination exceeded max_objects ({max_objects}) for {command} on {mgmt_name}:{eff_domain}.",
+                sid=sid,
             )
 
         if new_rules_in_page == 0:
             if rules_seen_in_page > 0:
-                raise RuntimeError(
+                raise _redacted_runtime_error(
                     f"Duplicate/stalled rulebase page for {command} on {mgmt_name}:{eff_domain} "
-                    f"at offset {offset}: 0 new rules in {rules_seen_in_page} item(s)."
+                    f"at offset {offset}: 0 new rules in {rules_seen_in_page} item(s).",
+                    sid=sid,
                 )
             consecutive_zero_new_pages += 1
             if consecutive_zero_new_pages >= MAX_CONSECUTIVE_EMPTY_RULE_PAGES:
                 if total_reported is not None and len(acc.ordered_raw_rules) < total_reported:
-                    raise RuntimeError(
+                    raise _redacted_runtime_error(
                         f"Rulebase pagination stalled after {consecutive_zero_new_pages} empty pages "
-                        f"for {command} on {mgmt_name}:{eff_domain} ({len(acc.ordered_raw_rules)} of {total_reported})."
+                        f"for {command} on {mgmt_name}:{eff_domain} ({len(acc.ordered_raw_rules)} of {total_reported}).",
+                        sid=sid,
                     )
                 break
         else:
@@ -940,6 +953,7 @@ async def fetch_paged_rulebase(
         package_uid=package_uid,
         package_name=package_name,
         total_reported=total_reported,
+        sid=sid,
     )
 
 
@@ -994,7 +1008,10 @@ async def list_collection_with_fallback(
 
     if q_res.code == "paging_inconsistent":
         err = q_res.error_message or "paging_inconsistent"
-        raise RuntimeError(f"Failed to fetch {command} on {mgmt_name}:{domain_name}: paging_inconsistent ({err})")
+        raise _redacted_runtime_error(
+            f"Failed to fetch {command} on {mgmt_name}:{domain_name}: paging_inconsistent ({err})",
+            sid=sid,
+        )
 
     if _is_unsupported_command_error(q_res.code, q_res.error_message):
         c_res = await api.api_call(
@@ -1018,13 +1035,13 @@ async def list_collection_with_fallback(
         ):
             return []
         err = c_res.error_message or c_res.error_code or f"{command} failed with status {c_res.status_code}"
-        raise RuntimeError(f"Failed to fetch {command} on {mgmt_name}:{domain_name}: {err}")
+        raise _redacted_runtime_error(f"Failed to fetch {command} on {mgmt_name}:{domain_name}: {err}", sid=sid)
 
     if not strict and _is_permission_denial(q_res.code, q_res.error_message):
         return []
 
     err = q_res.error_message or q_res.code or f"{command} failed"
-    raise RuntimeError(f"Failed to fetch {command} on {mgmt_name}:{domain_name}: {err}")
+    raise _redacted_runtime_error(f"Failed to fetch {command} on {mgmt_name}:{domain_name}: {err}", sid=sid)
 
 
 __all__ = [

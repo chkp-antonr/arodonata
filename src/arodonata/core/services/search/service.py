@@ -169,6 +169,7 @@ class SearchService:
         include_global: bool = False,
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
+        limit: int | None = None,
     ) -> list[CPService]:
         """Fetch services via `ServiceCacheService` or fall back directly to `ServiceCachePort` + overlay."""
         if self._service_cache is not None:
@@ -181,6 +182,7 @@ class SearchService:
                 include_global=include_global,
                 cache_mode=cache_mode,
                 cache_ttl=cache_ttl,
+                limit=limit,
             )
         cached = await self._cache.get_services(
             mgmt_name=mgmt_name,
@@ -188,6 +190,7 @@ class SearchService:
             types=types,
             names=names,
             uids=uids,
+            limit=limit,
         )
         if not include_global and domain is None:
             cached = [s for s in cached if s.domain_name != "Global"]
@@ -238,6 +241,7 @@ class SearchService:
         include_global: bool = False,
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
+        limit: int | None = None,
     ) -> list[Asset]:
         """Fetch assets via `AssetRefreshService` or fall back directly to `AssetCachePort`."""
         if self._asset_service is not None:
@@ -248,11 +252,13 @@ class SearchService:
                 include_global=include_global,
                 cache_mode=cache_mode,
                 cache_ttl=cache_ttl,
+                limit=limit,
             )
         cached_assets = await self._cache.get_assets(
             mgmt_name=mgmt_name,
             domain_name=domain,
             types=types,
+            limit=limit,
         )
         if not include_global and domain is None:
             cached_assets = [a for a in cached_assets if a.domain_name != "Global"]

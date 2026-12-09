@@ -8,10 +8,11 @@ from datetime import datetime
 from typing import Any
 
 from arodonata.core.context import AuthContext, UserContext, shielded_best_effort
-from arodonata.core.errors import ServerIdentityError, ValidationError, redact_sid
+from arodonata.core.errors import ValidationError
 from arodonata.core.events import CPCRUDActionEvent, CPCRUDEvent
-from arodonata.core.models.common import parse_cp_publish_timestamp, to_naive_utc
+from arodonata.core.models.common import to_naive_utc
 from arodonata.core.ports import ApiPort
+from arodonata.cpcrud._state_reader_constants import fetch_domain_stamp
 from arodonata.cpcrud.models import (
     ActionResult,
     ApplyReport,
@@ -105,32 +106,8 @@ async def check_current_domain_head(
     known_sids: Sequence[str] | None = None,
 ) -> tuple[bool, str | None, datetime | None, str | None]:
     """Read `show-last-published-session` and return `(readable, uid, published_at, error)`."""
-    try:
-        res = await api.api_call(
-            mgmt_name,
-            "show-last-published-session",
-            {},
-            domain=domain_name or None,
-        )
-    except ServerIdentityError:
-        raise
-    except Exception as exc:
-        return False, None, None, redact_sid(str(exc), known_sids=known_sids)
-
-    if not res.success:
-        raw_err = res.error_message or res.error_code or f"HTTP {res.status_code}"
-        return (
-            False,
-            None,
-            None,
-            redact_sid(raw_err, known_sids=known_sids),
-        )
-
-    data = res.data if isinstance(res.data, dict) else {}
-    uid_raw = data.get("uid")
-    uid_str = str(uid_raw).strip() if isinstance(uid_raw, str) and uid_raw.strip() else None
-    pub_at = parse_cp_publish_timestamp(data.get("publish-time") or data.get("last-modify-time"))
-    return True, uid_str, pub_at, None
+    stamp = await fetch_domain_stamp(api, mgmt_name, domain_name, known_sids=known_sids)
+    return stamp.readable, stamp.last_session_uid, stamp.last_published_at, stamp.error
 
 
 def _make_action_result_and_event(

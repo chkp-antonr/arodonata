@@ -366,6 +366,151 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
             )
         )
 
+    def _mark_flight_completed(
+        self,
+        my_flight: _InFlightDomainSync | None,
+        dom: DomainInfo,
+        probe: DomainProbeResult | None,
+        req_types_set: frozenset[str],
+    ) -> None:
+        """Mark `my_flight` completed if the domain was not invalidated during `probe`."""
+        if (
+            my_flight is not None
+            and probe is not None
+            and self._effective_invalidation(dom.mgmt_name, dom.name) == probe.invalidation_at_start
+        ):
+            my_flight.completed_ok = True
+            my_flight.verified_remote = probe.verified_remote
+            my_flight.covered_types = req_types_set
+            my_flight.invalidation_at_start = probe.invalidation_at_start
+
+    async def _emit_lock_skip(
+        self,
+        *,
+        dom: DomainInfo,
+        dom_label: str,
+        scope: SyncScope,
+        item_type: str,
+        message: str,
+        state_lock: asyncio.Lock,
+        skipped_domains: list[str],
+        emit: Callable[[SyncProgressEvent], Awaitable[None]],
+        lock_exc: LockAcquisitionError | None = None,
+        reason: str = "lock_held",
+        waited_seconds: float = 0.0,
+    ) -> None:
+        """Record a skipped domain and emit `DomainSyncSkippedEvent` with optional lock-contention metadata."""
+        async with state_lock:
+            skipped_domains.append(dom_label)
+        details = (
+            self._format_lock_skip_details(lock_exc, reason=reason, waited_seconds=waited_seconds)
+            if lock_exc is not None
+            else {}
+        )
+        await emit(
+            DomainSyncSkippedEvent(
+                scope=scope,
+                mgmt_name=dom.mgmt_name,
+                domain=dom.name,
+                item_type=item_type,
+                message=message,
+                details=details,
+            )
+        )
+
+    async def _record_sync_exception(
+        self,
+        *,
+        dom: DomainInfo,
+        scope: SyncScope,
+        probe: DomainProbeResult | None,
+        type_list: list[str],
+        exc: Exception,
+        state_lock: asyncio.Lock,
+        failed_domains: dict[str, str],
+        emit: Callable[[SyncProgressEvent], Awaitable[None]],
+    ) -> None:
+        """Extract affected slice types and record a domain sync failure."""
+        failed_types = list(probe.stale_types) if (probe is not None and probe.stale_types) else type_list
+        await self._record_domain_failure(
+            dom=dom,
+            scope=scope,
+            failed_types=failed_types,
+            exc=exc,
+            state_lock=state_lock,
+            failed_domains=failed_domains,
+            emit=emit,
+        )
+
+    async def _poll_cross_worker_lock(
+        self,
+        *,
+        dom: DomainInfo,
+        dom_label: str,
+        scope: SyncScope,
+        lock_key: str,
+        lock_ttl_seconds: float,
+        type_list: list[str],
+        req_types_set: frozenset[str],
+        mode: CacheMode,
+        eff_ttl: float,
+        probe: DomainProbeResult | None,
+        my_flight: _InFlightDomainSync | None,
+        wait_budget: float,
+        wait_deadline: float,
+        wait_started_at: datetime,
+        last_lock_exc: LockAcquisitionError,
+        state_lock: asyncio.Lock,
+        skipped_domains: list[str],
+        emit: Callable[[SyncProgressEvent], Awaitable[None]],
+    ) -> tuple[bool, bool, LockAcquisitionError]:
+        """Poll outside the per-MDS semaphore until the remote lock clears or another worker finishes."""
+        poll_step = 0.05
+        lock_cleared = False
+        while True:
+            remaining = wait_deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            await asyncio.sleep(min(poll_step, remaining))
+            poll_step = min(1.0, poll_step * 1.5)
+
+            if await self._check_cross_worker_fresh(
+                dom=dom,
+                scope=scope,
+                type_list=type_list,
+                mode=mode,
+                eff_ttl=eff_ttl,
+                probe=probe,
+                wait_started_at=wait_started_at,
+            ):
+                self._mark_flight_completed(my_flight, dom, probe, req_types_set)
+                waited = max(0.0, wait_budget - max(0.0, wait_deadline - time.monotonic()))
+                await self._emit_lock_skip(
+                    dom=dom,
+                    dom_label=dom_label,
+                    scope=scope,
+                    item_type=",".join(probe.stale_types) if (probe and probe.stale_types) else "*",
+                    message=f"Domain {dom_label} was synchronized by another worker; skipping.",
+                    state_lock=state_lock,
+                    skipped_domains=skipped_domains,
+                    emit=emit,
+                    lock_exc=last_lock_exc,
+                    reason="coalesced_cross_worker",
+                    waited_seconds=waited,
+                )
+                return True, False, last_lock_exc
+
+            try:
+                async with self._lock_port.lock(lock_key, ttl_seconds=lock_ttl_seconds):
+                    lock_cleared = True
+            except LockAcquisitionError as probe_exc:
+                last_lock_exc = probe_exc
+                continue
+            if lock_cleared:
+                return False, True, last_lock_exc
+
+        return False, False, last_lock_exc
+
     async def _sync_single_domain(
         self,
         *,
@@ -412,16 +557,15 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                     mode=mode,
                     eff_ttl=eff_ttl,
                 ):
-                    async with state_lock:
-                        skipped_domains.append(dom_label)
-                    await emit(
-                        DomainSyncSkippedEvent(
-                            scope=scope,
-                            mgmt_name=dom.mgmt_name,
-                            domain=dom.name,
-                            item_type=",".join(type_list) if type_list else "*",
-                            message=f"Domain {dom_label} was synchronized by an in-flight request; skipping.",
-                        )
+                    await self._emit_lock_skip(
+                        dom=dom,
+                        dom_label=dom_label,
+                        scope=scope,
+                        item_type=",".join(type_list) if type_list else "*",
+                        message=f"Domain {dom_label} was synchronized by an in-flight request; skipping.",
+                        state_lock=state_lock,
+                        skipped_domains=skipped_domains,
+                        emit=emit,
                     )
                     return
 
@@ -430,7 +574,6 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
         wait_deadline: float | None = None
         wait_started_at: datetime | None = None
         last_lock_exc: LockAcquisitionError | None = None
-        poll_step = 0.05
         try:
             while True:
                 need_cross_worker_wait = False
@@ -450,46 +593,36 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                                 cache_ttl=cache_ttl,
                             )
                             if not probe.is_stale:
-                                if (
-                                    my_flight is not None
-                                    and self._effective_invalidation(dom.mgmt_name, dom.name)
-                                    == probe.invalidation_at_start
-                                ):
-                                    my_flight.completed_ok = True
-                                    my_flight.verified_remote = probe.verified_remote
-                                    my_flight.covered_types = req_types_set
-                                    my_flight.invalidation_at_start = probe.invalidation_at_start
-                                async with state_lock:
-                                    skipped_domains.append(dom_label)
+                                self._mark_flight_completed(my_flight, dom, probe, req_types_set)
                                 if last_lock_exc is not None:
                                     waited = (
                                         max(0.0, wait_budget - max(0.0, wait_deadline - time.monotonic()))
                                         if wait_deadline is not None
                                         else 0.0
                                     )
-                                    await emit(
-                                        DomainSyncSkippedEvent(
-                                            scope=scope,
-                                            mgmt_name=dom.mgmt_name,
-                                            domain=dom.name,
-                                            item_type=",".join(probe.fresh_types) if probe.fresh_types else "*",
-                                            message=f"Domain {dom_label} was synchronized by another worker; skipping.",
-                                            details=self._format_lock_skip_details(
-                                                last_lock_exc,
-                                                reason="coalesced_cross_worker",
-                                                waited_seconds=waited,
-                                            ),
-                                        )
+                                    await self._emit_lock_skip(
+                                        dom=dom,
+                                        dom_label=dom_label,
+                                        scope=scope,
+                                        item_type=",".join(probe.fresh_types) if probe.fresh_types else "*",
+                                        message=f"Domain {dom_label} was synchronized by another worker; skipping.",
+                                        state_lock=state_lock,
+                                        skipped_domains=skipped_domains,
+                                        emit=emit,
+                                        lock_exc=last_lock_exc,
+                                        reason="coalesced_cross_worker",
+                                        waited_seconds=waited,
                                     )
                                 else:
-                                    await emit(
-                                        DomainSyncSkippedEvent(
-                                            scope=scope,
-                                            mgmt_name=dom.mgmt_name,
-                                            domain=dom.name,
-                                            item_type=",".join(probe.fresh_types) if probe.fresh_types else "*",
-                                            message=f"Domain {dom_label} is fresh; skipping.",
-                                        )
+                                    await self._emit_lock_skip(
+                                        dom=dom,
+                                        dom_label=dom_label,
+                                        scope=scope,
+                                        item_type=",".join(probe.fresh_types) if probe.fresh_types else "*",
+                                        message=f"Domain {dom_label} is fresh; skipping.",
+                                        state_lock=state_lock,
+                                        skipped_domains=skipped_domains,
+                                        emit=emit,
                                     )
                                 return
 
@@ -514,11 +647,7 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                                     probe.stale_types,
                                     target_seq=probe.invalidation_seq_at_start,
                                 )
-                                if my_flight is not None:
-                                    my_flight.completed_ok = True
-                                    my_flight.verified_remote = probe.verified_remote
-                                    my_flight.covered_types = req_types_set
-                                    my_flight.invalidation_at_start = probe.invalidation_at_start
+                                self._mark_flight_completed(my_flight, dom, probe, req_types_set)
 
                             async with state_lock:
                                 refreshed_domains.append(dom_label)
@@ -541,13 +670,11 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                                 my_flight.identity_error = id_exc
                             raise
                         except _MidFlightLockLostError as exc:
-                            failed_types = (
-                                list(probe.stale_types) if (probe is not None and probe.stale_types) else type_list
-                            )
-                            await self._record_domain_failure(
+                            await self._record_sync_exception(
                                 dom=dom,
                                 scope=scope,
-                                failed_types=failed_types,
+                                probe=probe,
+                                type_list=type_list,
                                 exc=exc,
                                 state_lock=state_lock,
                                 failed_domains=failed_domains,
@@ -564,36 +691,31 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                                 if now_mono < wait_deadline:
                                     need_cross_worker_wait = True
                             if not need_cross_worker_wait:
-                                async with state_lock:
-                                    skipped_domains.append(dom_label)
                                 waited = (
                                     max(0.0, wait_budget - max(0.0, wait_deadline - now_mono))
                                     if wait_deadline is not None
                                     else 0.0
                                 )
-                                await emit(
-                                    DomainSyncSkippedEvent(
-                                        scope=scope,
-                                        mgmt_name=dom.mgmt_name,
-                                        domain=dom.name,
-                                        item_type=",".join(probe.stale_types) if (probe and probe.stale_types) else "*",
-                                        message=f"Domain {dom_label} sync lock is held by another worker; skipping ({exc}).",
-                                        details=self._format_lock_skip_details(
-                                            exc,
-                                            reason="lock_held",
-                                            waited_seconds=waited,
-                                        ),
-                                    )
+                                await self._emit_lock_skip(
+                                    dom=dom,
+                                    dom_label=dom_label,
+                                    scope=scope,
+                                    item_type=",".join(probe.stale_types) if (probe and probe.stale_types) else "*",
+                                    message=f"Domain {dom_label} sync lock is held by another worker; skipping ({exc}).",
+                                    state_lock=state_lock,
+                                    skipped_domains=skipped_domains,
+                                    emit=emit,
+                                    lock_exc=exc,
+                                    reason="lock_held",
+                                    waited_seconds=waited,
                                 )
                                 return
                         except Exception as exc:
-                            failed_types = (
-                                list(probe.stale_types) if (probe is not None and probe.stale_types) else type_list
-                            )
-                            await self._record_domain_failure(
+                            await self._record_sync_exception(
                                 dom=dom,
                                 scope=scope,
-                                failed_types=failed_types,
+                                probe=probe,
+                                type_list=type_list,
                                 exc=exc,
                                 state_lock=state_lock,
                                 failed_domains=failed_domains,
@@ -604,72 +726,38 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                         if permit_token is not None:
                             _HELD_MDS_PERMITS.reset(permit_token)
 
-                # Phase 2: Wait/poll OUTSIDE per-MDS semaphore (zero MDS permits and zero distributed locks held)
                 assert wait_deadline is not None and wait_started_at is not None and last_lock_exc is not None
-                lock_cleared = False
                 try:
-                    while True:
-                        remaining = wait_deadline - time.monotonic()
-                        if remaining <= 0.0:
-                            break
-                        await asyncio.sleep(min(poll_step, remaining))
-                        poll_step = min(1.0, poll_step * 1.5)
-
-                        if await self._check_cross_worker_fresh(
-                            dom=dom,
-                            scope=scope,
-                            type_list=type_list,
-                            mode=mode,
-                            eff_ttl=eff_ttl,
-                            probe=probe,
-                            wait_started_at=wait_started_at,
-                        ):
-                            if (
-                                my_flight is not None
-                                and probe is not None
-                                and self._effective_invalidation(dom.mgmt_name, dom.name) == probe.invalidation_at_start
-                            ):
-                                my_flight.completed_ok = True
-                                my_flight.verified_remote = probe.verified_remote
-                                my_flight.covered_types = req_types_set
-                                my_flight.invalidation_at_start = probe.invalidation_at_start
-                            async with state_lock:
-                                skipped_domains.append(dom_label)
-                            waited = max(0.0, wait_budget - max(0.0, wait_deadline - time.monotonic()))
-                            await emit(
-                                DomainSyncSkippedEvent(
-                                    scope=scope,
-                                    mgmt_name=dom.mgmt_name,
-                                    domain=dom.name,
-                                    item_type=",".join(probe.stale_types) if (probe and probe.stale_types) else "*",
-                                    message=f"Domain {dom_label} was synchronized by another worker; skipping.",
-                                    details=self._format_lock_skip_details(
-                                        last_lock_exc,
-                                        reason="coalesced_cross_worker",
-                                        waited_seconds=waited,
-                                    ),
-                                )
-                            )
-                            return
-
-                        try:
-                            async with self._lock_port.lock(lock_key, ttl_seconds=lock_ttl_seconds):
-                                lock_cleared = True
-                        except LockAcquisitionError as probe_exc:
-                            last_lock_exc = probe_exc
-                            continue
-                        if lock_cleared:
-                            break
+                    coalesced, lock_cleared, last_lock_exc = await self._poll_cross_worker_lock(
+                        dom=dom,
+                        dom_label=dom_label,
+                        scope=scope,
+                        lock_key=lock_key,
+                        lock_ttl_seconds=lock_ttl_seconds,
+                        type_list=type_list,
+                        req_types_set=req_types_set,
+                        mode=mode,
+                        eff_ttl=eff_ttl,
+                        probe=probe,
+                        my_flight=my_flight,
+                        wait_budget=wait_budget,
+                        wait_deadline=wait_deadline,
+                        wait_started_at=wait_started_at,
+                        last_lock_exc=last_lock_exc,
+                        state_lock=state_lock,
+                        skipped_domains=skipped_domains,
+                        emit=emit,
+                    )
                 except ServerIdentityError as id_exc:
                     if my_flight is not None:
                         my_flight.identity_error = id_exc
                     raise
                 except Exception as exc:
-                    failed_types = list(probe.stale_types) if (probe is not None and probe.stale_types) else type_list
-                    await self._record_domain_failure(
+                    await self._record_sync_exception(
                         dom=dom,
                         scope=scope,
-                        failed_types=failed_types,
+                        probe=probe,
+                        type_list=type_list,
                         exc=exc,
                         state_lock=state_lock,
                         failed_domains=failed_domains,
@@ -677,24 +765,23 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                     )
                     return
 
+                if coalesced:
+                    return
                 if lock_cleared:
                     continue
 
-                async with state_lock:
-                    skipped_domains.append(dom_label)
-                await emit(
-                    DomainSyncSkippedEvent(
-                        scope=scope,
-                        mgmt_name=dom.mgmt_name,
-                        domain=dom.name,
-                        item_type=",".join(probe.stale_types) if (probe and probe.stale_types) else "*",
-                        message=f"Domain {dom_label} sync lock is held by another worker; skipping ({last_lock_exc}).",
-                        details=self._format_lock_skip_details(
-                            last_lock_exc,
-                            reason="lock_held",
-                            waited_seconds=wait_budget,
-                        ),
-                    )
+                await self._emit_lock_skip(
+                    dom=dom,
+                    dom_label=dom_label,
+                    scope=scope,
+                    item_type=",".join(probe.stale_types) if (probe and probe.stale_types) else "*",
+                    message=f"Domain {dom_label} sync lock is held by another worker; skipping ({last_lock_exc}).",
+                    state_lock=state_lock,
+                    skipped_domains=skipped_domains,
+                    emit=emit,
+                    lock_exc=last_lock_exc,
+                    reason="lock_held",
+                    waited_seconds=wait_budget,
                 )
                 return
         finally:

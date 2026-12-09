@@ -27,6 +27,9 @@ from arodonata.mcp.errors import (
     validate_domain_or_fail,
 )
 from arodonata.mcp.tools._cache import (
+    _charge_force_fanout_quota as _charge_force_fanout_quota,
+)
+from arodonata.mcp.tools._cache import (
     _compute_cache_age as _compute_cache_age,
 )
 from arodonata.mcp.tools._cache import (
@@ -52,6 +55,9 @@ from arodonata.mcp.tools._cache import (
 )
 from arodonata.mcp.tools._cache import (
     _upgrade_uninitialized_cache_mode as _upgrade_uninitialized_cache_mode,
+)
+from arodonata.mcp.tools._cache import (
+    _validate_explicit_fanout_caps as _validate_explicit_fanout_caps,
 )
 from arodonata.rulebase import RULEBASE_TYPE_TO_COMMAND, PolicyPackageInfo
 

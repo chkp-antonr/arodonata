@@ -222,6 +222,7 @@ class ServiceCacheService:
         include_global: bool = False,
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
+        limit: int | None = None,
     ) -> list[CPService]:
         """Ensure requested service types are fresh (unless `cache_mode="cache"`), then return services with active `WriteSession` overlay applied."""
         norm_types = self._normalize_types(types) if types is not None else None
@@ -244,6 +245,7 @@ class ServiceCacheService:
             types=norm_types,
             names=names,
             uids=uids,
+            limit=limit,
         )
         if not include_global and domain is None:
             cached = [s for s in cached if s.domain_name != "Global"]
