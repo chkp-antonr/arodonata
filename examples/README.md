@@ -19,6 +19,7 @@ Progressive runnable scripts demonstrating `ArodonataClient` usage from basic ca
 | `11_otel_tracing.py` | Provider-agnostic OpenTelemetry instrumentation (`arlogi.otel.setup_tracing`) with a per-span timing breakdown from exported JSONL traces | No |
 | `12_mcp_embedded.py` | Embedding Arodonata's MCP server (`create_mcp_server`, `create_asgi_app`) inside a FastAPI application with custom tools | No |
 | `13_gateway_topology_matching.py` | Gateway interface topology caching (`get_gateway_topology`, `summarize_gateway_interfaces`) and affected gateway / policy package candidate matching (`find_affected_gateways`) | No |
+| `14_ipv6_and_dual_stack.py` | End-to-end IPv6 and dual-stack automation (`--mock` offline or guarded live lab): shorthand parsing, CPCRUD (`service-icmp6`, RFC-5952 reuse, dual-stack upgrade), `search_objects`, `query_objects`, `filter_rulebase`, and `inverse()` rollback | Yes in live mode (auto-reverted); No with `--mock` |
 | `_session_guard.py` | Crash-safe baseline snapshot/restore context manager (`guarded_session`) and standalone CLI tool for manual testing | Helper / CLI |
 
 ## Setup & Execution
@@ -41,12 +42,14 @@ uv run examples/05_rulebase_queries.py
 uv run examples/07_context_and_overlay.py
 uv run examples/11_otel_tracing.py
 uv run examples/13_gateway_topology_matching.py
+uv run examples/14_ipv6_and_dual_stack.py --mock
 
-# 5. Run mutating lab examples (automatically snapshot and revert Domain4/Domain5 baseline)
+# 5. Run mutating lab examples (automatically snapshot and revert Domain4/Domain5 or lab baseline)
 ARODONATA_LAB=home uv run examples/06_session_basics.py
 ARODONATA_LAB=home uv run examples/08_cpcrud_operations.py
 ARODONATA_LAB=home uv run examples/09_cpcrud_inverse.py
 ARODONATA_LAB=home uv run examples/10_change_report_evidence.py
+ARODONATA_LAB=ipv6 uv run examples/14_ipv6_and_dual_stack.py
 
 # 6. Run the embedded FastAPI + MCP server on http://127.0.0.1:8000/mcp
 uv run examples/12_mcp_embedded.py

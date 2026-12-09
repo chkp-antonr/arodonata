@@ -39,11 +39,11 @@ uv add "arodonata @ git+https://github.com/chkp-antonr/arodonata.git@master_v1"
 - **NotebookLM / LLM Context Bundles (`docs-notebooklm/`)**:
   - [`01-guide-and-concepts.md`](docs-notebooklm/01-guide-and-concepts.md) — complete narrative architecture, database schema, MCP server, and user guides.
   - [`02-api-reference.md`](docs-notebooklm/02-api-reference.md) — full public API reference extracted directly from `src/arodonata` via AST.
-  - [`03-examples-and-recipes.md`](docs-notebooklm/03-examples-and-recipes.md) — all 13 runnable examples (`01`..`13`) with inline source code.
+  - [`03-examples-and-recipes.md`](docs-notebooklm/03-examples-and-recipes.md) — all 14 runnable examples (`01`..`14`) with inline source code.
   - [`04-capabilities-db-mcp-and-openspec.md`](docs-notebooklm/04-capabilities-db-mcp-and-openspec.md) — downstream integration guide, SQLModel table definitions (`tables.py`), MCP tool specs, and all 13 OpenSpec system specifications.
   - [`05-sdk-quickref.md`](docs-notebooklm/05-sdk-quickref.md) — compact AST-derived SDK & CLI quick-reference for AI coding agents.
 - **AI Coding Agent Plugin (`plugins/arodonata-aibuilder/` & `arodonata-skill`)**: Self-contained multi-agent skill bundle for Claude Code, Antigravity, Codex CLI, Cursor, and Gemini CLI — bundled directly inside the PyPI wheel (`arodonata-skill install` or `python -m arodonata.skill_cli install`, no `uv`, `npx`, or repo clone required). See [plugins/arodonata-aibuilder/README.md](plugins/arodonata-aibuilder/README.md) (quick setup) and the step-by-step [AI Builder Developer Guide](docs/guides/ai-builder-developer-guide.md) (for Check Point administrators). Running `uv run python docs/scripts/build_notebooklm_docs.py` also synchronizes `plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references/` (`sdk-quickref.md`, `checkpoint-api-quirks.md`, and `checkpoint-ops-quirks.md`).
-- **Runnable Examples (`examples/`)**: Progressive scripts (`01_basic_queries.py` through `13_gateway_topology_matching.py`) — see [examples/README.md](examples/README.md) and [examples/README_CRUD.md](examples/README_CRUD.md).
+- **Runnable Examples (`examples/`)**: Progressive scripts (`01_basic_queries.py` through `14_ipv6_and_dual_stack.py`) — see [examples/README.md](examples/README.md) and [examples/README_CRUD.md](examples/README_CRUD.md).
 - **Engineering Standards**: See [AGENTS.md](AGENTS.md) for Spec-Driven Development (`openspec/`), quality gates, and git workflow rules.
 
 ### Rebuilding Documentation Artifacts

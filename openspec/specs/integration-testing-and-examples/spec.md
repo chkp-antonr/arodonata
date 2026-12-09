@@ -373,7 +373,7 @@ The repository SHALL provide a runnable `examples/` catalog demonstrating Arodon
 
 - **WHEN** a developer inspects or executes scripts in `examples/`
 - **THEN** scripts `01`–`07` SHALL cover basic queries (`01`), search/query (`02`), gateway/VSX relationships (`03`), streaming sync (`04`), rulebases/numbering (`05`), session lifecycle (`06`), and contexts/`SessionOverlay` (`07`)
-- **AND** scripts `08`–`13` SHALL cover CPCRUD apply (`08`) and inverse (`09`), change reports (`10`), OTel tracing (`11`), authenticated FastAPI MCP embedding (`12`), and gateway topology/candidate matching (`13`)
+- **AND** scripts `08`–`14` SHALL cover CPCRUD apply (`08`) and inverse (`09`), change reports (`10`), OTel tracing (`11`), authenticated FastAPI MCP embedding (`12`), gateway topology/candidate matching (`13`), and IPv6 and dual-stack automation (`14`)
 - **AND** all mutating examples SHALL wrap execution in `guarded_session` so target lab domains restore automatically on exit
 
 ### Requirement: Emulator Repository-Script CRUD and Permission Toggles

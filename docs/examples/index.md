@@ -19,6 +19,7 @@ Progressive runnable scripts demonstrating `ArodonataClient` usage from basic ca
 | `11_otel_tracing.py` | [11 — OpenTelemetry Tracing](11-otel-tracing.md) | Provider-agnostic OpenTelemetry instrumentation (`arlogi.otel.setup_tracing`) with a per-span timing breakdown from exported JSONL traces | No |
 | `12_mcp_embedded.py` | [12 — Embedded FastAPI MCP](12-mcp-embedded.md) | Embedding Arodonata's MCP server (`create_mcp_server`, `create_asgi_app`) inside a FastAPI application with custom tools | No |
 | `13_gateway_topology_matching.py` | [13 — Gateway Topology Matching](13-gateway-topology-matching.md) | Gateway topology sync, interface summaries, affected-gateway LPM matching, diagnostics, reconciliation, and annotations | No |
+| `14_ipv6_and_dual_stack.py` | [14 — IPv6 & Dual-Stack Automation](14-ipv6-and-dual-stack.md) | End-to-end IPv6 & dual-stack workflow (`--mock` offline or live lab): shorthand parsing, CPCRUD (`service-icmp6`, RFC-5952 reuse, dual-stack upgrade), search/query/rule filtering, and `inverse()` rollback | Yes in live mode (auto-reverted); No with `--mock` |
 | `_session_guard.py` | — | Crash-safe baseline snapshot/restore context manager (`guarded_session`) and standalone CLI tool for manual testing | Helper / CLI |
 
 ## Setup & Execution
@@ -52,6 +53,10 @@ uv run examples/12_mcp_embedded.py
 
 # 7. Run gateway topology & affected-gateway candidate matching against replay fixtures
 uv run examples/13_gateway_topology_matching.py
+
+# 8. Run IPv6 & dual-stack automation offline (--mock) or against a live IPv6 lab
+uv run examples/14_ipv6_and_dual_stack.py --mock
+ARODONATA_LAB=ipv6 uv run examples/14_ipv6_and_dual_stack.py
 ```
 
 ## Crash-Safe Manual Testing with `_session_guard.py`
