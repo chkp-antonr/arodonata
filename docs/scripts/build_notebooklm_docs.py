@@ -448,8 +448,9 @@ def build_examples() -> str:
         "paired streaming and batch smart refresh, rulebase queries and local filtering, session "
         "lifecycle, `WriteSession` + `SessionOverlay` read-your-own-writes isolation, declarative "
         "CPCRUD (`plan`/`apply`/`inverse`), auditable change reports (`OwnedSession` live numbering "
-        "vs published cached numbering), OpenTelemetry tracing, embedded FastAPI MCP servers, and "
-        "gateway topology matching (`examples/13_gateway_topology_matching.py`).\n",
+        "vs published cached numbering), OpenTelemetry tracing, embedded FastAPI MCP servers, "
+        "gateway topology matching (`examples/13_gateway_topology_matching.py`), and "
+        "IPv6 and dual-stack automation (`examples/14_ipv6_and_dual_stack.py`).\n",
     ]
     for _, relpath in example_files:
         text = (DOCS / relpath).read_text(encoding="utf-8")

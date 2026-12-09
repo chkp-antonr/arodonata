@@ -144,6 +144,7 @@ nav:
       - 11 — OpenTelemetry Tracing: examples/11-otel-tracing.md
       - 12 — Embedded FastAPI MCP: examples/12-mcp-embedded.md
       - 13 — Gateway Topology Matching: examples/13-gateway-topology-matching.md
+      - 14 — IPv6 & Dual-Stack Automation: examples/14-ipv6-and-dual-stack.md
   - Project:
       - Testing & Quality Gates: development/testing.md
       - Changelog: CHANGELOG.md

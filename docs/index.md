@@ -63,5 +63,5 @@ asyncio.run(main())
   - [Mock Testing Scenarios & Rule Creation Guide](guides/mock-testing-scenarios.md)
   - [Model Context Protocol (MCP) Server & Consolidated Tool Surface](mcp/index.md)
 - **Configuration**: [Environment Variables & Settings](configuration/index.md), [Multi-Server Topology](configuration/multi-server.md), and [TLS Verification (`pinned` / `tofu` / `lab-memory`)](configuration/tls-verification.md).
-- **Examples (`01`..`12`)**: [Runnable Examples Catalog](examples/index.md).
+- **Examples (`01`..`14`)**: [Runnable Examples Catalog](examples/index.md).
 - **Development**: [Testing & Quality Gates (`./pytest.sh`)](development/testing.md) and [Changelog](CHANGELOG.md).

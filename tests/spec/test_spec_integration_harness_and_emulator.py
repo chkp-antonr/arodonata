@@ -959,6 +959,7 @@ def test_examples_catalog_covers_v2_workflows_and_guarded_auth_invariants() -> N
         "11_otel_tracing.py",
         "12_mcp_embedded.py",
         "13_gateway_topology_matching.py",
+        "14_ipv6_and_dual_stack.py",
     )
     for fname in expected_prefixes:
         assert (ex_dir / fname).is_file(), f"Missing example {fname}"
@@ -968,6 +969,7 @@ def test_examples_catalog_covers_v2_workflows_and_guarded_auth_invariants() -> N
         "08_cpcrud_operations.py",
         "09_cpcrud_inverse.py",
         "10_change_report_evidence.py",
+        "14_ipv6_and_dual_stack.py",
     ):
         text = (ex_dir / mutating).read_text(encoding="utf-8")
         assert "guarded_session" in text, f"{mutating} must use guarded_session"
@@ -975,6 +977,33 @@ def test_examples_catalog_covers_v2_workflows_and_guarded_auth_invariants() -> N
     mcp_ex = (ex_dir / "12_mcp_embedded.py").read_text(encoding="utf-8")
     assert 'auth_mode="host"' in mcp_ex
     assert "Authorization" in mcp_ex and "Bearer" in mcp_ex
+
+
+@pytest.mark.spec("SCN-ITEST-017-1")
+@pytest.mark.asyncio
+async def test_example_14_ipv6_and_dual_stack_mock_end_to_end() -> None:
+    """SCN-ITEST-017-1: Example 14 executes end-to-end offline against `FileReplayApiMock`."""
+    import importlib.util
+
+    ex_path = REPO_ROOT / "examples" / "14_ipv6_and_dual_stack.py"
+    spec = importlib.util.spec_from_file_location("example_14_ipv6_and_dual_stack", ex_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    summary = await mod.run_ipv6_demo(use_mock=True)
+    assert summary["mode"] == "mock"
+    assert summary["pass1_created"] == 7
+    assert summary["pass2_outcomes"]["Demo_V6_App"] == "reuse"
+    assert summary["pass2_outcomes"]["Demo_DualStack_Web"] == "update"
+    assert "Demo_V6_App" in summary["search_matched_names"]
+    assert "Demo_DualStack_Web" in summary["search_matched_names"]
+    assert "Demo_V6_Group" in summary["search_parent_groups"]
+    assert summary["search_v4_matched_names"] == ["Demo_DualStack_Web"]
+    assert summary["query_counts"] == {"address-range": 1, "host": 2, "network": 1}
+    assert "Demo_Allow_IPv6_ICMP6" in summary["rule_filter_src_hits"]
+    assert "Demo_Allow_IPv6_ICMP6" in summary["rule_filter_icmp6_hits"]
+    assert summary["inverse_deleted"] == 7
 
 
 @pytest.mark.spec("SCN-ITEST-018-1")
