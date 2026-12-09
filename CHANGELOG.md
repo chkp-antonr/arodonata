@@ -5,7 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## v2.8.0 (2026-12-09)
+
+### Feat
+
+- **examples**: add IPv6 and dual-stack automation example 14 (#137)
+- **ipv6,cpcrud,rulebase**: add IPv6 objects, service-icmp6, and IPv6/ICMPv6 rule support (#134)
+
+### Fix
+
+- **wave-16**: remediate 44 deep-audit findings across SDK, MCP, testing, and docs (#136)
 
 ### Added
 
@@ -18,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **examples,deps**: Upgraded `arlogi` to `0.612.3` in `uv.lock` and configured `arlogi.setup_logging(...)` in `examples/01_basic_queries.py` with explicit console formatting options including `show_path` (`ARODONATA_LOG_SHOW_PATH`), type-narrowed `path_position` (`ARODONATA_LOG_PATH_POSITION`: `"right"` | `"above"` | `"below"`), and `path_style="relative"`.
 - **services**: Added `"service-icmp6"` to `DEFAULT_SERVICE_TYPES` so default `refresh_services()` calls synchronize ICMPv6 services alongside `service-tcp`, `service-udp`, `service-icmp`, and `service-group` (`REQ-CACHE-007`).
-- **docs,governance**: Synchronized repository documentation (`database-schema.md` ER diagram + Section 18 for `arodonata_topology_network_exclusions`, `CAPABILITIES.md`, `README.md`, `docs/index.md`, `docs/mcp/index.md`, `AGENTS.md`, `pyproject.toml`, and `docs-notebooklm/*`) with the shipped `18`-table schema, `2.7.7` version, `20`-tool MCP surface (`15` core + `5` CPCRUD), `MCPBearerAuthMiddleware` symbol, and CI quality gates (`REQ-ITEST-026`).
+- **docs,governance**: Synchronized repository documentation (`database-schema.md` ER diagram + Section 18 for `arodonata_topology_network_exclusions`, `CAPABILITIES.md`, `README.md`, `docs/index.md`, `docs/mcp/index.md`, `AGENTS.md`, `pyproject.toml`, and `docs-notebooklm/*`) with the shipped `18`-table schema, `20`-tool MCP surface (`15` core + `5` CPCRUD), `MCPBearerAuthMiddleware` symbol, and CI quality gates (`REQ-ITEST-026`).
 
 ### Fixed
 
