@@ -327,3 +327,83 @@ async def test_network_exclusions_filter_containment_across_all_topology_apis(tm
         exp_all_pairs = {(p.gateway_name, p.cidr_or_range) for p in exported_all}
         assert ("gw-a", "192.0.2.0/24") in exp_all_pairs
         assert ("gw-a", "10.99.10.0/24") in exp_all_pairs
+
+
+@pytest.mark.spec("SCN-TOPO-028-1")
+@pytest.mark.asyncio
+async def test_exclusion_filtered_delete_scope_and_incompatible_recreate_reseed(tmp_path) -> None:
+    """SCN-TOPO-028-1: Scoped delete preserves global & wildcard rows; incompatible table recreate re-seeds."""
+    from sqlalchemy import inspect, text
+
+    db_file = tmp_path / "topo_excl_wave16.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    settings = ArodonataSettings(database_url=db_url)
+
+    async with ArodonataClient(settings=settings, engine=db_url) as client:
+        await client.upsert_topology_network_exclusions(
+            [
+                TopologyNetworkExclusion(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    scope="gateway",
+                    gateway_uid="gw-1",
+                    cidr_or_range="10.50.0.0/24",
+                    comment="mds1 gateway-specific exclusion",
+                ),
+                TopologyNetworkExclusion(
+                    mgmt_name="*",
+                    domain_name="Corp",
+                    scope="gateway",
+                    gateway_uid="gw-1",
+                    cidr_or_range="10.51.0.0/24",
+                    comment="wildcard-mgmt gateway exclusion",
+                ),
+                TopologyNetworkExclusion(
+                    mgmt_name="mds2",
+                    domain_name="Corp",
+                    scope="gateway",
+                    gateway_uid="gw-2",
+                    cidr_or_range="10.52.0.0/24",
+                    comment="mds2 gateway-specific exclusion",
+                ),
+            ]
+        )
+
+        # Delete filtered by mgmt_name='mds1' without explicit scope must only delete mds1 gateway rows
+        deleted = await client.delete_topology_network_exclusions(mgmt_name="mds1")
+        assert deleted == 1
+
+        remaining = await client.get_topology_network_exclusions(include_global=True)
+        remaining_cidrs = {(item.scope, item.mgmt_name, item.cidr_or_range) for item in remaining}
+        assert ("global", "*", "192.0.2.0/24") in remaining_cidrs
+        assert ("gateway", "*", "10.51.0.0/24") in remaining_cidrs
+        assert ("gateway", "mds2", "10.52.0.0/24") in remaining_cidrs
+        assert ("gateway", "mds1", "10.50.0.0/24") not in remaining_cidrs
+
+    # Simulate pre-existing SQLite DB with an incompatible exclusion table schema
+    incompat_file = tmp_path / "topo_excl_incompat.db"
+    incompat_url = f"sqlite+aiosqlite:///{incompat_file}"
+    db_seed = DatabaseManager(incompat_url)
+    await db_seed.initialize()
+    async with db_seed.engine.begin() as conn:
+        await conn.execute(text("DROP TABLE arodonata_topology_network_exclusions"))
+        await conn.execute(text("CREATE TABLE arodonata_topology_network_exclusions (id TEXT PRIMARY KEY)"))
+        await conn.execute(text("UPDATE arodonata_schema_version SET schema_hash = 'stale_prev_hash'"))
+    await db_seed.close()
+
+    # Re-initialize DatabaseManager -> recreates incompatible table AND re-seeds default 192.0.2.0/24
+    db_recreate = DatabaseManager(incompat_url)
+    await db_recreate.initialize()
+    try:
+        async with db_recreate.engine.begin() as conn:
+            col_names = await conn.run_sync(
+                lambda sc: {c["name"] for c in inspect(sc).get_columns("arodonata_topology_network_exclusions")}
+            )
+            assert {"id", "scope", "mgmt_name", "cidr_or_range"} <= col_names
+        cache = SqlCacheAdapter(db_recreate)
+        exclusions = await cache.get_topology_network_exclusions()
+        assert len(exclusions) == 1
+        assert exclusions[0].scope == "global"
+        assert exclusions[0].cidr_or_range == "192.0.2.0/24"
+    finally:
+        await db_recreate.close()

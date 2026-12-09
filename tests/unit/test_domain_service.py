@@ -961,3 +961,85 @@ def test_domain_list_tracker_cooldown_precedes_invalidation() -> None:
     # After >5s cooldown passes, invalidation triggers refresh again
     clock[0] += timedelta(seconds=6)
     assert tracker.needs_refresh("mds1", has_cached_domains=True, mode="smart") is True
+
+
+@pytest.mark.spec("SCN-SESS-021-2")
+async def test_partial_show_domains_pagination_records_failed_and_keeps_smart_retry(tmp_path: Path) -> None:
+    """SCN-SESS-021-2: Incomplete multi-page show-domains marks sync failed without suppressing smart retries."""
+    from datetime import timedelta
+
+    from arodonata.core.context import SYSTEM_DOMAIN_KEY
+
+    db = DatabaseManager(f"sqlite+aiosqlite:///{tmp_path / 'partial_doms.db'}")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    clock = [datetime(2026, 12, 9, 10, 0, 0)]
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="secret",
+        domain_list_ttl=3600,
+    )
+
+    page2_should_fail = True
+    seen_offsets: list[int] = []
+
+    class _PagedApi:
+        async def api_call(
+            self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **_kw: Any
+        ) -> Any:
+            if command == "show-domains":
+                offset = int((payload or {}).get("offset") or 0)
+                seen_offsets.append(offset)
+                if offset == 0:
+                    return ApiCallResult(
+                        success=True,
+                        status_code=200,
+                        data={
+                            "total": 2,
+                            "objects": [
+                                {
+                                    "uid": "d1",
+                                    "name": "Corp",
+                                    "domain-type": "domain",
+                                    "servers": [{"ipv4-address": "10.0.0.11", "active": True}],
+                                }
+                            ],
+                        },
+                    )
+                if page2_should_fail:
+                    return ApiCallResult(success=False, status_code=500, error_code="err_page2", error_message="boom")
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "total": 2,
+                        "objects": [
+                            {
+                                "uid": "d2",
+                                "name": "Branch",
+                                "domain-type": "domain",
+                                "servers": [{"ipv4-address": "10.0.0.12", "active": True}],
+                            }
+                        ],
+                    },
+                )
+            if command == "show-global-domain":
+                return ApiCallResult(success=False, status_code=404, error_code="not_found", error_message="missing")
+            return ApiCallResult(success=True, status_code=200, data={})
+
+    svc = DomainService(api=_PagedApi(), cache=cache, settings=settings, now_fn=lambda: clock[0])  # type: ignore[arg-type]
+    doms1 = await svc.get_domains("mds1", cache_mode="smart")
+    assert [d.name for d in doms1] == ["Corp"]
+    st1 = await cache.get_sync_state("mds1", SYSTEM_DOMAIN_KEY, "domains", "*")
+    assert st1 is not None and st1.status == "failed"
+
+    # Advance past the 5s failure cooldown and verify smart mode retries discovery instead of staying suppressed 3600s
+    clock[0] += timedelta(seconds=6)
+    page2_should_fail = False
+    doms2 = await svc.get_domains("mds1", cache_mode="smart")
+    assert sorted(d.name for d in doms2) == ["Branch", "Corp"]
+    st2 = await cache.get_sync_state("mds1", SYSTEM_DOMAIN_KEY, "domains", "*")
+    assert st2 is not None and st2.status == "ok"
+    assert seen_offsets == [0, 1, 0, 1]
+    await db.close()

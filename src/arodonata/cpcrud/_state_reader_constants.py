@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any, Literal
 
 from arodonata.core.context import SYSTEM_DOMAIN_KEY
-from arodonata.core.errors import ArodonataError, ValidationError
+from arodonata.core.errors import ArodonataError, ServerIdentityError, ValidationError, redact_sid
 from arodonata.core.errors import is_not_found_error as is_not_found_error
-from arodonata.core.models.common import to_naive_utc
+from arodonata.core.models.common import parse_cp_publish_timestamp, to_naive_utc, utc_now
 from arodonata.core.models.domains import DomainSyncState
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
+from arodonata.core.ports import ApiPort
 from arodonata.core.primitives import canonicalize_ip_str, mask_to_prefix_len
 from arodonata.cpcrud.models import DomainStamp
 
@@ -305,6 +307,58 @@ def _is_local_mdsm_domain(domain_name: str) -> bool:
     return bool(domain_name) and domain_name not in ("Global", SYSTEM_DOMAIN_KEY)
 
 
+async def fetch_domain_stamp(
+    api: ApiPort,
+    mgmt_name: str,
+    domain_name: str = "",
+    *,
+    known_sids: Sequence[str] | None = None,
+    captured_at: datetime | None = None,
+) -> DomainStamp:
+    """Read `show-last-published-session` and return a SID-redacted `DomainStamp`."""
+    eff_captured_at = captured_at if captured_at is not None else utc_now()
+    try:
+        res = await api.api_call(
+            mgmt_name,
+            "show-last-published-session",
+            {},
+            domain=domain_name or None,
+        )
+    except ServerIdentityError:
+        raise
+    except Exception as exc:
+        return DomainStamp(
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            readable=False,
+            error=redact_sid(str(exc), known_sids=known_sids),
+            captured_at=eff_captured_at,
+        )
+
+    if not res.success:
+        raw_err = res.error_message or res.error_code or f"HTTP {res.status_code}"
+        return DomainStamp(
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            readable=False,
+            error=redact_sid(raw_err, known_sids=known_sids),
+            captured_at=eff_captured_at,
+        )
+
+    data = res.data if isinstance(res.data, dict) else {}
+    uid_raw = data.get("uid")
+    session_uid = str(uid_raw).strip() if isinstance(uid_raw, str) and uid_raw.strip() else None
+    pub_at = parse_cp_publish_timestamp(data.get("publish-time") or data.get("last-modify-time"))
+    return DomainStamp(
+        mgmt_name=mgmt_name,
+        domain_name=domain_name,
+        last_session_uid=session_uid,
+        last_published_at=pub_at,
+        readable=True,
+        captured_at=eff_captured_at,
+    )
+
+
 def _apply_fetched_entity_overlay[T: (CPObject, CPService)](
     entity_type: str,
     fetched: T | None,
@@ -436,3 +490,139 @@ def _record_virtual_entity_delete(
     if uid:
         deleted.add(f"uid:{uid}")
         bucket.pop(f"uid:{uid}", None)
+
+
+def _lookup_virtual_entity_by_names[T: (CPObject, CPService)](
+    entity_type: str,
+    lookup_names: Sequence[str],
+    del_set: set[str],
+    virt_map: dict[str, T],
+) -> tuple[bool, T | None]:
+    """Return `(matched_deleted_or_found, entity)` for ordered virtual overlay name checks."""
+    for target_name in lookup_names:
+        if f"name:{entity_type}:{target_name}" in del_set:
+            return True, None
+        if (virt := virt_map.get(f"name:{entity_type}:{target_name}")) is not None:
+            return True, virt
+    return False, None
+
+
+def _lookup_virtual_entity_by_uid[T: (CPObject, CPService)](
+    entity_type: str,
+    uid: str,
+    del_set: set[str],
+    virt_map: dict[str, T],
+) -> tuple[bool, T | None]:
+    """Return `(matched_deleted_or_found, entity)` for virtual overlay UID checks."""
+    if f"uid:{uid}" in del_set:
+        return True, None
+    if (virt := virt_map.get(f"uid:{uid}")) is not None and virt.type == entity_type:
+        return True, virt
+    return False, None
+
+
+def _merge_entity_overlays_for_domain[T: (CPObject, CPService)](
+    domain_name: str,
+    entity_type: str,
+    base_list: list[T],
+    del_set: set[str],
+    virt_map: dict[str, T],
+    g_del: set[str],
+    g_virt: dict[str, T],
+    *,
+    global_base_list: list[T] | None = None,
+) -> list[T]:
+    """Apply optional `Global` (for MDSM local domains) and local intra-plan overlays cleanly."""
+    if not _is_local_mdsm_domain(domain_name):
+        return _merge_entity_overlay(entity_type, base_list, del_set, virt_map)
+
+    if global_base_list is not None:
+        local_items = list(base_list)
+        global_items = list(global_base_list)
+    else:
+        local_items = [item for item in base_list if item.original_domain != "Global"]
+        global_items = [item for item in base_list if item.original_domain == "Global"]
+
+    if global_base_list is not None or g_del or g_virt:
+        eff_global = _merge_entity_overlay(entity_type, global_items, g_del, g_virt)
+        local_names = {item.name for item in local_items}
+        combined = local_items + [g for g in eff_global if g.name not in local_names]
+    else:
+        combined = base_list
+
+    return _merge_entity_overlay(entity_type, combined, del_set, virt_map)
+
+
+async def _query_filtered_objects_live(
+    api: ApiPort,
+    mgmt_name: str,
+    domain_name: str,
+    *,
+    obj_type: str,
+    filter_text: str,
+    ip_only: bool,
+    memo: dict[tuple[str, str, str, str, bool], list[dict[str, Any]]],
+) -> list[dict[str, Any]] | None:
+    """Query `show-objects` for cold-cache value lookups; returns `None` on `command_not_recognized`."""
+    memo_key = (mgmt_name, domain_name, obj_type, filter_text, ip_only)
+    if memo_key in memo:
+        return list(memo[memo_key])
+
+    query_payload: dict[str, Any] = {"type": obj_type, "filter": filter_text}
+    if ip_only:
+        query_payload["ip-only"] = True
+
+    try:
+        q_res = await api.api_query(
+            mgmt_name,
+            "show-objects",
+            domain=domain_name or None,
+            details_level="standard",
+            payload=query_payload,
+        )
+    except ServerIdentityError:
+        raise
+    except Exception as exc:
+        raise StateLookupError(f"Live API query (show-objects) failed in {mgmt_name}:{domain_name}: {exc}") from exc
+
+    if not q_res.success:
+        if _is_command_not_recognized(q_res.code, q_res.error_message):
+            return None
+        reason = q_res.error_message or q_res.code or "show-objects query failed"
+        raise StateLookupError(f"Live API query (show-objects) failed in {mgmt_name}:{domain_name}: {reason}")
+
+    if q_res.code == "paging_inconsistent":
+        reason = q_res.error_message or q_res.code
+        raise StateLookupError(f"Live API query (show-objects) failed in {mgmt_name}:{domain_name}: {reason}")
+
+    raw_items = [raw for raw in q_res.objects if isinstance(raw, dict)]
+    memo[memo_key] = list(raw_items)
+    return raw_items
+
+
+async def _live_single_lookup_api(
+    api: ApiPort,
+    mgmt_name: str,
+    domain_name: str,
+    entity_type: str,
+    payload: dict[str, Any],
+    label: str,
+) -> dict[str, Any] | None:
+    """Invoke `show-<type>` with single-key `payload`; returns `None` on not-found."""
+    cmd = TYPE_TO_SHOW_SINGLE_CMD[entity_type]
+    try:
+        res = await api.api_call(mgmt_name, cmd, payload, domain=domain_name or None)
+    except ServerIdentityError:
+        raise
+    except Exception as exc:
+        raise StateLookupError(
+            f"Live API lookup ({cmd}) failed for {label} in {mgmt_name}:{domain_name}: {exc}"
+        ) from exc
+    if not res.success:
+        if is_not_found_error(res.status_code, res.error_code, res.error_message):
+            return None
+        raise StateLookupError(
+            f"Live API lookup ({cmd}) failed for {label} in {mgmt_name}:{domain_name}: "
+            f"{res.error_message or res.error_code or f'HTTP {res.status_code}'}"
+        )
+    return res.data if isinstance(res.data, dict) and res.data else None

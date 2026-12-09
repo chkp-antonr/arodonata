@@ -24,8 +24,16 @@ NETWORK_NAMESPACE_TYPES: frozenset[str] = frozenset(
         "address-range",
         "dns-domain",
         "application-site",
+        "application-site-category",
+        "application-site-group",
         "group",
     }
+)
+GROUP_PLURAL_SHOW_CMDS: tuple[str, ...] = (
+    "show-groups",
+    "show-groups-with-exclusion",
+    "show-service-groups",
+    "show-application-site-groups",
 )
 SERVICE_NAMESPACE_TYPES: frozenset[str] = frozenset(
     {

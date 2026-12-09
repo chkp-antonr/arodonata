@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -64,6 +64,8 @@ class MdsDiscoveryResult:
     domains: list[DomainInfo]
     mds_ip_by_name: dict[str, str]
     mds_ip_by_domain: dict[str, str] = field(default_factory=dict)
+    is_partial: bool = False
+    partial_error: str | None = None
 
 
 def _raw_domains_need_mds_lookup(raw_objs: Sequence[Any]) -> bool:
@@ -221,22 +223,12 @@ def _preserve_cached_cma_fields(
     return dom
 
 
-async def discover_mds_domains(
+async def _fetch_first_domains_page(
     mgmt_name: str,
     execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]],
-    *,
-    existing_domains: Sequence[DomainInfo],
-    default_host: str | None = None,
-    use_default_host_on_parse: bool = True,
-    fallback_uid: bool = False,
-    need_mdss_for_global: bool = False,
-    now_fn: Callable[[], datetime] = utc_now,
-    on_mds_ip: Callable[[str], None] | None = None,
-    log: Any = logger,
-) -> MdsDiscoveryResult:
-    """Execute bounded `show-domains` (with RBAC fallback) and `show-mdss` discovery."""
-    existing_by_name: dict[str, DomainInfo] = {d.name: d for d in existing_domains}
-
+    log: Any,
+) -> tuple[ApiCallResult, str, bool, ApiCallResult | None]:
+    """Fetch page 0 of `show-domains` with `details-level=full` and optional `standard` RBAC fallback."""
     transport_or_auth_failed = False
     try:
         res = await execute_cmd("show-domains", {"details-level": "full", "limit": 500, "offset": 0})
@@ -285,73 +277,197 @@ async def discover_mds_domains(
                 if is_single_domain_unsupported(fb_res):
                     is_single_domain = True
 
+    return res, details_level, is_single_domain, fallback_failed_res
+
+
+async def _paginate_remaining_domains(
+    mgmt_name: str,
+    execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]],
+    *,
+    details_level: str,
+    raw_objs: list[Any],
+    total_domains: int,
+    log: Any,
+) -> tuple[bool, str | None]:
+    """Paginate remaining `show-domains` pages and report `(is_partial, partial_error)` on incomplete termination."""
+    seen_domain_keys: set[tuple[str, str]] = {
+        (str(item.get("uid") or ""), str(item.get("name") or ""))
+        for item in raw_objs
+        if isinstance(item, dict) and (item.get("uid") or item.get("name"))
+    }
+    page_offset = len(raw_objs)
+    page_count = 0
+
+    while page_offset < total_domains and page_offset > 0:
+        if page_count >= MAX_SHOW_DOMAINS_PAGES:
+            msg = f"Reached max show-domains page ceiling ({MAX_SHOW_DOMAINS_PAGES}) on '{mgmt_name}'."
+            log.warning(
+                f"{msg[:-1]}; stopping pagination.",
+                mgmt_name=mgmt_name,
+                offset=page_offset,
+                total=total_domains,
+            )
+            return True, msg
+        page_count += 1
+        try:
+            page_res = await execute_cmd(
+                "show-domains",
+                {"details-level": details_level, "limit": 500, "offset": page_offset},
+            )
+        except ServerIdentityError:
+            raise
+        except Exception as exc:
+            safe_exc = redact_sid(str(exc))
+            log.warning(
+                f"Pagination of show-domains on '{mgmt_name}' interrupted at offset {page_offset}: {safe_exc}",
+                mgmt_name=mgmt_name,
+                offset=page_offset,
+                error=safe_exc,
+            )
+            return True, f"show-domains page at offset {page_offset} raised: {safe_exc}"
+        if not page_res.success:
+            safe_err = redact_sid(page_res.error_message or f"HTTP {page_res.status_code}")
+            log.warning(
+                f"Pagination of show-domains on '{mgmt_name}' failed at offset {page_offset}: {safe_err}",
+                mgmt_name=mgmt_name,
+                offset=page_offset,
+                error_code=page_res.error_code or str(page_res.status_code),
+            )
+            return (
+                True,
+                f"show-domains page at offset {page_offset} failed ({page_res.error_code or page_res.status_code}): {safe_err}",
+            )
+        next_objs = page_res.data.get("objects")
+        if not isinstance(next_objs, list) or not next_objs:
+            log.warning(
+                f"Pagination of show-domains on '{mgmt_name}' returned empty page at offset {page_offset} (expected {total_domains}).",
+                mgmt_name=mgmt_name,
+                offset=page_offset,
+                total=total_domains,
+            )
+            return True, f"show-domains returned empty page at offset {page_offset} before total {total_domains}"
+        new_unique = 0
+        for item in next_objs:
+            if isinstance(item, dict) and (item.get("uid") or item.get("name")):
+                dkey = (str(item.get("uid") or ""), str(item.get("name") or ""))
+                if dkey not in seen_domain_keys:
+                    seen_domain_keys.add(dkey)
+                    new_unique += 1
+            else:
+                new_unique += 1
+        if new_unique == 0:
+            log.warning(
+                f"Pagination of show-domains on '{mgmt_name}' returned no new unique domains at offset {page_offset}; stopping.",
+                mgmt_name=mgmt_name,
+                offset=page_offset,
+            )
+            return True, f"show-domains stalled with duplicate entries at offset {page_offset}"
+        raw_objs.extend(next_objs)
+        page_offset += len(next_objs)
+
+    return False, None
+
+
+def _parse_discovered_domains(
+    mgmt_name: str,
+    raw_objs: Sequence[Any],
+    *,
+    existing_by_name: Mapping[str, DomainInfo],
+    default_host: str | None,
+    use_default_host_on_parse: bool,
+    fallback_uid: bool,
+    mds_ip_by_name: dict[str, str],
+    mds_ip_by_domain: dict[str, str],
+    now_fn: Callable[[], datetime],
+    log: Any,
+) -> list[DomainInfo]:
+    """Parse raw `show-domains` dicts once, applying `default_host` and cached CMA field preservation."""
+    discovered: list[DomainInfo] = []
+    fallback_mds_count = 0
+    for raw in raw_objs:
+        if not isinstance(raw, dict) or not raw.get("name"):
+            continue
+        dom = parse_domain_entry(
+            mgmt_name,
+            raw,
+            default_host=None,
+            mds_ip_by_name=mds_ip_by_name,
+            mds_ip_by_domain=mds_ip_by_domain,
+            now_fn=now_fn,
+            fallback_uid=fallback_uid,
+        )
+        resolved_mds_directly = dom.active_mds_ip is not None
+        if use_default_host_on_parse and default_host:
+            updates: dict[str, Any] = {}
+            if dom.active_ip is None:
+                updates["active_ip"] = default_host
+            if dom.active_mds_ip is None:
+                updates["active_mds_ip"] = default_host
+            if updates:
+                dom = dom.model_copy(update=updates)
+        dom = _preserve_cached_cma_fields(
+            dom,
+            existing_by_name.get(dom.name),
+            default_host=default_host,
+            prefer_new_mds=resolved_mds_directly,
+        )
+        if not use_default_host_on_parse and not dom.active_mds_ip and default_host:
+            dom.active_mds_ip = default_host
+        if not resolved_mds_directly and dom.servers and default_host:
+            fallback_mds_count += 1
+        discovered.append(dom)
+
+    if fallback_mds_count > 0 and default_host:
+        log.debug(
+            f"MDS IP was not present in show-domains/show-mdss for {fallback_mds_count} domain(s) on "
+            f"'{mgmt_name}'; grouping under configured endpoint host '{default_host}' instead of per-CMA IPs.",
+            mgmt_name=mgmt_name,
+            fallback_host=default_host,
+            fallback_domain_count=fallback_mds_count,
+        )
+    return discovered
+
+
+async def discover_mds_domains(
+    mgmt_name: str,
+    execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]],
+    *,
+    existing_domains: Sequence[DomainInfo],
+    default_host: str | None = None,
+    use_default_host_on_parse: bool = True,
+    fallback_uid: bool = False,
+    need_mdss_for_global: bool = False,
+    now_fn: Callable[[], datetime] = utc_now,
+    on_mds_ip: Callable[[str], None] | None = None,
+    log: Any = logger,
+) -> MdsDiscoveryResult:
+    """Execute bounded `show-domains` (with RBAC fallback) and `show-mdss` discovery."""
+    existing_by_name: dict[str, DomainInfo] = {d.name: d for d in existing_domains}
+    res, details_level, is_single_domain, fallback_failed_res = await _fetch_first_domains_page(
+        mgmt_name, execute_cmd, log
+    )
+
     discovered: list[DomainInfo] = []
     mds_ip_by_name: dict[str, str] = {}
     mds_ip_by_domain: dict[str, str] = {}
     saw_objects_list = False
+    is_partial = False
+    partial_error: str | None = None
 
     if res.success:
         first_page = res.data.get("objects")
         saw_objects_list = isinstance(first_page, list)
         raw_objs: list[Any] = list(first_page) if isinstance(first_page, list) else []
-        seen_domain_keys: set[tuple[str, str]] = {
-            (str(item.get("uid") or ""), str(item.get("name") or ""))
-            for item in raw_objs
-            if isinstance(item, dict) and (item.get("uid") or item.get("name"))
-        }
         total_domains = coerce_total_domains(res.data.get("total"), len(raw_objs))
-        page_offset = len(raw_objs)
-        page_count = 0
-
-        while page_offset < total_domains and isinstance(first_page, list) and len(first_page) > 0:
-            if page_count >= MAX_SHOW_DOMAINS_PAGES:
-                log.warning(
-                    f"Reached max show-domains page ceiling ({MAX_SHOW_DOMAINS_PAGES}) on '{mgmt_name}'; stopping pagination.",
-                    mgmt_name=mgmt_name,
-                    offset=page_offset,
-                    total=total_domains,
-                )
-                break
-            page_count += 1
-            try:
-                page_res = await execute_cmd(
-                    "show-domains",
-                    {"details-level": details_level, "limit": 500, "offset": page_offset},
-                )
-            except ServerIdentityError:
-                raise
-            except Exception as exc:
-                safe_exc = redact_sid(str(exc))
-                log.warning(
-                    f"Pagination of show-domains on '{mgmt_name}' interrupted at offset {page_offset}: {safe_exc}",
-                    mgmt_name=mgmt_name,
-                    offset=page_offset,
-                    error=safe_exc,
-                )
-                break
-            if not page_res.success:
-                break
-            next_objs = page_res.data.get("objects")
-            if not isinstance(next_objs, list) or not next_objs:
-                break
-            new_unique = 0
-            for item in next_objs:
-                if isinstance(item, dict) and (item.get("uid") or item.get("name")):
-                    dkey = (str(item.get("uid") or ""), str(item.get("name") or ""))
-                    if dkey not in seen_domain_keys:
-                        seen_domain_keys.add(dkey)
-                        new_unique += 1
-                else:
-                    new_unique += 1
-            if new_unique == 0:
-                log.warning(
-                    f"Pagination of show-domains on '{mgmt_name}' returned no new unique domains at offset {page_offset}; stopping.",
-                    mgmt_name=mgmt_name,
-                    offset=page_offset,
-                )
-                break
-            raw_objs.extend(next_objs)
-            page_offset += len(next_objs)
+        if isinstance(first_page, list) and len(first_page) > 0 and len(raw_objs) < total_domains:
+            is_partial, partial_error = await _paginate_remaining_domains(
+                mgmt_name,
+                execute_cmd,
+                details_level=details_level,
+                raw_objs=raw_objs,
+                total_domains=total_domains,
+                log=log,
+            )
 
         needs_mdss = need_mdss_for_global or _raw_domains_need_mds_lookup(raw_objs)
         if needs_mdss:
@@ -361,49 +477,18 @@ async def discover_mds_domains(
                 domain_mds_out=mds_ip_by_domain,
             )
 
-        parse_default_host = default_host if use_default_host_on_parse else None
-        fallback_mds_count = 0
-        for raw in raw_objs:
-            if isinstance(raw, dict) and raw.get("name"):
-                dom_no_default = parse_domain_entry(
-                    mgmt_name,
-                    raw,
-                    default_host=None,
-                    mds_ip_by_name=mds_ip_by_name,
-                    mds_ip_by_domain=mds_ip_by_domain,
-                    now_fn=now_fn,
-                    fallback_uid=fallback_uid,
-                )
-                resolved_mds_directly = dom_no_default.active_mds_ip is not None
-                dom = parse_domain_entry(
-                    mgmt_name,
-                    raw,
-                    default_host=parse_default_host,
-                    mds_ip_by_name=mds_ip_by_name,
-                    mds_ip_by_domain=mds_ip_by_domain,
-                    now_fn=now_fn,
-                    fallback_uid=fallback_uid,
-                )
-                dom = _preserve_cached_cma_fields(
-                    dom,
-                    existing_by_name.get(dom.name),
-                    default_host=default_host,
-                    prefer_new_mds=resolved_mds_directly,
-                )
-                if not use_default_host_on_parse and not dom.active_mds_ip and default_host:
-                    dom.active_mds_ip = default_host
-                if not resolved_mds_directly and dom.servers and default_host:
-                    fallback_mds_count += 1
-                discovered.append(dom)
-
-        if fallback_mds_count > 0 and default_host:
-            log.debug(
-                f"MDS IP was not present in show-domains/show-mdss for {fallback_mds_count} domain(s) on "
-                f"'{mgmt_name}'; grouping under configured endpoint host '{default_host}' instead of per-CMA IPs.",
-                mgmt_name=mgmt_name,
-                fallback_host=default_host,
-                fallback_domain_count=fallback_mds_count,
-            )
+        discovered = _parse_discovered_domains(
+            mgmt_name,
+            raw_objs,
+            existing_by_name=existing_by_name,
+            default_host=default_host,
+            use_default_host_on_parse=use_default_host_on_parse,
+            fallback_uid=fallback_uid,
+            mds_ip_by_name=mds_ip_by_name,
+            mds_ip_by_domain=mds_ip_by_domain,
+            now_fn=now_fn,
+            log=log,
+        )
 
     return MdsDiscoveryResult(
         res=res,
@@ -413,4 +498,6 @@ async def discover_mds_domains(
         domains=discovered,
         mds_ip_by_name=mds_ip_by_name,
         mds_ip_by_domain=mds_ip_by_domain,
+        is_partial=is_partial,
+        partial_error=partial_error,
     )

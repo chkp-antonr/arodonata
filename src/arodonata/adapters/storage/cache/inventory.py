@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlmodel import col
 
 from arodonata.adapters.storage.cache._base import SqlCacheBase
@@ -107,6 +107,29 @@ class InventoryCacheMixin(SqlCacheBase):
                 stmt = stmt.where(col(CPObjectRecord.domain_name).in_(list(domains)))
             stmt = stmt.limit(1)
             return (await session.execute(stmt)).first() is not None
+
+    @traced
+    async def list_distinct_object_domains(
+        self,
+        mgmt_name: str,
+        *,
+        exclude_global: bool = True,
+        limit: int | None = None,
+    ) -> list[str]:
+        """Return distinct cached `domain_name` values for `mgmt_name` without hydrating objects."""
+        span_attrs(mgmt_name=mgmt_name, exclude_global=exclude_global)
+        async with self._db.session() as session:
+            stmt = select(col(CPObjectRecord.domain_name)).where(
+                col(CPObjectRecord.mgmt_name) == mgmt_name,
+                col(CPObjectRecord.domain_name) != "",
+            )
+            if exclude_global:
+                stmt = stmt.where(col(CPObjectRecord.domain_name) != "Global")
+            stmt = stmt.distinct().order_by(col(CPObjectRecord.domain_name))
+            if limit is not None:
+                stmt = stmt.limit(max(0, int(limit)))
+            rows = (await session.execute(stmt)).scalars().all()
+            return [str(r) for r in rows if r]
 
     @traced
     async def get_object_by_uid(
@@ -430,27 +453,94 @@ class InventoryCacheMixin(SqlCacheBase):
                     return []
                 lowered_types = [t.lower() for t in expanded_types]
                 stmt = stmt.where(func.lower(col(AssetRecord.type)).in_(lowered_types))
+            norm_roles_set: set[str] | None = None
+            norm_plats_set: set[str] | None = None
             if roles is not None:
                 role_items = [roles] if isinstance(roles, str) else list(roles)
                 norm_roles = [str(r).strip().lower().replace("-", "_") for r in role_items if str(r or "").strip()]
                 if not norm_roles:
                     return []
-                stmt = stmt.where(func.lower(col(AssetRecord.asset_role)).in_(norm_roles))
+                norm_roles_set = set(norm_roles)
+                stmt = stmt.where(
+                    or_(
+                        func.lower(col(AssetRecord.asset_role)).in_(norm_roles),
+                        col(AssetRecord.asset_role).is_(None),
+                    )
+                )
             if platforms is not None:
                 plat_items = [platforms] if isinstance(platforms, str) else list(platforms)
                 norm_plats = [str(p).strip().lower().replace("-", "_") for p in plat_items if str(p or "").strip()]
                 if not norm_plats:
                     return []
-                stmt = stmt.where(func.lower(col(AssetRecord.platform_family)).in_(norm_plats))
+                norm_plats_set = set(norm_plats)
+                stmt = stmt.where(
+                    or_(
+                        func.lower(col(AssetRecord.platform_family)).in_(norm_plats),
+                        col(AssetRecord.platform_family).is_(None),
+                    )
+                )
             if is_policy_target is not None:
-                stmt = stmt.where(AssetRecord.is_policy_target == bool(is_policy_target))  # type: ignore[arg-type]
+                stmt = stmt.where(
+                    or_(
+                        col(AssetRecord.is_policy_target) == bool(is_policy_target),
+                        col(AssetRecord.is_policy_target).is_(None),
+                    )
+                )
             if is_execution_target is not None:
-                stmt = stmt.where(AssetRecord.is_execution_target == bool(is_execution_target))  # type: ignore[arg-type]
+                stmt = stmt.where(
+                    or_(
+                        col(AssetRecord.is_execution_target) == bool(is_execution_target),
+                        col(AssetRecord.is_execution_target).is_(None),
+                    )
+                )
             stmt = stmt.order_by(AssetRecord.name, AssetRecord.uid)
-            if limit is not None:
-                stmt = stmt.limit(max(0, int(limit)))
-            rows = (await session.execute(stmt)).scalars().all()
-            return [_record_to_asset(r) for r in rows]
+            has_classification_filter = (
+                norm_roles_set is not None
+                or norm_plats_set is not None
+                or is_policy_target is not None
+                or is_execution_target is not None
+            )
+            if not has_classification_filter:
+                if limit is not None:
+                    stmt = stmt.limit(max(0, int(limit)))
+                rows = (await session.execute(stmt)).scalars().all()
+                return [_record_to_asset(r) for r in rows]
+
+            def _matches_hydrated(asset: Asset) -> bool:
+                if norm_roles_set is not None and asset.asset_role.lower() not in norm_roles_set:
+                    return False
+                if norm_plats_set is not None and asset.platform_family.lower() not in norm_plats_set:
+                    return False
+                if is_policy_target is not None and asset.is_policy_target is not bool(is_policy_target):
+                    return False
+                return not (
+                    is_execution_target is not None and asset.is_execution_target is not bool(is_execution_target)
+                )
+
+            if limit is None:
+                rows = (await session.execute(stmt)).scalars().all()
+                return [a for a in (_record_to_asset(r) for r in rows) if _matches_hydrated(a)]
+
+            target_limit = max(0, int(limit))
+            if target_limit == 0:
+                return []
+            chunk_size = max(target_limit, 500)
+            offset = 0
+            matched: list[Asset] = []
+            while len(matched) < target_limit:
+                chunk_rows = (await session.execute(stmt.limit(chunk_size).offset(offset))).scalars().all()
+                if not chunk_rows:
+                    break
+                for r in chunk_rows:
+                    hydrated = _record_to_asset(r)
+                    if _matches_hydrated(hydrated):
+                        matched.append(hydrated)
+                        if len(matched) >= target_limit:
+                            break
+                if len(chunk_rows) < chunk_size:
+                    break
+                offset += len(chunk_rows)
+            return matched
 
     @traced
     async def replace_domain_assets(

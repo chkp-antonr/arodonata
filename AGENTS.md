@@ -52,7 +52,7 @@ arodonata-v2/
 
 ### Session Notes, Plan Archival & Task Finalization (`docs/_notes/`)
 
-- **Task Finalizer (`/archive-task`)**: Use `/archive-task <topic>` (`.agents/workflows/archive-task.md`, `.claude/commands/archive-task.md`) as the primary finalizer to aggregate session achievements, save the note, update `CHANGELOG.md`, run all quality gates, commit to the working branch, and prepare a PR.
+- **Task Finalizer (`/archive-task`)**: Use `/archive-task <topic>` (`.agents/workflows/archive-task.md`, `.claude/commands/archive-task.md`) as the primary finalizer to aggregate session achievements, save the note, update `CHANGELOG.md`, run all quality gates, commit to the working branch, and prepare a PR. These `.agents/` and `.claude/` workflow helpers are local developer conveniences (gitignored where configured) and not CI dependencies.
 - **Save Plan Workflow (`/save-plan`)**: Use `/save-plan <topic>` (`.agents/workflows/save-plan.md`, `.claude/commands/save-plan.md`) to persist intermediate implementation plans or scratch notes.
 - **Naming Convention**: `docs/_notes/YYMMDDHHMM-<topic>.md`:
   - `YYMMDDHHMM`: 2-digit year, month, day, hour, and minute in 24h format (e.g. `2610222230`).
@@ -86,26 +86,28 @@ Always run quality checks before finishing a task or after modifying files:
 # Rebuild NotebookLM bundles (docs-notebooklm/*) & sync plugin references (plugins/arodonata-aibuilder/.../references/)
 # MUST run whenever public SDK signatures, docs/troubleshooting/*, docs/guides/*, openspec/specs/*, or CHANGELOG.md change
 uv run python docs/scripts/build_notebooklm_docs.py
+git diff --exit-code docs-notebooklm plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references
 
 # Python lint and format
 uv run ruff check .
 uv run ruff format --check .
 
-# Markdown lint and auto-format (MUST run on any markdown change)
+# Markdown lint and auto-format (CI pins markdownlint-cli@0.50.0; MUST run on any markdown change)
 npx markdownlint-cli "**/*.md" --ignore node_modules --ignore .venv --fix
 
 # Type checking
 uv run mypy src
 
-# Tests & branch-coverage gate (90% combined floor + 85% pure branch floor)
+# Tests & branch-coverage gate (90% combined floor + 85% pure branch floor;
+# pyproject.toml omits src/arodonata/testing/* offline replay harness from production floors)
 uv run pytest
 uv run pytest --cov --cov-report=json
 uv run python scripts/check_branch_coverage.py --json coverage.json
 # Or via helper script: ./pytest.sh cov
 
-# OpenSpec schema, specification, and traceability validation
+# OpenSpec schema, specification, and traceability validation (CI pins @fission-ai/openspec@1.14.3)
 openspec schema validate arodonata
-openspec validate --specs --strict --no-interactive
+openspec validate --all --strict --no-interactive
 uv run python scripts/check_spec_traceability.py
 ```
 

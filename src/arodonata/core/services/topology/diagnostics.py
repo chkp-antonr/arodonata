@@ -607,13 +607,18 @@ async def delete_topology_network_exclusions(
     if exclusion_ids is not None:
         ids = [exclusion_ids] if isinstance(exclusion_ids, str) else list(exclusion_ids)
         return await cache.delete_topology_network_exclusions(ids)
+    effective_scope = scope
+    if effective_scope is None and (mgmt_name is not None or domain is not None or gateway_uid is not None):
+        effective_scope = "gateway"
     matching = await cache.get_topology_network_exclusions(
         mgmt_name=mgmt_name,
         domain_name=domain,
-        scope=scope,
+        scope=effective_scope,
         gateway_uids=[gateway_uid] if gateway_uid else None,
-        include_global=(scope != "gateway"),
+        include_global=(effective_scope != "gateway"),
     )
+    if mgmt_name is not None:
+        matching = [item for item in matching if item.mgmt_name == mgmt_name]
     if not matching:
         return 0
     return await cache.delete_topology_network_exclusions([item.id for item in matching])

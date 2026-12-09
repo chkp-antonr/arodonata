@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from arodonata.rulebase.pager import fetch_paged_rulebase
@@ -1000,3 +1002,85 @@ async def test_scn_itest_022_1_rbac_reset_group_locks_drop_uid_and_shared_ref_co
     wu = build_where_used_response(synthetic_dom, {}, "Branch", content_obj_uid, indirect=False, max_depth=10)
     assert wu["used-directly"]["total"] == 1
     assert wu["used-directly"]["access-control-rules"][0]["rule-columns"] == ["content"]
+
+
+@pytest.mark.spec("SCN-ITEST-026-1")
+@pytest.mark.asyncio
+async def test_replay_emulator_application_site_group_and_category_parity(tmp_path: Path) -> None:
+    """SCN-ITEST-026-1: application-site-group/category enforce network namespace, groups sync, where-used, unused, and delete blocks."""
+    from arodonata.testing import FileReplayApiMock, ensure_enterprise_raw_dataset
+
+    ds_dir = ensure_enterprise_raw_dataset(tmp_path / "app_site_ds")
+    api = FileReplayApiMock(ds_dir)
+    login = await api.api_call("mds", "login", {"user": "admin", "password": "secret"}, domain="Branch")
+    assert login.success
+    sid = str(login.data["sid"])
+
+    # 1. Create application-site and application-site-group; verify parent `groups` sync & namespace conflicts
+    add_cat = await api.api_call(
+        "mds",
+        "add-application-site-category",
+        {"name": "SharedAppName"},
+        domain="Branch",
+        sid=sid,
+    )
+    assert add_cat.success
+
+    conflict_grp = await api.api_call(
+        "mds",
+        "add-application-site-group",
+        {"name": "SharedAppName"},
+        domain="Branch",
+        sid=sid,
+    )
+    assert conflict_grp.success is False
+    assert "More than one object named" in (conflict_grp.error_message or "")
+
+    grp_res = await api.api_call(
+        "mds",
+        "add-application-site-group",
+        {"name": "AppGrp_1"},
+        domain="Branch",
+        sid=sid,
+    )
+    assert grp_res.success
+    grp_uid = str(grp_res.data["uid"])
+
+    site_res = await api.api_call(
+        "mds",
+        "add-application-site",
+        {"name": "AppSite_1", "url-list": ["https://app1.example.com"], "groups": ["AppGrp_1"]},
+        domain="Branch",
+        sid=sid,
+    )
+    assert site_res.success
+    site_uid = str(site_res.data["uid"])
+
+    show_grp = await api.api_call(
+        "mds",
+        "show-application-site-group",
+        {"uid": grp_uid, "details-level": "full"},
+        domain="Branch",
+        sid=sid,
+    )
+    assert show_grp.success
+    assert [m["uid"] for m in show_grp.data.get("members", [])] == [site_uid]
+
+    # 2. where-used reports AppGrp_1, show-unused-objects excludes AppSite_1, delete-application-site is blocked
+    wu = await api.api_call("mds", "where-used", {"uid": site_uid}, domain="Branch", sid=sid)
+    assert wu.success
+    assert [o["uid"] for o in wu.data["used-directly"]["objects"]] == [grp_uid]
+
+    unused = await api.api_call("mds", "show-unused-objects", {}, domain="Branch", sid=sid)
+    assert unused.success
+    assert all(o.get("uid") != site_uid for o in unused.data.get("objects", []))
+
+    blocked_del = await api.api_call(
+        "mds",
+        "delete-application-site",
+        {"uid": site_uid},
+        domain="Branch",
+        sid=sid,
+    )
+    assert blocked_del.success is False
+    assert "still referenced" in (blocked_del.error_message or "")

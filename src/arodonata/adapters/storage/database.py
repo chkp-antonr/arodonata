@@ -67,6 +67,34 @@ def _resolve_sqlite_file_path(raw_db_path: str | None) -> Path | None:
     return Path(cleaned)
 
 
+def _validate_sqlite_parent_dir(dir_path: Path) -> os.stat_result | None:
+    """Validate symlink, directory type, ownership, and sticky-bit safety on an existing SQLite directory."""
+    if not os.path.lexists(dir_path):
+        return None
+    try:
+        pst = os.lstat(dir_path)
+    except OSError as exc:
+        raise CacheError(f"Failed to stat SQLite cache directory {str(dir_path)!r}: {exc}") from exc
+    if stat.S_ISLNK(pst.st_mode):
+        raise CacheError(f"Unsafe symlink SQLite cache directory {str(dir_path)!r}: symlinks are forbidden.")
+    if not stat.S_ISDIR(pst.st_mode):
+        raise CacheError(f"Unsafe SQLite cache directory {str(dir_path)!r}: expected directory.")
+    if os.name != "nt" and hasattr(os, "geteuid"):
+        euid = os.geteuid()
+        if pst.st_uid not in (euid, 0):
+            raise CacheError(
+                f"Unsafe ownership on SQLite cache directory {str(dir_path)!r}: owned by uid {pst.st_uid}, "
+                f"expected {euid}."
+            )
+        pmode = stat.S_IMODE(pst.st_mode)
+        if not (pmode & stat.S_ISVTX) and (pmode & (stat.S_IWGRP | stat.S_IWOTH)) != 0:
+            raise CacheError(
+                f"Unsafe permissions {oct(pmode)} on SQLite cache directory {str(dir_path)!r}: "
+                "non-sticky group or world write permissions are forbidden."
+            )
+    return pst
+
+
 def _prepare_and_harden_sqlite_path(raw_db_path: str | None) -> None:
     """Harden parent directory (`0o700`), reject symlinks, and pre-create missing SQLite files (`0o600`)."""
     db_file = _resolve_sqlite_file_path(raw_db_path)
@@ -74,23 +102,19 @@ def _prepare_and_harden_sqlite_path(raw_db_path: str | None) -> None:
         return
     parent = db_file.parent
     if os.path.lexists(parent):
-        try:
-            pst = os.lstat(parent)
-        except OSError as exc:
-            raise CacheError(f"Failed to stat SQLite cache directory {str(parent)!r}: {exc}") from exc
-        if stat.S_ISLNK(pst.st_mode):
-            raise CacheError(f"Unsafe symlink SQLite cache directory {str(parent)!r}: symlinks are forbidden.")
-        if os.name != "nt" and hasattr(os, "geteuid") and hasattr(os, "chmod"):
+        pst = _validate_sqlite_parent_dir(parent)
+        if pst is not None and os.name != "nt" and hasattr(os, "geteuid") and hasattr(os, "chmod"):
             euid = os.geteuid()
             pmode = stat.S_IMODE(pst.st_mode)
-            if pst.st_uid == euid and not (pmode & stat.S_ISVTX) and (pmode & (stat.S_IRWXG | stat.S_IRWXO)) != 0:
+            if pst.st_uid == euid and (pmode & (stat.S_IRWXG | stat.S_IRWXO)) != 0:
                 os.chmod(parent, 0o700)
     else:
         missing_parents: list[Path] = []
         cur = parent
-        while not cur.exists() and cur != cur.parent:
+        while not os.path.lexists(cur) and cur != cur.parent:
             missing_parents.append(cur)
             cur = cur.parent
+        _validate_sqlite_parent_dir(cur)
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if os.name != "nt" and hasattr(os, "chmod"):
             for created_dir in missing_parents:
@@ -534,6 +558,8 @@ class DatabaseManager:
                 with sync_conn.begin_nested():
                     table.drop(sync_conn, checkfirst=True)
                     table.create(sync_conn, checkfirst=True)
+                    if table_name == TopologyNetworkExclusionRecord.__tablename__:
+                        self._seed_default_network_exclusions_sync(sync_conn, table)
                 continue
 
             existing_col_names = {col["name"] for col in inspector.get_columns(table_name)}

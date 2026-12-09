@@ -6099,9 +6099,10 @@ async def test_topology_server_scoped_sid_redaction_and_vsx_bundle_run_failed() 
         bundle_stdout = "\n".join(
             [
                 VSX_BUNDLE_START_MARKER,
-                "===VSX_SLICE_BEGIN vsid=1 vs_name=VS1===",
+                "===ARODONATA_VS_START vsid=1 name=VS1===",
+                "===ARODONATA_VS_ERROR vsid=1 name=VS1 error=partial failure===",
                 "default via 10.1.1.1 dev eth1",
-                "===VSX_SLICE_END===",
+                "===ARODONATA_VS_END===",
                 VSX_BUNDLE_END_MARKER,
             ]
         )
@@ -6169,6 +6170,7 @@ async def test_gateway_wide_wildcard_annotation_suppresses_matching_and_reconcil
             interfaces=[
                 {"name": "eth0", "ipv4-address": "10.10.1.1", "ipv4-network-mask": "255.255.255.0"},
                 {"name": "eth1", "ipv4-address": "10.10.2.1", "ipv4-network-mask": "255.255.255.0"},
+                {"name": "eth2", "ipv4-address": "198.51.100.1", "ipv4-network-mask": "255.255.255.252"},
             ],
         )
         await cache.replace_domain_assets("mds1", "Corp", [gw])
@@ -6303,3 +6305,359 @@ async def test_gateway_wide_wildcard_annotation_suppresses_matching_and_reconcil
         assert all(d.suppressed_by_annotation and d.annotation_disposition == "ignore" for d in mismatches)
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-028-2")
+@pytest.mark.asyncio
+async def test_gateway_wide_ignore_honors_specific_annotation_while_suppressing_policy_inferred() -> None:
+    """SCN-TOPO-028-2: Specific confirmed/manual annotation beats ('*', '*') ignore; policy_inferred stays suppressed."""
+    from arodonata.core.models.assets import Asset
+    from arodonata.core.models.rulebase import (
+        AccessRuleEntry,
+        DomainRulebaseSnapshot,
+        RulebaseLayerEntry,
+        RulebasePackageLayerEntry,
+    )
+    from arodonata.core.models.topology import GatewayTopologyEntry, TopologyAnnotation
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    svc = TopologyService(
+        settings=settings,
+        api=object(),  # type: ignore[arg-type]
+        cache=cache,
+        coordinator=object(),  # type: ignore[arg-type]
+        asset_service=object(),  # type: ignore[arg-type]
+        object_service=object(),  # type: ignore[arg-type]
+    )
+    try:
+        await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d1", name="Corp")])
+        gw = Asset(
+            id="mds1:Corp:gw-mix",
+            asset_id="mds1:Corp:gw-mix",
+            uid="gw-mix",
+            name="gw-mix",
+            type="simple-gateway",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            ipv4_address="10.10.0.1",
+            policy="Standard",
+            interfaces=[
+                {"name": "eth0", "ipv4-address": "10.10.1.1", "ipv4-network-mask": "255.255.255.0"},
+                {"name": "eth1", "ipv4-address": "10.10.2.1", "ipv4-network-mask": "255.255.255.0"},
+                {"name": "eth2", "ipv4-address": "198.51.100.1", "ipv4-network-mask": "255.255.255.252"},
+            ],
+        )
+        await cache.replace_domain_assets("mds1", "Corp", [gw])
+        await cache.replace_domain_rulebase(
+            DomainRulebaseSnapshot(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_layers=[
+                    RulebasePackageLayerEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        package_uid="pkg1",
+                        package_name="Standard",
+                        rulebase_type="access",
+                        layer_uid="l1",
+                        layer_name="Network",
+                        position=0,
+                    )
+                ],
+                layers=[
+                    RulebaseLayerEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        uid="l1",
+                        name="Network",
+                        rulebase_type="access",
+                    )
+                ],
+                access_rules=[
+                    AccessRuleEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        layer_uid="l1",
+                        layer_name="Network",
+                        uid="r1",
+                        position=1,
+                        rule_number="1",
+                        name="allow-rule",
+                        source=["10.99.0.0/24"],
+                        destination=["10.98.0.0/24"],
+                        service=["Any"],
+                        action="Accept",
+                        install_on=["gw-mix"],
+                    )
+                ],
+            )
+        )
+        await cache.upsert_gateway_topology(
+            [
+                GatewayTopologyEntry(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    gateway_id="mds1:Corp:gw-mix",
+                    gateway_asset_id="mds1:Corp:gw-mix",
+                    gateway_uid="gw-mix",
+                    gateway_name="gw-mix",
+                    gateway_type="simple-gateway",
+                    interface_name="eth0",
+                    topology_zone="internal",
+                    source_type="interface_connected",
+                    cidr_or_range="10.10.1.0/24",
+                    ip_first_int=0x0A0A0100,
+                    ip_last_int=0x0A0A01FF,
+                    prefix_len=24,
+                    installed_access_policy="Standard",
+                    policy_packages=["Standard"],
+                ),
+                GatewayTopologyEntry(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    gateway_id="mds1:Corp:gw-mix",
+                    gateway_asset_id="mds1:Corp:gw-mix",
+                    gateway_uid="gw-mix",
+                    gateway_name="gw-mix",
+                    gateway_type="simple-gateway",
+                    interface_name="eth1",
+                    topology_zone="internal",
+                    source_type="interface_connected",
+                    cidr_or_range="10.10.2.0/24",
+                    ip_first_int=0x0A0A0200,
+                    ip_last_int=0x0A0A02FF,
+                    prefix_len=24,
+                    installed_access_policy="Standard",
+                    policy_packages=["Standard"],
+                ),
+                GatewayTopologyEntry(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    gateway_id="mds1:Corp:gw-mix",
+                    gateway_asset_id="mds1:Corp:gw-mix",
+                    gateway_uid="gw-mix",
+                    gateway_name="gw-mix",
+                    gateway_type="simple-gateway",
+                    interface_name="eth2",
+                    topology_zone="external",
+                    source_type="gaia_static_route",
+                    cidr_or_range="0.0.0.0/0",
+                    ip_first_int=0,
+                    ip_last_int=0xFFFFFFFF,
+                    prefix_len=0,
+                    installed_access_policy="Standard",
+                    policy_packages=["Standard"],
+                ),
+            ]
+        )
+        await svc.upsert_topology_annotations(
+            [
+                TopologyAnnotation(
+                    id="mds1:Corp:gw-mix:*:*",
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    gateway_uid="gw-mix",
+                    gateway_name="gw-mix",
+                    interface_name="*",
+                    cidr_or_range="*",
+                    disposition="ignore",
+                ),
+                TopologyAnnotation(
+                    id="mds1:Corp:gw-mix:eth1:10.10.2.0/24",
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    gateway_uid="gw-mix",
+                    gateway_name="gw-mix",
+                    interface_name="eth1",
+                    cidr_or_range="10.10.2.0/24",
+                    disposition="confirmed",
+                ),
+                TopologyAnnotation(
+                    id="mds1:Corp:gw-mix:eth2:0.0.0.0/0",
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    gateway_uid="gw-mix",
+                    gateway_name="gw-mix",
+                    interface_name="eth2",
+                    cidr_or_range="0.0.0.0/0",
+                    disposition="confirmed",
+                ),
+            ]
+        )
+
+        # Specific 'confirmed' annotations on eth1 -> eth2 override gateway-wide ('*', '*') ignore
+        matched_specific = await svc.find_affected_gateways(
+            sources=["10.10.2.5"],
+            destinations=["8.8.8.8"],
+            mgmt_name="mds1",
+            domain="Corp",
+            include_policy_inferred=True,
+            cache_mode="cache",
+        )
+        assert [c.gateway_name for c in matched_specific] == ["gw-mix"]
+
+        # Unannotated eth0 falls under gateway-wide ('*', '*') ignore -> suppressed
+        suppressed_eth0 = await svc.find_affected_gateways(
+            sources=["10.10.1.5"],
+            destinations=["8.8.8.8"],
+            mgmt_name="mds1",
+            domain="Corp",
+            include_policy_inferred=True,
+            cache_mode="cache",
+        )
+        assert suppressed_eth0 == []
+
+        # Ignored eth0 and pure policy_inferred fallback remain suppressed
+        suppressed_inferred = await svc.find_affected_gateways(
+            sources=["10.99.0.5"],
+            destinations=["10.98.0.5"],
+            mgmt_name="mds1",
+            domain="Corp",
+            include_policy_inferred=True,
+            cache_mode="cache",
+        )
+        assert suppressed_inferred == []
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-028-3")
+@pytest.mark.asyncio
+async def test_ssh_gateway_cli_and_route_collection_scrub_known_sids_and_failed_vsx_bundle() -> None:
+    """SCN-TOPO-028-3: SSH/cprid paths scrub bare known_sids via _finalize_cli_result; failed VSX bundles preserve error."""
+    from arodonata.core.errors import REDACTED_PLACEHOLDER
+    from arodonata.core.models.assets import Asset
+    from arodonata.core.models.domains import SIDCacheEntry
+    from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
+    from arodonata.core.services.topology.route_executor import execute_gateway_cli
+    from arodonata.core.services.topology.route_parsers import extract_vs_slice_from_bundle
+    from arodonata.core.services.topology.route_scripts import VSX_BUNDLE_END_MARKER, VSX_BUNDLE_START_MARKER
+
+    target = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        gateway_uid="gw-1",
+        gateway_name="gw-1",
+        gateway_type="simple-gateway",
+        node_uid="gw-1",
+        node_name="gw-1",
+        node_ipv4="10.0.0.2",
+    )
+
+    async def _ssh_exec(_target: GatewayCliTarget, _script: str) -> GatewayCliResult:
+        return GatewayCliResult(
+            success=False,
+            stdout="out bare_ssh_sid_999",
+            stderr="err bare_ssh_sid_999",
+            exit_code=1,
+            executor="ssh",
+            error_message="failed with bare_ssh_sid_999",
+            bundle_stdout="bundle bare_ssh_sid_999",
+        )
+
+    res = await execute_gateway_cli(
+        target,
+        "ip route show",
+        api=object(),  # type: ignore[arg-type]
+        gateway_cli=_ssh_exec,
+        fallback_to_cprid=False,
+        known_sids=["bare_ssh_sid_999"],
+    )
+    for field_val in (res.stdout, res.stderr, res.error_message, res.bundle_stdout):
+        assert field_val is not None
+        assert "bare_ssh_sid_999" not in field_val
+        assert REDACTED_PLACEHOLDER in field_val
+
+    # End-to-end route_collection pre-collects cached SIDs and scrubs SSH errors even if SID lacks standard prefix
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d1", name="Corp")])
+        await cache.upsert_sid(
+            SIDCacheEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                sid="custom_cached_sid_42",
+                server_ip="10.0.0.1",
+                active_ip="10.0.0.1",
+            )
+        )
+        gw = Asset(
+            id="mds1:Corp:gw-1",
+            asset_id="mds1:Corp:gw-1",
+            uid="gw-1",
+            name="gw-1",
+            type="simple-gateway",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            ipv4_address="10.0.0.2",
+            is_policy_target=True,
+        )
+        await cache.replace_domain_assets("mds1", "Corp", [gw])
+
+        from arodonata.core.services.asset_service import AssetRefreshService
+
+        settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+        svc = TopologyService(
+            settings=settings,
+            api=object(),  # type: ignore[arg-type]
+            cache=cache,
+            coordinator=object(),  # type: ignore[arg-type]
+            asset_service=AssetRefreshService(settings=settings, api=object(), cache=cache, coordinator=object()),  # type: ignore[arg-type]
+            object_service=object(),  # type: ignore[arg-type]
+        )
+
+        async def _ssh_leak_cached(_target: GatewayCliTarget, _script: str) -> GatewayCliResult:
+            return GatewayCliResult(
+                success=False,
+                stdout="",
+                stderr="transport custom_cached_sid_42 refused",
+                exit_code=1,
+                executor="ssh",
+                error_message="transport custom_cached_sid_42 refused",
+            )
+
+        outcome = await svc.collect_gateway_routes(
+            mgmt_name="mds1",
+            domain="Corp",
+            gateway_cli=_ssh_leak_cached,
+            fallback_to_cprid=False,
+        )
+        assert len(outcome.gateways) == 1
+        err_text = outcome.gateways[0].error or ""
+        assert "custom_cached_sid_42" not in err_text
+        assert REDACTED_PLACEHOLDER in err_text
+    finally:
+        await db.close()
+
+    # Failed VSX bundle with real markers + error marker still classifies as vsx_bundle_run_failed
+    bundle = "\n".join(
+        [
+            VSX_BUNDLE_START_MARKER,
+            "===ARODONATA_VS_START vsid=2 name=VS2===",
+            "===ARODONATA_VS_ERROR vsid=2 name=VS2 error=partial failure===",
+            "===ARODONATA_VS_END===",
+            VSX_BUNDLE_END_MARKER,
+        ]
+    )
+    vs_fail = extract_vs_slice_from_bundle(
+        bundle,
+        vsid=2,
+        vs_name="VS2",
+        executor="cprid",
+        base_result=GatewayCliResult(
+            success=False,
+            stdout=bundle,
+            stderr="bundle exit 1",
+            exit_code=1,
+            executor="cprid",
+            error_code=None,
+            error_message="bundle exit 1",
+        ),
+    )
+    assert vs_fail.success is False
+    assert vs_fail.error_code == "vsx_bundle_run_failed"

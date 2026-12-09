@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import socket
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
@@ -21,9 +20,15 @@ from arodonata.core.config import ArodonataSettings, ServerEndpointConfig
 from arodonata.core.context import SYSTEM_DOMAIN_KEY, normalize_domain_key
 from arodonata.core.errors import ServerIdentityError, ValidationError
 from arodonata.core.models.common import ApiCallResult
-from arodonata.core.models.domains import DomainInfo, resolve_domain_mds_host
+from arodonata.core.models.domains import (
+    MDS_FLAT_IP_KEYS,
+    SERVER_IP_KEYS,
+    DomainInfo,
+    resolve_domain_mds_host,
+)
 from arodonata.core.ports import DomainCachePort, SidCachePort
 from arodonata.core.primitives import canonicalize_host
+from arodonata.core.primitives import is_ip_literal as _is_ip_literal
 from arodonata.core.services._domain_discovery import discover_mds_domains, fetch_global_domain_entry
 
 # Canonical logger shared across `sessions`, `session_cleaner`, and `target_resolver` so
@@ -49,18 +54,6 @@ class PinnedTarget:
 def _canonicalize_host(host: str) -> str:
     """Normalize an IP literal (IPv4/IPv6) or hostname into canonical lowercase string form."""
     return canonicalize_host(host)
-
-
-def _is_ip_literal(host: str) -> bool:
-    """Return `True` if `host` is a valid IPv4 or IPv6 address literal."""
-    cleaned = host.strip()
-    if cleaned.startswith("[") and cleaned.endswith("]"):
-        cleaned = cleaned[1:-1].strip()
-    try:
-        ipaddress.ip_address(cleaned)
-        return True
-    except ValueError:
-        return False
 
 
 def resolve_tls_identity_host(raw_host: str | None, pinned_ip: str) -> str | None:
@@ -128,18 +121,13 @@ async def collect_trusted_hosts(
                 trusted_ips.add(_canonicalize_host(st_ip))
         for srv in dom.servers:
             if isinstance(srv, dict):
-                for key in (
-                    "ipv4-address",
-                    "ipv6-address",
-                    "ip",
-                    "multi-domain-server-ip",
-                ):
+                for key in (*SERVER_IP_KEYS, *MDS_FLAT_IP_KEYS):
                     val = srv.get(key)
                     if isinstance(val, str) and val.strip():
                         trusted_ips.add(_canonicalize_host(val))
                 mds_sub = srv.get("multi-domain-server")
                 if isinstance(mds_sub, dict):
-                    for key in ("ipv4-address", "ipv6-address", "ip"):
+                    for key in SERVER_IP_KEYS:
                         val = mds_sub.get(key)
                         if isinstance(val, str) and val.strip():
                             trusted_ips.add(_canonicalize_host(val))

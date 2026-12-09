@@ -3789,3 +3789,285 @@ async def test_mcp_list_objects_uses_settings_default_object_types() -> None:
         assert live_env["source"] == "live"
         assert "MCP_Win_Update" in {item["name"] for item in live_env["objects"]}
         assert any(cmd == "show-application-sites" for _, cmd, _ in fake_api.queries)
+
+
+@pytest.mark.spec("SCN-MCP-022-2")
+@pytest.mark.asyncio
+async def test_warm_include_global_false_ignores_stale_global_and_staged_ownership_runs_before_domain_probe() -> None:
+    """SCN-MCP-022-2: Stale Global is ignored when include_global=False; staged session rejects foreign UID pre-API."""
+    from datetime import timedelta
+
+    from arodonata.core.models.common import utc_now
+    from arodonata.core.models.domains import DomainInfo, DomainSyncState
+    from arodonata.mcp.quota import MCPToolQuotaManager
+
+    fake_api = MCPFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret", cache_ttl=300)
+    client = ArodonataClient(settings=settings, engine="sqlite+aiosqlite:///:memory:", api=fake_api)  # type: ignore[arg-type]
+    await client.initialize()
+    try:
+        now_ts = utc_now().replace(microsecond=0)
+        orig_api_call = fake_api.api_call
+
+        async def _pub1_api_call(mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kw: Any) -> Any:
+            if command == "show-domains":
+                return ApiCallResult(
+                    success=True,
+                    data={"objects": [{"uid": "d-c", "name": "Corp", "type": "domain"}]},
+                )
+            if command == "show-last-published-session":
+                return ApiCallResult(
+                    success=True,
+                    data={"uid": "pub-1", "publish-time": {"iso-8601": now_ts.strftime("%Y-%m-%dT%H:%M:%SZ")}},
+                )
+            return await orig_api_call(mgmt_name, command, payload, **kw)
+
+        fake_api.api_call = _pub1_api_call  # type: ignore[method-assign]
+        await client.cache.upsert_domains(
+            [
+                DomainInfo(mgmt_name="mds1", uid="d-c", name="Corp", active_ip="10.0.0.1"),
+                DomainInfo(mgmt_name="mds1", uid="d-g", name="Global", active_ip="10.0.0.1"),
+            ]
+        )
+        await client.cache.upsert_objects(
+            [
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="h-loc-1",
+                    name="Local_Host",
+                    type="host",
+                    ipv4_address="10.1.1.10",
+                )
+            ]
+        )
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="",
+                scope="domains",
+                item_type="*",
+                synced_at=now_ts - timedelta(seconds=10),
+                status="ok",
+            )
+        )
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                scope="objects",
+                item_type="host",
+                last_session_uid="pub-1",
+                last_published_at=now_ts,
+                synced_at=now_ts - timedelta(seconds=10),
+                status="ok",
+            )
+        )
+        # Global slice is very stale (1000s ago) and never touched when include_global=False
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Global",
+                scope="objects",
+                item_type="host",
+                last_session_uid="pub-0",
+                synced_at=now_ts - timedelta(seconds=1000),
+                status="ok",
+            )
+        )
+
+        qm = MCPToolQuotaManager(rate_limit_per_minute=20, live_rate_limit_per_minute=2)
+        server = create_mcp_server(client, auth_mode="host", allow_write_api=True, cpcrud=True, quota_manager=qm)
+        with user_context(user_id="u1", client_id="WARM_ISO_CLIENT"):
+            res = _parse_tool_json(
+                await server.call_tool(
+                    "list_objects",
+                    {"mgmt_name": "mds1", "types": ["host"], "include_global": False, "cache_mode": "smart"},
+                )
+            )
+            assert [o["name"] for o in res["objects"]] == ["Local_Host"]
+            assert qm.live_bucket_count("WARM_ISO_CLIENT:u1") == 0
+            assert res["cache_age_seconds"] is not None
+            assert res["cache_age_seconds"] < 100.0
+
+            # Foreign / unknown staged session_uid fails BEFORE calling live show-domains for NonExistentDom
+            calls_before = len(fake_api.calls)
+            res_foreign = await server.call_tool(
+                "cpcrud_staged_session",
+                {
+                    "session_uid": "foreign-session-999",
+                    "action": "publish",
+                    "mgmt_name": "mds1",
+                    "domain": "NonExistentDom",
+                },
+            )
+            assert res_foreign.is_error is True
+            assert "Unknown or foreign staged session_uid" in res_foreign.content[0].text  # type: ignore[union-attr]
+            assert len(fake_api.calls) == calls_before
+    finally:
+        await client.close()
+
+
+@pytest.mark.spec("SCN-MCP-022-3")
+@pytest.mark.asyncio
+async def test_staged_cancellation_clears_inflight_key_and_live_show_object_uses_name_capable_command() -> None:
+    """SCN-MCP-022-3: Cancelled cpcrud_staged_session clears in_flight_staged_keys; non-UUID show_object avoids show-object(uid=name)."""
+    import asyncio
+
+    from arodonata.core.models.domains import DomainInfo
+
+    fake_api = MCPFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    client = ArodonataClient(settings=settings, engine="sqlite+aiosqlite:///:memory:", api=fake_api)  # type: ignore[arg-type]
+    await client.initialize()
+    try:
+        await client.cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d-c", name="Corp", active_ip="10.0.0.1")])
+
+        orig_api_call = fake_api.api_call
+        seen_api_calls: list[tuple[str, dict[str, Any] | None]] = []
+
+        async def _show_generic_api_call(
+            mgmt_name: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            **kw: Any,
+        ) -> ApiCallResult:
+            seen_api_calls.append((command, payload))
+            if command == "show-generic-objects" and (payload or {}).get("name") == "MyWebHost":
+                return ApiCallResult(
+                    success=True,
+                    data={"objects": [{"uid": "u-web-99", "name": "MyWebHost", "type": "host"}]},
+                )
+            return await orig_api_call(mgmt_name, command, payload, **kw)
+
+        fake_api.api_call = _show_generic_api_call  # type: ignore[method-assign]
+        server = create_mcp_server(client, auth_mode="host", allow_write_api=True, cpcrud=True)
+
+        # 1. Non-UUID live show_object routes via show-generic-objects(name=...), never show-object(uid=name)
+        live_res = _parse_tool_json(
+            await server.call_tool(
+                "show_object",
+                {"uid_or_name": "MyWebHost", "mgmt_name": "mds1", "domain": "Corp", "cache_mode": "live"},
+            )
+        )
+        assert live_res["object"]["uid"] == "u-web-99"
+        assert not any(cmd == "show-object" and (pl or {}).get("uid") == "MyWebHost" for cmd, pl in seen_api_calls)
+        assert any(
+            cmd == "show-generic-objects" and (pl or {}).get("name") == "MyWebHost" for cmd, pl in seen_api_calls
+        )
+
+        # 2. Cancelling cpcrud_staged_session clears in_flight_staged_keys synchronously so retry is NOT stuck
+        await client.cache.replace_domain_objects(
+            "mds1",
+            "Corp",
+            [
+                CPObject(
+                    mgmt_name="mds1", domain_name="Corp", uid="h-ex", name="H_Ex", type="host", ipv4_address="10.1.1.1"
+                )
+            ],
+            types=["host"],
+        )
+        from datetime import datetime as _dt
+
+        from arodonata.core.models.domains import DomainSyncState
+        from arodonata.cpcrud.models import StagedSessionInfo
+
+        for dom in ("Corp", "Global"):
+            await client.cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1",
+                    domain_name=dom,
+                    scope="objects",
+                    item_type="host",
+                    last_session_uid="pub-1",
+                    last_published_at=_dt(2026, 10, 24, 8, 0, 0),
+                    status="ok",
+                )
+            )
+        # Apply with no_publish=True, keep_session=True to register a staged session cleanly via cpcrud tool
+        entered_publish = asyncio.Event()
+        release_publish = asyncio.Event()
+
+        async def _slow_publish(
+            mgmt_name: str,
+            domain_name: str,
+            *,
+            session_uid: str,
+            **_kw: Any,
+        ) -> ApiCallResult:
+            if not entered_publish.is_set():
+                entered_publish.set()
+                await release_publish.wait()
+            return ApiCallResult(success=True, data={"uid": session_uid, "task-id": "t-1"})
+
+        staged_uid = "staged-cancel-uid-1"
+
+        with user_context(user_id="u1", client_id="STAGED_CANCEL_USER"):
+            plan_res = _parse_tool_json(
+                await server.call_tool(
+                    "cpcrud_plan",
+                    {
+                        "mgmt_name": "mds1",
+                        "domain": "Corp",
+                        "template": {"objects": [{"type": "host", "name": "NewH", "ipv4-address": "10.2.3.4"}]},
+                    },
+                )
+            )
+            orig_apply = client.cpcrud.apply
+            orig_pub_staged = client.cpcrud.publish_staged_session
+
+            async def _fake_apply(*_a: Any, **_kw: Any) -> Any:
+                from arodonata.cpcrud.models import ApplyReport
+
+                return ApplyReport(
+                    plan_id=plan_res["plan_id"],
+                    success=True,
+                    staged_sessions=[
+                        StagedSessionInfo(
+                            mgmt_name="mds1",
+                            domain_name="Corp",
+                            session_uid=staged_uid,
+                            sid="sid-staged-1",
+                            server_ip="10.0.0.1",
+                        )
+                    ],
+                )
+
+            client.cpcrud.apply = _fake_apply  # type: ignore[method-assign]
+            try:
+                apply_res = _parse_tool_json(
+                    await server.call_tool(
+                        "cpcrud_apply",
+                        {"plan": plan_res, "no_publish": True, "keep_session": True},
+                    )
+                )
+                assert apply_res["staged_sessions"][0]["session_uid"] == staged_uid
+            finally:
+                client.cpcrud.apply = orig_apply  # type: ignore[method-assign]
+
+            client.cpcrud.publish_staged_session = _slow_publish  # type: ignore[method-assign]
+            try:
+                task = asyncio.create_task(
+                    server.call_tool(
+                        "cpcrud_staged_session",
+                        {"session_uid": staged_uid, "action": "publish", "mgmt_name": "mds1", "domain": "Corp"},
+                    )
+                )
+                await entered_publish.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+                # Retrying immediately succeeds (key was discarded synchronously, never leaked as staged_session_in_flight)
+                release_publish.set()
+                retry_res = _parse_tool_json(
+                    await server.call_tool(
+                        "cpcrud_staged_session",
+                        {"session_uid": staged_uid, "action": "publish", "mgmt_name": "mds1", "domain": "Corp"},
+                    )
+                )
+                assert retry_res["published"] is True
+            finally:
+                client.cpcrud.publish_staged_session = orig_pub_staged  # type: ignore[method-assign]
+    finally:
+        await client.close()

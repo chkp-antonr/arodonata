@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -2093,3 +2094,158 @@ def test_format_lock_skip_details_normalizes_aware_holder_expires_at() -> None:
     assert details["holder_owner_id"] == "worker-A"
     assert details["requester_owner_id"] == "worker-B"
     assert details["waited_seconds"] == 0.5
+
+
+@pytest.mark.spec("SCN-CACHE-027-1")
+@pytest.mark.asyncio
+async def test_multi_mds_target_domain_resolution_detects_missing_domain_name_by_set(tmp_path: Path) -> None:
+    """SCN-CACHE-027-1: Multi-MDS shared domain name ('Global') does not mask an uncached requested domain."""
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.models.domains import DomainInfo
+    from arodonata.core.services.sync.probe import resolve_target_domains
+
+    db = DatabaseManager(f"sqlite+aiosqlite:///{tmp_path / 'multi_mds_probe.db'}")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    settings = ArodonataSettings(
+        mgmt_names=["mds1", "mds2"],
+        mgmt_servers=["10.0.0.1", "10.0.0.2"],
+        api_keys=["k1", "k2"],
+        domain_list_ttl=3600,
+    )
+    now = datetime(2026, 12, 9, 10, 0, 0)
+    await cache.upsert_domains(
+        [
+            DomainInfo(id="mds1:Global", mgmt_name="mds1", uid="g1", name="Global", is_global=True),
+            DomainInfo(id="mds2:Global", mgmt_name="mds2", uid="g2", name="Global", is_global=True),
+        ]
+    )
+
+    seen_modes: list[str] = []
+
+    class _FakeTracker:
+        def last_failed_at(self, _mgmt: str) -> datetime | None:
+            return None
+
+    class _FakeDomainService:
+        _tracker = _FakeTracker()
+
+        def resolve_mgmt_names(self, mgmt_name: str | None = None) -> list[str]:
+            return [mgmt_name] if mgmt_name else ["mds1", "mds2"]
+
+        async def get_domains(
+            self,
+            mgmt_name: str | None = None,
+            *,
+            include_global: bool = False,
+            cache_mode: str = "smart",
+        ) -> list[DomainInfo]:
+            seen_modes.append(cache_mode)
+            if cache_mode == "force":
+                await cache.upsert_domains(
+                    [
+                        DomainInfo(id="mds2:Branch_New", mgmt_name="mds2", uid="b2", name="Branch_New"),
+                    ]
+                )
+            return await cache.get_domains(mgmt_name, include_global=include_global)
+
+    try:
+        matched = await resolve_target_domains(
+            cache=cache,
+            domain_service=_FakeDomainService(),  # type: ignore[arg-type]
+            settings=settings,
+            mgmt_name=None,
+            domains=["Global", "Branch_New"],
+            include_global=True,
+            mode="smart",
+            now_fn=lambda: now,
+        )
+        assert seen_modes == ["smart", "force"]
+        assert sorted(d.id for d in matched) == ["mds1:Global", "mds2:Branch_New", "mds2:Global"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-027-2")
+@pytest.mark.asyncio
+async def test_unlocked_probe_touch_never_regresses_concurrent_worker_sync_state(tmp_path: Path) -> None:
+    """SCN-CACHE-027-2: Conditional touch_sync_state_verified preserves a newer concurrent worker's sync state."""
+    from datetime import timedelta
+
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.models.domains import DomainInfo, DomainSyncState
+    from arodonata.core.services.sync.probe import probe_domain_staleness
+
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k", cache_ttl=60)
+
+    db = DatabaseManager(f"sqlite+aiosqlite:///{tmp_path / 'probe_race.db'}")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+
+    t0 = datetime(2026, 12, 9, 9, 0, 0)
+    t_probe = datetime(2026, 12, 9, 10, 0, 0)
+    t_worker_b = t_probe + timedelta(seconds=5)
+
+    await cache.upsert_sync_state(
+        DomainSyncState(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            scope="objects",
+            item_type="host",
+            last_published_at=t0,
+            last_session_uid="sess-old",
+            synced_at=t0,
+            status="ok",
+            object_count=10,
+        )
+    )
+
+    class _RaceApi:
+        async def api_call(self, *_a: Any, **_kw: Any) -> ApiCallResult:
+            # While Worker A's probe is in flight, Worker B finishes a locked sync for sess-new
+            await cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    scope="objects",
+                    item_type="host",
+                    last_published_at=t_worker_b,
+                    last_session_uid="sess-new",
+                    synced_at=t_worker_b,
+                    status="ok",
+                    object_count=25,
+                )
+            )
+            return ApiCallResult(
+                success=True,
+                status_code=200,
+                data={
+                    "uid": "sess-old",
+                    "publish-time": {"iso-8601": t0.isoformat() + "Z"},
+                },
+            )
+
+    try:
+        res = await probe_domain_staleness(
+            api=_RaceApi(),  # type: ignore[arg-type]
+            cache=cache,
+            settings=settings,
+            domain=DomainInfo(id="mds1:Corp", mgmt_name="mds1", uid="d1", name="Corp"),
+            scope="objects",
+            item_types=["host"],
+            mode="smart",
+            cache_ttl=60.0,
+            now_fn=lambda: t_probe,
+            effective_invalidation_fn=lambda _m, _d: (None, 0),
+            is_slice_invalidated_fn=lambda *_a, **_kw: False,
+            record_slice_synced_fn=lambda *_a, **_kw: None,
+        )
+        assert res.fresh_types == ["host"]
+        final_state = await cache.get_sync_state("mds1", "Corp", "objects", "host")
+        assert final_state is not None
+        assert final_state.last_session_uid == "sess-new"
+        assert final_state.last_published_at == t_worker_b
+        assert final_state.synced_at == t_worker_b
+        assert final_state.object_count == 25
+    finally:
+        await db.close()

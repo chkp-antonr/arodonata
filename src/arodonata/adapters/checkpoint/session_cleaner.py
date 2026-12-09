@@ -169,126 +169,172 @@ class SessionCleaner:
             )
             return False
 
-        try:
-            try:
-                pinned = await self._login_coordinator.resolve_pinned_target(
-                    mgmt_name,
-                    domain,
-                    explicit_server_ip=server_ip,
-                    sid=sid,
-                )
-                pinned_ip, mds_ip, port, tls_identity_host = (
-                    pinned.target_ip,
-                    pinned.mds_ip,
-                    pinned.port,
-                    pinned.tls_identity_host,
-                )
-                async with self._rate_limiter.slot(mds_ip):
-                    res = await self._transport.execute(
-                        pinned_ip,
-                        "show-sessions",
-                        {
-                            "details-level": "standard",
-                            "limit": 100,
-                            "view-published-sessions": False,
-                        },
-                        port=port,
-                        sid=sid,
-                        timeout=self._settings.api_timeout,
-                        tls_identity_host=tls_identity_host,
-                    )
-            except ServerIdentityError:
-                raise
-            except (TransportError, ApiTimeoutError, ValidationError, RateLimitTimeoutError) as exc:
-                logger.warning(
-                    f"Session cleanup aborted during show-sessions on '{mgmt_name}:{dom_key}': "
-                    f"{redact_sid(str(exc), (sid,))}",
-                    mgmt_name=mgmt_name,
-                    domain=dom_key,
-                )
-                return False
+        max_cleanup_pages = 200
+        page_limit = 100
+        offset = 0
+        seen_uids: set[str] = set()
 
-            if res.success:
-                sessions_list = res.data.get("objects")
-                if isinstance(sessions_list, list):
-                    cached_sids = await self._cache.list_sids(mgmt_name=mgmt_name)
-                    cached_by_uid = {entry.session_uid: entry for entry in cached_sids if entry.session_uid}
-                    for sess_obj in sessions_list:
-                        if not isinstance(sess_obj, dict):
-                            continue
-                        target_uid = sess_obj.get("uid")
-                        if not isinstance(target_uid, str) or not target_uid or target_uid == session_uid:
-                            continue
-                        app_name = str(sess_obj.get("application") or "").strip().lower()
-                        sess_name = str(sess_obj.get("session-name") or "").strip().lower()
-                        is_arodonata_owned = app_name == "arodonata" or sess_name.startswith("arodonata")
-                        has_no_changes_or_locks = (
-                            int(sess_obj.get("changes") or 0) == 0 and int(sess_obj.get("locks") or 0) == 0
+        try:
+            pinned = await self._login_coordinator.resolve_pinned_target(
+                mgmt_name,
+                domain,
+                explicit_server_ip=server_ip,
+                sid=sid,
+            )
+            pinned_ip, mds_ip, port, tls_identity_host = (
+                pinned.target_ip,
+                pinned.mds_ip,
+                pinned.port,
+                pinned.tls_identity_host,
+            )
+            cached_sids = await self._cache.list_sids(mgmt_name=mgmt_name)
+            cached_by_uid = {entry.session_uid: entry for entry in cached_sids if entry.session_uid}
+
+            for _page_idx in range(max_cleanup_pages):
+                try:
+                    async with self._rate_limiter.slot(mds_ip):
+                        res = await self._transport.execute(
+                            pinned_ip,
+                            "show-sessions",
+                            {
+                                "details-level": "standard",
+                                "limit": page_limit,
+                                "offset": offset,
+                                "view-published-sessions": False,
+                            },
+                            port=port,
+                            sid=sid,
+                            timeout=self._settings.api_timeout,
+                            tls_identity_host=tls_identity_host,
                         )
-                        if not (is_arodonata_owned and has_no_changes_or_locks):
+                except ServerIdentityError:
+                    raise
+                except (TransportError, ApiTimeoutError, ValidationError, RateLimitTimeoutError) as exc:
+                    logger.warning(
+                        f"Session cleanup aborted during show-sessions on '{mgmt_name}:{dom_key}': "
+                        f"{redact_sid(str(exc), (sid,))}",
+                        mgmt_name=mgmt_name,
+                        domain=dom_key,
+                    )
+                    return False
+
+                if not res.success:
+                    err_text = redact_sid(res.error_message or f"HTTP {res.status_code}", (sid,))
+                    logger.warning(
+                        f"Session cleanup aborted on '{mgmt_name}:{dom_key}': show-sessions failed ({err_text}).",
+                        mgmt_name=mgmt_name,
+                        domain=dom_key,
+                        error_code=res.error_code,
+                    )
+                    return False
+
+                sessions_list = res.data.get("objects")
+                if not isinstance(sessions_list, list) or not sessions_list:
+                    return True
+
+                new_unique = 0
+                for sess_obj in sessions_list:
+                    if not isinstance(sess_obj, dict):
+                        continue
+                    target_uid = sess_obj.get("uid")
+                    if isinstance(target_uid, str) and target_uid:
+                        if target_uid not in seen_uids:
+                            seen_uids.add(target_uid)
+                            new_unique += 1
+                    else:
+                        new_unique += 1
+                    if not isinstance(target_uid, str) or not target_uid or target_uid == session_uid:
+                        continue
+                    app_name = str(sess_obj.get("application") or "").strip().lower()
+                    sess_name = str(sess_obj.get("session-name") or "").strip().lower()
+                    is_arodonata_owned = app_name == "arodonata" or sess_name.startswith("arodonata")
+                    has_no_changes_or_locks = (
+                        int(sess_obj.get("changes") or 0) == 0 and int(sess_obj.get("locks") or 0) == 0
+                    )
+                    if not (is_arodonata_owned and has_no_changes_or_locks):
+                        continue
+                    cached_entry = cached_by_uid.get(target_uid)
+                    if cached_entry is not None:
+                        if self._login_coordinator.is_sid_entry_fresh(cached_entry):
                             continue
-                        cached_entry = cached_by_uid.get(target_uid)
-                        if cached_entry is not None:
-                            if self._login_coordinator.is_sid_entry_fresh(cached_entry):
-                                continue
-                            if cached_entry.auth_identity != identity:
-                                continue
-                        logger.debug(
-                            f"Discarding stale session uid={target_uid} on '{mgmt_name}:{dom_key}'.",
+                        if cached_entry.auth_identity != identity:
+                            continue
+                    logger.debug(
+                        f"Discarding stale session uid={target_uid} on '{mgmt_name}:{dom_key}'.",
+                        mgmt_name=mgmt_name,
+                        domain=dom_key,
+                        session_uid=target_uid,
+                    )
+                    try:
+                        async with self._rate_limiter.slot(mds_ip):
+                            await self._transport.execute(
+                                pinned_ip,
+                                "discard",
+                                {"uid": target_uid},
+                                port=port,
+                                sid=sid,
+                                timeout=self._settings.api_timeout,
+                                tls_identity_host=tls_identity_host,
+                            )
+                    except ServerIdentityError:
+                        raise
+                    except (TransportError, ApiTimeoutError, RateLimitTimeoutError) as exc:
+                        logger.warning(
+                            f"Failed to discard stale session uid={target_uid} on '{mgmt_name}:{dom_key}': "
+                            f"{redact_sid(str(exc), (sid,))}",
                             mgmt_name=mgmt_name,
                             domain=dom_key,
                             session_uid=target_uid,
                         )
-                        try:
-                            async with self._rate_limiter.slot(mds_ip):
-                                await self._transport.execute(
-                                    pinned_ip,
-                                    "discard",
-                                    {"uid": target_uid},
-                                    port=port,
-                                    sid=sid,
-                                    timeout=self._settings.api_timeout,
-                                    tls_identity_host=tls_identity_host,
-                                )
-                        except ServerIdentityError:
-                            raise
-                        except (TransportError, ApiTimeoutError, RateLimitTimeoutError) as exc:
-                            logger.warning(
-                                f"Failed to discard stale session uid={target_uid} on '{mgmt_name}:{dom_key}': "
-                                f"{redact_sid(str(exc), (sid,))}",
-                                mgmt_name=mgmt_name,
-                                domain=dom_key,
-                                session_uid=target_uid,
-                            )
-                            continue
-                        if cached_entry is not None:
-                            logged_out = False
-                            if cached_entry.sid:
-                                try:
-                                    logged_out = await self._login_coordinator.logout_sid(
-                                        cached_entry.mgmt_name,
-                                        cached_entry.sid,
-                                        server_ip=cached_entry.server_ip,
-                                    )
-                                except ServerIdentityError:
-                                    raise
-                                except Exception:
-                                    logged_out = False
-                            if not logged_out:
-                                await self._cache.evict_sid(
+                        continue
+                    if cached_entry is not None:
+                        logged_out = False
+                        if cached_entry.sid:
+                            try:
+                                logged_out = await self._login_coordinator.logout_sid(
                                     cached_entry.mgmt_name,
-                                    cached_entry.domain_name,
-                                    auth_identity=cached_entry.auth_identity,
-                                    row_id=cached_entry.id or None,
+                                    cached_entry.sid,
+                                    server_ip=cached_entry.server_ip,
                                 )
-                return True
+                            except ServerIdentityError:
+                                raise
+                            except Exception:
+                                logged_out = False
+                        if not logged_out:
+                            await self._cache.evict_sid(
+                                cached_entry.mgmt_name,
+                                cached_entry.domain_name,
+                                auth_identity=cached_entry.auth_identity,
+                                row_id=cached_entry.id or None,
+                            )
 
-            err_text = redact_sid(res.error_message or f"HTTP {res.status_code}", (sid,))
+                if new_unique == 0:
+                    logger.warning(
+                        f"Session cleanup truncated on '{mgmt_name}:{dom_key}': duplicate show-sessions page at offset {offset}.",
+                        mgmt_name=mgmt_name,
+                        domain=dom_key,
+                        offset=offset,
+                    )
+                    return False
+
+                offset += len(sessions_list)
+                raw_total = res.data.get("total")
+                total_sessions = (
+                    int(raw_total)
+                    if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0
+                    else None
+                )
+                if total_sessions is not None:
+                    if offset >= total_sessions:
+                        return True
+                elif len(sessions_list) < page_limit:
+                    return True
+
             logger.warning(
-                f"Session cleanup aborted on '{mgmt_name}:{dom_key}': show-sessions failed ({err_text}).",
+                f"Session cleanup truncated on '{mgmt_name}:{dom_key}': reached {max_cleanup_pages}-page ceiling at offset {offset}.",
                 mgmt_name=mgmt_name,
                 domain=dom_key,
-                error_code=res.error_code,
+                offset=offset,
             )
             return False
         finally:

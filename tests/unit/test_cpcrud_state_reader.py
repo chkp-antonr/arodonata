@@ -241,10 +241,28 @@ async def test_hybrid_state_reader_uses_cache_when_stamp_matches_and_falls_back_
             )
         ]
     )
+    global_stamp = DomainStamp(
+        mgmt_name="mds1",
+        domain_name="Global",
+        last_session_uid="sess-pub-100",
+        last_published_at=pub_at,
+        readable=True,
+    )
     await cache.upsert_sync_state(
         DomainSyncState(
             mgmt_name="mds1",
             domain_name="Corp",
+            scope="objects",
+            item_type="host",
+            last_session_uid="sess-pub-100",
+            last_published_at=pub_at,
+            status="ok",
+        )
+    )
+    await cache.upsert_sync_state(
+        DomainSyncState(
+            mgmt_name="mds1",
+            domain_name="Global",
             scope="objects",
             item_type="host",
             last_session_uid="sess-pub-100",
@@ -265,7 +283,11 @@ async def test_hybrid_state_reader_uses_cache_when_stamp_matches_and_falls_back_
         )
     )
 
-    reader = HybridStateReader(api=api, cache=cache, domain_stamps={stamp.key: stamp})
+    reader = HybridStateReader(
+        api=api,
+        cache=cache,
+        domain_stamps={stamp.key: stamp, global_stamp.key: global_stamp},
+    )
 
     # 1. Host slice matches stamp -> served from SQLite cache with ZERO live API calls
     host = await reader.get_object_by_name("mds1", "Corp", "host", "cached-host-1")
@@ -825,5 +847,172 @@ async def test_hybrid_state_reader_ipv6_value_lookups_and_mask_validation() -> N
         r_hit = await reader.find_address_range_by_bounds("mds1", "Corp", "2001:0DB8::10", "2001:0db8::20")
         assert [r.name for r in r_hit] == ["Rng6_1"]
         assert api.query_payloads[-1]["filter"] == "2001:db8::10"
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-029-1")
+@pytest.mark.asyncio
+async def test_mdsm_global_value_conflict_parity_and_cold_cache_global_virtual_overlay() -> None:
+    """SCN-CPCRUD-029-1: Value-conflict checks include fresh Global rows; stale Global falls back live; cold cache honors Global virtuals."""
+    from arodonata.cpcrud.models import Outcome
+    from arodonata.cpcrud.planner import Planner
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = ReaderFakeApi()
+    pub_at = datetime(2026, 10, 24, 8, 0, 0)
+
+    try:
+        # 1. Seed BOTH Corp and Global fresh caches; Global owns inherited host & TCP service
+        await cache.upsert_objects(
+            [
+                CPObject(
+                    mgmt_name="mds1",
+                    domain_name="Global",
+                    original_domain="Global",
+                    uid="g-host-1",
+                    name="Global_Host_1",
+                    type="host",
+                    ipv4_address="10.90.1.5",
+                )
+            ]
+        )
+        await cache.upsert_services(
+            [
+                CPService(
+                    mgmt_name="mds1",
+                    domain_name="Global",
+                    original_domain="Global",
+                    uid="g-svc-8443",
+                    name="Global_SVC_8443",
+                    type="service-tcp",
+                    port="8443",
+                    protocol="tcp",
+                )
+            ]
+        )
+        for dom_n in ("Corp", "Global"):
+            for scope, itype in (("objects", "host"), ("services", "service-tcp")):
+                await cache.upsert_sync_state(
+                    DomainSyncState(
+                        mgmt_name="mds1",
+                        domain_name=dom_n,
+                        scope=scope,  # type: ignore[arg-type]
+                        item_type=itype,
+                        last_session_uid="sess-pub-100",
+                        last_published_at=pub_at,
+                        status="ok",
+                    )
+                )
+
+        stamps = {
+            "mds1:Corp": DomainStamp(
+                mgmt_name="mds1", domain_name="Corp", last_session_uid="sess-pub-100", last_published_at=pub_at
+            ),
+            "mds1:Global": DomainStamp(
+                mgmt_name="mds1", domain_name="Global", last_session_uid="sess-pub-100", last_published_at=pub_at
+            ),
+        }
+        reader = HybridStateReader(api=api, cache=cache, domain_stamps=stamps)
+
+        hosts = await reader.find_host_by_ip("mds1", "Corp", "10.90.1.5")
+        assert [h.name for h in hosts] == ["Global_Host_1"]
+        svcs = await reader.find_service_by_port("mds1", "Corp", "service-tcp", "8443")
+        assert [s.name for s in svcs] == ["Global_SVC_8443"]
+        assert api.calls == []
+        assert api.queries == []
+
+        # Planner reuse on inherited Global IP conflict with zero live API queries for hosts
+        orig_api_call = api.api_call
+
+        async def _planner_api_call(
+            mgmt_name: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            **kw: Any,
+        ) -> Any:
+            if command == "show-last-published-session":
+                return ApiCallResult(
+                    success=True,
+                    data={"uid": "sess-pub-100", "publish-time": {"iso-8601": "2026-10-24T08:00:00Z"}},
+                )
+            return await orig_api_call(mgmt_name, command, payload, **kw)
+
+        api.api_call = _planner_api_call  # type: ignore[method-assign]
+        planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")
+        plan = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "on_ip_conflict": "reuse",
+                "objects": [{"type": "host", "name": "Local_Alias_1", "ipv4-address": "10.90.1.5"}],
+            }
+        )
+        assert plan.actions[0].outcome == Outcome.REUSE
+        assert plan.actions[0].resolved_name == "Global_Host_1"
+        assert api.queries == []
+
+        # 2. Stale Global host slice while Corp remains fresh -> falls back to live show-objects
+        await cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Global",
+                scope="objects",
+                item_type="host",
+                last_session_uid="sess-old-001",
+                last_published_at=pub_at,
+                status="ok",
+            )
+        )
+
+        async def _live_show_objects(
+            mgmt_name: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            domain: str | None = None,
+            **_kw: Any,
+        ) -> ApiQueryResult:
+            if command == "show-objects" and (payload or {}).get("filter") == "10.90.2.5":
+                return ApiQueryResult(
+                    success=True,
+                    objects=[
+                        {
+                            "uid": "g-live-2",
+                            "name": "Global_Live_Host",
+                            "type": "host",
+                            "ipv4-address": "10.90.2.5",
+                            "domain": {"name": "Global", "domain-type": "global domain"},
+                        }
+                    ],
+                )
+            return ApiQueryResult(success=True, objects=[])
+
+        api.api_query = _live_show_objects  # type: ignore[method-assign]
+        reader2 = HybridStateReader(api=api, cache=cache, domain_stamps=stamps)
+        live_hosts = await reader2.find_host_by_ip("mds1", "Corp", "10.90.2.5")
+        assert [h.name for h in live_hosts] == ["Global_Live_Host"]
+
+        # 3. Cold cache local lookups resolve newly recorded Global virtual entities
+        cold_reader = HybridStateReader(api=api, cache=cache, domain_stamps={})
+        cold_reader.record_virtual_object(
+            CPObject(
+                mgmt_name="mds1",
+                domain_name="Global",
+                original_domain="Global",
+                uid="v-glob-1",
+                name="V_Global_Host",
+                type="host",
+                ipv4_address="10.90.3.5",
+            )
+        )
+        v_by_name = await cold_reader.get_object_by_name("mds1", "Corp", "host", "V_Global_Host")
+        assert v_by_name is not None and v_by_name.uid == "v-glob-1"
+        v_by_uid = await cold_reader.get_object_by_uid("mds1", "Corp", "host", "v-glob-1")
+        assert v_by_uid is not None and v_by_uid.name == "V_Global_Host"
+        v_by_ip = await cold_reader.find_host_by_ip("mds1", "Corp", "10.90.3.5")
+        assert [h.name for h in v_by_ip] == ["V_Global_Host"]
     finally:
         await db.close()

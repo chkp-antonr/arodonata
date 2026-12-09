@@ -8,11 +8,13 @@ from collections.abc import Sequence
 from fnmatch import fnmatchcase
 from typing import Any, Literal
 
+from arodonata.core.errors import ValidationError
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import (
     APPLICATION_SITE_OBJECT_TYPES,
     DEFAULT_OBJECT_TYPES,
     CacheMode,
+    expand_asset_types,
     partition_entity_types,
 )
 from arodonata.core.models.objects import CPObject, GroupMembershipNode, SearchResult
@@ -24,6 +26,30 @@ from arodonata.core.primitives import (
     object_ip_bounds,
 )
 from arodonata.core.services.object_service import ObjectService
+
+_DEFAULT_MAX_CACHE_SCAN_ROWS: int = 100_000
+
+
+def _resolve_max_cache_scan_rows(svc: Any) -> int:
+    """Resolve the configured local cache scan safety cap from `SearchService` or its `ObjectService` settings."""
+    settings = getattr(svc, "_settings", None)
+    if settings is None:
+        settings = getattr(getattr(svc, "_object_service", None), "_settings", None)
+    raw = getattr(settings, "max_cache_scan_rows", None)
+    if isinstance(raw, int) and raw >= 1:
+        return raw
+    return _DEFAULT_MAX_CACHE_SCAN_ROWS
+
+
+def _enforce_scan_cap(rows: Sequence[Any], cap: int, *, entity_label: str) -> None:
+    """Fail closed with an actionable `ValidationError` when a local cache scan exceeds `cap`."""
+    if len(rows) > cap:
+        raise ValidationError(
+            f"Local cache scan for {entity_label} exceeded max_cache_scan_rows ({cap}). "
+            "Narrow your query with mgmt_name, domain/domains, types, or asset filters "
+            "(or raise ARODONATA_MAX_CACHE_SCAN_ROWS)."
+        )
+
 
 SearchTermKind = Literal["ipv4", "ipv6", "cidr", "range", "wildcard", "uid", "name"]
 
@@ -388,6 +414,9 @@ async def search_objects_impl(
 
     domain_list = normalize_str_sequence(domains) if domains is not None else None
     want_global = include_global or (domain_list is not None and "Global" in domain_list)
+    cache_domain_filter = domain_list[0] if domain_list and len(domain_list) == 1 else None
+    cache_domains_filter = domain_list if (domain_list is not None and len(domain_list) != 1) else None
+    scan_cap = _resolve_max_cache_scan_rows(svc)
 
     part = partition_entity_types(types, expand_gateway_family=True)
     if part.is_explicit_empty:
@@ -423,7 +452,21 @@ async def search_objects_impl(
                 cache_ttl=cache_ttl,
             )
 
-        all_cached = await svc._cache.get_objects(mgmt_name=mgmt_name)
+        push_obj_types: list[str] | None = None
+        if obj_types is not None:
+            if max_depth > 0:
+                push_obj_types = list(dict.fromkeys([*sync_types, "group-with-exclusion"]))
+            else:
+                push_obj_types = list(obj_types)
+
+        all_cached = await svc._cache.get_objects(
+            mgmt_name=mgmt_name,
+            domain_name=cache_domain_filter,
+            domains=cache_domains_filter,
+            types=push_obj_types,
+            limit=scan_cap + 1,
+        )
+        _enforce_scan_cap(all_cached, scan_cap, entity_label="objects")
         if domain_list is not None:
             dom_set = set(domain_list)
             all_cached = [o for o in all_cached if o.domain_name in dom_set]
@@ -455,7 +498,15 @@ async def search_objects_impl(
                 mode=cache_mode,
                 cache_ttl=cache_ttl,
             )
-        cached_assets = await svc._cache.get_assets(mgmt_name=mgmt_name)
+        push_asset_types = expand_asset_types(part.asset_types) if part.asset_types else None
+        cached_assets = await svc._cache.get_assets(
+            mgmt_name=mgmt_name,
+            domain_name=cache_domain_filter,
+            domains=cache_domains_filter,
+            types=push_asset_types,
+            limit=scan_cap + 1,
+        )
+        _enforce_scan_cap(cached_assets, scan_cap, entity_label="assets")
         if domain_list is not None:
             dom_set = set(domain_list)
             cached_assets = [a for a in cached_assets if a.domain_name in dom_set]
@@ -487,8 +538,12 @@ async def search_objects_impl(
                 )
             cached_groups = await svc._cache.get_objects(
                 mgmt_name=mgmt_name,
+                domain_name=cache_domain_filter,
+                domains=cache_domains_filter,
                 types=["group", "group-with-exclusion"],
+                limit=scan_cap + 1,
             )
+            _enforce_scan_cap(cached_groups, scan_cap, entity_label="objects")
             if domain_list is not None:
                 dom_set = set(domain_list)
                 cached_groups = [o for o in cached_groups if o.domain_name in dom_set]

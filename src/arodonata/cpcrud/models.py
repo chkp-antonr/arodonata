@@ -56,6 +56,8 @@ class DomainStamp(BaseModel):
     def model_post_init(self, __context: Any) -> None:
         self.last_published_at = to_naive_utc(self.last_published_at)
         self.captured_at = to_naive_utc(self.captured_at) or utc_now()
+        if self.error:
+            self.error = redact_sid(self.error)
 
     @property
     def key(self) -> str:

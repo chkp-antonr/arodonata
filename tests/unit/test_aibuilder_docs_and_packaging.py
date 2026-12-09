@@ -654,3 +654,68 @@ def test_arodonata_skill_force_reinstall_over_existing_symlink(tmp_path: Path) -
     assert main(["install", "--project", str(proj), "--target", "claude", "--mode", "symlink", "--force"]) == 0
     assert sym_dest.is_symlink()
     assert (src_dir / "SKILL.md").read_text(encoding="utf-8") == orig_skill_md
+
+
+@pytest.mark.spec("SCN-ITEST-026-2")
+def test_docs_table_counts_mcp_tools_governance_and_middleware_parity() -> None:
+    """SCN-ITEST-026-2: Docs, table counts, MCP tool counts, AGENTS.md CI commands, and bundles stay in sync."""
+    from arodonata.adapters.storage.tables import ARODONATA_TABLE_NAMES
+
+    assert len(ARODONATA_TABLE_NAMES) == 18
+    assert "arodonata_topology_network_exclusions" in ARODONATA_TABLE_NAMES
+
+    pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    project_version = str(pyproject_data["project"]["version"])
+    assert arodonata.__version__ == project_version
+
+    capabilities_text = (REPO_ROOT / "docs" / "CAPABILITIES.md").read_text(encoding="utf-8")
+    assert f"**Version:** {project_version}" in capabilities_text
+
+    table_count_docs = (
+        "docs/architecture/database-schema.md",
+        "docs/CAPABILITIES.md",
+        "README.md",
+        "docs/index.md",
+        "docs/architecture/index.md",
+        "docs/getting-started/first-script.md",
+        "mkdocs.yml",
+    )
+    stale_table_pattern = re.compile(r"\b17(?!\.)\b[^\n]{0,30}(?:`?arodonata_|[Tt]ables)")
+    for rel_path in table_count_docs:
+        body = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        assert not stale_table_pattern.search(body), f"Stale 17-table reference in {rel_path}"
+        assert "18" in body, f"Missing 18-table count in {rel_path}"
+
+    schema_doc = (REPO_ROOT / "docs" / "architecture" / "database-schema.md").read_text(encoding="utf-8")
+    assert "#### 18. `arodonata_topology_network_exclusions`" in schema_doc
+
+    mcp_tools_dir = REPO_ROOT / "src" / "arodonata" / "mcp" / "tools"
+    cpcrud_tools = 0
+    core_tools = 0
+    for tool_file in sorted(mcp_tools_dir.glob("*.py")):
+        count = len(re.findall(r"^\s*@server\.tool\(", tool_file.read_text(encoding="utf-8"), re.MULTILINE))
+        if tool_file.name == "cpcrud.py":
+            cpcrud_tools += count
+        else:
+            core_tools += count
+    assert core_tools == 15
+    assert cpcrud_tools == 5
+    assert core_tools + cpcrud_tools == 20
+
+    for rel_path in ("docs/CAPABILITIES.md", "docs/index.md", "docs/mcp/index.md"):
+        body = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        assert "13 cache-aligned core tools" not in body, f"Stale 13-tool claim in {rel_path}"
+        assert "15 cache-aligned core tools" in body, f"Missing 15-tool claim in {rel_path}"
+
+    agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "openspec validate --all --strict --no-interactive" in agents_text
+    assert (
+        "git diff --exit-code docs-notebooklm plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references"
+        in agents_text
+    )
+
+    security_text = (REPO_ROOT / "src" / "arodonata" / "mcp" / "security.py").read_text(encoding="utf-8")
+    api_ref_bundle = (REPO_ROOT / "docs-notebooklm" / "02-api-reference.md").read_text(encoding="utf-8")
+    for text in (security_text, api_ref_bundle):
+        assert "MCPClientIdContextMiddleware" not in text
+        assert "MCPBearerAuthMiddleware" in text

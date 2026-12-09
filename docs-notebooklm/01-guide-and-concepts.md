@@ -11,7 +11,7 @@ This document is the consolidated narrative guide to **Arodonata v2 (`2.7.7`)**:
 
 # Arodonata v2
 
-**Arodonata v2 (`2.0.0`)** is an async-first Python 3.13+ library, declarative Policy-as-Code (`CPCRUD`) engine, auditable change report generator, and Streamable-HTTP Model Context Protocol (MCP) server for Check Point Security Management and Multi-Domain Security Management (MDSM).
+**Arodonata v2 (`2.7.7`)** is an async-first Python 3.13+ library, declarative Policy-as-Code (`CPCRUD`) engine, auditable change report generator, and Streamable-HTTP Model Context Protocol (MCP) server for Check Point Security Management and Multi-Domain Security Management (MDSM).
 
 > **Looking for Arodonata v1 (`1.16.0`)?**
 > Legacy v1 remains frozen in this repository on branch [`master_v1`](https://github.com/chkp-antonr/arodonata/tree/master_v1) and tag [`v1.16.0`](https://github.com/chkp-antonr/arodonata/releases/tag/v1.16.0). All new projects and downstream integrations should target **Arodonata v2**.
@@ -47,14 +47,14 @@ asyncio.run(main())
 | Capability | Primary Entry Point | Description |
 | --- | --- | --- |
 | **Unified Async Facade** | `ArodonataClient` | Single composition root wiring transport, SQL cache, distributed locks, rulebase numbering, CPCRUD, and change reports |
-| **Database-Backed Cache** | `DatabaseManager`, `SqlCacheAdapter` | 17 `arodonata_*`-prefixed SQLModel tables on PostgreSQL (`asyncpg`) or SQLite (`aiosqlite`) with SHA-256 auto-migration and cross-process locks |
+| **Database-Backed Cache** | `DatabaseManager`, `SqlCacheAdapter` | 18 `arodonata_*`-prefixed SQLModel tables on PostgreSQL (`asyncpg`) or SQLite (`aiosqlite`) with SHA-256 auto-migration and cross-process locks |
 | **Smart & Incremental Sync** | `refresh_objects`, `stream_refresh_*` | Four cache modes (`cache`, `smart`, `smart-fast`, `force`) with `show-changes` incremental diffs and parallel per-MDS-member execution |
 | **Search & Aggregation** | `search_objects`, `query_objects` | IP/CIDR/range/wildcard/exact search with recursive group membership traversal and SQL-free cross-domain aggregation (`list`, `count`, `describe`) |
-| **Rulebase Introspection** | `get_package_rulebase`, `filter_rulebase` | Normalized 6-table rulebase cache with exact SmartConsole hierarchical numbering (`1`, `2.1`, `3`), reverse UID lookup (`locate_rules`), and local filtering |
+| **Rulebase Introspection** | `get_package_rulebase`, `filter_rulebase` | Normalized 7-table rulebase cache with exact SmartConsole hierarchical numbering (`1`, `2.1`, `3`), reverse UID lookup (`locate_rules`), and local filtering |
 | **Session Isolation & Overlay** | `client.write_session(...)` | Shared read-only `arodonata_sid_cache` sessions vs isolated `WriteSession` with `contextvars`-scoped `SessionOverlay` (read-your-own-writes before publish) |
 | **Declarative CPCRUD** | `client.cpcrud` (`CPCRUDService`) | Offline JSON Schema validation, `HybridStateReader`, two-axis conflict policies (`on_name_conflict` × `on_ip_conflict`), staleness guard (`DomainStamp`), and rollback (`inverse`) |
 | **Auditable Change Reports** | `build_change_report` | Collects object and rule diffs across sessions or date ranges (`SessionScope`, `RangeScope`) and renders self-contained HTML, Markdown, and JSON |
-| **Consolidated MCP Server** | `arodonata-mcp`, `create_mcp_server` | Streamable-HTTP MCP server exposing 13 cache-aligned core tools + 5 tamper-proof HMAC-signed CPCRUD tools for AI agents and FastAPI host apps |
+| **Consolidated MCP Server** | `arodonata-mcp`, `create_mcp_server` | Streamable-HTTP MCP server exposing 15 cache-aligned core tools + 5 tamper-proof HMAC-signed CPCRUD tools for AI agents and FastAPI host apps |
 | **Observability & Security** | `@traced`, `redact_sid`, `TrustPolicy` | Provider-agnostic OpenTelemetry spans (`arlogi[otel]`), TOFU/pinned TLS fingerprint verification, and automatic `sid`/secret redaction everywhere |
 
 ## Documentation Map
@@ -63,7 +63,7 @@ asyncio.run(main())
 - **Downstream Integration Contract**: [Capabilities & Integration Guide (`CAPABILITIES.md`)](CAPABILITIES.md) — mandatory reading for host applications (e.g., FPCR v2).
 - **Architecture Deep Dives**:
   - [Architecture Overview](architecture/index.md) & [Hexagonal Ports & Adapters](architecture/ports-and-adapters.md)
-  - [Database Schema Reference (17 `arodonata_*` Tables)](architecture/database-schema.md)
+  - [Database Schema Reference (18 `arodonata_*` Tables)](architecture/database-schema.md)
   - [Caching, Incremental Sync & Search](architecture/caching-and-sync.md)
   - [Sessions, MDSM & `SessionOverlay`](architecture/sessions-and-mdm.md)
   - [CPCRUD Engine Internals](architecture/cpcrud.md)
@@ -153,7 +153,7 @@ Every interaction in Arodonata v2 goes through [`ArodonataClient`](../architectu
 
 When you enter `async with ArodonataClient() as client:`, Arodonata automatically:
 
-1. Verifies and migrates the 17 `arodonata_*` tables in your SQLite or PostgreSQL database (`DatabaseManager.initialize()`).
+1. Verifies and migrates the 18 `arodonata_*` tables in your SQLite or PostgreSQL database (`DatabaseManager.initialize()`).
 2. Schedules non-blocking cleanup of any orphaned idle Arodonata read sessions (`changes == 0` and `locks == 0`).
 3. Disposes owned connections cleanly on exit (preserving persistent `arodonata_sid_cache` rows across CLI runs when using a file-backed SQLite or PostgreSQL database).
 
@@ -337,7 +337,7 @@ await client.discard_staged_session("mdsm-prod", "Domain4", session_uid=staged.s
 
 # Arodonata v2: Capabilities & Downstream Integration Guide
 
-**Version:** 2.0.0 · **Status:** Canonical Architecture Specification · **Date:** October 2026
+**Version:** 2.7.7 · **Status:** Canonical Architecture Specification · **Date:** December 2026
 
 ## 1. Executive Summary & Architectural Role
 
@@ -346,13 +346,13 @@ await client.discard_staged_session("mdsm-prod", "Domain4", session_uid=staged.s
 In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, and AI agent platforms), **Arodonata acts as the single authoritative engine for all Check Point interactions**:
 
 - Native `aiohttp` transport, post-handshake SHA-256 certificate verification (`pinned`, `tofu`, `lab-memory`), per-MDS-member rate limiting, and `70s` login throttle recovery (`LoginGate`).
-- Database-backed caching across **17 `arodonata_*`-prefixed SQLModel tables** (PostgreSQL `asyncpg` and SQLite `aiosqlite`) with SHA-256 schema hash auto-migration, naive UTC timestamp uniformity (`tzinfo=None`), and distributed locks (`arodonata_distributed_locks`).
+- Database-backed caching across **18 `arodonata_*`-prefixed SQLModel tables** (PostgreSQL `asyncpg` and SQLite `aiosqlite`) with SHA-256 schema hash auto-migration, naive UTC timestamp uniformity (`tzinfo=None`), and distributed locks (`arodonata_distributed_locks`).
 - Incremental (`show-changes`) and full synchronization across domains, objects, services, assets (gateways/clusters/VSX), and rulebases with typed streaming progress events (`SyncProgressEvent`).
 - Isolated write sessions (`WriteSession`) with `contextvars`-bound `SessionOverlay` for read-your-own-writes isolation prior to `publish`.
 - Declarative Policy-as-Code (`CPCRUDService`): offline JSON Schema validation, `HybridStateReader`, two-axis conflict policies (`NameConflictPolicy` × `IpConflictPolicy`), dual-stack and IPv6 object/service/NAT (`nat64`/`nat46`) planning, pre-publish staleness verification (`DomainStamp`), staged session handoff (`take-over-session`), compensating rollback generation (`inverse`), and full lifecycle support for IPv4/IPv6 network objects, services (`service-tcp`, `service-udp`, `service-icmp`, `service-icmp6`), `application-site` custom URL/regex objects, groups, and rules.
 - Normalized 7-table rulebase cache with exact SmartConsole hierarchical rule numbering (`1`, `2.1`, `3`), reverse UID lookup (`locate_rules`), and local IPv4/IPv6/ICMP/ICMPv6 rulebase filtering (`filter_rulebase`, including `output_format="cpcrud"`).
 - Auditable change evidence collection and offline multi-format rendering (`HTML`, `Markdown`, `JSON`).
-- Consolidated Model Context Protocol (`arodonata.mcp`) server with 13 cache-aligned core tools and 5 tamper-proof HMAC-signed CPCRUD tools.
+- Consolidated Model Context Protocol (`arodonata.mcp`) server with 15 cache-aligned core tools and 5 tamper-proof HMAC-signed CPCRUD tools (20 total).
 
 ### Core Architectural Principle for Downstream Consumers
 
@@ -384,7 +384,7 @@ In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, 
 Host applications (such as FastAPI backends using SQLAlchemy/SQLModel) can pass their existing `AsyncEngine` directly to `ArodonataClient(engine=host_engine)`.
 
 - **Non-Destructive Ownership (`owns_engine=False`)**: When an external `AsyncEngine` is passed, `await client.close()` closes Arodonata's HTTP transport and background tasks **without** disposing the host application's `AsyncEngine`.
-- **Strict Table Namespace Isolation (`arodonata_*`)**: All 17 Arodonata tables are prefixed with `arodonata_` (`ARODONATA_TABLE_NAMES`). `DatabaseManager.initialize()` inspects and migrates only `arodonata_*` tables, completely ignoring any host application tables registered in `SQLModel.metadata` (even if the host app has tables named `assets`, `domains`, or `distributed_locks`).
+- **Strict Table Namespace Isolation (`arodonata_*`)**: All 18 Arodonata tables are prefixed with `arodonata_` (`ARODONATA_TABLE_NAMES`). `DatabaseManager.initialize()` inspects and migrates only `arodonata_*` tables, completely ignoring any host application tables registered in `SQLModel.metadata` (even if the host app has tables named `assets`, `domains`, or `distributed_locks`).
 - **Naive UTC Timestamp Uniformity**: All Arodonata models and database columns use naive UTC (`DateTime(timezone=False)`, `tzinfo=None` via `to_naive_utc()` and `utc_now()`), eliminating `asyncpg` offset-naive vs offset-aware `DataError` crashes on PostgreSQL.
 
 ```python
@@ -502,7 +502,7 @@ flowchart TB
     subgraph External["External Systems"]
         MDSM["Check Point SMS / MDSM Clusters (HTTPS Web API)"]
         Gateways["Check Point Gateways / VSX (SSH / cprid run-script)"]
-        SQL[("PostgreSQL (asyncpg) / SQLite (aiosqlite)\n17 arodonata_* Tables")]
+        SQL[("PostgreSQL (asyncpg) / SQLite (aiosqlite)\n18 arodonata_* Tables")]
     end
 
     SDK --> Client
@@ -538,7 +538,7 @@ flowchart TB
    - Business logic depends exclusively on typed Python `Protocol` interfaces (`ApiPort`, `CachePort`, `LockPort`, `AuthProvider`, `GatewayCliPort`).
    - Core modules never import `aiohttp`, `asyncpg`, `aiosqlite`, or HTTP transport primitives directly.
 2. **Database-First Synchronization & Multi-Worker Coordination**:
-   - All cached state lives in **17 `arodonata_*` SQLModel tables** ([Database Schema Reference](database-schema.md)).
+   - All cached state lives in **18 `arodonata_*` SQLModel tables** ([Database Schema Reference](database-schema.md)).
    - Schema initialization is serialized across worker processes (`pg_advisory_xact_lock` on PostgreSQL, `BEGIN IMMEDIATE` on SQLite) and tracked by SHA-256 metadata digest in `arodonata_schema_version`.
    - `arodonata_distributed_locks` coordinates cross-process critical sections with automatic background heartbeat renewal across domain syncs, domain list discovery, `LoginGate` serialization, and distributed `RateLimiter` slots.
 3. **Strict Read vs Write Session Separation**:
@@ -664,9 +664,9 @@ client = ArodonataClient(
 
 *(source: `docs/architecture/database-schema.md`)*
 
-# Database Schema Reference (17 `arodonata_*` Tables)
+# Database Schema Reference (18 `arodonata_*` Tables)
 
-Arodonata v2 persists all cached topology, shared sessions, distributed locks, objects, services, gateway/VSX assets, gateway topology intervals, administrator topology annotations, and normalized policy rulebases across **17 SQLModel tables** defined in `src/arodonata/adapters/storage/tables.py` (`ARODONATA_TABLE_NAMES`).
+Arodonata v2 persists all cached topology, shared sessions, distributed locks, objects, services, gateway/VSX assets, gateway topology intervals, administrator topology annotations, topology network exclusions, and normalized policy rulebases across **18 SQLModel tables** defined in `src/arodonata/adapters/storage/tables.py` (`ARODONATA_TABLE_NAMES`).
 
 Both **PostgreSQL (`postgresql+asyncpg://`)** and **SQLite (`sqlite+aiosqlite://`)** are first-class supported backends.
 
@@ -677,11 +677,11 @@ Both **PostgreSQL (`postgresql+asyncpg://`)** and **SQLite (`sqlite+aiosqlite://
 Arodonata v2 is engineered to share a single database and `SQLModel.metadata` registry safely with host applications (such as **FPCR v2**):
 
 1. **Strict `arodonata_` Table Namespace (`ARODONATA_TABLE_NAMES`)**:
-   - Every table owned by Arodonata is prefixed with `arodonata_` (all 17 tables in `ARODONATA_TABLE_NAMES`).
+   - Every table owned by Arodonata is prefixed with `arodonata_` (all 18 tables in `ARODONATA_TABLE_NAMES`).
    - `DatabaseManager.initialize()` inspects and migrates **only** tables in `ARODONATA_TABLE_NAMES`. Any host application tables in the same database or `SQLModel.metadata` (such as a host app's own `assets`, `domains`, or `sid_cache` table) are never touched, altered, or dropped.
 2. **SHA-256 Schema Hash Auto-Migration (`arodonata_schema_version`)**:
-   - `DatabaseManager` computes a deterministic SHA-256 digest (`compute_schema_hash()`) over the table names, column names, SQL types, primary keys, nullability, and indexes of all 17 `arodonata_*` tables.
-   - If the current `schema_hash` is already recorded in `arodonata_schema_version` and all 17 tables exist, startup skips column inspection and completes rapidly.
+   - `DatabaseManager` computes a deterministic SHA-256 digest (`compute_schema_hash()`) over the table names, column names, SQL types, primary keys, nullability, and indexes of all 18 `arodonata_*` tables.
+   - If the current `schema_hash` is already recorded in `arodonata_schema_version` and all 18 tables exist, startup skips column inspection and completes rapidly.
    - When the schema evolves, `_is_table_schema_incompatible()` checks for breaking structural drift: primary key mismatch, orphaned `NOT NULL` columns lacking defaults, legacy timezone-aware `TIMESTAMPTZ` columns, coarse column type family changes, or tightened/newly added `NOT NULL` columns without defaults. Compatible additions use savepoint-protected (`begin_nested()`) `ALTER TABLE` statements; incompatible cache tables are dropped and recreated before recording the new `schema_hash`.
 3. **Cross-Worker Migration Serialization**:
    - Multi-worker Uvicorn/Gunicorn startups are serialized using `SELECT pg_advisory_xact_lock(...)` on PostgreSQL and `BEGIN IMMEDIATE` on SQLite, with a double-check of `arodonata_schema_version` after acquiring the lock.
@@ -700,7 +700,7 @@ Arodonata v2 is engineered to share a single database and `SQLModel.metadata` re
 
 ---
 
-## 2. Entity-Relationship Diagram (17 Tables)
+## 2. Entity-Relationship Diagram (18 Tables)
 
 ```mermaid
 erDiagram
@@ -837,6 +837,20 @@ erDiagram
         string site
         json custom_metadata
     }
+    arodonata_topology_network_exclusions {
+        string id PK "scope:mgmt_name:domain_name:gw_uid:cidr"
+        string scope "INDEX"
+        string mgmt_name "INDEX"
+        string domain_name "INDEX"
+        string gateway_uid "INDEX"
+        string gateway_name "INDEX"
+        string cidr_or_range "INDEX"
+        bigint ip_first_int "INDEX"
+        bigint ip_last_int "INDEX"
+        boolean enabled "INDEX"
+        string comment
+        datetime updated_at
+    }
     arodonata_rulebase_package_layer {
         string id PK "mgmt_name:domain_name:package_uid:rulebase_type:layer_uid"
         string mgmt_name "INDEX"
@@ -927,6 +941,7 @@ erDiagram
     arodonata_domains ||--o{ arodonata_assets : "contains"
     arodonata_domains ||--o{ arodonata_gateway_topology : "contains"
     arodonata_domains ||--o{ arodonata_topology_annotations : "contains"
+    arodonata_domains ||--o{ arodonata_topology_network_exclusions : "scopes exclusions (or wildcard)"
     arodonata_assets ||--o{ arodonata_gateway_topology : "exposes interface intervals"
     arodonata_domains ||--o{ arodonata_rulebase_package_layer : "contains"
     arodonata_rulebase_package_layer }o--|| arodonata_rulebase_layer : "orders layer"
@@ -949,7 +964,7 @@ Tracks applied SQLModel metadata SHA-256 hashes so workers skip redundant table 
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
-| `schema_hash` | `str` | `PK` | 64-char SHA-256 hex digest of the 17 `arodonata_*` table schemas |
+| `schema_hash` | `str` | `PK` | 64-char SHA-256 hex digest of the 18 `arodonata_*` table schemas |
 | `applied_at` | `datetime` | `NOT NULL` | Naive UTC timestamp when the schema version was applied |
 
 #### 2. `arodonata_distributed_locks` (`DistributedLockRecord`)
@@ -1161,6 +1176,24 @@ Stores persistent administrator overrides (`ignore`, `standby_dynamic`), static-
 | `topology_zone` | `str \| None` | — | Optional zone override (`"internal"`, `"external"`, `"dmz"`) |
 | `zone`, `site`, `comment` | `str` | `NOT NULL` | Organizational zone/site metadata and administrator note |
 | `custom_metadata` | `dict` (JSON) | `NOT NULL` | Extensible JSON metadata exported alongside prefixes (`export_topology_prefixes()`) |
+| `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
+
+#### 18. `arodonata_topology_network_exclusions` (`TopologyNetworkExclusionRecord`)
+
+Stores persistent global or gateway-scoped IPv4 network exclusions (12 columns, 9 indexed fields) used during gateway location matching to ignore lab, documentation, or overlapping overlay CIDRs. Automatically seeded on fresh initialization or incompatible table recreation with RFC 5737 `192.0.2.0/24` (`scope="global"`, `mgmt_name="*"`, `domain_name="*"`, `gateway_uid="*"`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Composite exclusion key scoped by `scope`, `mgmt_name`, `domain_name`, `gateway_uid`, and `cidr_or_range` |
+| `scope` | `str` | `INDEX, NOT NULL` | Exclusion scope (`"global"` or `"gateway"`; default `"global"`) |
+| `mgmt_name` | `str` | `INDEX, NOT NULL` | Target management server or `"*"` wildcard (default `"*"`) |
+| `domain_name` | `str` | `INDEX, NOT NULL` | Target domain name or `"*"` wildcard (default `"*"`) |
+| `gateway_uid` | `str` | `INDEX, NOT NULL` | Target gateway UID or `"*"` wildcard (default `"*"`) |
+| `gateway_name` | `str` | `INDEX, NOT NULL` | Optional target gateway name (`""` when wildcard/unset) |
+| `cidr_or_range` | `str` | `INDEX, NOT NULL` | Excluded IPv4 CIDR or range string |
+| `ip_first_int`, `ip_last_int` | `int` (`BigInteger`) | `INDEX, NOT NULL` | Unsigned 32-bit IPv4 start/end stored as 64-bit integer for portable SQL interval queries |
+| `enabled` | `bool` | `INDEX, NOT NULL` | Whether the exclusion is active (default `True`) |
+| `comment` | `str` | `NOT NULL` | Administrator rationale or seeded default description (`""` default) |
 | `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
 
 
@@ -1447,7 +1480,7 @@ Arodonata v2 includes a production-hardened **Streamable-HTTP Model Context Prot
 
 ## 1. Consolidated Tool Surface Optimization (v2 Architecture)
 
-In Arodonata v2, the MCP tool surface was redesigned and consolidated into **13 cache-aligned core tools** (plus **5 opt-in tamper-proof CPCRUD tools** when `ARODONATA_MCP_CPCRUD=true`).
+In Arodonata v2, the MCP tool surface was redesigned and consolidated into **15 cache-aligned core tools** (plus **5 opt-in tamper-proof CPCRUD tools** when `ARODONATA_MCP_CPCRUD=true`, **20 tools total**).
 
 ### Why We Consolidated the MCP Tools
 
@@ -1472,8 +1505,10 @@ Arodonata v2 solves all three problems with **progressive disclosure**, **multi-
 | **Search & Membership** | `get_group_members` | Expands direct or recursive members of a network `group`, `service-group`, gateway cluster (`member_uids` / `member_asset_ids`), or VSX container (`virtual_system_uids` / `virtual_system_asset_ids`, including cross-domain Virtual Systems) by UID, name, or composite ID |
 | **Policy & Rulebase** | `show_rulebase` | **Catalog + Rulebase Hybrid**: when `package` and `layer` are omitted (or unmatched), returns the domain's cached packages and layers catalog! When specified, evaluates `filter` locally against cached rules/objects/services (`markdown`, `model_friendly`, `raw`, `cpcrud`) or switches to live API when `show_hits` / `cache_mode="live"` is used |
 | **Policy & Rulebase** | `locate_rules` | Resolves rule UIDs or layer UIDs into exact SmartConsole hierarchical rule numbers (`1`, `2.1`) and package/layer paths across a domain |
+| **Gateway Topology** | `locate_gateways` | Matches IP/CIDR targets against cached gateway topology intervals (`arodonata_gateway_topology`), annotations, and network exclusions |
 | **Audit & Compliance** | `change_report` | Collects and renders auditable session change reports (`SessionScope` or `RangeScope`) in `markdown`, `json`, or `html` with full `sid` redaction |
 | **Escape Hatch** | `api_call` | Executes direct Check Point Web API commands (`where-used`, `show-sessions`, `verify-policy`). Enforces a strict read-only command allowlist when `ARODONATA_MCP_ALLOW_WRITE_API=false`, and isolates allowed write calls in a dedicated session |
+| **API Reference** | `api_reference` | Inspects built-in Check Point Management Web API command schemas, required/optional parameters, and examples offline |
 | **Opt-in CPCRUD** | `cpcrud_validate` | Offline JSON Schema validation of declarative CPCRUD templates (`ARODONATA_MCP_CPCRUD=true`) |
 | **Opt-in CPCRUD** | `cpcrud_plan` | Generates a deterministic CPCRUD `Plan` signed with an in-memory **HMAC-SHA256** key (`plan_signature` + `plan_id`) |
 | **Opt-in CPCRUD** | `cpcrud_apply` | Verifies the `plan_id` or HMAC `plan_signature` (rejecting model-forged or modified plans), executes inside an isolated `WriteSession`, and supports staging (`no_publish=True, keep_session=True`) |
@@ -2951,6 +2986,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **examples,deps**: Upgraded `arlogi` to `0.612.3` in `uv.lock` and configured `arlogi.setup_logging(...)` in `examples/01_basic_queries.py` with explicit console formatting options including `show_path` (`ARODONATA_LOG_SHOW_PATH`), type-narrowed `path_position` (`ARODONATA_LOG_PATH_POSITION`: `"right"` | `"above"` | `"below"`), and `path_style="relative"`.
 - **services**: Added `"service-icmp6"` to `DEFAULT_SERVICE_TYPES` so default `refresh_services()` calls synchronize ICMPv6 services alongside `service-tcp`, `service-udp`, `service-icmp`, and `service-group` (`REQ-CACHE-007`).
+- **docs,governance**: Synchronized repository documentation (`database-schema.md` ER diagram + Section 18 for `arodonata_topology_network_exclusions`, `CAPABILITIES.md`, `README.md`, `docs/index.md`, `docs/mcp/index.md`, `AGENTS.md`, `pyproject.toml`, and `docs-notebooklm/*`) with the shipped `18`-table schema, `2.7.7` version, `20`-tool MCP surface (`15` core + `5` CPCRUD), `MCPBearerAuthMiddleware` symbol, and CI quality gates (`REQ-ITEST-026`).
+
+### Fixed
+
+- **transport,sessions**: Preserved bounded read-only retry protection across domain failover and expired-SID retries and enforced streaming response reader caps in `ApiTransport` (`REQ-TRANS-013`), marked incomplete multi-page `show-domains` discovery failed so smart retries are not suppressed, routed explicit customer-domain `keepalive_sid()` via cached active IPs, and paginated `SessionCleaner` beyond 100 sessions (`REQ-SESS-021`).
+- **cache,search**: Fixed multi-MDS `resolve_target_domains()` set-membership checks, added portable race-safe `touch_sync_state_verified()`, pushed filters to SQL with `max_cache_scan_rows` caps and lightweight `list_distinct_object_domains()`, and preserved migrated legacy NULL `arodonata_assets` classification parity with startup backfill (`REQ-CACHE-027`).
+- **topology**: Scoped gateway-filtered `delete_topology_network_exclusions()` to exact `mgmt_name` gateway rows and reseeded defaults on incompatible table recreation, preserved specific `confirmed`/`manual`/`standby_dynamic` overrides alongside gateway-wide `ignore`, and preserved `vsx_bundle_run_failed` error codes across coalesced VSX CLI slices (`REQ-TOPO-028`).
+- **rulebase,cpcrud**: Indexed all distinct-UID layers sharing a name in `rulebase/numbering.py` (`REQ-RULE-015`), enforced fresh `Global` slices and Global virtual overlays on MDSM local CPCRUD lookups, added 1-based integer `RulePosition` placement, replaced `suppress(BaseException)` with `shielded_best_effort()` in `_shielded_discard()`, and guarded prefixed service shorthands (`TCP_` / `UDP_` / `ICMP_` / `ICMP6_`) when paired with `:<Value>` (`REQ-CPCRUD-029`).
+- **mcp,testing**: Isolated warm `include_global=False` MCP queries from stale `Global` sync states, discarded `in_flight_staged_keys` synchronously before awaiting locks on cancellation, routed non-UUID live `show_object` lookups through `show-generic-objects` (`REQ-MCP-022`), and added `application-site-group`/`application-site-category` namespace, `where-used`, unused, and parent `groups` parity to `FileReplayApiMock` (`REQ-ITEST-026`).
+
+### Security
+
+- **tls,storage,sessions**: Validated and symmetrically bound unpinned host/IP TLS counterparts in `tofu`/`lab-memory` modes and validated the nearest existing ancestor directory before `mkdir` for `TrustStore` and SQLite caches (`REQ-TRANS-013`), and failed `login` closed after `request_sent=True` or read-phase timeouts without credential re-transmission (`REQ-SESS-006`, `REQ-SESS-021`).
+- **redaction,mcp**: Enforced uniform `known_sids` redaction across gateway SSH/`cprid` CLI outputs (`REQ-TOPO-028`), rulebase pager `RuntimeError` paths (`REQ-RULE-015`), and `DomainStamp` / staged `show-session {}` provenance errors (`REQ-CPCRUD-029`), plus proportional MCP force-mode fan-out quotas, list caps (`domains <= 50`, `types <= 20`), pre-ownership `cpcrud_staged_session` rejection without live API calls, and active-window-preserving quota eviction (`REQ-MCP-022`).
 
 ## v2.7.7 (2026-12-03)
 

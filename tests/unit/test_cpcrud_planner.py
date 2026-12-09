@@ -161,6 +161,7 @@ async def _seed_fresh_cache(
     objects: list[CPObject] | None = None,
     services: list[CPService] | None = None,
     session_uid: str = "pub-head-1",
+    include_global: bool = True,
 ) -> None:
     pub_at = datetime(2026, 10, 24, 8, 0, 0)
     if objects:
@@ -168,30 +169,32 @@ async def _seed_fresh_cache(
     if services:
         await cache.upsert_services(services)
 
-    for obj_type in ("host", "network", "address-range", "dns-domain", "group", "application-site"):
-        await cache.upsert_sync_state(
-            DomainSyncState(
-                mgmt_name="mds1",
-                domain_name="Corp",
-                scope="objects",
-                item_type=obj_type,
-                last_session_uid=session_uid,
-                last_published_at=pub_at,
-                status="ok",
+    domains_to_seed = ("Corp", "Global") if include_global else ("Corp",)
+    for dom in domains_to_seed:
+        for obj_type in ("host", "network", "address-range", "dns-domain", "group", "application-site"):
+            await cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1",
+                    domain_name=dom,
+                    scope="objects",
+                    item_type=obj_type,
+                    last_session_uid=session_uid,
+                    last_published_at=pub_at,
+                    status="ok",
+                )
             )
-        )
-    for svc_type in ("service-tcp", "service-udp", "service-icmp", "service-icmp6", "service-group"):
-        await cache.upsert_sync_state(
-            DomainSyncState(
-                mgmt_name="mds1",
-                domain_name="Corp",
-                scope="services",
-                item_type=svc_type,
-                last_session_uid=session_uid,
-                last_published_at=pub_at,
-                status="ok",
+        for svc_type in ("service-tcp", "service-udp", "service-icmp", "service-icmp6", "service-group"):
+            await cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1",
+                    domain_name=dom,
+                    scope="services",
+                    item_type=svc_type,
+                    last_session_uid=session_uid,
+                    last_published_at=pub_at,
+                    status="ok",
+                )
             )
-        )
 
 
 @pytest.mark.spec("SCN-CPCRUD-003-1")
@@ -2646,7 +2649,7 @@ async def test_multidomain_plan_isolates_domain_name_resolutions_and_normalizes_
                 ),
             ]
         )
-        for dom_n in ("DomA", "DomB", SYSTEM_DOMAIN_KEY, "Top"):
+        for dom_n in ("DomA", "DomB", SYSTEM_DOMAIN_KEY, "Top", "Global"):
             await cache.upsert_sync_state(
                 DomainSyncState(
                     mgmt_name="mds1",
@@ -3437,5 +3440,80 @@ async def test_planner_dual_stack_complementary_af_upgrade_and_service_icmp6_nam
         )
         assert plan_icmp6.actions[0].outcome == Outcome.CREATE
         assert plan_icmp6.actions[0].resolved_name == "ICMP6_128_0"
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-029-2")
+@pytest.mark.asyncio
+async def test_integer_rule_position_anchors_virtual_rule_before_bottom_rule() -> None:
+    """SCN-CPCRUD-029-2: Integer position=1 places virtual rule at index 0 so later position='bottom' stays 'bottom'."""
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+    api.access_rulebase_payload = {
+        "uid": "l-net-1",
+        "name": "Network",
+        "objects-dictionary": [
+            {
+                "uid": "u-net",
+                "name": "Net_Internal",
+                "type": "network",
+                "subnet4": "10.0.0.0",
+                "subnet-mask": "255.255.255.0",
+            }
+        ],
+        "rulebase": [
+            {
+                "uid": "r-allow-existing",
+                "name": "Allow_Existing",
+                "type": "access-rule",
+                "rule-number": 1,
+                "enabled": True,
+                "source": [{"uid": "u-net", "name": "Net_Internal"}],
+                "destination": [{"uid": "u-any", "name": "Any"}],
+                "service": [{"uid": "u-any", "name": "Any"}],
+                "action": {"name": "Accept"},
+                "track": {"type": {"name": "Log"}},
+            }
+        ],
+        "to": 1,
+        "total": 1,
+    }
+
+    try:
+        planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")
+        plan = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "rules": [
+                    {
+                        "type": "access-rule",
+                        "layer": "Network",
+                        "name": "Emergency_Top_Drop",
+                        "position": 1,
+                        "source": ["Any"],
+                        "destination": ["Any"],
+                        "service": ["Any"],
+                        "rule_action": "Drop",
+                    },
+                    {
+                        "type": "access-rule",
+                        "layer": "Network",
+                        "name": "Allow_App",
+                        "position": "bottom",
+                        "source": ["Any"],
+                        "destination": ["Any"],
+                        "service": ["Any"],
+                        "rule_action": "Accept",
+                    },
+                ],
+            }
+        )
+        assert len(plan.actions) == 2
+        assert plan.actions[0].payload["position"] == 1
+        assert plan.actions[1].payload["position"] == "bottom"
     finally:
         await db.close()

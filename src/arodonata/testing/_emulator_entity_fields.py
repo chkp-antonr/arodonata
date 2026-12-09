@@ -19,7 +19,7 @@ from ._emulator_lookup import (
     is_global_owned,
     ref_uid,
 )
-from ._emulator_models import ENTITY_SPECS, OBJ_TYPE_TO_SPEC, EntitySpec, cp_error
+from ._emulator_models import ENTITY_SPECS, EntitySpec, cp_error, parent_group_spec_for
 from ._emulator_projection import extract_ref_uids, make_object_summary
 
 
@@ -330,7 +330,7 @@ def _apply_entity_fields(
                 return err
 
     if "groups" in req:
-        grp_spec = OBJ_TYPE_TO_SPEC["service-group" if spec.is_service else "group"]
+        grp_spec = parent_group_spec_for(spec)
         err = _sync_object_groups_field(
             obj,
             req["groups"],

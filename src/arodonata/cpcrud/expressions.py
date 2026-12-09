@@ -268,18 +268,18 @@ def _parse_service_value(clean: str, *, eff: NamingPrefixes, raw_expr: str) -> d
 
     # Named TCP_<port> / tcp_<port> / UDP_<port> / udp_<port> or custom prefix
     for prefix in sorted({p for p in (eff.tcp, "TCP_") if p}, key=len, reverse=True):
-        if clean.startswith(prefix):
+        if clean.startswith(prefix) and ":" not in clean[len(prefix) :]:
             port_str = _validate_port_spec(clean[len(prefix) :], raw_expr=raw_expr)
             return {"type": "service-tcp", "name": eff.format_tcp(port_str), "port": port_str}
-    if clean.lower().startswith("tcp_"):
+    if clean.lower().startswith("tcp_") and ":" not in clean[4:]:
         port_str = _validate_port_spec(clean[4:], raw_expr=raw_expr)
         return {"type": "service-tcp", "name": eff.format_tcp(port_str), "port": port_str}
 
     for prefix in sorted({p for p in (eff.udp, "UDP_") if p}, key=len, reverse=True):
-        if clean.startswith(prefix):
+        if clean.startswith(prefix) and ":" not in clean[len(prefix) :]:
             port_str = _validate_port_spec(clean[len(prefix) :], raw_expr=raw_expr)
             return {"type": "service-udp", "name": eff.format_udp(port_str), "port": port_str}
-    if clean.lower().startswith("udp_"):
+    if clean.lower().startswith("udp_") and ":" not in clean[4:]:
         port_str = _validate_port_spec(clean[4:], raw_expr=raw_expr)
         return {"type": "service-udp", "name": eff.format_udp(port_str), "port": port_str}
 
@@ -287,7 +287,7 @@ def _parse_service_value(clean: str, *, eff: NamingPrefixes, raw_expr: str) -> d
     icmp6_match = re.fullmatch(r"(?:icmp6|icmpv6)[/:](\d+)(?:[/:](\d+))?", clean, flags=re.IGNORECASE)
     if icmp6_match is None:
         for prefix in sorted({p for p in (eff.icmp6, "ICMP6_") if p}, key=len, reverse=True):
-            if clean.startswith(prefix):
+            if clean.startswith(prefix) and ":" not in clean[len(prefix) :]:
                 icmp6_match = re.fullmatch(r"(\d+)(?:_(\d+))?", clean[len(prefix) :])
                 if icmp6_match is not None:
                     break
@@ -295,7 +295,7 @@ def _parse_service_value(clean: str, *, eff: NamingPrefixes, raw_expr: str) -> d
     if icmp6_match is None:
         low_clean = clean.lower()
         for lower_pref in ("icmp6_", "icmpv6_"):
-            if low_clean.startswith(lower_pref):
+            if low_clean.startswith(lower_pref) and ":" not in clean[len(lower_pref) :]:
                 icmp6_match = re.fullmatch(r"(\d+)(?:_(\d+))?", clean[len(lower_pref) :])
                 if icmp6_match is not None:
                     break
@@ -321,12 +321,12 @@ def _parse_service_value(clean: str, *, eff: NamingPrefixes, raw_expr: str) -> d
     icmp_match = re.fullmatch(r"icmp[/:](\d+)(?:[/:](\d+))?", clean, flags=re.IGNORECASE)
     if icmp_match is None:
         for prefix in sorted({p for p in (eff.icmp, "ICMP_") if p}, key=len, reverse=True):
-            if clean.startswith(prefix):
+            if clean.startswith(prefix) and ":" not in clean[len(prefix) :]:
                 icmp_match = re.fullmatch(r"(\d+)(?:_(\d+))?", clean[len(prefix) :])
                 if icmp_match is not None:
                     break
                 raise ValidationError(f"Invalid ICMP service expression {raw_expr!r}.")
-    if icmp_match is None and clean.lower().startswith("icmp_"):
+    if icmp_match is None and clean.lower().startswith("icmp_") and ":" not in clean[5:]:
         icmp_match = re.fullmatch(r"(\d+)(?:_(\d+))?", clean[5:])
         if icmp_match is None:
             raise ValidationError(f"Invalid ICMP service expression {raw_expr!r}.")

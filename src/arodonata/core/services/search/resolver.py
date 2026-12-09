@@ -12,6 +12,7 @@ from arodonata.core.models.common import CacheMode
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
 from arodonata.core.primitives import parse_composite_id
+from arodonata.core.services.search.terms import _enforce_scan_cap, _resolve_max_cache_scan_rows
 from arodonata.core.services.service_cache import ServiceCacheService
 
 
@@ -86,8 +87,11 @@ async def resolve_implicit_domain_mode_impl(
 
     cached_domains = await svc._cache.get_domains(mgmt_name, include_global=True)
     if not cached_domains:
-        cached_objs = await svc._cache.get_objects(mgmt_name=mgmt_name)
-        seeded_non_global = {o.domain_name for o in cached_objs if o.domain_name and o.domain_name != "Global"}
+        seeded_non_global = await svc._cache.list_distinct_object_domains(
+            mgmt_name,
+            exclude_global=True,
+            limit=2,
+        )
         if len(seeded_non_global) > 1:
             return None, "cache"
         coord = getattr(svc._object_service, "_coordinator", None)
@@ -133,13 +137,16 @@ async def _load_object_group_scope(
             cache_ttl=cache_ttl,
         )
 
+    scan_cap = _resolve_max_cache_scan_rows(svc)
     all_objs: list[CPObject] = await svc._object_service.get_objects(
         mgmt_name=mgmt_name,
         domain=eff_domain,
         include_global=eff_include_global,
         cache_mode="cache" if eff_domain is None else eff_cache_mode,
         cache_ttl=cache_ttl,
+        limit=scan_cap + 1,
     )
+    _enforce_scan_cap(all_objs, scan_cap, entity_label="objects")
     obj_containers = [
         o
         for o in all_objs
@@ -171,6 +178,7 @@ async def _load_service_group_scope(
     skip_refresh: bool,
 ) -> tuple[list[CPService], list[CPService], list[CPService]]:
     """Fetch services and return `(all_svcs, svc_containers, svc_fallbacks)`."""
+    scan_cap = _resolve_max_cache_scan_rows(svc)
     if svc._service_cache is not None:
         if eff_domain is None and eff_cache_mode != "cache" and sync_domain is not None and not skip_refresh:
             await svc._service_cache.refresh_services(
@@ -186,9 +194,16 @@ async def _load_service_group_scope(
             include_global=eff_include_global,
             cache_mode="cache" if (eff_domain is None or skip_refresh) else eff_cache_mode,
             cache_ttl=cache_ttl,
+            limit=scan_cap + 1,
         )
+        _enforce_scan_cap(all_svcs, scan_cap, entity_label="services")
     else:
-        all_svcs = await svc._cache.get_services(mgmt_name=mgmt_name, domain_name=eff_domain)
+        all_svcs = await svc._cache.get_services(
+            mgmt_name=mgmt_name,
+            domain_name=eff_domain,
+            limit=scan_cap + 1,
+        )
+        _enforce_scan_cap(all_svcs, scan_cap, entity_label="services")
         all_svcs = ServiceCacheService.apply_context_overlay(
             all_svcs,
             mgmt_name=mgmt_name,
@@ -222,6 +237,7 @@ async def _load_asset_candidates(
     skip_refresh: bool,
 ) -> tuple[list[Asset], list[Asset]]:
     """Fetch assets and return `(all_assets, asset_candidates)`."""
+    scan_cap = _resolve_max_cache_scan_rows(svc)
     if svc._asset_service is not None:
         if eff_domain is None and eff_cache_mode != "cache" and sync_domain is not None and not skip_refresh:
             await svc._asset_service.refresh_assets(
@@ -237,9 +253,16 @@ async def _load_asset_candidates(
             include_global=eff_include_global,
             cache_mode="cache" if (eff_domain is None or skip_refresh) else eff_cache_mode,
             cache_ttl=cache_ttl,
+            limit=scan_cap + 1,
         )
+        _enforce_scan_cap(all_assets, scan_cap, entity_label="assets")
     else:
-        all_assets = await svc._cache.get_assets(mgmt_name=mgmt_name, domain_name=eff_domain)
+        all_assets = await svc._cache.get_assets(
+            mgmt_name=mgmt_name,
+            domain_name=eff_domain,
+            limit=scan_cap + 1,
+        )
+        _enforce_scan_cap(all_assets, scan_cap, entity_label="assets")
 
     needle_lower = clean_target.lower()
     candidates = [a for a in all_assets if a.uid == clean_target]
@@ -266,8 +289,11 @@ async def _expand_asset_children(
     all_assets: Sequence[Asset],
 ) -> list[CPObject | CPService | Asset]:
     """Resolve child cluster members or virtual systems for `target_asset`."""
+    scan_cap = _resolve_max_cache_scan_rows(svc)
     asset_by_uid: dict[str, Asset] = {a.uid: a for a in all_assets}
-    for ma in await svc._cache.get_assets(mgmt_name=mgmt_name):
+    extra_assets = await svc._cache.get_assets(mgmt_name=mgmt_name, limit=scan_cap + 1)
+    _enforce_scan_cap(extra_assets, scan_cap, entity_label="assets")
+    for ma in extra_assets:
         if ma.uid not in asset_by_uid:
             asset_by_uid[ma.uid] = ma
     asset_by_asset_id: dict[str, Asset] = {a.asset_id: a for a in asset_by_uid.values()}

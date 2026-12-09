@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections import OrderedDict, defaultdict
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from datetime import datetime
 
 from arodonata.core.context import (
@@ -69,17 +67,16 @@ async def _shielded_discard(
     ws: WriteSession,
 ) -> None:
     """Discard an uncommitted `WriteSession` under `asyncio.shield` and mark it discarded."""
-    with suppress(BaseException):
-        await asyncio.shield(
-            api.api_call(
-                mgmt_name,
-                "discard",
-                {},
-                domain=dom_name or None,
-                sid=ws.sid,
-                server_ip=ws.server_ip,
-            )
+    await shielded_best_effort(
+        api.api_call(
+            mgmt_name,
+            "discard",
+            {},
+            domain=dom_name or None,
+            sid=ws.sid,
+            server_ip=ws.server_ip,
         )
+    )
     ws.discarded = True
 
 

@@ -446,12 +446,13 @@ class TrustStore:
             pending[updated_key] = updated_entry
         try:
             self._validate_parent_dir_security(parent)
-            if not parent.exists():
+            if not os.path.lexists(parent):
                 missing_parents: list[Path] = []
                 cur = parent
-                while not cur.exists() and cur != cur.parent:
+                while not os.path.lexists(cur) and cur != cur.parent:
                     missing_parents.append(cur)
                     cur = cur.parent
+                self._validate_parent_dir_security(cur)
                 parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 if os.name != "nt" and hasattr(os, "chmod"):
                     for created_dir in missing_parents:
@@ -631,6 +632,67 @@ class TrustPolicy:
         fp = compute_der_fingerprint(der_cert)
         return self.verify_fingerprint(host, port, fp, identity_host=identity_host)
 
+    def _check_store_entry_match(
+        self,
+        *,
+        host: str,
+        key: str,
+        port: int,
+        presented: str,
+        entry: KnownHostEntry | None,
+        resolved_key: str | None = None,
+    ) -> None:
+        """Raise `CertificateMismatchError` if an existing `TrustStore` entry conflicts with `presented`."""
+        if entry is None or presented == entry.fingerprint:
+            return
+        span_attrs(tls_decision="mismatch")
+        logger.error(
+            "tls_certificate_mismatch",
+            event="tls_certificate_mismatch",
+            host=host,
+            port=port,
+            expected_fingerprint=entry.fingerprint,
+            presented_fingerprint=presented,
+            mode=self._mode,
+            source=entry.source,
+        )
+        location = f"{key} (resolved to {resolved_key})" if resolved_key is not None else key
+        raise CertificateMismatchError(
+            f"TLS certificate fingerprint mismatch for {location}: expected {entry.fingerprint} "
+            f"({entry.source}), got {presented}. No request was sent."
+        )
+
+    def _record_missing_known_identities(
+        self,
+        missing_targets: list[tuple[str, int]],
+        *,
+        host: str,
+        port: int,
+        presented: str,
+    ) -> None:
+        """Record missing counterpart keys as `known-identity` in `tofu` or `lab-memory` mode."""
+        if not missing_targets or self._mode not in ("tofu", "lab-memory"):
+            return
+        try:
+            self._store.record_many(
+                missing_targets,
+                presented,
+                source="known-identity",
+                persist=(self._mode == "tofu"),
+            )
+        except CertificateMismatchError:
+            span_attrs(tls_decision="mismatch")
+            logger.error(
+                "tls_certificate_mismatch",
+                event="tls_certificate_mismatch",
+                host=host,
+                port=port,
+                presented_fingerprint=presented,
+                mode=self._mode,
+                source="tofu_concurrent_merge",
+            )
+            raise
+
     @traced
     def verify_fingerprint(
         self,
@@ -686,75 +748,71 @@ class TrustPolicy:
                 f"TLS certificate fingerprint mismatch for {id_key} (resolved to {key}): "
                 f"expected pinned {pinned_for_id}, got {presented}. No request was sent."
             )
+
+        stored_entry = self._store.get(host, port)
+        stored_id_entry = self._store.get(id_host, port) if id_host is not None else None
         if pinned_for_addr is not None or pinned_for_id is not None:
+            if pinned_for_addr is None:
+                self._check_store_entry_match(
+                    host=host,
+                    key=key,
+                    port=port,
+                    presented=presented,
+                    entry=stored_entry,
+                )
+            if pinned_for_id is None and id_host is not None and id_key is not None:
+                self._check_store_entry_match(
+                    host=id_host,
+                    key=id_key,
+                    port=port,
+                    presented=presented,
+                    entry=stored_id_entry,
+                    resolved_key=key,
+                )
+            missing_pinned_counterparts: list[tuple[str, int]] = []
+            if pinned_for_addr is None and stored_entry is None:
+                missing_pinned_counterparts.append((host, port))
+            if pinned_for_id is None and id_host is not None and stored_id_entry is None:
+                missing_pinned_counterparts.append((id_host, port))
+            self._record_missing_known_identities(
+                missing_pinned_counterparts,
+                host=host,
+                port=port,
+                presented=presented,
+            )
             span_attrs(tls_decision="pinned_match")
             return presented
 
         # 2. Check existing entries for this address and identity_host in TrustStore
-        stored_entry = self._store.get(host, port)
-        stored_id_entry = self._store.get(id_host, port) if id_host is not None else None
-        if stored_entry is not None and presented != stored_entry.fingerprint:
-            span_attrs(tls_decision="mismatch")
-            logger.error(
-                "tls_certificate_mismatch",
-                event="tls_certificate_mismatch",
-                host=host,
-                port=port,
-                expected_fingerprint=stored_entry.fingerprint,
-                presented_fingerprint=presented,
-                mode=self._mode,
-                source=stored_entry.source,
-            )
-            raise CertificateMismatchError(
-                f"TLS certificate fingerprint mismatch for {key}: expected {stored_entry.fingerprint} "
-                f"({stored_entry.source}), got {presented}. No request was sent."
-            )
-        if stored_id_entry is not None and presented != stored_id_entry.fingerprint:
-            span_attrs(tls_decision="mismatch")
-            logger.error(
-                "tls_certificate_mismatch",
-                event="tls_certificate_mismatch",
+        self._check_store_entry_match(
+            host=host,
+            key=key,
+            port=port,
+            presented=presented,
+            entry=stored_entry,
+        )
+        if id_host is not None and id_key is not None:
+            self._check_store_entry_match(
                 host=id_host,
+                key=id_key,
                 port=port,
-                expected_fingerprint=stored_id_entry.fingerprint,
-                presented_fingerprint=presented,
-                mode=self._mode,
-                source=stored_id_entry.source,
-            )
-            raise CertificateMismatchError(
-                f"TLS certificate fingerprint mismatch for {id_key} (resolved to {key}): "
-                f"expected {stored_id_entry.fingerprint} ({stored_id_entry.source}), got {presented}. "
-                "No request was sent."
+                presented=presented,
+                entry=stored_id_entry,
+                resolved_key=key,
             )
         matched_entry = stored_entry if stored_entry is not None else stored_id_entry
         if matched_entry is not None:
-            if self._mode in ("tofu", "lab-memory"):
-                persist_known = self._mode == "tofu"
-                missing_targets: list[tuple[str, int]] = []
-                if stored_entry is None and stored_id_entry is not None:
-                    missing_targets.append((host, port))
-                if stored_id_entry is None and id_host is not None and id_key != key:
-                    missing_targets.append((id_host, port))
-                if missing_targets:
-                    try:
-                        self._store.record_many(
-                            missing_targets,
-                            presented,
-                            source="known-identity",
-                            persist=persist_known,
-                        )
-                    except CertificateMismatchError:
-                        span_attrs(tls_decision="mismatch")
-                        logger.error(
-                            "tls_certificate_mismatch",
-                            event="tls_certificate_mismatch",
-                            host=host,
-                            port=port,
-                            presented_fingerprint=presented,
-                            mode=self._mode,
-                            source="tofu_concurrent_merge",
-                        )
-                        raise
+            missing_targets: list[tuple[str, int]] = []
+            if stored_entry is None and stored_id_entry is not None:
+                missing_targets.append((host, port))
+            if stored_id_entry is None and id_host is not None and id_key != key:
+                missing_targets.append((id_host, port))
+            self._record_missing_known_identities(
+                missing_targets,
+                host=host,
+                port=port,
+                presented=presented,
+            )
             decision_by_source = {
                 "tofu": "tofu_match",
                 "stored": "stored_match",

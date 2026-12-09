@@ -20,6 +20,7 @@ from ._emulator_models import (
 from ._emulator_projection import (
     ACCESS_REF_COLS,
     EXTRA_OBJECT_BUCKETS,
+    GROUP_PLURAL_SHOW_CMDS,
     HTTPS_CELL_LIST_FIELDS,
     NAT_REF_COLS,
     THREAT_CELL_LIST_FIELDS,
@@ -290,7 +291,7 @@ def collect_blocking_references(
     global_files = all_domains_effective.get("Global", {})
     refs: list[str] = []
     for scope_dom, scope_files in scopes:
-        for cmd in ("show-groups", "show-groups-with-exclusion", "show-service-groups"):
+        for cmd in GROUP_PLURAL_SHOW_CMDS:
             items = scope_files.get(cmd, {}).get("objects", [])
             if not isinstance(items, list):
                 continue
@@ -375,7 +376,7 @@ def _build_unused_filter_predicate(
         allowed_group_member_uids = set()
         group_by_uid: dict[str, set[str]] = {}
         seed_uids: list[str] = []
-        for cmd in ("show-groups", "show-groups-with-exclusion", "show-service-groups"):
+        for cmd in GROUP_PLURAL_SHOW_CMDS:
             for grp in dom_files.get(cmd, {}).get("objects", []):
                 if not isinstance(grp, Mapping) or not grp.get("uid"):
                     continue
@@ -441,7 +442,7 @@ def collect_referenced_uids(
     global_files = all_domains_effective.get("Global", {})
     referenced: set[str] = set()
     for scope_files in scopes:
-        for cmd in ("show-groups", "show-groups-with-exclusion", "show-service-groups"):
+        for cmd in GROUP_PLURAL_SHOW_CMDS:
             items = scope_files.get(cmd, {}).get("objects", [])
             if not isinstance(items, list):
                 continue

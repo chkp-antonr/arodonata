@@ -112,6 +112,11 @@ class _ServiceLookupMixin(_HybridStateReaderBase):
                 domain_name=domain_name,
                 types=[svc_type],
             ),
+            global_cache_list=lambda: self._cache.get_services(
+                mgmt_name=mgmt_name,
+                domain_name="Global",
+                types=[svc_type],
+            ),
             parser=lambda raw: CPService.from_cp_dict(mgmt_name, domain_name, raw),
         )
 

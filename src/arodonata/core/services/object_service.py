@@ -248,6 +248,7 @@ class ObjectService:
         include_global: bool = False,
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
+        limit: int | None = None,
     ) -> list[CPObject]:
         """Ensure requested object types are fresh (unless `cache_mode="cache"`), then return objects with active `WriteSession` overlay applied."""
         norm_types = self._normalize_types(types) if types is not None else None
@@ -270,6 +271,7 @@ class ObjectService:
             types=norm_types,
             names=names,
             uids=uids,
+            limit=limit,
         )
         if not include_global and domain is None:
             cached = [o for o in cached if o.domain_name != "Global"]

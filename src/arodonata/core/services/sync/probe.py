@@ -176,7 +176,7 @@ async def resolve_target_domains(
     if domain_names is not None:
         name_set = set(domain_names)
         matched = [d for d in all_domains if d.name in name_set]
-        if len(matched) < len(name_set) and mode != "cache":
+        if not name_set.issubset({d.name for d in matched}) and mode != "cache":
             target_mgmts = domain_service.resolve_mgmt_names(mgmt_name)
             now = now_fn()
             should_force_retry = False
@@ -435,16 +435,17 @@ async def probe_domain_staleness(
         verified_at = probe_started_at
         for f_type in fresh_types:
             st = existing_states[f_type]
-            await cache.upsert_sync_state(
-                st.model_copy(
-                    update={
-                        "synced_at": verified_at,
-                        "status": "ok",
-                        "last_error": None,
-                        "last_published_at": remote_pub_at if remote_pub_at is not None else st.last_published_at,
-                        "last_session_uid": remote_uid if remote_uid is not None else st.last_session_uid,
-                    }
-                )
+            await cache.touch_sync_state_verified(
+                mgmt_name,
+                dom_name,
+                scope,
+                f_type,
+                verified_at=verified_at,
+                expected_status=st.status,
+                expected_published_at=st.last_published_at,
+                expected_session_uid=st.last_session_uid,
+                new_published_at=remote_pub_at if remote_pub_at is not None else st.last_published_at,
+                new_session_uid=remote_uid if remote_uid is not None else st.last_session_uid,
             )
         record_slice_synced_fn(mgmt_name, dom_name, scope, fresh_types, target_seq=inv_seq_before)
 

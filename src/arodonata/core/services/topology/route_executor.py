@@ -32,6 +32,56 @@ from arodonata.core.services.topology.route_scripts import (
 )
 
 
+def _merge_known_sids(
+    mgmt_name: str,
+    extra_sids: Sequence[str] | None = None,
+    *more_sids: str | None,
+) -> list[str] | None:
+    """Collect active write SIDs for `mgmt_name` merged with explicit extra SIDs."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for sid in collect_active_write_sids(mgmt_name):
+        if sid and sid not in seen:
+            seen.add(sid)
+            merged.append(sid)
+    for group in (extra_sids, more_sids):
+        if not group:
+            continue
+        for raw_sid in group:
+            if raw_sid and raw_sid not in seen:
+                seen.add(raw_sid)
+                merged.append(raw_sid)
+    return merged or None
+
+
+def _finalize_cli_result(
+    result: GatewayCliResult,
+    *,
+    known_sids: Sequence[str] | None,
+) -> GatewayCliResult:
+    """Scrub bare `known_sids` across all text fields of `result` before returning."""
+    if not known_sids:
+        return result
+    updates: dict[str, str | None] = {}
+    if result.stdout:
+        scrubbed_stdout = _scrub_known_sids(result.stdout, known_sids)
+        if scrubbed_stdout != result.stdout:
+            updates["stdout"] = scrubbed_stdout
+    if result.stderr:
+        scrubbed_stderr = _scrub_known_sids(result.stderr, known_sids)
+        if scrubbed_stderr != result.stderr:
+            updates["stderr"] = scrubbed_stderr
+    if result.error_message:
+        scrubbed_err = _scrub_known_sids(result.error_message, known_sids)
+        if scrubbed_err != result.error_message:
+            updates["error_message"] = scrubbed_err
+    if result.bundle_stdout:
+        scrubbed_bundle = _scrub_known_sids(result.bundle_stdout, known_sids)
+        if scrubbed_bundle != result.bundle_stdout:
+            updates["bundle_stdout"] = scrubbed_bundle
+    return result.model_copy(update=updates) if updates else result
+
+
 def _scrub_known_sids(text: str, known_sids: Sequence[str] | None) -> str:
     """Redact explicit session identifiers when bare `known_sids` are present; pattern scrubbing happens on models."""
     if not text or not known_sids:
@@ -213,6 +263,7 @@ async def _run_inline_cprid(
     timeout: float,
     cprid_session_getter: Callable[[str, str], Awaitable[tuple[str, str]]] | None,
     ssh_error: str | None,
+    known_sids: Sequence[str] | None = None,
 ) -> GatewayCliResult:
     """Execute inline `run-script` (`one time`) via Check Point `cprid`."""
     payload = {
@@ -220,7 +271,7 @@ async def _run_inline_cprid(
         "script": script,
         "targets": [target.node_uid or target.node_name],
     }
-    used_sids = collect_active_write_sids(target.mgmt_name)
+    used_sids = _merge_known_sids(target.mgmt_name, known_sids) or []
     try:
         try:
             res = await api.api_call(
@@ -332,10 +383,11 @@ async def _run_repository_cprid(
     max_routes: int | None,
     script_service: ScriptRepositoryService | None,
     ssh_error: str | None,
+    known_sids: Sequence[str] | None = None,
 ) -> GatewayCliResult:
     """Execute pre-approved repository `run-script` via `ScriptRepositoryService`."""
     eff_service = script_service or ScriptRepositoryService(api=api)
-    used_sids = collect_active_write_sids(target.mgmt_name)
+    used_sids = _merge_known_sids(target.mgmt_name, known_sids) or []
     try:
         args_val = repository_script_args_fn(target, max_routes) if repository_script_args_fn is not None else None
     except ServerIdentityError:
@@ -508,9 +560,11 @@ async def execute_gateway_cli(
     domain_fallback_inline: dict[tuple[str, str], bool] | None = None,
     auto_mode_resolver: AutoScriptModeResolver | None = None,
     preclaimed_auto_probe: bool = False,
+    known_sids: Sequence[str] | None = None,
 ) -> GatewayCliResult:
     """Execute `script` on `target` via injected `gateway_cli` (SSH) with optional `cprid` `run-script` fallback."""
     ssh_error: str | None = None
+    merged_sids = _merge_known_sids(target.mgmt_name, known_sids)
     if gateway_cli is not None:
         ssh_result, ssh_error = await _execute_ssh_gateway_cli(
             target,
@@ -520,7 +574,7 @@ async def execute_gateway_cli(
             timeout=timeout,
         )
         if ssh_result is not None:
-            return ssh_result
+            return _finalize_cli_result(ssh_result, known_sids=merged_sids)
 
     async def _run_inline() -> GatewayCliResult:
         return await _run_inline_cprid(
@@ -530,6 +584,7 @@ async def execute_gateway_cli(
             timeout=timeout,
             cprid_session_getter=cprid_session_getter,
             ssh_error=ssh_error,
+            known_sids=merged_sids,
         )
 
     async def _run_repo() -> GatewayCliResult:
@@ -543,6 +598,7 @@ async def execute_gateway_cli(
             max_routes=max_routes,
             script_service=script_service,
             ssh_error=ssh_error,
+            known_sids=merged_sids,
         )
 
     if cprid_script_mode == "repository":

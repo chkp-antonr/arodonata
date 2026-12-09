@@ -122,6 +122,11 @@ class _ObjectLookupMixin(_HybridStateReaderBase):
                 domain_name=domain_name,
                 types=[obj_type],
             ),
+            global_cache_list=lambda: self._cache.get_objects(
+                mgmt_name=mgmt_name,
+                domain_name="Global",
+                types=[obj_type],
+            ),
             parser=lambda raw: CPObject.from_cp_dict(mgmt_name, domain_name, raw),
         )
 

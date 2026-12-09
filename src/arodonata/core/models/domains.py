@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import ipaddress
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from arodonata.core.errors import REDACTED_PLACEHOLDER, redact_sid
 from arodonata.core.models.common import ApiCallResult, SyncScope, SyncStatus, to_naive_utc, utc_now
 from arodonata.core.primitives import canonicalize_host, format_composite_id
+from arodonata.core.primitives import is_ip_literal as _is_ip_literal
 
 
 class DomainInfo(BaseModel):
@@ -158,18 +158,12 @@ _LOG_SERVER_TYPES: frozenset[str] = frozenset(
 )
 
 
-def _is_ip_literal(value: str) -> bool:
-    """Return `True` if `value` is a valid IPv4 or IPv6 literal (with optional brackets)."""
-    cleaned = value.strip()
-    if cleaned.startswith("[") and cleaned.endswith("]"):
-        cleaned = cleaned[1:-1].strip()
-    if not cleaned:
-        return False
-    try:
-        ipaddress.ip_address(cleaned)
-        return True
-    except ValueError:
-        return False
+SERVER_IP_KEYS: Final[tuple[str, ...]] = ("ipv4-address", "ip-address", "ipv6-address", "ip")
+MDS_FLAT_IP_KEYS: Final[tuple[str, ...]] = (
+    "multi-domain-server-ip",
+    "mds-ip",
+    "multi-domain-server-ipv4-address",
+)
 
 
 def _normalize_servers_list(raw_servers: Any) -> list[dict[str, Any]]:
@@ -198,7 +192,7 @@ def _is_log_only_server(srv: dict[str, Any]) -> bool:
 
 def _extract_server_ip(srv: dict[str, Any]) -> str | None:
     """Extract the primary IP string from a Check Point `show-domains` server entry."""
-    for key in ("ipv4-address", "ip-address", "ipv6-address", "ip"):
+    for key in SERVER_IP_KEYS:
         val = srv.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -237,7 +231,7 @@ def _extract_server_mds_ip(srv: dict[str, Any], mds_lookup: dict[str, str]) -> s
     """Extract hosting MDS IP from `multi-domain-server` (dict or string) or flat MDS IP fields."""
     mds_obj = srv.get("multi-domain-server")
     if isinstance(mds_obj, dict):
-        for key in ("ipv4-address", "ip-address", "ipv6-address", "ip"):
+        for key in SERVER_IP_KEYS:
             val = mds_obj.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
@@ -249,7 +243,7 @@ def _extract_server_mds_ip(srv: dict[str, Any], mds_lookup: dict[str, str]) -> s
         resolved = _lookup_mds_ip(mds_obj, mds_lookup)
         if resolved:
             return resolved
-    for flat_key in ("multi-domain-server-ip", "mds-ip", "multi-domain-server-ipv4-address"):
+    for flat_key in MDS_FLAT_IP_KEYS:
         resolved = _lookup_mds_ip(srv.get(flat_key), mds_lookup)
         if resolved:
             return resolved

@@ -122,15 +122,11 @@ def _apply_update_to_virtual_rule(
     if "new-name" in update_payload:
         upd["name"] = str(update_payload["new-name"])
         raw_exist["name"] = upd["name"]
-    if "comments" in update_payload:
-        upd["comments"] = str(update_payload["comments"])
-        raw_exist["comments"] = upd["comments"]
-    if "enabled" in update_payload:
-        upd["enabled"] = bool(update_payload["enabled"])
-        raw_exist["enabled"] = upd["enabled"]
-    if "action" in update_payload:
-        upd["action"] = str(update_payload["action"])
-        raw_exist["action"] = upd["action"]
+    for field_name, cast_fn in (("comments", str), ("enabled", bool), ("action", str)):
+        if field_name in update_payload:
+            val: Any = cast_fn(update_payload[field_name])
+            upd[field_name] = val
+            raw_exist[field_name] = val
     if "track" in update_payload:
         raw_t = update_payload["track"]
         raw_exist["track"] = raw_t
@@ -165,16 +161,19 @@ def _apply_update_to_virtual_rule(
                 upd[cell] = post_list
                 raw_exist[cell] = list(post_list)
 
-    if "install-on" in update_payload:
-        post_install = _apply_list_cell_patch(
-            existing.install_on,
-            raw_exist.get("install-on"),
-            update_payload["install-on"],
-            is_traffic_field=False,
-            obj_dict=obj_dict,
-        )
-        upd["install_on"] = post_install
-        raw_exist["install-on"] = list(post_install)
+    def _patch_non_traffic_cell(kebab_key: str, attr_key: str) -> None:
+        if kebab_key in update_payload:
+            post = _apply_list_cell_patch(
+                getattr(existing, attr_key),
+                raw_exist.get(kebab_key),
+                update_payload[kebab_key],
+                is_traffic_field=False,
+                obj_dict=obj_dict,
+            )
+            upd[attr_key] = post
+            raw_exist[kebab_key] = list(post)
+
+    _patch_non_traffic_cell("install-on", "install_on")
 
     if isinstance(existing, AccessRuleEntry):
         for sk, kk in (
@@ -183,36 +182,17 @@ def _apply_update_to_virtual_rule(
             ("service_negate", "service-negate"),
         ):
             if kk in update_payload:
-                upd[sk] = bool(update_payload[kk])
-                raw_exist[kk] = bool(update_payload[kk])
+                upd[sk] = raw_exist[kk] = bool(update_payload[kk])
         if "inline-layer" in update_payload:
             upd["inline_layer_name"] = str(update_payload["inline-layer"]) or None
             raw_exist["inline-layer"] = update_payload["inline-layer"]
     elif isinstance(existing, HttpsRuleEntry):
-        if "site-category" in update_payload:
-            post_sc = _apply_list_cell_patch(
-                existing.site_category,
-                raw_exist.get("site-category"),
-                update_payload["site-category"],
-                is_traffic_field=False,
-                obj_dict=obj_dict,
-            )
-            upd["site_category"] = post_sc
-            raw_exist["site-category"] = list(post_sc)
+        _patch_non_traffic_cell("site-category", "site_category")
         if "certificate" in update_payload:
             upd["certificate"] = str(update_payload["certificate"]) or None
             raw_exist["certificate"] = upd["certificate"]
     elif isinstance(existing, ThreatRuleEntry):
-        if "protected-scope" in update_payload:
-            post_ps = _apply_list_cell_patch(
-                existing.protected_scope,
-                raw_exist.get("protected-scope"),
-                update_payload["protected-scope"],
-                is_traffic_field=False,
-                obj_dict=obj_dict,
-            )
-            upd["protected_scope"] = post_ps
-            raw_exist["protected-scope"] = list(post_ps)
+        _patch_non_traffic_cell("protected-scope", "protected_scope")
 
     upd["raw_data"] = raw_exist
     return existing.model_copy(update=upd)
@@ -551,6 +531,12 @@ def _plan_rule_create(
     )
 
     virtual_uid = f"planned:{rule_type}:{target_key}:{req_name or action_id}"
+    if isinstance(resolved_pos, int) and not isinstance(resolved_pos, bool):
+        virtual_pos = max(1, min(resolved_pos, len(rules_list) + 1))
+    elif isinstance(resolved_pos, str) and resolved_pos == "top":
+        virtual_pos = 1
+    else:
+        virtual_pos = len(rules_list) + 1
     virtual_rule = _build_virtual_rule_from_payload(
         mgmt_name=mgmt_name,
         domain_name=domain_name,
@@ -558,7 +544,7 @@ def _plan_rule_create(
         rule_type=rule_type,
         uid=virtual_uid,
         payload=add_payload,
-        position=len(rules_list) + 1,
+        position=virtual_pos,
         section_uid=inferred_sec_uid,
         section_name=inferred_sec_name,
     )

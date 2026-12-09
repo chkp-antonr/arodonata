@@ -166,3 +166,100 @@ async def test_cpobject_ipv6_round_trip_and_inplace_migration(tmp_path: Path) ->
         assert loaded_host.ipv6_address == "2001:db8::5"
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-TRANS-013-2")
+def test_sqlite_hardening_validates_nearest_existing_ancestor_before_mkdir(tmp_path: Path) -> None:
+    """SCN-TRANS-013-2: SQLite path hardening rejects symlink or non-sticky world-writable ancestor before mkdir."""
+    import os
+
+    if os.name == "nt":  # pragma: no cover
+        pytest.skip("POSIX file modes and symlinks required")
+
+    from arodonata.adapters.storage.database import _prepare_and_harden_sqlite_path
+    from arodonata.core.errors import CacheError
+
+    real_root = tmp_path / "real_sqlite_root"
+    real_root.mkdir(mode=0o700)
+    sym_root = tmp_path / "sym_sqlite_root"
+    sym_root.symlink_to(real_root)
+    with pytest.raises(CacheError, match="symlink"):
+        _prepare_and_harden_sqlite_path(str(sym_root / "sub1" / "sub2" / "cache.db"))
+    assert not (real_root / "sub1").exists()
+
+    unsafe_root = tmp_path / "unsafe_sqlite_root"
+    unsafe_root.mkdir()
+    os.chmod(unsafe_root, 0o777)
+    try:
+        with pytest.raises(CacheError, match="non-sticky"):
+            _prepare_and_harden_sqlite_path(str(unsafe_root / "sub" / "cache.db"))
+        assert not (unsafe_root / "sub").exists()
+    finally:
+        os.chmod(unsafe_root, 0o700)
+
+
+@pytest.mark.spec("SCN-CACHE-027-3")
+async def test_legacy_null_asset_classification_matches_sql_pushdown_filters(tmp_path: Path) -> None:
+    """SCN-CACHE-027-3: Legacy arodonata_assets rows with NULL classification columns still match filtered get_assets."""
+    from sqlalchemy import update as sa_update
+
+    from arodonata.adapters.storage.tables import AssetRecord
+    from arodonata.core.models.assets import Asset
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'legacy_asset_null_filter.db'}"
+    db1 = DatabaseManager(db_url)
+    await db1.initialize()
+    cache1 = SqlCacheAdapter(db1)
+    await cache1.upsert_assets(
+        [
+            Asset(
+                id="mds1:Corp:gw-leg",
+                asset_id="mds1:Corp:gw-leg",
+                uid="gw-leg",
+                name="GW_Legacy",
+                type="simple-gateway",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                ipv4_address="10.10.10.1",
+                os_name="Gaia",
+            ),
+            Asset(
+                id="mds1:Corp:log-leg",
+                asset_id="mds1:Corp:log-leg",
+                uid="log-leg",
+                name="LOG_Legacy",
+                type="CpmiHostCkp",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                ipv4_address="10.10.10.2",
+                os_name="Gaia",
+                raw_data={"management-blades": {"logging-and-status": True}},
+            ),
+        ]
+    )
+    # Simulate an in-place ALTER TABLE ADD COLUMN migration leaving classification columns NULL
+    async with db1.session() as session:
+        await session.execute(
+            sa_update(AssetRecord).values(
+                management_blades=None,
+                asset_role=None,
+                platform_family=None,
+                is_policy_target=None,
+                is_execution_target=None,
+            )
+        )
+        await session.commit()
+
+    try:
+        rows = await cache1.get_assets(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            roles=["gateway"],
+            platforms=["gaia"],
+            is_policy_target=True,
+            is_execution_target=True,
+            limit=10,
+        )
+        assert [a.uid for a in rows] == ["gw-leg"]
+    finally:
+        await db1.close()

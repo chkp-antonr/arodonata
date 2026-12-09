@@ -11,7 +11,6 @@ from arodonata.core.models.common import ApiCallResult
 from ._emulator_lookup import as_list, find_effective_object, preview_delete_unused_uids, ref_uid
 from ._emulator_models import (
     CMD_TO_ENTITY_ACTION,
-    OBJ_TYPE_TO_SPEC,
     SidBinding,
     WorkSession,
     cp_error,
@@ -100,7 +99,9 @@ def preflight_target_uids(
     entity_map = CMD_TO_ENTITY_ACTION.get(command)
     if entity_map is not None:
         spec, action = entity_map
-        grp_spec = OBJ_TYPE_TO_SPEC["service-group" if spec.is_service else "group"]
+        from ._emulator_models import parent_group_spec_for
+
+        grp_spec = parent_group_spec_for(spec)
         existing_obj: Mapping[str, Any] | None = None
         if action in ("set", "delete"):
             lookup = str(req.get("uid") or req.get("name") or "")

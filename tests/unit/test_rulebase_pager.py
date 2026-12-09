@@ -562,3 +562,77 @@ async def test_totalless_paging_advances_across_zero_rule_pages_and_caps_empty_l
 
     assert res_empty.access_rules == []
     assert len(api_empty.calls) == MAX_CONSECUTIVE_EMPTY_RULE_PAGES
+
+
+@pytest.mark.spec("SCN-RULE-015-2")
+@pytest.mark.asyncio
+async def test_rulebase_pager_runtime_errors_scrub_explicit_and_pattern_sids() -> None:
+    """SCN-RULE-015-2: RuntimeError paths in fetch_paged_rulebase and list_collection_with_fallback scrub SIDs."""
+    from arodonata.core.errors import REDACTED_PLACEHOLDER
+    from arodonata.rulebase.pager import list_collection_with_fallback
+
+    class _LeakApi:
+        async def api_call(
+            self,
+            mgmt_name: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            domain: str | None = None,
+            sid: str | None = None,
+            server_ip: str | None = None,
+            wait_for_task: bool = True,
+            timeout: float | None = None,
+        ) -> ApiCallResult:
+            return ApiCallResult(
+                success=False,
+                error_code="generic_err",
+                error_message=f"error referencing {sid}",
+            )
+
+        async def api_query(
+            self,
+            mgmt_name: str,
+            command: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            domain: str | None = None,
+            details_level: str = "standard",
+            limit: int = 100,
+            max_objects: int | None = None,
+            max_pages: int | None = None,
+            sid: str | None = None,
+            server_ip: str | None = None,
+            wait_for_task: bool = True,
+            timeout: float | None = None,
+            object_filter: str | None = None,
+        ) -> ApiQueryResult:
+            return ApiQueryResult(
+                success=False,
+                code="paging_inconsistent",
+                error_message=f"inconsistent query for {sid}",
+            )
+
+    with pytest.raises(RuntimeError) as exc_rb:
+        await fetch_paged_rulebase(
+            _LeakApi(),
+            "mds1",
+            "Corp",
+            rulebase_type="access",
+            layer_uid="l-1",
+            sid="bare_pager_sid_777",
+        )
+    assert "bare_pager_sid_777" not in str(exc_rb.value)
+    assert REDACTED_PLACEHOLDER in str(exc_rb.value)
+
+    with pytest.raises(RuntimeError) as exc_list:
+        await list_collection_with_fallback(
+            _LeakApi(),
+            "mds1",
+            "Corp",
+            "show-nat-packages",
+            data_keys=("packages",),
+            sid="bare_list_sid_888",
+        )
+    assert "bare_list_sid_888" not in str(exc_list.value)
+    assert REDACTED_PLACEHOLDER in str(exc_list.value)

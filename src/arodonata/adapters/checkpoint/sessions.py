@@ -542,6 +542,32 @@ class LoginCoordinator:
             # Handle transport / timeout errors OUTSIDE LoginGate so refresh_domain_active_ip
             # and backoff sleep never hold or deadlock LoginGate(mds_ip) (C7, W4, W5)
             if transport_exc is not None:
+                is_post_send = bool(getattr(transport_exc, "request_sent", False)) or (
+                    isinstance(transport_exc, ApiTimeoutError) and transport_exc.phase == "read"
+                )
+                if is_post_send:
+                    if isinstance(transport_exc, ApiTimeoutError) and transport_exc.phase == "read":
+                        principal = self._resolve_principal_label(mgmt_name, auth)
+                        self._login_gate.record_cooldown(mds_ip, transient_delay, principal=principal)
+                        logger.warning(
+                            f"Login to '{mgmt_name}:{dom_key}' ({target_ip}) timed out waiting for response "
+                            f"(recorded {transient_delay:.1f}s cooldown, user={principal!r}): {transport_exc}",
+                            mgmt_name=mgmt_name,
+                            domain=dom_key,
+                            target_ip=target_ip,
+                        )
+                    else:
+                        logger.warning(
+                            f"Login to '{mgmt_name}:{dom_key}' ({target_ip}) failed after transmitting request: "
+                            f"{transport_exc}",
+                            mgmt_name=mgmt_name,
+                            domain=dom_key,
+                            target_ip=target_ip,
+                        )
+                    raise AuthenticationError(
+                        f"Login to {mgmt_name!r} ({dom_key!r} at {target_ip}) failed after transmitting request: "
+                        f"{transport_exc}"
+                    ) from transport_exc
                 if (
                     not failover_attempted
                     and dom_key != SYSTEM_DOMAIN_SENTINEL
@@ -573,18 +599,6 @@ class LoginCoordinator:
                         transport_retries = 0
                         transient_delay = 2.0
                         continue
-                if isinstance(transport_exc, ApiTimeoutError) and transport_exc.phase == "read":
-                    principal = self._resolve_principal_label(mgmt_name, auth)
-                    self._login_gate.record_cooldown(mds_ip, transient_delay, principal=principal)
-                    logger.warning(
-                        f"Login to '{mgmt_name}:{dom_key}' ({mds_ip}, user='{principal}') timed out during read phase; "
-                        f"applying {transient_delay:.1f}s cooldown before retry.",
-                        mgmt_name=mgmt_name,
-                        domain=dom_key,
-                        mds_ip=mds_ip,
-                        user=principal,
-                        cooldown_seconds=transient_delay,
-                    )
                 if transport_retries >= max_transport_retries or self._monotonic() + transient_delay >= deadline:
                     logger.warning(
                         f"Login to '{mgmt_name}:{dom_key}' ({target_ip}) failed: {transport_exc}",
@@ -596,14 +610,13 @@ class LoginCoordinator:
                         f"Login to {mgmt_name!r} ({dom_key!r} at {target_ip}) timed out or failed: {transport_exc}"
                     ) from transport_exc
                 transport_retries += 1
-                if not (isinstance(transport_exc, ApiTimeoutError) and transport_exc.phase == "read"):
-                    logger.warning(
-                        f"Login to '{mgmt_name}:{dom_key}' ({target_ip}) failed ({transport_exc}); "
-                        f"retrying in {transient_delay:.1f}s.",
-                        mgmt_name=mgmt_name,
-                        domain=dom_key,
-                        target_ip=target_ip,
-                    )
+                logger.warning(
+                    f"Login to '{mgmt_name}:{dom_key}' ({target_ip}) failed ({transport_exc}); "
+                    f"retrying in {transient_delay:.1f}s.",
+                    mgmt_name=mgmt_name,
+                    domain=dom_key,
+                    target_ip=target_ip,
+                )
                 await self._sleep(transient_delay)
                 transient_delay = min(15.0, transient_delay * 2.0)
                 continue
@@ -791,9 +804,8 @@ class LoginCoordinator:
         if not target_sid:
             return False
 
-        endpoint = self.get_server_endpoint(mgmt_name)
         dedicated_ip = self._active_dedicated_sids.get((mgmt_name, target_sid)) if sid else None
-        raw_target_ip = server_ip or (cached.server_ip if cached is not None else dedicated_ip or endpoint.host)
+        raw_target_ip = server_ip or (cached.server_ip if cached is not None else dedicated_ip)
         pinned = await self.resolve_pinned_target(
             mgmt_name,
             domain,

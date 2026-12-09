@@ -180,6 +180,8 @@ source = ["src/arodonata"]
 branch = true
 concurrency = ["greenlet", "thread"]
 omit = [
+    # Test harness & offline replay emulator package (`arodonata.testing`) is excluded
+    # from production branch-coverage floors (exercised directly by replay E2E/unit tests).
     "src/arodonata/testing/*",
     "src/arodonata/**/__main__.py",
 ]

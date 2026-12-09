@@ -7,8 +7,8 @@ Provides:
 - `host_matches_allowed` and `origin_matches_allowed` helpers.
 - `MCPOriginHostGuardMiddleware`: ASGI middleware enforcing DNS rebinding (`Host` -> HTTP `421`)
   and browser `Origin` (`Origin` -> HTTP `403`) protection across all HTTP methods.
-- `MCPClientIdContextMiddleware`: ASGI middleware binding the authenticated `client_id` into
-  Arodonata's `UserContext` (`contextvars`) for downstream tool calls.
+- `MCPBearerAuthMiddleware`: ASGI middleware validating static bearer tokens and binding the
+  authenticated `client_id` into Arodonata's `UserContext` (`contextvars`) for downstream tool calls.
 """
 
 from __future__ import annotations

@@ -1407,3 +1407,47 @@ async def test_force_fresh_connection_and_retryable_readonly_read_classification
         assert conn_pool.pooled_count("10.0.0.1", 443) == 0
     finally:
         await connector.close()
+
+
+@pytest.mark.spec("SCN-TRANS-013-3")
+async def test_aiohttp_response_without_streaming_reader_raises_configuration_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-TRANS-013-3: Non-streaming aiohttp responses fail closed with ConfigurationError instead of response.read()."""
+    from unittest.mock import MagicMock
+
+    der, fp = _make_der("no-stream-reader")
+    policy = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "known-ns.json",
+        pinned_fingerprints=f"10.0.0.1:443={fp}",
+    )
+    transport = ApiTransport(
+        settings=ArodonataSettings(tls_trust="pinned"),
+        trust_policy=policy,
+        peer_cert_getter=lambda _h, _p: der,
+    )
+
+    class _FakeRespCtx:
+        def __init__(self) -> None:
+            self.status = 200
+            self.headers: dict[str, str] = {}
+            self.content_length = None
+            self.content = None
+
+        async def __aenter__(self) -> _FakeRespCtx:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def read(self) -> bytes:  # pragma: no cover - must never be called
+            raise AssertionError("Unbounded response.read() must not be called")
+
+    fake_sess = MagicMock()
+    fake_sess.closed = False
+    fake_sess.post = MagicMock(return_value=_FakeRespCtx())
+    transport._session = fake_sess
+
+    with pytest.raises(ConfigurationError, match="streaming content reader"):
+        await transport.execute("10.0.0.1", "show-hosts")

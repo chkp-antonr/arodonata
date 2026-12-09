@@ -21,7 +21,7 @@ from arodonata.adapters.checkpoint.transport import ApiTransport, PooledSocketEn
 from arodonata.adapters.storage import DatabaseManager, SqlLockAdapter
 from arodonata.core.config import ArodonataSettings
 from arodonata.core.context import get_user_context
-from arodonata.core.errors import ApiTimeoutError, ValidationError
+from arodonata.core.errors import ApiTimeoutError, AuthenticationError, ValidationError
 from arodonata.core.models.domains import DomainInfo, SIDCacheEntry
 
 
@@ -271,19 +271,26 @@ async def test_throttled_login_logs_warning_and_read_timeout_records_backoff_coo
         assert any("10.0.0.1" in w and "user='api_key'" in w for w in gate_warnings)
         assert all(secret_api_key not in w for w in warnings + gate_warnings)
 
-        # 2. Subsequent read-phase ApiTimeoutError and second throttle log resolved Check Point 'fpcr_ro'
+        # 2. Post-send read-phase ApiTimeoutError fails closed after recording 2.0s cooldown with 'fpcr_ro',
+        #    and a subsequent call waits out the recorded cooldown and second throttle before succeeding
         warnings.clear()
         gate_warnings.clear()
         rig.sleeps.clear()
         server.handlers = [
             ApiTimeoutError("read timed out", host="10.0.0.1", command="login", phase="read", request_sent=True),
+        ]
+        with pytest.raises(AuthenticationError, match="failed after transmitting request: read timed out"):
+            await amgmt.create_dedicated_session("mds1", domain=None)
+        assert rig.sleeps == []
+        assert any("10.0.0.1" in w and "2.0s cooldown" in w and "user='fpcr_ro'" in w for w in warnings)
+
+        server.handlers = [
             (429, {"code": "err_too_many_requests", "message": "Too many requests in a given amount of time"}),
             (200, {"sid": "sid_ok_2", "uid": "u-2", "user-name": "fpcr_ro"}),
         ]
         sid2, _ip2 = await amgmt.create_dedicated_session("mds1", domain=None)
         assert sid2 == "sid_ok_2"
         assert rig.sleeps == [2.0, 70.0]
-        assert any("10.0.0.1" in w and "2.0s cooldown" in w and "user='fpcr_ro'" in w for w in warnings)
         assert any("10.0.0.1" in w and "70s" in w and "user='fpcr_ro'" in w for w in warnings)
         assert any("10.0.0.1" in w and "user='fpcr_ro'" in w for w in gate_warnings)
         assert all(secret_api_key not in w for w in warnings + gate_warnings)

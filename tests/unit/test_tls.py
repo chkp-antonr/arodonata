@@ -787,3 +787,99 @@ def test_bare_tls_fingerprint_global_anchor_vs_host_bound_pin_in_pinned_mode(tmp
     assert keyed_policy.verify_der("10.99.0.2", 443, der_cluster) == fp_cluster
     with pytest.raises(ServerIdentityError):
         keyed_policy.verify_der("10.99.0.2", 443, der_unknown)
+
+
+@pytest.mark.spec("SCN-TRANS-013-1")
+def test_explicit_tls_pin_validates_and_symmetrically_binds_counterpart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-TRANS-013-1: Explicit pin validates store conflicts and binds unpinned counterpart in tofu/lab-memory."""
+    der_legit, fp_legit = _make_der("explicit-pin-legit")
+    der_rogue, fp_rogue = _make_der("explicit-pin-rogue")
+
+    # 1. TOFU mode with hostname pin binds resolved IP symmetrically in TrustStore
+    kh_host = tmp_path / "pin_host_tofu.json"
+    pol_host = TrustPolicy(
+        mode="tofu",
+        known_hosts_path=kh_host,
+        pinned_fingerprints=f"mgmt.example.com:443={fp_legit}",
+    )
+    assert pol_host.verify_der("10.0.0.50", 443, der_legit, identity_host="mgmt.example.com") == fp_legit
+    bound_ip = TrustStore(path=kh_host).get("10.0.0.50", 443)
+    assert bound_ip is not None
+    assert bound_ip.fingerprint == fp_legit
+    assert bound_ip.source == "known-identity"
+    with pytest.raises(CertificateMismatchError):
+        pol_host.verify_der("10.0.0.50", 443, der_rogue)
+
+    # 2. TOFU mode with IP pin checks TrustStore conflict on hostname and binds missing hostname symmetrically
+    kh_ip = tmp_path / "pin_ip_tofu.json"
+    pol_ip = TrustPolicy(
+        mode="tofu",
+        known_hosts_path=kh_ip,
+        pinned_fingerprints=f"10.0.0.60:443={fp_legit}",
+    )
+    assert pol_ip.verify_der("10.0.0.60", 443, der_legit, identity_host="alt.example.com") == fp_legit
+    bound_id = TrustStore(path=kh_ip).get("alt.example.com", 443)
+    assert bound_id is not None and bound_id.fingerprint == fp_legit
+
+    # Conflicting pre-existing TrustStore entry on unpinned counterpart raises CertificateMismatchError
+    kh_conflict = tmp_path / "pin_conflict_tofu.json"
+    TrustStore(path=kh_conflict, trust_mode="tofu").record("stale.example.com", 443, fp_rogue, source="tofu")
+    pol_conflict = TrustPolicy(
+        mode="tofu",
+        known_hosts_path=kh_conflict,
+        pinned_fingerprints=f"10.0.0.70:443={fp_legit}",
+    )
+    with pytest.raises(CertificateMismatchError):
+        pol_conflict.verify_der("10.0.0.70", 443, der_legit, identity_host="stale.example.com")
+
+    # 3. lab-memory binds counterpart in-memory without persisting; pinned stays read-only
+    monkeypatch.setenv("ARODONATA_LAB", "1")
+    lab_kh = tmp_path / "lab_unused.json"
+    pol_lab = TrustPolicy(
+        mode="lab-memory",
+        known_hosts_path=lab_kh,
+        pinned_fingerprints=f"lab.example.com:443={fp_legit}",
+    )
+    assert pol_lab.verify_der("10.2.0.1", 443, der_legit, identity_host="lab.example.com") == fp_legit
+    assert pol_lab.trust_store.get("10.2.0.1", 443) is not None
+    assert not lab_kh.exists()
+
+    pinned_kh = tmp_path / "pinned_ro.json"
+    pol_pinned = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=pinned_kh,
+        pinned_fingerprints=f"ro.example.com:443={fp_legit}",
+    )
+    assert pol_pinned.verify_der("10.3.0.1", 443, der_legit, identity_host="ro.example.com") == fp_legit
+    assert pol_pinned.trust_store.get("10.3.0.1", 443) is None
+    assert not pinned_kh.exists()
+
+
+@pytest.mark.spec("SCN-TRANS-013-2")
+def test_trust_store_validates_nearest_existing_ancestor_before_mkdir(tmp_path: Path) -> None:
+    """SCN-TRANS-013-2: TrustStore rejects symlink or non-sticky world-writable ancestor before mkdir."""
+    if os.name == "nt":  # pragma: no cover
+        pytest.skip("POSIX file modes and symlinks required")
+
+    _der, fp = _make_der("ancestor-check")
+    real_root = tmp_path / "real_root"
+    real_root.mkdir(mode=0o700)
+    sym_root = tmp_path / "sym_root"
+    sym_root.symlink_to(real_root)
+    missing_nested = sym_root / "missing_a" / "missing_b" / "known_hosts.json"
+    with pytest.raises(TrustStoreError, match="symlink"):
+        TrustStore(path=missing_nested, trust_mode="tofu").record("10.0.0.1", 443, fp, persist=True)
+    assert not (real_root / "missing_a").exists()
+
+    unsafe_root = tmp_path / "unsafe_root"
+    unsafe_root.mkdir()
+    os.chmod(unsafe_root, 0o777)
+    try:
+        unsafe_nested = unsafe_root / "missing_c" / "known_hosts.json"
+        with pytest.raises(TrustStoreError, match="non-sticky"):
+            TrustStore(path=unsafe_nested, trust_mode="tofu").record("10.0.0.1", 443, fp, persist=True)
+        assert not (unsafe_root / "missing_c").exists()
+    finally:
+        os.chmod(unsafe_root, 0o700)

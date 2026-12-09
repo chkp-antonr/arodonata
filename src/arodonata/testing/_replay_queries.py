@@ -10,6 +10,7 @@ from arodonata.core.primitives import canonicalize_ipv6
 
 from ._emulator_projection import (
     ACCESS_CELL_LIST_FIELDS,
+    GROUP_PLURAL_SHOW_CMDS,
     HTTPS_CELL_LIST_FIELDS,
     NAT_REF_COLS,
     THREAT_CELL_LIST_FIELDS,
@@ -206,13 +207,12 @@ def collect_group_parents(
 ) -> dict[str, list[tuple[dict[str, Any], str]]]:
     """Build `member_uid -> [(group_dict, owning_domain)]` across groups in domain and Global."""
     parents: dict[str, list[tuple[dict[str, Any], str]]] = {}
-    group_cmds = ("show-groups", "show-groups-with-exclusion", "show-service-groups")
     scopes: list[tuple[str, dict[str, Any]]] = [(dom_name, dom_files)]
     if dom_name != "Global" and global_files:
         scopes.append(("Global", global_files))
 
     for scope_dom, scope_files in scopes:
-        for cmd in group_cmds:
+        for cmd in GROUP_PLURAL_SHOW_CMDS:
             items = scope_files.get(cmd, {}).get("objects", [])
             if not isinstance(items, list):
                 continue

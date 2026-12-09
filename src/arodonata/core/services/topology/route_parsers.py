@@ -242,11 +242,7 @@ def extract_vs_slice_from_bundle(
         and not base_result.success
         and base_result.error_code not in ("vs_context_error", "vs_not_found_in_bundle")
     ):
-        err_code = (
-            base_result.error_code
-            if base_result.error_code
-            else ("vs_context_error" if matched is not None and bool(matched.error) else "vsx_bundle_run_failed")
-        )
+        err_code = base_result.error_code or "vsx_bundle_run_failed"
         err_msg = base_result.error_message or (matched.error if matched else "") or "Underlying run-script task failed"
         return GatewayCliResult(
             success=False,

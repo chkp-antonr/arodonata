@@ -511,7 +511,7 @@ class AMgmtClient:
             ctx.tls_identity_host = (
                 resolve_tls_identity_host(ctx.raw_target_ip, ctx.target_ip) or ro_pinned.tls_identity_host
             )
-        return True, await self._execute_transport_call(clean_cmd, payload, ctx, call_budget)
+        return True, await self._execute_with_readonly_retry(mgmt_name, dom_key, clean_cmd, payload, ctx, call_budget)
 
     async def _retry_expired_readonly_session(
         self,
@@ -546,7 +546,7 @@ class AMgmtClient:
         ctx.mds_ip = pinned.mds_ip
         ctx.port = pinned.port
         ctx.tls_identity_host = resolve_tls_identity_host(raw_target_ip, pinned.target_ip) or pinned.tls_identity_host
-        return await self._execute_transport_call(clean_cmd, payload, ctx, call_budget)
+        return await self._execute_with_readonly_retry(mgmt_name, dom_key, clean_cmd, payload, ctx, call_budget)
 
     async def _poll_task_if_needed(
         self,

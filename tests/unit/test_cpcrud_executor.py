@@ -1757,3 +1757,84 @@ async def test_staged_uid_recovery_fails_closed_and_mid_batch_abort_emits_staged
     assert len(staged_events) == 1
     assert staged_events[0].session_uid == "suid-recovered-42"
     assert ("mds1", "Corp", "suid-recovered-42") in ex_abort._staged_sessions
+
+
+@pytest.mark.spec("SCN-CPCRUD-029-3")
+@pytest.mark.asyncio
+async def test_staged_show_session_guard_shielded_discard_and_domain_stamp_redaction() -> None:
+    """SCN-CPCRUD-029-3: Staged provenance guard redacts SIDs, shielded discard propagates cancel/TLS, DomainStamp redacts error."""
+    import asyncio
+
+    from arodonata.core.context import WriteSession
+    from arodonata.core.errors import REDACTED_PLACEHOLDER, ServerIdentityError
+    from arodonata.cpcrud._executor_pass import _shielded_discard
+    from arodonata.cpcrud._executor_staged import _inspect_and_verify_provenance
+    from arodonata.cpcrud.models import DomainStamp
+
+    # 1. DomainStamp auto-redacts SID patterns on construction
+    stamp = DomainStamp(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        readable=False,
+        error="error with X-chkp-sid=0123456789abcdef0123456789abcdef",
+    )
+    assert "0123456789abcdef0123456789abcdef" not in (stamp.error or "")
+    assert REDACTED_PLACEHOLDER in (stamp.error or "")
+
+    # 2. _inspect_and_verify_provenance guards first `show-session {}` call
+    class _ShowSelfErrApi:
+        def __init__(self, exc: BaseException) -> None:
+            self._exc = exc
+
+        async def api_call(self, *_a: Any, **_kw: Any) -> ApiCallResult:
+            raise self._exc
+
+    _, fail_res = await _inspect_and_verify_provenance(
+        _ShowSelfErrApi(RuntimeError("boom bare_staged_sid_555")),  # type: ignore[arg-type]
+        "mds1",
+        "Corp",
+        session_uid="target-uid",
+        fresh_sid="helper-sid",
+        fresh_ip="10.0.0.1",
+        resolved_auth=None,
+        staged_entry=None,
+        expected_name_clean=None,
+        allow_foreign=False,
+        known_sids=["bare_staged_sid_555"],
+    )
+    assert fail_res is not None and fail_res.success is False
+    assert fail_res.error_code == "session_inspect_failed"
+    assert "bare_staged_sid_555" not in (fail_res.error_message or "")
+    assert REDACTED_PLACEHOLDER in (fail_res.error_message or "")
+
+    with pytest.raises(ServerIdentityError):
+        await _inspect_and_verify_provenance(
+            _ShowSelfErrApi(ServerIdentityError("tls mismatch")),  # type: ignore[arg-type]
+            "mds1",
+            "Corp",
+            session_uid="target-uid",
+            fresh_sid="helper-sid",
+            fresh_ip="10.0.0.1",
+            resolved_auth=None,
+            staged_entry=None,
+            expected_name_clean=None,
+            allow_foreign=False,
+            known_sids=[],
+        )
+
+    # 3. _shielded_discard uses shielded_best_effort -> CancelledError & ServerIdentityError propagate
+    ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="s-disc", server_ip="10.0.0.1")
+    with pytest.raises(asyncio.CancelledError):
+        await _shielded_discard(
+            _ShowSelfErrApi(asyncio.CancelledError()),  # type: ignore[arg-type]
+            "mds1",
+            "Corp",
+            ws,
+        )
+    with pytest.raises(ServerIdentityError):
+        await _shielded_discard(
+            _ShowSelfErrApi(ServerIdentityError("tls err")),  # type: ignore[arg-type]
+            "mds1",
+            "Corp",
+            ws,
+        )

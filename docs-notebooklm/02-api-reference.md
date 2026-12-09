@@ -2322,6 +2322,10 @@ List synchronization states matching optional filters.
 
 Insert or update a `DomainSyncState` row in `arodonata_domain_sync_state`.
 
+###### `async def touch_sync_state_verified(self, mgmt_name: str, domain_name: str, scope: SyncScope, item_type: str, *, verified_at: datetime, expected_status: str, expected_published_at: datetime | None, expected_session_uid: str | None, new_published_at: datetime | None = None, new_session_uid: str | None = None) -> bool`
+
+Conditionally advance `synced_at` only if the row still matches the pre-probe snapshot.
+
 #### class `ObjectCachePort(Protocol)`
 
 ```python
@@ -2338,6 +2342,10 @@ Query cached network objects from `arodonata_objects`.
 ###### `async def has_cached_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None) -> bool`
 
 Return `True` if at least one cached network object matches the scope.
+
+###### `async def list_distinct_object_domains(self, mgmt_name: str, *, exclude_global: bool = True, limit: int | None = None) -> list[str]`
+
+Return distinct cached `domain_name` values for `mgmt_name` without hydrating objects.
 
 ###### `async def get_object_by_uid(self, mgmt_name: str, domain_name: str, uid: str) -> CPObject | None`
 
@@ -2570,6 +2578,10 @@ Normalize IPv6 to RFC-5952 compressed lowercase, IPv4 to standard dotted-quad, e
 
 Normalize an IPv4/IPv6 literal (unbracketed, RFC-5952 compressed) or DNS hostname (lowercase).
 
+##### `def is_ip_literal(host: str) -> bool`
+
+Return `True` if `host` is a valid IPv4 or IPv6 literal (with optional brackets).
+
 ##### `def format_host_attr_for_url(host: str) -> str`
 
 Wrap raw IPv6 literal in brackets `[...]` for URL/key construction.
@@ -2737,6 +2749,8 @@ saw_objects_list: bool
 domains: list[DomainInfo]
 mds_ip_by_name: dict[str, str]
 mds_ip_by_domain: dict[str, str] = field(default_factory=dict)
+is_partial: bool = False
+partial_error: str | None = None
 ```
 ### `arodonata/core/services/_typed_cache_sync.py`
 
@@ -2812,7 +2826,7 @@ Stream `SyncProgressEvent` items while refreshing gateway/cluster/VSX assets acr
 ```
 Refresh gateway/cluster/VSX assets across domains and return `RefreshOutcome`.
 
-###### `async def get_assets(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[Asset]`
+###### `async def get_assets(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None, limit: int | None = None) -> list[Asset]`
 
 ```python
 @traced
@@ -2981,7 +2995,7 @@ Stream `SyncProgressEvent` items while refreshing network objects across domains
 ```
 Refresh network objects across domains and return `RefreshOutcome`.
 
-###### `async def get_objects(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[CPObject]`
+###### `async def get_objects(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None, limit: int | None = None) -> list[CPObject]`
 
 ```python
 @traced
@@ -3307,7 +3321,7 @@ Stream `SyncProgressEvent` items while refreshing service objects across domains
 ```
 Refresh service objects across domains and return `RefreshOutcome`.
 
-###### `async def get_services(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[CPService]`
+###### `async def get_services(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None, limit: int | None = None) -> list[CPService]`
 
 ```python
 @traced
@@ -3662,7 +3676,7 @@ Live CLI execution (`SSH` + `cprid` inline and repository `run-script` fallback)
 
 #### Module-Level Functions
 
-##### `async def execute_gateway_cli(target: GatewayCliTarget, script: str, *, api: ApiPort, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 30.0, cprid_session_getter: Callable[[str, str], Awaitable[tuple[str, str]]] | None = None, cprid_script_mode: CpridScriptMode = 'inline', repository_script_name: str = DEFAULT_ROUTE_COLLECT_REPOSITORY_SCRIPT_NAME, repository_script_args_fn: RepositoryScriptArgsCallable | None = None, max_routes: int | None = None, script_service: ScriptRepositoryService | None = None, domain_fallback_inline: dict[tuple[str, str], bool] | None = None, auto_mode_resolver: AutoScriptModeResolver | None = None, preclaimed_auto_probe: bool = False) -> GatewayCliResult`
+##### `async def execute_gateway_cli(target: GatewayCliTarget, script: str, *, api: ApiPort, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 30.0, cprid_session_getter: Callable[[str, str], Awaitable[tuple[str, str]]] | None = None, cprid_script_mode: CpridScriptMode = 'inline', repository_script_name: str = DEFAULT_ROUTE_COLLECT_REPOSITORY_SCRIPT_NAME, repository_script_args_fn: RepositoryScriptArgsCallable | None = None, max_routes: int | None = None, script_service: ScriptRepositoryService | None = None, domain_fallback_inline: dict[tuple[str, str], bool] | None = None, auto_mode_resolver: AutoScriptModeResolver | None = None, preclaimed_auto_probe: bool = False, known_sids: Sequence[str] | None = None) -> GatewayCliResult`
 
 Execute `script` on `target` via injected `gateway_cli` (SSH) with optional `cprid` `run-script` fallback.
 
@@ -5244,6 +5258,13 @@ List synchronization states matching optional filters.
 ```
 Insert or update a `DomainSyncState` row in `arodonata_domain_sync_state`.
 
+###### `async def touch_sync_state_verified(self, mgmt_name: str, domain_name: str, scope: SyncScope, item_type: str, *, verified_at: datetime, expected_status: str, expected_published_at: datetime | None, expected_session_uid: str | None, new_published_at: datetime | None = None, new_session_uid: str | None = None) -> bool`
+
+```python
+@traced
+```
+Conditionally advance `synced_at` only if the row still matches the pre-probe snapshot.
+
 ### `arodonata/adapters/storage/cache/inventory.py`
 
 Objects, services, and gateway/VSX asset CRUD operations for `SqlCacheAdapter`.
@@ -5267,6 +5288,13 @@ Query cached network objects from `arodonata_objects`.
 @traced
 ```
 Return `True` if at least one cached network object exists for the scope (`SELECT id ... LIMIT 1`).
+
+###### `async def list_distinct_object_domains(self, mgmt_name: str, *, exclude_global: bool = True, limit: int | None = None) -> list[str]`
+
+```python
+@traced
+```
+Return distinct cached `domain_name` values for `mgmt_name` without hydrating objects.
 
 ###### `async def get_object_by_uid(self, mgmt_name: str, domain_name: str, uid: str) -> CPObject | None`
 
@@ -6764,6 +6792,10 @@ Extract `(subnet4, mask_length4, subnet6, mask_length6)` from explicit or generi
 
 Extract `(ipv4_first, ipv4_last, ipv6_first, ipv6_last)` from explicit or generic range fields.
 
+##### `async def fetch_domain_stamp(api: ApiPort, mgmt_name: str, domain_name: str = '', *, known_sids: Sequence[str] | None = None, captured_at: datetime | None = None) -> DomainStamp`
+
+Read `show-last-published-session` and return a SID-redacted `DomainStamp`.
+
 #### class `StateLookupError(ArodonataError)`
 
 Raised when a cache or live API state lookup fails during planning.
@@ -8200,8 +8232,8 @@ Provides:
 - `host_matches_allowed` and `origin_matches_allowed` helpers.
 - `MCPOriginHostGuardMiddleware`: ASGI middleware enforcing DNS rebinding (`Host` -> HTTP `421`)
   and browser `Origin` (`Origin` -> HTTP `403`) protection across all HTTP methods.
-- `MCPClientIdContextMiddleware`: ASGI middleware binding the authenticated `client_id` into
-  Arodonata's `UserContext` (`contextvars`) for downstream tool calls.
+- `MCPBearerAuthMiddleware`: ASGI middleware validating static bearer tokens and binding the
+  authenticated `client_id` into Arodonata's `UserContext` (`contextvars`) for downstream tool calls.
 
 #### Module-Level Functions
 
@@ -9746,6 +9778,10 @@ Build a Check Point API `{posix, iso-8601}` timestamp object.
 ##### `def format_domain_meta(domain_name: str, existing: Mapping[str, Any] | None = None) -> dict[str, Any]`
 
 Build deterministic domain metadata dict matching dataset fixtures.
+
+##### `def parent_group_spec_for(spec: EntitySpec) -> EntitySpec`
+
+Return the canonical parent group `EntitySpec` for `groups` fields on `spec`.
 
 ##### `def sanitize_call_payload(payload: Mapping[str, Any] | None, *, known_sids: Iterable[str] | None = None) -> dict[str, Any]`
 

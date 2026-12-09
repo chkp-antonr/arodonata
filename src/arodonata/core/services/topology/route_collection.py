@@ -76,6 +76,7 @@ async def _execute_coalesced_target(
     repo_node_locks: dict[tuple[str, str, str], asyncio.Lock],
     get_node_lock: Callable[[str, str], Any],
     get_semaphore: Callable[[str, int], Any],
+    known_sids: Sequence[str] | None = None,
 ) -> tuple[GatewayCliTarget, GatewayCliResult]:
     """Execute or coalesce a single target's CLI route collection across concurrent VSX targets."""
     preclaimed = False
@@ -129,10 +130,11 @@ async def _execute_coalesced_target(
                     executor="cprid",
                 )
             except Exception as exc:
+                raw_leader_err = f"Coalescing leader flight failed: {exc}"
                 bundle_res = GatewayCliResult(
                     success=False,
                     error_code="coalesce_leader_failed",
-                    error_message=f"Coalescing leader flight failed: {exc}",
+                    error_message=redact_sid(raw_leader_err, known_sids=known_sids) if known_sids else raw_leader_err,
                     executor="cprid",
                 )
 
@@ -172,6 +174,7 @@ async def _execute_coalesced_target(
                 script_service=script_service,
                 auto_mode_resolver=auto_mode_resolver,
                 preclaimed_auto_probe=preclaimed,
+                known_sids=known_sids,
             )
             if should_coalesce and is_leader and flight_fut is not None and not flight_fut.done():
                 bundle_for_followers = (
@@ -545,7 +548,11 @@ async def _collect_gateway_routes_impl(
     repo_node_flights: dict[tuple[str, str, str], asyncio.Future[GatewayCliResult]] = {}
     repo_node_locks: dict[tuple[str, str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
 
-    async def _run_target(target: GatewayCliTarget) -> tuple[GatewayCliTarget, GatewayCliResult]:
+    async def _run_target(
+        target: GatewayCliTarget,
+        *,
+        known_sids: Sequence[str] | None = None,
+    ) -> tuple[GatewayCliTarget, GatewayCliResult]:
         return await _execute_coalesced_target(
             target,
             api=api,
@@ -564,13 +571,22 @@ async def _collect_gateway_routes_impl(
             repo_node_locks=repo_node_locks,
             get_node_lock=get_node_lock,
             get_semaphore=get_semaphore,
+            known_sids=known_sids,
         )
 
     async def _collect_for_gateway(gw_asset: Asset) -> tuple[GatewayRouteCollectionStatus, int]:
         cli_targets = resolve_gateway_cli_targets(gw_asset, all_mgmt_assets)
+        pre_known_sids = (
+            await collect_known_sids(
+                cache,
+                gw_asset.mgmt_name,
+                extra_sids=[sid for sid, _ in cprid_sessions.values() if sid],
+            )
+            or None
+        )
         try:
             async with asyncio.TaskGroup() as tg:
-                target_tasks = [tg.create_task(_run_target(t)) for t in cli_targets]
+                target_tasks = [tg.create_task(_run_target(t, known_sids=pre_known_sids)) for t in cli_targets]
             target_results = [t.result() for t in target_tasks]
         except* ServerIdentityError as eg:
             raise eg.exceptions[0] from None

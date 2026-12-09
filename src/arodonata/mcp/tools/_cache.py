@@ -12,7 +12,71 @@ from arodonata.core.errors import InvalidCredentialsError
 from arodonata.core.models.common import CacheMode, SyncScope, to_naive_utc, utc_now
 from arodonata.core.models.domains import DomainSyncState
 from arodonata.core.ports import CachePort
-from arodonata.mcp.errors import ToolFailure, consume_live_quota_if_needed
+from arodonata.mcp.errors import ToolFailure, consume_live_quota_if_needed, rollback_active_quota_if_needed
+
+MAX_MCP_EXPLICIT_DOMAINS: int = 50
+MAX_MCP_EXPLICIT_TYPES: int = 20
+
+
+def _validate_explicit_fanout_caps(
+    domains: Sequence[str] | None = None,
+    types: Sequence[str] | None = None,
+    *,
+    tool_name: str,
+    mgmt_name: str | None = None,
+    domain: str | None = None,
+    max_domains: int = MAX_MCP_EXPLICIT_DOMAINS,
+    max_types: int = MAX_MCP_EXPLICIT_TYPES,
+) -> tuple[list[str] | None, list[str] | None]:
+    """Validate and deduplicate explicit `domains` (<=50) and `types` (<=20) before quota or live calls."""
+    clean_domains = list(dict.fromkeys(d.strip() for d in domains if d and d.strip())) if domains is not None else None
+    clean_types = list(dict.fromkeys(t.strip() for t in types if t and t.strip())) if types is not None else None
+    clean_dom_arg = domain.strip() if domain and domain.strip() else None
+    if clean_domains and len(clean_domains) > max_domains:
+        rollback_active_quota_if_needed()
+        raise ToolFailure(
+            f"{tool_name} supports at most {max_domains} explicit domains per request (got {len(clean_domains)}).",
+            mgmt_name=mgmt_name,
+            domain=clean_dom_arg,
+        )
+    if clean_types and len(clean_types) > max_types:
+        rollback_active_quota_if_needed()
+        raise ToolFailure(
+            f"{tool_name} supports at most {max_types} unique types per request (got {len(clean_types)}).",
+            mgmt_name=mgmt_name,
+            domain=clean_dom_arg,
+        )
+    return clean_domains, clean_types
+
+
+async def _charge_force_fanout_quota(
+    client: ArodonataClient,
+    *,
+    mgmt_name: str | None,
+    domain: str | None,
+    domains: Sequence[str] | None = None,
+    type_count: int = 1,
+    scope_count: int = 1,
+    include_global: bool = False,
+) -> None:
+    """Charge proportional live quota across servers, domains, types, and scopes on `'force'`/`'live'` calls."""
+    clean_dom = domain.strip() if domain and domain.strip() else None
+    clean_domains = [d.strip() for d in domains if d and d.strip()] if domains is not None else None
+    srv_count = 1 if mgmt_name is not None else max(1, len(client.settings.mgmt_names))
+    if clean_domains:
+        dom_count = len(clean_domains) * srv_count
+        cap_if_empty = False
+    elif clean_dom is not None:
+        dom_count = srv_count
+        cap_if_empty = False
+    else:
+        cached_doms = await client.cache.get_domains(mgmt_name=mgmt_name, include_global=include_global)
+        dom_count = max(srv_count, min(len(cached_doms), MAX_MCP_EXPLICIT_DOMAINS * srv_count))
+        cap_if_empty = True
+
+    total_cost = max(1, dom_count) * max(1, int(type_count)) * max(1, int(scope_count))
+    if total_cost > 1:
+        consume_live_quota_if_needed(cost=total_cost, cap_at_limit_if_empty=cap_if_empty)
 
 
 def _is_live_cache_mode(kwargs: dict[str, Any]) -> bool:
@@ -199,14 +263,16 @@ async def _enforce_live_quota_if_sync_required(
         consume_live_quota_if_needed()
         return True
 
-    by_dom: dict[tuple[str, str], list[DomainSyncState]] = defaultdict(list)
-    for st in states:
-        by_dom[(st.mgmt_name, st.domain_name)].append(st)
-
-    now = to_naive_utc(now_fn()) or utc_now()
     target_doms: Sequence[str] | None = (
         [d.strip() for d in domains if d and d.strip()] if domains else ([domain] if domain else None)
     )
+    by_dom: dict[tuple[str, str], list[DomainSyncState]] = defaultdict(list)
+    for st in states:
+        if st.domain_name == "Global" and not include_global and not target_doms:
+            continue
+        by_dom[(st.mgmt_name, st.domain_name)].append(st)
+
+    now = to_naive_utc(now_fn()) or utc_now()
     if target_doms:
         if mgmt_name is not None:
             for dom_name in target_doms:
@@ -259,6 +325,7 @@ async def _compute_cache_age(
     *,
     domains: Sequence[str] | None = None,
     item_types: Sequence[str] | None = None,
+    include_global: bool = False,
     now_fn: Callable[[], datetime] = utc_now,
 ) -> float | None:
     """Compute stalest `cache_age_seconds` (`min(synced_at)`) from `domain_sync_state` for touched scope/domains/types."""
@@ -272,6 +339,8 @@ async def _compute_cache_age(
         domain_filter = {d.strip() for d in domains if d and d.strip()}
         if domain_filter:
             states = [s for s in states if s.domain_name in domain_filter]
+    elif domain is None and not include_global:
+        states = [s for s in states if s.domain_name != "Global"]
 
     if item_types is not None:
         explicit_types = {t.strip() for t in item_types if t and t.strip()}
