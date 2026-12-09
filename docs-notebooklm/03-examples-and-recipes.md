@@ -104,11 +104,38 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from typing import Literal
 
+import arlogi
 from dotenv import load_dotenv
 
 load_dotenv(".env.lib", override=False)
 load_dotenv(".env.secrets", override=False)
+
+_PATH_POSITIONS: dict[str, Literal["right", "above", "below"]] = {
+    "right": "right",
+    "above": "above",
+    "below": "below",
+}
+
+arlogi.setup_logging(
+    level=os.getenv("ARODONATA_LOG_LEVEL", "INFO"),  # "TRACE" | "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL"
+    module_levels=None,  # e.g. {"arodonata.adapters.checkpoint": "DEBUG"}
+    json_file_name=None,  # e.g. "logs/arodonata.jsonl"
+    json_file_only=False,  # True disables console output and writes JSON only
+    use_syslog=False,  # True enables syslog handler
+    syslog_address="/dev/log",  # Unix socket path or (host, port) tuple
+    rotate_schedule=None,  # "hour" | "day" | "week" | "month"
+    rotate_retention_count=None,  # >= 1 (defaults to 7 when rotate_schedule is set)
+    show_time=False,  # show timestamps in console output
+    show_level=True,  # show single-character level indicator (T/D/I/W/E/C)
+    show_path=os.getenv("ARODONATA_LOG_SHOW_PATH", "true").lower()
+    in ("true", "1", "yes"),  # show relative file path and line number (set False to hide)
+    path_position=_PATH_POSITIONS.get(
+        os.getenv("ARODONATA_LOG_PATH_POSITION", "right").strip().lower(), "right"
+    ),  # "right" | "above" | "below" (path placement relative to log message)
+    path_style="relative",  # "relative" | "filename"
+)
 
 from arodonata import ArodonataClient, ArodonataSettings  # noqa: E402
 
