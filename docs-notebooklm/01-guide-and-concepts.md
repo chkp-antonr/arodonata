@@ -1,6 +1,6 @@
 # Arodonata v2 — Concepts, Architecture & User Guide
 
-This document is the consolidated narrative guide to **Arodonata v2 (`2.7.7`)**: hexagonal architecture, the 18 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
+This document is the consolidated narrative guide to **Arodonata v2 (`2.8.0`)**: hexagonal architecture, the 18 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
 
 
 ---
@@ -11,7 +11,7 @@ This document is the consolidated narrative guide to **Arodonata v2 (`2.7.7`)**:
 
 # Arodonata v2
 
-**Arodonata v2 (`2.7.7`)** is an async-first Python 3.13+ library, declarative Policy-as-Code (`CPCRUD`) engine, auditable change report generator, and Streamable-HTTP Model Context Protocol (MCP) server for Check Point Security Management and Multi-Domain Security Management (MDSM).
+**Arodonata v2 (`2.8.0`)** is an async-first Python 3.13+ library, declarative Policy-as-Code (`CPCRUD`) engine, auditable change report generator, and Streamable-HTTP Model Context Protocol (MCP) server for Check Point Security Management and Multi-Domain Security Management (MDSM).
 
 > **Looking for Arodonata v1 (`1.16.0`)?**
 > Legacy v1 remains frozen in this repository on branch [`master_v1`](https://github.com/chkp-antonr/arodonata/tree/master_v1) and tag [`v1.16.0`](https://github.com/chkp-antonr/arodonata/releases/tag/v1.16.0). All new projects and downstream integrations should target **Arodonata v2**.
@@ -337,7 +337,7 @@ await client.discard_staged_session("mdsm-prod", "Domain4", session_uid=staged.s
 
 # Arodonata v2: Capabilities & Downstream Integration Guide
 
-**Version:** 2.7.7 · **Status:** Canonical Architecture Specification · **Date:** December 2026
+**Version:** 2.8.0 · **Status:** Canonical Architecture Specification · **Date:** December 2026
 
 ## 1. Executive Summary & Architectural Role
 
@@ -2963,7 +2963,7 @@ Operational rules and field-proven edge cases for building Check Point automatio
 
 ---
 
-## Project Changelog (v2.7.7)
+## Project Changelog (v2.8.0)
 
 *(source: `docs/CHANGELOG.md`)*
 
@@ -2974,7 +2974,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## v2.8.0 (2026-12-09)
+
+### Feat
+
+- **examples**: add IPv6 and dual-stack automation example 14 (#137)
+- **ipv6,cpcrud,rulebase**: add IPv6 objects, service-icmp6, and IPv6/ICMPv6 rule support (#134)
+
+### Fix
+
+- **wave-16**: remediate 44 deep-audit findings across SDK, MCP, testing, and docs (#136)
 
 ### Added
 
@@ -2987,7 +2996,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **examples,deps**: Upgraded `arlogi` to `0.612.3` in `uv.lock` and configured `arlogi.setup_logging(...)` in `examples/01_basic_queries.py` with explicit console formatting options including `show_path` (`ARODONATA_LOG_SHOW_PATH`), type-narrowed `path_position` (`ARODONATA_LOG_PATH_POSITION`: `"right"` | `"above"` | `"below"`), and `path_style="relative"`.
 - **services**: Added `"service-icmp6"` to `DEFAULT_SERVICE_TYPES` so default `refresh_services()` calls synchronize ICMPv6 services alongside `service-tcp`, `service-udp`, `service-icmp`, and `service-group` (`REQ-CACHE-007`).
-- **docs,governance**: Synchronized repository documentation (`database-schema.md` ER diagram + Section 18 for `arodonata_topology_network_exclusions`, `CAPABILITIES.md`, `README.md`, `docs/index.md`, `docs/mcp/index.md`, `AGENTS.md`, `pyproject.toml`, and `docs-notebooklm/*`) with the shipped `18`-table schema, `2.7.7` version, `20`-tool MCP surface (`15` core + `5` CPCRUD), `MCPBearerAuthMiddleware` symbol, and CI quality gates (`REQ-ITEST-026`).
+- **docs,governance**: Synchronized repository documentation (`database-schema.md` ER diagram + Section 18 for `arodonata_topology_network_exclusions`, `CAPABILITIES.md`, `README.md`, `docs/index.md`, `docs/mcp/index.md`, `AGENTS.md`, `pyproject.toml`, and `docs-notebooklm/*`) with the shipped `18`-table schema, `20`-tool MCP surface (`15` core + `5` CPCRUD), `MCPBearerAuthMiddleware` symbol, and CI quality gates (`REQ-ITEST-026`).
 
 ### Fixed
 
