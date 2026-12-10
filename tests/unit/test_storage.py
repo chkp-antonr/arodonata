@@ -1510,3 +1510,116 @@ async def test_sql_cache_pushdown_empty_filters_limits_and_vsx_link_edge_cases()
         assert await cache.update_assets_vsx_links([("mds1:D1:a1", utc_now(), {"not_allowed_col": "x"})]) == 0
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-032-1")
+async def test_scn_topo_032_1_portable_128bit_ipv6_persistence() -> None:
+    """SCN-TOPO-032-1: 128-bit IPv6 topology entries and exclusions persist portably via hex bounds without overflow."""
+    import ipaddress
+
+    from sqlalchemy import select as sa_select
+
+    from arodonata.adapters.storage.tables import GatewayTopologyRecord, TopologyNetworkExclusionRecord
+    from arodonata.core.models.topology import GatewayTopologyEntry, TopologyNetworkExclusion
+    from arodonata.core.primitives import MAX_IPV6_INT, ip_int_to_hex
+
+    net6 = ipaddress.IPv6Network("2001:db8:abcd::/48")
+    lo6 = int(net6.network_address)
+    hi6 = int(net6.broadcast_address)
+    assert hi6 > (1 << 63) - 1  # Exceeds signed 64-bit BIGINT
+
+    with pytest.raises(ValueError, match="::/0"):
+        TopologyNetworkExclusion(scope="global", cidr_or_range="::/0")
+
+    db = DatabaseManager(engine=None)
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        v6_entry = GatewayTopologyEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            gateway_uid="gw-v6",
+            gateway_name="gw-v6",
+            gateway_type="simple-gateway",
+            interface_name="eth1",
+            ip_version=6,
+            interface_ipv6="2001:db8:abcd::1",
+            interface_ipv6_mask_length=64,
+            topology_zone="internal",
+            source_type="interface_connected",
+            source_ref="connected",
+            cidr_or_range=str(net6),
+            ip_first_int=lo6,
+            ip_last_int=hi6,
+            prefix_len=48,
+        )
+        v6_default = GatewayTopologyEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            gateway_uid="gw-v6",
+            gateway_name="gw-v6",
+            gateway_type="simple-gateway",
+            interface_name="eth0",
+            ip_version=6,
+            interface_ipv6="2001:db8:ffff::1",
+            interface_ipv6_mask_length=64,
+            topology_zone="external",
+            source_type="external_interface",
+            source_ref="external",
+            cidr_or_range="::/0",
+            ip_first_int=0,
+            ip_last_int=MAX_IPV6_INT,
+            prefix_len=0,
+        )
+        await cache.replace_domain_topology("mds1", "Corp", [v6_entry, v6_default])
+
+        v6_excl = TopologyNetworkExclusion(
+            scope="global",
+            cidr_or_range="fe80::/10",
+            comment="IPv6 link-local",
+        )
+        assert v6_excl.ip_version == 6
+        await cache.upsert_topology_network_exclusions([v6_excl])
+
+        loaded = await cache.get_gateway_topology("mds1", "Corp")
+        by_cidr = {e.cidr_or_range: e for e in loaded}
+        assert by_cidr[str(net6)].ip_version == 6
+        assert by_cidr[str(net6)].ip_first_int == lo6
+        assert by_cidr[str(net6)].ip_last_int == hi6
+        assert by_cidr[str(net6)].interface_ipv6 == "2001:db8:abcd::1"
+        assert by_cidr[str(net6)].interface_ipv6_mask_length == 64
+        assert by_cidr["::/0"].ip_version == 6
+        assert by_cidr["::/0"].ip_last_int == MAX_IPV6_INT
+
+        excls = await cache.get_topology_network_exclusions(scope="global")
+        v6_loaded_excl = next(e for e in excls if e.cidr_or_range == "fe80::/10")
+        assert v6_loaded_excl.ip_version == 6
+        assert v6_loaded_excl.ip_first_int == int(ipaddress.IPv6Network("fe80::/10").network_address)
+        assert v6_loaded_excl.ip_last_int == int(ipaddress.IPv6Network("fe80::/10").broadcast_address)
+
+        # Verify raw SQL columns store hex bounds and NULL BigInteger for ip_version == 6
+        async with db.session() as session:
+            rec = (
+                await session.execute(
+                    sa_select(GatewayTopologyRecord).where(GatewayTopologyRecord.cidr_or_range == str(net6))
+                )
+            ).scalar_one()
+            assert rec.ip_version == 6
+            assert rec.ip_first_int is None
+            assert rec.ip_last_int is None
+            assert rec.ip_first_hex == ip_int_to_hex(lo6)
+            assert rec.ip_last_hex == ip_int_to_hex(hi6)
+
+            excl_rec = (
+                await session.execute(
+                    sa_select(TopologyNetworkExclusionRecord).where(
+                        TopologyNetworkExclusionRecord.cidr_or_range == "fe80::/10"
+                    )
+                )
+            ).scalar_one()
+            assert excl_rec.ip_version == 6
+            assert excl_rec.ip_first_int is None
+            assert excl_rec.ip_last_int is None
+            assert excl_rec.ip_first_hex < excl_rec.ip_last_hex
+    finally:
+        await db.close()

@@ -23,7 +23,7 @@ from arodonata.core.models.topology import (
     TopologyReconciliationReport,
 )
 from arodonata.core.ports import GatewayCliCallable, GatewayCliPort, RulebaseRefreshPort
-from arodonata.core.primitives import MAX_IPV4_INT
+from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT
 from arodonata.core.services.topology._exclusions import (
     filter_excluded_topology_entries,
     is_interval_excluded,
@@ -106,44 +106,49 @@ def _reconcile_default_route(
     if_trust_static: dict[str, bool],
     weights: TopologyConfidenceWeights,
 ) -> list[TopologyDiscrepancy]:
-    """Phase 1: Compare SmartConsole external interface flag against live `0.0.0.0/0` default routes."""
-    static_external = [e for e in static_entries if e.topology_zone == "external"]
-    default_routes = [
-        e for e in route_entries if e.prefix_len == 0 and e.ip_first_int == 0 and e.ip_last_int == MAX_IPV4_INT
-    ]
-    if not static_external or not default_routes:
-        return []
+    """Phase 1: Compare SmartConsole external interface flag against live `0.0.0.0/0` / `::/0` default routes per IP version."""
+    discrepancies: list[TopologyDiscrepancy] = []
+    for ip_ver, max_ip, default_cidr in ((4, MAX_IPV4_INT, "0.0.0.0/0"), (6, MAX_IPV6_INT, "::/0")):
+        static_external = [e for e in static_entries if e.topology_zone == "external" and e.ip_version == ip_ver]
+        default_routes = [
+            e
+            for e in route_entries
+            if e.ip_version == ip_ver and e.prefix_len == 0 and e.ip_first_int == 0 and e.ip_last_int == max_ip
+        ]
+        if not static_external or not default_routes:
+            continue
 
-    static_ext_ifs = {e.interface_name for e in static_external}
-    route_ext_ifs = {e.interface_name for e in default_routes}
-    if static_ext_ifs.intersection(route_ext_ifs):
-        return []
+        static_ext_ifs = {e.interface_name for e in static_external}
+        route_ext_ifs = {e.interface_name for e in default_routes}
+        if static_ext_ifs.intersection(route_ext_ifs):
+            continue
 
-    s_if = sorted(static_ext_ifs)[0]
-    r_if = sorted(route_ext_ifs)[0]
-    ann_match = _lookup_topology_annotation(s_if, "0.0.0.0/0", ann_by_if_cidr, ann_by_if_wildcard)
-    disp = ann_match.disposition if ann_match else None
-    if_untrusted = if_trust_static.get(s_if, gw_trust_static) is False
-    suppressed = disp in ("confirmed", "standby_dynamic", "ignore") or if_untrusted
-    return [
-        _make_discrepancy(
-            gw_asset,
-            discrepancy_type="default_route_mismatch",
-            severity="info" if suppressed else "warning",
-            interface_name=s_if,
-            routed_interface_name=r_if,
-            cidr_or_range="0.0.0.0/0",
-            static_sources=sorted({e.source_type for e in static_external}),
-            route_sources=sorted({e.source_type for e in default_routes}),
-            annotation_disposition=disp,
-            suppressed_by_annotation=suppressed,
-            confidence_delta=weights.conflict_routed_to_other_interface_static,
-            message=(
-                f"SmartConsole marks {s_if!r} as External on {gw_asset.name!r}, "
-                f"but live default route 0.0.0.0/0 egresses via {r_if!r}."
-            ),
+        s_if = sorted(static_ext_ifs)[0]
+        r_if = sorted(route_ext_ifs)[0]
+        ann_match = _lookup_topology_annotation(s_if, default_cidr, ann_by_if_cidr, ann_by_if_wildcard)
+        disp = ann_match.disposition if ann_match else None
+        if_untrusted = if_trust_static.get(s_if, gw_trust_static) is False
+        suppressed = disp in ("confirmed", "standby_dynamic", "ignore") or if_untrusted
+        discrepancies.append(
+            _make_discrepancy(
+                gw_asset,
+                discrepancy_type="default_route_mismatch",
+                severity="info" if suppressed else "warning",
+                interface_name=s_if,
+                routed_interface_name=r_if,
+                cidr_or_range=default_cidr,
+                static_sources=sorted({e.source_type for e in static_external}),
+                route_sources=sorted({e.source_type for e in default_routes}),
+                annotation_disposition=disp,
+                suppressed_by_annotation=suppressed,
+                confidence_delta=weights.conflict_routed_to_other_interface_static,
+                message=(
+                    f"SmartConsole marks {s_if!r} as External on {gw_asset.name!r}, "
+                    f"but live default route {default_cidr} egresses via {r_if!r}."
+                ),
+            )
         )
-    ]
+    return discrepancies
 
 
 def _reconcile_static_against_routes(
@@ -169,8 +174,12 @@ def _reconcile_static_against_routes(
             continue
         seen_static_pairs.add(pair_key)
 
-        same_if_routes = route_internal if se.interface_name == "vpn-domain" else route_by_if.get(se.interface_name, [])
-        if _is_cidr_covered_by_entries(se.ip_first_int, se.ip_last_int, same_if_routes):
+        same_if_routes = (
+            [r for r in route_internal if r.ip_version == se.ip_version]
+            if se.interface_name == "vpn-domain"
+            else route_by_if.get(se.interface_name, [])
+        )
+        if _is_cidr_covered_by_entries(se.ip_first_int, se.ip_last_int, same_if_routes, ip_version=se.ip_version):
             continue
 
         other_if_matches: list[GatewayTopologyEntry] = []
@@ -179,7 +188,11 @@ def _reconcile_static_against_routes(
                 if other_if == se.interface_name:
                     continue
                 for r_entry in r_list:
-                    if r_entry.ip_first_int <= se.ip_first_int and se.ip_last_int <= r_entry.ip_last_int:
+                    if (
+                        r_entry.ip_version == se.ip_version
+                        and r_entry.ip_first_int <= se.ip_first_int
+                        and se.ip_last_int <= r_entry.ip_last_int
+                    ):
                         other_if_matches.append(r_entry)
 
         ann_match = _lookup_topology_annotation(se.interface_name, se.cidr_or_range, ann_by_if_cidr, ann_by_if_wildcard)
@@ -288,7 +301,9 @@ def _reconcile_routes_against_static(
             continue
 
         same_if_static = static_by_if.get(re_entry.interface_name, [])
-        if _is_cidr_covered_by_entries(re_entry.ip_first_int, re_entry.ip_last_int, same_if_static):
+        if _is_cidr_covered_by_entries(
+            re_entry.ip_first_int, re_entry.ip_last_int, same_if_static, ip_version=re_entry.ip_version
+        ):
             continue
 
         # If already reported as `interface_mismatch` from the static side, skip duplicate in O(1)
@@ -417,7 +432,8 @@ async def _reconcile_policy_against_topology(
         if rule.rule_uid in seen_mismatch_rules:
             continue
         any_internal_overlap = any(
-            not (ie.ip_last_int < ep.ip_first_int or ie.ip_first_int > ep.ip_last_int)
+            ie.ip_version == ep.ip_version
+            and not (ie.ip_last_int < ep.ip_first_int or ie.ip_first_int > ep.ip_last_int)
             for ep in (*rule.source_intervals, *rule.destination_intervals)
             for ie in effective_internal
         )
@@ -432,6 +448,7 @@ async def _reconcile_policy_against_topology(
                 ip_first_int=ep.ip_first_int,
                 ip_last_int=ep.ip_last_int,
                 exclusions=exclusions,
+                ip_version=ep.ip_version,
                 gateway_id=gw_asset.id,
                 gateway_asset_id=gw_asset.asset_id,
             )

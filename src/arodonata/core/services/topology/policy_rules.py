@@ -15,7 +15,7 @@ from arodonata.core.models.rulebase import DomainRulebaseSnapshot, extract_polic
 from arodonata.core.models.sentinels import ANY_RULE_TOKENS, ORIGINAL_NAT_TOKENS, POLICY_TARGETS_TOKENS
 from arodonata.core.models.topology import LIVE_ROUTE_SOURCES, GatewayTopologyEntry
 from arodonata.core.ports import ApiPort, RulebaseCachePort, RulebaseRefreshPort, SyncStatePort
-from arodonata.core.primitives import MAX_IPV4_INT, is_uuid
+from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT, is_uuid
 from arodonata.core.services.sync.probe import collect_known_sids
 from arodonata.core.services.topology._shared import (
     _ExpandedPolicyRule,
@@ -270,7 +270,10 @@ def _resolve_non_any_intervals(
     return [
         ep
         for ep in _resolve_endpoint_intervals(terms, obj_by_uid=obj_by_uid, obj_by_name=obj_by_name)
-        if not (ep.ip_first_int == 0 and ep.ip_last_int == MAX_IPV4_INT)
+        if not (
+            (ep.ip_version == 4 and ep.ip_first_int == 0 and ep.ip_last_int == MAX_IPV4_INT)
+            or (ep.ip_version == 6 and ep.ip_first_int == 0 and ep.ip_last_int == MAX_IPV6_INT)
+        )
     ]
 
 
@@ -524,19 +527,19 @@ def _match_endpoints_against_policy_rules(
     gw_rules: Sequence[_ExpandedPolicyRule],
 ) -> tuple[_ExpandedPolicyRule, _ResolvedEndpointInterval, _ResolvedEndpointInterval] | None:
     """Return `(rule, matched_rule_src_ep, matched_rule_dst_ep)` if any rule covers `(src_ep, dst_ep)`."""
-    s_lo, s_hi = src_ep.ip_first_int, src_ep.ip_last_int
-    d_lo, d_hi = dst_ep.ip_first_int, dst_ep.ip_last_int
+    s_lo, s_hi, s_ver = src_ep.ip_first_int, src_ep.ip_last_int, src_ep.ip_version
+    d_lo, d_hi, d_ver = dst_ep.ip_first_int, dst_ep.ip_last_int, dst_ep.ip_version
     for rule in gw_rules:
         matched_s: _ResolvedEndpointInterval | None = None
         for r_src in rule.source_intervals:
-            if not (r_src.ip_last_int < s_lo or r_src.ip_first_int > s_hi):
+            if r_src.ip_version == s_ver and not (r_src.ip_last_int < s_lo or r_src.ip_first_int > s_hi):
                 matched_s = r_src
                 break
         if matched_s is None:
             continue
         matched_d: _ResolvedEndpointInterval | None = None
         for r_dst in rule.destination_intervals:
-            if not (r_dst.ip_last_int < d_lo or r_dst.ip_first_int > d_hi):
+            if r_dst.ip_version == d_ver and not (r_dst.ip_last_int < d_lo or r_dst.ip_first_int > d_hi):
                 matched_d = r_dst
                 break
         if matched_d is not None:

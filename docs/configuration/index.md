@@ -60,3 +60,5 @@ Arodonata v2 uses `ArodonataSettings` (`src/arodonata/core/config.py`) built on 
 | `trace_modules` | `ARODONATA_TRACE_MODULES` | `str` | `""` | OpenTelemetry module span gating rules (e.g. `"+arodonata.core,-arodonata.adapters.storage"`) |
 | `cprid_script_mode` | `ARODONATA_CPRID_SCRIPT_MODE` | `"inline" \| "repository" \| "auto"` | `"inline"` | Execution mode for Management API `cprid` `run-script` route collection |
 | `cprid_repository_script_name` | `ARODONATA_CPRID_REPOSITORY_SCRIPT_NAME` | `str` | `"arodonata-collect-routes-v1"` | Default Check Point Script Repository entry used in `"repository"` and `"auto"` modes |
+| `deduplicate_ha_mds_domains` | `ARODONATA_DEDUPLICATE_HA_MDS_DOMAINS` | `bool` | `True` | Deduplicate domains across configured HA MDS peers to active MDS owners during unscoped discovery/sync |
+| `vsnext_smo_map` | `ARODONATA_VSNEXT_SMO_MAP` | `dict[str, str]` (JSON/CSV) | `{}` | Optional mapping from unlinked VSNext Virtual Gateways to parent ElasticXL SMO chassis names or IPs (`VS 0`) |

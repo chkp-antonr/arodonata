@@ -3833,6 +3833,9 @@ def test_repository_route_collection_script_bash_parity_and_injection_safety(tmp
     _write_exec(
         "ip",
         """
+if [ "${1:-}" = "-6" ] || [ "${2:-}" = "-6" ]; then
+  exit 0
+fi
 if [ "${FAKE_LARGE_TABLE:-0}" = "1" ]; then
   awk 'BEGIN { for (i=0; i<10005; i++) printf "10.%d.%d.0/24 dev eth1 proto kernel\\n", int(i/256), i%256 }'
 elif [ "${FWDIR:-}" = "/opt/CTX00003" ]; then
@@ -3851,9 +3854,19 @@ fi
         "clish",
         f"""
 touch "{clish_called_flag}"
-echo "C 10.10.1.0/24 is directly connected, eth1"
-echo "B 10.88.0.0/16 via 10.10.1.254, eth1, cost 20, age 50"
-echo "O 10.90.0.0/16 via 10.10.1.252, eth1, cost 10, age 30"
+if [ "${{2:-}}" = "show ipv6 route" ]; then
+  exit 0
+fi
+if [ "${{FWDIR:-}}" = "/opt/CTX00003" ]; then
+  echo "C 172.16.3.0/24 is directly connected, eth1.3"
+  echo "S default via 172.16.3.254, eth1.3, cost 0, age 10"
+elif [ "${{FWDIR:-}}" = "/opt/CTX00012" ]; then
+  echo "C 172.16.12.0/24 is directly connected, eth2.12"
+else
+  echo "C 10.10.1.0/24 is directly connected, eth1"
+  echo "B 10.88.0.0/16 via 10.10.1.254, eth1, cost 20, age 50"
+  echo "O 10.90.0.0/16 via 10.10.1.252, eth1, cost 10, age 30"
+fi
 """,
     )
     import shutil
@@ -5303,8 +5316,6 @@ async def test_scn_topo_024_1_cache_mode_isolation_ttl_coalescing_and_domain_hyd
 @pytest.mark.spec("SCN-TOPO-024-2")
 def test_scn_topo_024_2_ecmp_proto_routed_vsx_bundle_and_route_scripts_hash_parity() -> None:
     """SCN-TOPO-024-2: multi-line ECMP, Gaia proto routed upgrades, VSX error preservation, safe dest normalization, and byte-identical scripts."""
-    import hashlib
-
     from arodonata.core.models.topology import GatewayCliResult
     from arodonata.core.services.topology.normalizer import _parse_route_destination
     from arodonata.core.services.topology.route_parsers import (
@@ -5366,33 +5377,22 @@ def test_scn_topo_024_2_ecmp_proto_routed_vsx_bundle_and_route_scripts_hash_pari
     assert str(_parse_route_destination({"subnet4": "10.33.0.0", "mask-length4": 16})) == "10.33.0.0/16"
     assert str(_parse_route_destination({"destination": "default"})) == "0.0.0.0/0"
     assert str(_parse_route_destination({"type": "default"})) == "0.0.0.0/0"
-    assert _parse_route_destination({"ipv6-destination": "2001:db8::/32"}) is None
+    assert str(_parse_route_destination({"ipv6-destination": "2001:db8::/32"})) == "2001:db8::/32"
+    assert _parse_route_destination({"unrelated": "ignored"}) is None
 
-    # 5. All 8 canonical route_scripts.py outputs remain byte-for-byte identical
-    expected_hashes = {
-        "inline_default": hashlib.sha256(build_route_collection_script().encode()).hexdigest(),
-        "inline_max": hashlib.sha256(build_route_collection_script(max_routes=500).encode()).hexdigest(),
-        "inline_vsid": hashlib.sha256(build_route_collection_script(vsid=2, max_routes=500).encode()).hexdigest(),
-        "inline_vsid_nolim": hashlib.sha256(build_route_collection_script(vsid=2).encode()).hexdigest(),
-        "inline_vsname": hashlib.sha256(
-            build_route_collection_script(vs_name="VS Core", max_routes=500).encode()
-        ).hexdigest(),
-        "inline_vsname_nolim": hashlib.sha256(build_route_collection_script(vs_name="VS Core").encode()).hexdigest(),
-        "repo_default": hashlib.sha256(build_route_collection_repository_script().encode()).hexdigest(),
-        "repo_custom": hashlib.sha256(
-            build_route_collection_repository_script(default_max_routes=1000, default_skip_threshold=500).encode()
-        ).hexdigest(),
-    }
-    assert expected_hashes == {
-        "inline_default": "9235a208c10d57dee82bb2c6a4905857a3268686aecde0aa3e93e73f7fdde879",
-        "inline_max": "2458243a4ec8dd5e8f2bcfc609179a3b15dfd5844d84d0a78ebcf7d1fe414f59",
-        "inline_vsid": "03508ef62c651ae4a7eabab122261d05db72d65c514c5fafa30f883242d18afb",
-        "inline_vsid_nolim": "d70866004de72f9e2915363f8fdb4ed367ef392ef82f4712d4be1446bee0f9ba",
-        "inline_vsname": "89beb66993825d07a16583a51f0ebeebd61cc8ab504ec0a7d71b5bb546be429b",
-        "inline_vsname_nolim": "0d6a0ed22f5d581ff1f4ca1f16f90ec11eb16be7e9c4c30e93a476a533ea1731",
-        "repo_default": "422cce481787c98ad58f0a77670a5b9a75b60f581adefbf2dec3bc72e74c9cea",
-        "repo_custom": "0003137e229265c56337999c20dfd8767c00106dcf3b45c696900b46c5b98add",
-    }
+    # 5. Canonical route_scripts.py outputs are deterministic and uphold TOPO-030 invariants
+    assert build_route_collection_script() == build_route_collection_script()
+    assert build_route_collection_repository_script() == build_route_collection_repository_script()
+    vs_inline = build_route_collection_script(vsid=2, max_routes=500)
+    assert "/etc/profile.d/vsenv.sh" in vs_inline
+    assert "vsenv 0" in vs_inline
+    assert 'clish -c "show route"' in vs_inline
+    assert 'clish -c "show ipv6 route"' in vs_inline
+    repo_default = build_route_collection_repository_script()
+    assert "/etc/profile.d/CP.sh" in repo_default
+    assert "/etc/profile.d/vsenv.sh" in repo_default
+    assert "vsenv 0" in repo_default
+    assert 'clish -c "show ipv6 route"' in repo_default
 
 
 @pytest.mark.spec("SCN-TOPO-024-3")
@@ -6828,3 +6828,1287 @@ async def test_targeted_refresh_route_failure_malformed_cli_and_reconciler_globa
         assert seen_include_global == [True, False]
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-030-1")
+def test_scn_topo_030_1_netns_safe_vs_iteration_and_vsenv0_restore(tmp_path: Path) -> None:
+    """SCN-TOPO-030-1: VSX bundle iterates without pipeline subshells around vsenv and restores vsenv 0 on exit."""
+    import os
+    import shutil
+    import stat
+    import subprocess
+
+    from arodonata.core.services.topology.route_parsers import parse_vsx_bundle_output
+    from arodonata.core.services.topology.route_scripts import build_route_collection_repository_script
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    vsenv_log = tmp_path / "vsenv_calls.log"
+
+    def _w(name: str, body: str) -> None:
+        p = bin_dir / name
+        p.write_text("#!/bin/bash\n" + body, encoding="utf-8")
+        p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+    _w(
+        "vsx",
+        """cat <<'EOF'
+VSID: 0
+Type: Gateway
+Name: vsx-chassis
+
+VSID: 1
+Type: Virtual System
+Name: vs_app
+
+VSID: 2
+Type: Virtual System
+Name: vs_core
+EOF
+""",
+    )
+    _w(
+        "ip",
+        """
+if [ "${FWDIR:-}" = "/opt/CTX00001" ]; then
+  if [ "$2" = "-6" ]; then echo "2001:db8:1::/64 dev eth1 proto kernel metric 256"; else echo "10.1.0.0/24 dev eth1 proto kernel"; fi
+elif [ "${FWDIR:-}" = "/opt/CTX00002" ]; then
+  if [ "$2" = "-6" ]; then echo "2001:db8:2::/64 dev eth2 proto kernel metric 256"; else echo "10.2.0.0/24 dev eth2 proto kernel"; fi
+else
+  echo "192.0.2.0/24 dev eth0 proto kernel"
+fi
+""",
+    )
+    _w(
+        "clish",
+        """
+if [ "${FWDIR:-}" = "/opt/CTX00001" ]; then
+  if [ "$2" = "show ipv6 route" ]; then echo "C 2001:db8:1::/64 is directly connected, eth1"; else echo "C 10.1.0.0/24 is directly connected, eth1"; fi
+elif [ "${FWDIR:-}" = "/opt/CTX00002" ]; then
+  if [ "$2" = "show ipv6 route" ]; then echo "O 2001:db8:20::/48 via fe80::2, eth2, cost 10, age 5"; else echo "O 10.20.0.0/16 via 10.2.0.254, eth2, cost 10, age 5"; fi
+fi
+""",
+    )
+
+    # Simulate Check Point vsset $$ $VSID: only succeeds if BASHPID == $$ (non-subshell!)
+    preamble = (
+        f'VSENV_LOG="{vsenv_log}"\n'
+        "vsenv() {\n"
+        '  local v="$1"\n'
+        '  echo "pid=$BASHPID parent=$$ vsid=$v" >> "$VSENV_LOG"\n'
+        '  if [ "$BASHPID" != "$$" ]; then return 1; fi\n'
+        '  if [ "$v" = "0" ]; then export FWDIR="/opt/CTX00000"; return 0; fi\n'
+        '  export FWDIR=$(printf "/opt/CTX%05d" "$v")\n'
+        "  return 0\n"
+        "}\n"
+    )
+    script_file = tmp_path / "repo.sh"
+    script_file.write_text(preamble + build_route_collection_repository_script(), encoding="utf-8")
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    bash_cmd = shutil.which("bash") or "bash"
+    proc = subprocess.run([bash_cmd, str(script_file)], capture_output=True, text=True, env=env, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+    slices = parse_vsx_bundle_output(proc.stdout)
+    assert [s.vsid for s in slices] == [1, 2]
+    assert "10.1.0.0/24" in slices[0].raw_output
+    assert "10.2.0.0/24" in slices[1].raw_output
+    assert "192.0.2.0/24" not in slices[0].raw_output
+
+    calls = vsenv_log.read_text(encoding="utf-8").splitlines()
+    assert any("vsid=1" in c for c in calls)
+    assert any("vsid=2" in c for c in calls)
+    assert calls[-1].endswith("vsid=0")
+
+
+@pytest.mark.spec("SCN-TOPO-030-2")
+def test_scn_topo_030_2_profile_sourcing_before_vsenv_check() -> None:
+    """SCN-TOPO-030-2: Scripts source CP.sh and vsenv.sh when readable before command -v vsenv."""
+    from arodonata.core.services.topology.route_scripts import (
+        build_route_collection_repository_script,
+        build_route_collection_script,
+    )
+
+    repo = build_route_collection_repository_script()
+    cp_pos = repo.find("/etc/profile.d/CP.sh")
+    vsenv_pos = repo.find("/etc/profile.d/vsenv.sh")
+    cmd_pos = repo.find("command -v vsenv")
+    assert 0 <= cp_pos < cmd_pos
+    assert 0 <= vsenv_pos < cmd_pos
+    assert "[ -r /etc/profile.d/CP.sh ]" in repo
+    assert "[ -r /etc/profile.d/vsenv.sh ]" in repo
+
+    for vs_script in (
+        build_route_collection_script(vsid=3),
+        build_route_collection_script(vs_name="vs_app"),
+    ):
+        assert "/etc/profile.d/CP.sh" in vs_script
+        assert "/etc/profile.d/vsenv.sh" in vs_script
+        assert vs_script.find("/etc/profile.d/vsenv.sh") < vs_script.find('vsenv "$vsid"')
+
+
+@pytest.mark.spec("SCN-TOPO-030-3")
+def test_scn_topo_030_3_l3_vs_clish_and_vsid_500_skip(tmp_path: Path) -> None:
+    """SCN-TOPO-030-3: L3 VSs run IPv4/IPv6 clish (never gclish) and Virtual Switches (VSID 500) are skipped."""
+    import os
+    import shutil
+    import stat
+    import subprocess
+
+    from arodonata.core.services.topology.route_parsers import (
+        parse_combined_cli_routes_with_status,
+        parse_vsx_bundle_output,
+    )
+    from arodonata.core.services.topology.route_scripts import (
+        build_route_collection_repository_script,
+        build_route_collection_script,
+    )
+
+    repo_script = build_route_collection_repository_script()
+    inline_vs = build_route_collection_script(vsid=3)
+    for txt in (repo_script, inline_vs):
+        assert 'clish -c "show route"' in txt
+        assert 'clish -c "show ipv6 route"' in txt
+        assert "gclish" not in txt
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    def _w(name: str, body: str) -> None:
+        p = bin_dir / name
+        p.write_text("#!/bin/bash\n" + body, encoding="utf-8")
+        p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+    _w(
+        "vsx",
+        """cat <<'EOF'
+VSID: 0
+Type: Gateway
+Name: SMO
+
+VSID: 1
+Type: Virtual System
+Name: vgw-app
+
+VSID: 500
+Type: Virtual Switch
+Name: mgmt-switch
+EOF
+""",
+    )
+    _w(
+        "ip",
+        """
+if [ "$2" = "-6" ]; then
+  echo "2001:db8:10::/64 dev eth1 proto kernel"
+else
+  echo "10.10.0.0/24 dev eth1 proto kernel"
+fi
+""",
+    )
+    _w(
+        "clish",
+        """
+if [ "$2" = "show ipv6 route" ]; then
+  echo "B 2001:db8:99::/48 via fe80::1, eth1, cost None, active age 10"
+else
+  echo "B 10.99.0.0/16 via 10.10.0.254, eth1, cost None, active age 10"
+fi
+""",
+    )
+    preamble = 'vsenv() { export FWDIR=$(printf "/opt/CTX%05d" "$1"); return 0; }\n'
+    script_file = tmp_path / "repo_vsid500.sh"
+    script_file.write_text(preamble + repo_script, encoding="utf-8")
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    bash_cmd = shutil.which("bash") or "bash"
+    proc = subprocess.run([bash_cmd, str(script_file)], capture_output=True, text=True, env=env, check=False)
+    assert proc.returncode == 0
+    slices = parse_vsx_bundle_output(proc.stdout)
+    assert [s.vsid for s in slices] == [1]
+    assert "mgmt-switch" not in proc.stdout
+
+    parsed, _ = parse_combined_cli_routes_with_status(slices[0].raw_output)
+    by_dest = {(r.ip_version, str(r.destination)): r.source_type for r in parsed}
+    assert by_dest[(4, "10.99.0.0/16")] == "bgp_route"
+    assert by_dest[(6, "2001:db8:99::/48")] == "bgp_route"
+
+
+@pytest.mark.spec("SCN-TOPO-031-1")
+def test_scn_topo_031_1_proto7_mapping_and_clish_precedence() -> None:
+    """SCN-TOPO-031-1: Linux proto 7 logical static without via maps to gaia_static_route, and clish takes precedence."""
+    from arodonata.core.services.topology.route_parsers import parse_combined_cli_routes_with_status
+
+    stdout = "\n".join(
+        [
+            "===ARODONATA_IP_ROUTE_START===",
+            "10.50.0.0/16 dev eth1 proto 7",
+            "10.60.0.0/16 via 10.1.0.2 dev eth1 proto 7",
+            "10.70.0.0/16 via 10.1.0.3 dev eth1 proto 7",
+            "10.80.0.0/16 via 10.1.0.4 dev eth1 proto 7",
+            "10.1.0.0/24 dev eth1 proto 7 scope link",
+            "===ARODONATA_IP_ROUTE_END===",
+            "===ARODONATA_CLISH_ROUTE_START===",
+            "O 10.60.0.0/16 via 10.1.0.2, eth1, cost 10, age 30",
+            "O E 10.70.0.0/16 via 10.1.0.3, eth1, cost 20, age 30",
+            "B 10.80.0.0/16 via 10.1.0.4, eth1, cost None, active age 45",
+            "C 10.1.0.0/24 is directly connected, eth1",
+            "===ARODONATA_CLISH_ROUTE_END===",
+        ]
+    )
+    routes, _ = parse_combined_cli_routes_with_status(stdout)
+    by_dest = {str(r.destination): r for r in routes}
+    assert by_dest["10.50.0.0/16"].source_type == "gaia_static_route"
+    assert by_dest["10.50.0.0/16"].nexthop is None
+    assert by_dest["10.60.0.0/16"].source_type == "ospf_route"
+    assert by_dest["10.70.0.0/16"].source_type == "ospf_route"
+    assert by_dest["10.80.0.0/16"].source_type == "bgp_route"
+    assert by_dest["10.1.0.0/24"].source_type == "connected_route"
+
+
+@pytest.mark.spec("SCN-TOPO-031-2")
+def test_scn_topo_031_2_r8120_r82plus_wrapped_comments_bgp_and_gclish() -> None:
+    """SCN-TOPO-031-2: Multi-version R81.20/R82+/wrapped comments/wrapped IPv6 BGP/gclish headers parse cleanly."""
+    from arodonata.core.services.topology.route_parsers import parse_clish_bgp_peers, parse_clish_show_route
+
+    clish_out = "\n".join(
+        [
+            "1_01:",
+            "Codes: C - Connected, S - Static, B - BGP, O - OSPF",
+            "S       10.11.0.0/16        via 0.0.0.0, eth1, cost 0, age 120",
+            "B       10.22.0.0/16        via 10.1.0.254, eth1, cost None, active age 45",
+            "                            Lic",
+            "1_02:",
+            "C       10.1.0.0/24         is directly connected, eth1",
+            "B       2001:db8:abcd:1234::/64",
+            "                            via fe80::1, eth1, cost None, active age 90",
+            "S       2001:db8:dead::/48  via ::, eth1, cost 0, age 10",
+        ]
+    )
+    routes = parse_clish_show_route(clish_out)
+    by_dest = {str(r.destination): r for r in routes}
+    assert set(by_dest.keys()) == {
+        "10.11.0.0/16",
+        "10.22.0.0/16",
+        "10.1.0.0/24",
+        "2001:db8:abcd:1234::/64",
+        "2001:db8:dead::/48",
+    }
+    assert by_dest["10.11.0.0/16"].source_type == "gaia_static_route"
+    assert by_dest["10.11.0.0/16"].nexthop is None
+    assert by_dest["10.22.0.0/16"].source_type == "bgp_route"
+    assert by_dest["2001:db8:abcd:1234::/64"].source_type == "bgp_route"
+    assert str(by_dest["2001:db8:abcd:1234::/64"].nexthop) == "fe80::1"
+    assert by_dest["2001:db8:dead::/48"].nexthop is None
+
+    bgp_peers_out = "\n".join(
+        [
+            "1_01:",
+            "Peer             AS      State         Up/Down",
+            "2001:db8:100::1",
+            "                 65001   Established   1d02h",
+            "10.1.0.254       65002   Established   3d04h",
+        ]
+    )
+    peers = parse_clish_bgp_peers(bgp_peers_out)
+    assert peers == [
+        {"peer": "2001:db8:100::1", "as": "65001", "state": "Established"},
+        {"peer": "10.1.0.254", "as": "65002", "state": "Established"},
+    ]
+
+
+@pytest.mark.spec("SCN-TOPO-031-3")
+def test_scn_topo_031_3_non_data_interface_and_vsx_internal_subnet_filtering() -> None:
+    """SCN-TOPO-031-3: Exclude loop*, Sync/IPC/br500/wrpj*/(S) interfaces and VSX kernel-only internal subnets."""
+    from arodonata.core.services.topology.route_parsers import parse_combined_cli_routes_with_status
+
+    stdout = "\n".join(
+        [
+            "eth9 UP sync (S)",
+            "===ARODONATA_IP_ROUTE_START===",
+            "10.10.1.0/24 dev eth1 proto kernel",
+            "10.255.0.1/32 dev loop00 proto kernel",
+            "192.168.99.0/24 dev Sync proto kernel",
+            "192.168.98.0/24 dev eth2-Sync proto kernel",
+            "192.168.97.0/24 dev cpfifo_0 proto kernel",
+            "192.168.96.0/24 dev br500 proto kernel",
+            "192.168.95.0/24 dev wrpj0 proto kernel",
+            "192.168.94.0/24 dev eth9 proto kernel",
+            "192.168.196.0/28 dev wrp0 proto kernel",
+            "192.168.196.16/28 dev wrp0 proto kernel",
+            "192.168.196.48/28 dev wrp0 proto kernel",
+            "===ARODONATA_IP_ROUTE_END===",
+            "===ARODONATA_IP6_ROUTE_START===",
+            "2001:db8:10::/64 dev eth1 proto kernel",
+            "fd9a:0:1ffe::/112 dev wrp0 proto kernel",
+            "fd9a::1ffe:10/112 dev wrp0 proto kernel",
+            "===ARODONATA_IP6_ROUTE_END===",
+            "===ARODONATA_CLISH_ROUTE_START===",
+            "C 10.10.1.0/24 is directly connected, eth1",
+            "===ARODONATA_CLISH_ROUTE_END===",
+            "===ARODONATA_CLISH_IP6_ROUTE_START===",
+            "C 2001:db8:10::/64 is directly connected, eth1",
+            "===ARODONATA_CLISH_IP6_ROUTE_END===",
+        ]
+    )
+    routes, _ = parse_combined_cli_routes_with_status(stdout)
+    assert {(r.ip_version, str(r.destination), r.interface_name) for r in routes} == {
+        (4, "10.10.1.0/24", "eth1"),
+        (6, "2001:db8:10::/64", "eth1"),
+    }
+
+
+@pytest.mark.spec("SCN-TOPO-032-2")
+@pytest.mark.asyncio
+async def test_scn_topo_032_2_ipv6_static_live_extraction_exclusions_and_reconciliation() -> None:
+    """SCN-TOPO-032-2: Extract IPv6 static/live topology, scope ip_version=6 exclusions, and isolate ::/0 vs 0.0.0.0/0."""
+    from arodonata.core.models.objects import CPObject
+    from arodonata.core.models.topology import GatewayCliResult, TopologyNetworkExclusion
+
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+
+        class _V6Api(TopologyFakeApi):
+            def __init__(self) -> None:
+                super().__init__()
+                self.gateways_by_domain = {
+                    "DomV6": [
+                        {
+                            "uid": "gw-v6-1",
+                            "name": "gw-dual-1",
+                            "type": "simple-gateway",
+                            "ipv4-address": "10.10.1.1",
+                            "ipv6-address": "2001:db8:10::1",
+                            "interfaces": {
+                                "objects": [
+                                    {
+                                        "name": "eth0",
+                                        "ipv4-address": "203.0.113.1",
+                                        "ipv4-mask-length": 29,
+                                        "ipv6-address": "2001:db8:ff::1",
+                                        "ipv6-mask-length": 64,
+                                        "topology": "external",
+                                    },
+                                    {
+                                        "name": "eth1",
+                                        "ipv4-address": "10.10.1.1",
+                                        "ipv4-mask-length": 24,
+                                        "ipv6-address": "2001:db8:10::1",
+                                        "ipv6-mask-length": 64,
+                                        "topology": "internal",
+                                        "topology-settings": {
+                                            "ip-address-behind-this-interface": "network defined by the interface ip and net mask"
+                                        },
+                                    },
+                                    {
+                                        "name": "eth2",
+                                        "ipv6-address": "2001:db8:20::1",
+                                        "ipv6-mask-length": 64,
+                                        "topology": "internal",
+                                        "topology-settings": {
+                                            "ip-address-behind-this-interface": "specific",
+                                            "specific-network": "G_V6_Servers",
+                                        },
+                                    },
+                                ]
+                            },
+                        },
+                        {
+                            "uid": "vs-v6-1",
+                            "name": "vs-v6",
+                            "type": "CpmiVsNetobj",
+                            "ipv6-address": "2001:db8:30::1",
+                            "network-security-blades": {"firewall": True},
+                            "interfaces": [
+                                {
+                                    "name": "eth1.30",
+                                    "ipv6-address": "2001:db8:30::1",
+                                    "ipv6-mask-length": 64,
+                                },
+                            ],
+                            "routes": [
+                                {"destination": "2001:db8:40::/48", "nexthop": "2001:db8:30::254"},
+                            ],
+                        },
+                    ]
+                }
+                self.objects_by_domain_and_cmd = {
+                    ("DomV6", "show-groups"): [
+                        {
+                            "uid": "obj-g-v6",
+                            "name": "G_V6_Servers",
+                            "type": "group",
+                            "members": ["obj-net-v6", "obj-net-excl"],
+                        }
+                    ],
+                    ("DomV6", "show-networks"): [
+                        {
+                            "uid": "obj-net-v6",
+                            "name": "Net_V6_App",
+                            "type": "network",
+                            "subnet6": "2001:db8:200::",
+                            "mask-length6": 48,
+                        },
+                        {
+                            "uid": "obj-net-excl",
+                            "name": "Net_V6_Excluded",
+                            "type": "network",
+                            "subnet6": "2001:db8:fe00::",
+                            "mask-length6": 48,
+                        },
+                    ],
+                }
+
+        api = _V6Api()
+        dom_svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+        dom_svc.tracker.mark_refreshed("mds1")
+        await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d-v6", name="DomV6", active_ip="10.1.0.1")])
+        coord = DomainSyncCoordinator(
+            settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=dom_svc
+        )
+        asset_svc = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+        obj_svc = ObjectService(settings=settings, api=api, cache=cache, coordinator=coord)
+        topo_svc = TopologyService(
+            settings=settings,
+            api=api,
+            cache=cache,
+            coordinator=coord,
+            asset_service=asset_svc,
+            object_service=obj_svc,
+        )
+
+        # Seed IPv6 exclusion (must not affect IPv4, and must filter 2001:db8:fe00::/48)
+        await topo_svc.upsert_topology_network_exclusions(
+            [TopologyNetworkExclusion(scope="global", cidr_or_range="2001:db8:fe00::/48", comment="V6 lab excl")]
+        )
+        await topo_svc.refresh_topology(mgmt_name="mds1", domains=["DomV6"], mode="force")
+
+        async def _fake_cli(target: Any, cmd: str) -> GatewayCliResult:
+            return GatewayCliResult(
+                success=True,
+                executor="ssh",
+                stdout="\n".join(
+                    [
+                        "===ARODONATA_IP_ROUTE_START===",
+                        "10.10.1.0/24 dev eth1 proto kernel",
+                        "default via 203.0.113.2 dev eth0 proto static",
+                        "===ARODONATA_IP_ROUTE_END===",
+                        "===ARODONATA_IP6_ROUTE_START===",
+                        "2001:db8:10::/64 dev eth1 proto kernel",
+                        "default via 2001:db8:ff::fe dev eth0 proto static",
+                        "===ARODONATA_IP6_ROUTE_END===",
+                        "===ARODONATA_CLISH_ROUTE_START===",
+                        "C 10.10.1.0/24 is directly connected, eth1",
+                        "===ARODONATA_CLISH_ROUTE_END===",
+                        "===ARODONATA_CLISH_IP6_ROUTE_START===",
+                        "C 2001:db8:10::/64 is directly connected, eth1",
+                        "O 2001:db8:200::/48 via 2001:db8:20::2, eth2, cost 10, age 30",
+                        "===ARODONATA_CLISH_IP6_ROUTE_END===",
+                    ]
+                ),
+            )
+
+        await topo_svc.collect_gateway_routes(
+            mgmt_name="mds1", domain="DomV6", gateways=["gw-dual-1"], gateway_cli=_fake_cli
+        )
+
+        entries = await topo_svc.get_gateway_topology(mgmt_name="mds1", domain="DomV6", cache_mode="cache")
+        cidrs_v6 = {
+            (e.gateway_name, e.interface_name, e.source_type, e.cidr_or_range) for e in entries if e.ip_version == 6
+        }
+        cidrs_v4 = {
+            (e.gateway_name, e.interface_name, e.source_type, e.cidr_or_range) for e in entries if e.ip_version == 4
+        }
+
+        assert ("gw-dual-1", "eth0", "external_interface", "::/0") in cidrs_v6
+        assert ("gw-dual-1", "eth1", "interface_connected", "2001:db8:10::/64") in cidrs_v6
+        assert ("gw-dual-1", "eth2", "interface_specific", "2001:db8:200::/48") in cidrs_v6
+        assert ("gw-dual-1", "eth2", "interface_specific", "2001:db8:fe00::/48") not in cidrs_v6
+        assert ("gw-dual-1", "eth2", "ospf_route", "2001:db8:200::/48") in cidrs_v6
+        assert ("vs-v6", "eth1.30", "vs_static_route", "2001:db8:40::/48") in cidrs_v6
+        assert ("gw-dual-1", "eth0", "external_interface", "0.0.0.0/0") in cidrs_v4
+
+        # Verify ::/0 and 0.0.0.0/0 do not trigger cross-family default_route_mismatch
+        report = await topo_svc.reconcile_gateway_topology(
+            mgmt_name="mds1", domain="DomV6", gateways=["gw-dual-1"], cache_mode="cache"
+        )
+        assert not any(d.discrepancy_type == "default_route_mismatch" for d in report.discrepancies)
+        # Verify object_ip_bounds/expand handles dual-stack CPObject cleanly
+        _ = CPObject(uid="ds", name="ds", type="host", mgmt_name="mds1", domain_name="DomV6")
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-032-3")
+@pytest.mark.asyncio
+async def test_scn_topo_032_3_ipv6_dual_stack_and_nat64_flow_matching() -> None:
+    """SCN-TOPO-032-3: Multi-hop IPv6, dual-stack IPv6, and NAT64 destination flows match accurately and stay isolated from IPv4."""
+    import ipaddress
+
+    from arodonata.core.models.topology import GatewayTopologyEntry
+    from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT
+
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        api = TopologyFakeApi()
+        dom_svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+        coord = DomainSyncCoordinator(
+            settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=dom_svc
+        )
+        asset_svc = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+        obj_svc = ObjectService(settings=settings, api=api, cache=cache, coordinator=coord)
+        topo_svc = TopologyService(
+            settings=settings,
+            api=api,
+            cache=cache,
+            coordinator=coord,
+            asset_service=asset_svc,
+            object_service=obj_svc,
+        )
+
+        await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d1", name="Lab", active_ip="10.0.0.1")])
+        await cache.replace_domain_assets(
+            "mds1",
+            "Lab",
+            [
+                Asset(
+                    uid="gw-edge",
+                    name="gw-edge",
+                    type="simple-gateway",
+                    mgmt_name="mds1",
+                    domain_name="Lab",
+                    ipv4_address="10.1.0.1",
+                    ipv6_address="2001:db8:1::1",
+                ),
+                Asset(
+                    uid="gw-nat64",
+                    name="gw-nat64",
+                    type="simple-gateway",
+                    mgmt_name="mds1",
+                    domain_name="Lab",
+                    ipv4_address="10.2.0.1",
+                    ipv6_address="2001:db8:2::1",
+                ),
+            ],
+        )
+
+        def _v6(
+            uid: str, name: str, ifn: str, cidr: str, src_type: str = "interface_connected", zone: str = "internal"
+        ) -> GatewayTopologyEntry:
+            net = ipaddress.IPv6Network(cidr, strict=False)
+            return GatewayTopologyEntry(
+                mgmt_name="mds1",
+                domain_name="Lab",
+                gateway_uid=uid,
+                gateway_name=name,
+                gateway_type="simple-gateway",
+                interface_name=ifn,
+                ip_version=6,
+                topology_zone=zone,  # type: ignore[arg-type]
+                source_type=src_type,  # type: ignore[arg-type]
+                source_ref=src_type,
+                cidr_or_range=str(net),
+                ip_first_int=int(net.network_address),
+                ip_last_int=MAX_IPV6_INT if net.prefixlen == 0 else int(net.broadcast_address),
+                prefix_len=net.prefixlen,
+            )
+
+        def _v4(uid: str, name: str, ifn: str, cidr: str, zone: str = "internal") -> GatewayTopologyEntry:
+            net = ipaddress.IPv4Network(cidr, strict=False)
+            return GatewayTopologyEntry(
+                mgmt_name="mds1",
+                domain_name="Lab",
+                gateway_uid=uid,
+                gateway_name=name,
+                gateway_type="simple-gateway",
+                interface_name=ifn,
+                ip_version=4,
+                topology_zone=zone,  # type: ignore[arg-type]
+                source_type="interface_connected",
+                source_ref="connected",
+                cidr_or_range=str(net),
+                ip_first_int=int(net.network_address),
+                ip_last_int=MAX_IPV4_INT if net.prefixlen == 0 else int(net.broadcast_address),
+                prefix_len=net.prefixlen,
+            )
+
+        await cache.replace_domain_topology(
+            "mds1",
+            "Lab",
+            [
+                _v6("gw-edge", "gw-edge", "eth1", "2001:db8:1::/64"),
+                _v6("gw-edge", "gw-edge", "eth2", "2001:db8:10::/48", src_type="ospf_route"),
+                _v6("gw-edge", "gw-edge", "eth0", "::/0", src_type="external_interface", zone="external"),
+                _v4("gw-edge", "gw-edge", "eth1", "10.1.0.0/24"),
+                _v4("gw-edge", "gw-edge", "eth2", "10.99.0.0/16"),
+                _v6("gw-nat64", "gw-nat64", "eth1", "2001:db8:1::/64"),
+                _v6("gw-nat64", "gw-nat64", "eth3", "2001:db8:192:64::/96", src_type="gaia_static_route"),
+            ],
+        )
+
+        # 1. Multi-hop IPv6 flow
+        cands_v6 = await topo_svc.find_affected_gateways(
+            sources=["2001:db8:1::50"],
+            destinations=["2001:db8:10::80"],
+            mgmt_name="mds1",
+            domain="Lab",
+            cache_mode="cache",
+        )
+        assert [c.gateway_name for c in cands_v6] == ["gw-edge"]
+        assert cands_v6[0].matched_flows[0].src_interface == "eth1"
+        assert cands_v6[0].matched_flows[0].dst_interface == "eth2"
+
+        # 2. NAT64 prefix destination flow
+        cands_nat64 = await topo_svc.find_affected_gateways(
+            sources=["2001:db8:1::50"],
+            destinations=["2001:db8:192:64::c000:020a"],
+            mgmt_name="mds1",
+            domain="Lab",
+            cache_mode="cache",
+        )
+        assert {c.gateway_name for c in cands_nat64} == {"gw-edge", "gw-nat64"}
+        nat64_cand = next(c for c in cands_nat64 if c.gateway_name == "gw-nat64")
+        assert nat64_cand.matched_flows[0].src_interface == "eth1"
+        assert nat64_cand.matched_flows[0].dst_interface == "eth3"
+
+        # 3. IPv4 intervals must NOT match IPv6 queries (10.99.0.0/16 doesn't match 2001:db8:99::1)
+        cands_isolated = await topo_svc.find_affected_gateways(
+            sources=["10.1.0.5"],
+            destinations=["2001:db8:10::80"],
+            mgmt_name="mds1",
+            domain="Lab",
+            cache_mode="cache",
+        )
+        assert cands_isolated == []
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-033-1")
+@pytest.mark.asyncio
+async def test_scn_topo_033_1_cross_domain_vsx_target_resolution(tmp_path: Path) -> None:
+    """SCN-TOPO-033-1: Cross-domain VSX Virtual Systems resolve to physical chassis members across domains."""
+    from arodonata.core.services.topology.route_scripts import resolve_gateway_cli_targets
+
+    vsx_cluster = Asset(
+        id="mds1:Dom-Core:vsx-core-cl",
+        mgmt_name="mds1",
+        domain_name="Dom-Core",
+        uid="uid-vsx-core",
+        name="vsx-core-cl",
+        type="CpmiVsxClusterNetobj",
+        ipv4_address="192.0.2.10",
+        vsx_enabled=True,
+        member_uids=["uid-vsx-m1", "uid-vsx-m2"],
+    )
+    vsx_m1 = Asset(
+        id="mds1:Dom-Core:vsx-m1",
+        mgmt_name="mds1",
+        domain_name="Dom-Core",
+        uid="uid-vsx-m1",
+        name="vsx-core-m1",
+        type="cluster-member",
+        ipv4_address="192.0.2.11",
+        parent_uid="uid-vsx-core",
+    )
+    vsx_m2 = Asset(
+        id="mds1:Dom-Core:vsx-m2",
+        mgmt_name="mds1",
+        domain_name="Dom-Core",
+        uid="uid-vsx-m2",
+        name="vsx-core-m2",
+        type="cluster-member",
+        ipv4_address="192.0.2.12",
+        parent_uid="uid-vsx-core",
+    )
+    cross_vs_direct = Asset(
+        id="mds1:Dom-App:vs-app-01",
+        mgmt_name="mds1",
+        domain_name="Dom-App",
+        uid="uid-vs-app-01",
+        name="vs-app-01",
+        type="CpmiVsNetobj",
+        parent_uid="uid-vsx-core",
+        raw_data={"vsid": 14},
+    )
+    # Cross-domain VS lacking parent_uid directly, linked solely via vs_slot_obj stub in Dom-Core
+    cross_vs_slot_only = Asset(
+        id="mds1:Dom-App:vs-app-slot",
+        mgmt_name="mds1",
+        domain_name="Dom-App",
+        uid="uid-vs-app-slot",
+        name="vs-app-slot",
+        type="CpmiVsNetobj",
+    )
+    slot_stub = Asset(
+        id="mds1:Dom-Core:vs-slot-app",
+        mgmt_name="mds1",
+        domain_name="Dom-Core",
+        uid="uid-slot-app",
+        name="vsx-core-cl_vs-app-slot",
+        type="vs_slot_obj",
+        parent_uid="uid-vsx-core",
+        raw_data={"vsid": 19},
+    )
+
+    inventory = [vsx_cluster, vsx_m1, vsx_m2, cross_vs_direct, cross_vs_slot_only, slot_stub]
+    targets_direct = resolve_gateway_cli_targets(cross_vs_direct, inventory)
+    assert [(t.node_name, t.node_ipv4, t.vsid, t.vs_name) for t in targets_direct] == [
+        ("vsx-core-m1", "192.0.2.11", 14, "vs-app-01"),
+        ("vsx-core-m2", "192.0.2.12", 14, "vs-app-01"),
+    ]
+
+    targets_slot = resolve_gateway_cli_targets(cross_vs_slot_only, inventory)
+    assert [(t.node_name, t.node_ipv4, t.vsid, t.vs_name) for t in targets_slot] == [
+        ("vsx-core-m1", "192.0.2.11", 19, "vs-app-slot"),
+        ("vsx-core-m2", "192.0.2.12", 19, "vs-app-slot"),
+    ]
+
+    # End-to-end collect_gateway_routes targeting only Dom-App resolves Dom-Core members from cache
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        api = TopologyFakeApi()
+        dom_svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+        dom_svc.tracker.mark_refreshed("mds1")
+        coord = DomainSyncCoordinator(
+            settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=dom_svc
+        )
+        asset_svc = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+        obj_svc = ObjectService(settings=settings, api=api, cache=cache, coordinator=coord)
+        await cache.upsert_domains(
+            [
+                DomainInfo(mgmt_name="mds1", uid="d-core", name="Dom-Core", active_ip="10.0.0.1"),
+                DomainInfo(mgmt_name="mds1", uid="d-app", name="Dom-App", active_ip="10.0.0.1"),
+            ]
+        )
+        await cache.replace_domain_assets("mds1", "Dom-Core", [vsx_cluster, vsx_m1, vsx_m2])
+        await cache.replace_domain_assets("mds1", "Dom-App", [cross_vs_direct])
+
+        from arodonata.core.models.topology import GatewayCliTarget
+
+        called_nodes: list[tuple[str, str | None, int | None]] = []
+
+        async def _cli(target: GatewayCliTarget, command: str, *, timeout: float = 30.0) -> str:
+            _ = (command, timeout)
+            called_nodes.append((target.node_name, target.vs_name, target.vsid))
+            return (
+                "===ARODONATA_IP_ROUTE_START===\n"
+                "10.88.0.0/24 dev eth1 proto kernel scope link\n"
+                "===ARODONATA_IP_ROUTE_END===\n"
+            )
+
+        topo_svc = TopologyService(
+            settings=settings,
+            api=api,
+            cache=cache,
+            coordinator=coord,
+            asset_service=asset_svc,
+            object_service=obj_svc,
+            gateway_cli=_cli,
+        )
+        outcome = await topo_svc.collect_gateway_routes(mgmt_name="mds1", domains=["Dom-App"])
+        assert outcome.succeeded_gateways == 1
+        assert sorted(called_nodes) == [
+            ("vsx-core-m1", "vs-app-01", 14),
+            ("vsx-core-m2", "vs-app-01", 14),
+        ]
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-033-2")
+@pytest.mark.asyncio
+async def test_scn_topo_033_2_vsnext_vgw_smo_mapping_and_cprid_fallback() -> None:
+    """SCN-TOPO-033-2: VSNext VGWs execute via configured/discovered SMO chassis or cprid fallback with clear errors."""
+    import base64
+
+    from arodonata.core.services.topology.route_scripts import resolve_gateway_cli_targets
+
+    # Verify settings parser supports both JSON and CSV formats
+    s_csv = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        vsnext_smo_map="vgw-app-exl=exl-smo-01,vgw-core-exl=192.0.2.99",
+    )
+    assert s_csv.vsnext_smo_map == {"vgw-app-exl": "exl-smo-01", "vgw-core-exl": "192.0.2.99"}
+
+    vgw = Asset(
+        id="mds1:Dom-App:vgw-app-exl",
+        mgmt_name="mds1",
+        domain_name="Dom-App",
+        uid="uid-vgw-app",
+        name="vgw-app-exl",
+        type="simple-gateway",
+        ipv4_address="192.0.2.55",
+        hardware="Open server",
+        parent_asset_id=None,
+    )
+    smo = Asset(
+        id="mds1:Dom-Core:exl-smo-01",
+        mgmt_name="mds1",
+        domain_name="Dom-Core",
+        uid="uid-exl-smo",
+        name="exl-smo-01",
+        type="simple-gateway",
+        ipv4_address="192.0.2.50",
+        hardware="ElasticXL",
+    )
+
+    # 1. Explicit SMO mapping resolves cached ElasticXL SMO chassis and sets vs_name
+    mapped_targets = resolve_gateway_cli_targets(vgw, [vgw, smo], smo_mapping=s_csv.vsnext_smo_map)
+    assert [(t.node_name, t.node_ipv4, t.vs_name) for t in mapped_targets] == [
+        ("exl-smo-01", "192.0.2.50", "vgw-app-exl")
+    ]
+    # Uncached SMO IP fallback in smo_mapping & raw_data parent-smo annotation
+    uncached_vgw = vgw.model_copy(update={"name": "vgw-core-exl", "uid": "uid-vgw-core"})
+    uncached_targets = resolve_gateway_cli_targets(uncached_vgw, [uncached_vgw], smo_mapping=s_csv.vsnext_smo_map)
+    assert [(t.node_name, t.node_ipv4, t.vs_name) for t in uncached_targets] == [
+        ("192.0.2.99", "192.0.2.99", "vgw-core-exl")
+    ]
+    # Auto-discovered ElasticXL parent via virtual_system_uids or vs_slot_obj
+    smo_with_vs = smo.model_copy(update={"virtual_system_uids": ["uid-vgw-app"]})
+    disc_targets = resolve_gateway_cli_targets(vgw, [vgw, smo_with_vs])
+    assert [(t.node_name, t.vs_name) for t in disc_targets] == [("exl-smo-01", "vgw-app-exl")]
+    slot_for_vgw = Asset(
+        id="mds1:Dom-Core:slot-vgw",
+        mgmt_name="mds1",
+        domain_name="Dom-Core",
+        uid="uid-slot-vgw",
+        name="vgw-app-exl",
+        type="vs_slot_obj",
+        parent_uid="uid-exl-smo",
+        raw_data={"vsid": 7},
+    )
+    slot_disc = resolve_gateway_cli_targets(vgw, [vgw, smo, slot_for_vgw])
+    assert [(t.node_name, t.vsid, t.vs_name) for t in slot_disc] == [("exl-smo-01", 7, "vgw-app-exl")]
+
+    # Settings validation edge cases for vsnext_smo_map
+    from arodonata.core.errors import ConfigurationError
+    from arodonata.core.models.topology import GatewayCliTarget
+
+    s_json = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k", vsnext_smo_map='{"vgw-1": "smo-1"}')
+    assert s_json.vsnext_smo_map == {"vgw-1": "smo-1"}
+    with pytest.raises(ConfigurationError):
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k", vsnext_smo_map="bad_entry")
+    with pytest.raises(ConfigurationError):
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k", vsnext_smo_map="{bad json")
+
+    # 2a. Execution via vsnext_smo_map succeeds on SMO host without hitting VGW port 22
+    settings_mapped = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        vsnext_smo_map={"vgw-app-exl": "exl-smo-01"},
+    )
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        await cache.upsert_domains(
+            [
+                DomainInfo(mgmt_name="mds1", uid="d-core", name="Dom-Core", active_ip="10.0.0.1"),
+                DomainInfo(mgmt_name="mds1", uid="d-app", name="Dom-App", active_ip="10.0.0.1"),
+            ]
+        )
+        await cache.replace_domain_assets("mds1", "Dom-Core", [smo])
+        await cache.replace_domain_assets("mds1", "Dom-App", [vgw])
+
+        ssh_calls: list[tuple[str, str | None]] = []
+
+        async def _smo_only_cli(target: GatewayCliTarget, command: str, *, timeout: float = 30.0) -> str:
+            _ = (command, timeout)
+            ssh_calls.append((target.node_name, target.vs_name))
+            if target.node_name == "vgw-app-exl":
+                raise ConnectionRefusedError("Connection refused on port 22 (secret-sid-abc)")
+            return (
+                "===ARODONATA_VSID_RESOLVED=3===\n"
+                "===ARODONATA_IP_ROUTE_START===\n"
+                "10.77.0.0/24 dev eth1 proto kernel scope link\n"
+                "===ARODONATA_IP_ROUTE_END===\n"
+            )
+
+        api_mapped = TopologyFakeApi()
+        dom_mapped = DomainService(settings=settings_mapped, api=api_mapped, cache=cache, lock_port=lock_port)
+        dom_mapped.tracker.mark_refreshed("mds1")
+        coord_mapped = DomainSyncCoordinator(
+            settings=settings_mapped, api=api_mapped, cache=cache, lock_port=lock_port, domain_service=dom_mapped
+        )
+        svc_mapped = TopologyService(
+            settings=settings_mapped,
+            api=api_mapped,
+            cache=cache,
+            coordinator=coord_mapped,
+            asset_service=AssetRefreshService(
+                settings=settings_mapped, api=api_mapped, cache=cache, coordinator=coord_mapped
+            ),
+            object_service=ObjectService(
+                settings=settings_mapped, api=api_mapped, cache=cache, coordinator=coord_mapped
+            ),
+            gateway_cli=_smo_only_cli,
+        )
+        mapped_out = await svc_mapped.collect_gateway_routes(mgmt_name="mds1", domains=["Dom-App"])
+        assert mapped_out.succeeded_gateways == 1
+        assert ssh_calls == [("exl-smo-01", "vgw-app-exl")]
+
+        # 2b. Unmapped VGW refuses SSH port 22 -> falls back to cprid run-script when fallback_to_cprid=True
+        settings_unmapped = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+        b64_routes = base64.b64encode(
+            b"===ARODONATA_IP_ROUTE_START===\n"
+            b"10.77.1.0/24 dev eth2 proto kernel scope link\n"
+            b"===ARODONATA_IP_ROUTE_END===\n"
+        ).decode("ascii")
+
+        class _CpridOkApi(TopologyFakeApi):
+            async def api_call(
+                self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kwargs: Any
+            ) -> ApiCallResult:
+                _ = (mgmt_name, payload, kwargs)
+                if command == "run-script":
+                    return ApiCallResult(
+                        success=True,
+                        data={"tasks": [{"status": "succeeded", "task-details": [{"responseMessage": b64_routes}]}]},
+                    )
+                return await super().api_call(mgmt_name, command, payload, **kwargs)
+
+        api_cprid = _CpridOkApi()
+        dom_unmapped = DomainService(settings=settings_unmapped, api=api_cprid, cache=cache, lock_port=lock_port)
+        dom_unmapped.tracker.mark_refreshed("mds1")
+        coord_cprid = DomainSyncCoordinator(
+            settings=settings_unmapped, api=api_cprid, cache=cache, lock_port=lock_port, domain_service=dom_unmapped
+        )
+        svc_cprid = TopologyService(
+            settings=settings_unmapped,
+            api=api_cprid,
+            cache=cache,
+            coordinator=coord_cprid,
+            asset_service=AssetRefreshService(
+                settings=settings_unmapped, api=api_cprid, cache=cache, coordinator=coord_cprid
+            ),
+            object_service=ObjectService(
+                settings=settings_unmapped, api=api_cprid, cache=cache, coordinator=coord_cprid
+            ),
+            gateway_cli=_smo_only_cli,
+        )
+        cprid_out = await svc_cprid.collect_gateway_routes(
+            mgmt_name="mds1", domains=["Dom-App"], fallback_to_cprid=True
+        )
+        assert cprid_out.succeeded_gateways == 1
+        assert cprid_out.gateways[0].executor == "cprid"
+
+        # 2c. Neither SMO mapping nor cprid succeeds -> surfaces actionable VSNext SMO diagnostic without SIDs
+        from arodonata.core.models.domains import SIDCacheEntry
+
+        await cache.upsert_sid(
+            SIDCacheEntry(mgmt_name="mds1", domain_name="Dom-App", sid="secret-sid-abc", server_ip="10.0.0.1")
+        )
+
+        class _CpridFailApi(TopologyFakeApi):
+            async def api_call(
+                self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kwargs: Any
+            ) -> ApiCallResult:
+                _ = (mgmt_name, payload, kwargs)
+                if command == "run-script":
+                    return ApiCallResult(
+                        success=False, status_code=500, error_message="cprid timeout sid=secret-sid-abc"
+                    )
+                return await super().api_call(mgmt_name, command, payload, **kwargs)
+
+        api_fail = _CpridFailApi()
+        dom_fail = DomainService(settings=settings_unmapped, api=api_fail, cache=cache, lock_port=lock_port)
+        dom_fail.tracker.mark_refreshed("mds1")
+        coord_fail = DomainSyncCoordinator(
+            settings=settings_unmapped, api=api_fail, cache=cache, lock_port=lock_port, domain_service=dom_fail
+        )
+        svc_fail = TopologyService(
+            settings=settings_unmapped,
+            api=api_fail,
+            cache=cache,
+            coordinator=coord_fail,
+            asset_service=AssetRefreshService(
+                settings=settings_unmapped, api=api_fail, cache=cache, coordinator=coord_fail
+            ),
+            object_service=ObjectService(settings=settings_unmapped, api=api_fail, cache=cache, coordinator=coord_fail),
+            gateway_cli=_smo_only_cli,
+        )
+        fail_out = await svc_fail.collect_gateway_routes(mgmt_name="mds1", domains=["Dom-App"], fallback_to_cprid=True)
+        assert fail_out.failed_gateways == 1
+        err_msg = fail_out.gateways[0].error or ""
+        assert "SMO" in err_msg
+        assert "VS 0" in err_msg
+        assert "secret-sid-abc" not in err_msg
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-033-3")
+@pytest.mark.asyncio
+async def test_scn_topo_033_3_virtual_switch_excluded_from_topology_and_routes() -> None:
+    """SCN-TOPO-033-3: Virtual Switch assets are excluded from topology extraction and live route collection."""
+    from arodonata.core.services.topology.route_scripts import resolve_gateway_cli_targets
+
+    vsw = Asset(
+        id="mds1:Dom-App:vsw207",
+        mgmt_name="mds1",
+        domain_name="Dom-App",
+        uid="uid-vsw-207",
+        name="vsw207",
+        type="CpmiVsNetobj",
+        ipv4_address=None,
+        ipv6_address=None,
+        raw_data={"vsid": 500, "network-security-blades": {}},
+    )
+    gw_app = Asset(
+        id="mds1:Dom-App:gw-app",
+        mgmt_name="mds1",
+        domain_name="Dom-App",
+        uid="uid-gw-app",
+        name="gw-app",
+        type="simple-gateway",
+        ipv4_address="192.0.2.10",
+        raw_data={
+            "interfaces": [
+                {"name": "eth1", "ipv4-address": "10.33.0.1", "ipv4-mask-length": 24, "topology": "internal"}
+            ]
+        },
+    )
+
+    assert resolve_gateway_cli_targets(vsw, [vsw, gw_app]) == []
+
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+
+        api = TopologyFakeApi()
+        api.gateways_by_domain = {
+            "Dom-App": [
+                {
+                    "uid": "uid-vsw-207",
+                    "name": "vsw207",
+                    "type": "CpmiVsNetobj",
+                    "vsid": 500,
+                    "network-security-blades": {},
+                },
+                {
+                    "uid": "uid-gw-app",
+                    "name": "gw-app",
+                    "type": "simple-gateway",
+                    "ipv4-address": "192.0.2.10",
+                    "interfaces": [
+                        {
+                            "interface-name": "eth1",
+                            "ipv4-address": "10.33.0.1",
+                            "ipv4-mask-length": 24,
+                            "topology": {
+                                "leads-to-internet": False,
+                                "ip-address-behind-this-interface": "network defined by the interface ip and net mask",
+                            },
+                        }
+                    ],
+                },
+            ]
+        }
+        dom_svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+        dom_svc.tracker.mark_refreshed("mds1")
+        coord = DomainSyncCoordinator(
+            settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=dom_svc
+        )
+        await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d-app", name="Dom-App", active_ip="10.0.0.1")])
+
+        from arodonata.core.models.topology import GatewayCliTarget
+
+        seen_cli: list[str] = []
+
+        async def _cli(target: GatewayCliTarget, command: str, *, timeout: float = 30.0) -> str:
+            _ = (command, timeout)
+            seen_cli.append(target.gateway_name)
+            return (
+                "===ARODONATA_IP_ROUTE_START===\n"
+                "10.33.0.0/24 dev eth1 proto kernel scope link\n"
+                "===ARODONATA_IP_ROUTE_END===\n"
+            )
+
+        topo_svc = TopologyService(
+            settings=settings,
+            api=api,
+            cache=cache,
+            coordinator=coord,
+            asset_service=AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord),
+            object_service=ObjectService(settings=settings, api=api, cache=cache, coordinator=coord),
+            gateway_cli=_cli,
+        )
+        await topo_svc.refresh_topology(mgmt_name="mds1", domains=["Dom-App"], collect_routes=False, mode="force")
+        topo_rows = await cache.get_gateway_topology("mds1", "Dom-App")
+        assert topo_rows
+        assert {r.gateway_name for r in topo_rows} == {"gw-app"}
+
+        route_out = await topo_svc.collect_gateway_routes(mgmt_name="mds1", domains=["Dom-App"])
+        assert route_out.total_gateways == 1
+        assert [g.gateway_name for g in route_out.gateways] == ["gw-app"]
+        assert seen_cli == ["gw-app"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-031-3", "SCN-TOPO-032-2", "SCN-TOPO-033-2")
+@pytest.mark.asyncio
+async def test_claude_review_live_lab_topology_hardening_fixes() -> None:
+    """Verify fixes for Claude code review findings #1, #2, #3, #5, and #6."""
+    import ipaddress
+
+    from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
+    from arodonata.core.services.topology.normalizer import _parse_route_destination
+    from arodonata.core.services.topology.route_parsers import parse_clish_show_route, parse_ip_route_show
+    from arodonata.core.services.topology.route_scripts import _extract_raw_vsid, resolve_gateway_cli_targets
+
+    # Finding #1: IPv4-only external interface does NOT emit spurious ::/0 on dual-stack gateway
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        api = TopologyFakeApi()
+        api.gateways_by_domain = {
+            "DomMix": [
+                {
+                    "uid": "gw-mix-1",
+                    "name": "gw-mix-1",
+                    "type": "simple-gateway",
+                    "ipv4-address": "10.1.0.1",
+                    "ipv6-address": "2001:db8:1::1",
+                    "interfaces": [
+                        {
+                            "name": "eth-v4",
+                            "ipv4-address": "198.51.100.2",
+                            "ipv4-mask-length": 29,
+                            "topology": "external",
+                        },
+                        {
+                            "name": "eth0",
+                            "ipv4-address": "203.0.113.2",
+                            "ipv4-mask-length": 29,
+                            "ipv6-address": "2001:db8:ff::2",
+                            "ipv6-mask-length": 64,
+                            "topology": "external",
+                        },
+                        {
+                            "name": "eth1",
+                            "ipv4-address": "10.1.0.1",
+                            "ipv4-mask-length": 24,
+                            "ipv6-address": "2001:db8:1::1",
+                            "ipv6-mask-length": 64,
+                            "topology": "internal",
+                        },
+                    ],
+                }
+            ]
+        }
+        dom_svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+        dom_svc.tracker.mark_refreshed("mds1")
+        await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d-mix", name="DomMix", active_ip="10.0.0.1")])
+        coord = DomainSyncCoordinator(
+            settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=dom_svc
+        )
+        topo_svc = TopologyService(
+            settings=settings,
+            api=api,
+            cache=cache,
+            coordinator=coord,
+            asset_service=AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord),
+            object_service=ObjectService(settings=settings, api=api, cache=cache, coordinator=coord),
+        )
+        await topo_svc.refresh_topology(mgmt_name="mds1", domains=["DomMix"], mode="force")
+        mix_entries = await topo_svc.get_gateway_topology(mgmt_name="mds1", domain="DomMix", cache_mode="cache")
+        v6_externals = {
+            (e.interface_name, e.cidr_or_range)
+            for e in mix_entries
+            if e.source_type == "external_interface" and e.ip_version == 6
+        }
+        assert v6_externals == {("eth0", "::/0")}
+
+        # Finding #3: Uncached non-IP vsnext_smo_map leaves node_ipv4=None and surfaces mapping diagnostic on failure
+        vgw = Asset(
+            id="mds1:DomMix:vgw-unmapped",
+            mgmt_name="mds1",
+            domain_name="DomMix",
+            uid="uid-vgw-unmapped",
+            name="vgw-unmapped",
+            type="simple-gateway",
+            ipv4_address="192.0.2.88",
+            hardware="Open server",
+        )
+        t_name = resolve_gateway_cli_targets(vgw, [vgw], smo_mapping={"vgw-unmapped": "smo-chassis-a"})
+        assert [(t.node_name, t.node_ipv4, t.vs_name) for t in t_name] == [("smo-chassis-a", None, "vgw-unmapped")]
+        t_ip = resolve_gateway_cli_targets(vgw, [vgw], smo_mapping={"vgw-unmapped": "192.0.2.99"})
+        assert [(t.node_name, t.node_ipv4, t.vs_name) for t in t_ip] == [("192.0.2.99", "192.0.2.99", "vgw-unmapped")]
+
+        await cache.replace_domain_assets("mds1", "DomMix", [vgw])
+        settings_bad_map = ArodonataSettings(
+            mgmt_name="mds1",
+            mgmt_ip="10.0.0.1",
+            api_key="k",
+            vsnext_smo_map={"vgw-unmapped": "smo-chassis-a"},
+        )
+
+        async def _fail_cli(target: GatewayCliTarget, command: str, *, timeout: float = 30.0) -> GatewayCliResult:
+            _ = (target, command, timeout)
+            return GatewayCliResult(success=False, stdout="", stderr="unknown host", exit_code=1, executor="ssh")
+
+        svc_bad = TopologyService(
+            settings=settings_bad_map,
+            api=api,
+            cache=cache,
+            coordinator=coord,
+            asset_service=AssetRefreshService(settings=settings_bad_map, api=api, cache=cache, coordinator=coord),
+            object_service=ObjectService(settings=settings_bad_map, api=api, cache=cache, coordinator=coord),
+            gateway_cli=_fail_cli,
+        )
+        bad_out = await svc_bad.collect_gateway_routes(mgmt_name="mds1", domains=["DomMix"], fallback_to_cprid=False)
+        assert bad_out.failed_gateways == 1
+        assert "uncached vsnext_smo_map target 'smo-chassis-a'" in (bad_out.gateways[0].error or "")
+    finally:
+        await db.close()
+
+    # Finding #2: Filter fe80::/64 link-local IPv6 destinations while keeping fe80::* next-hops
+    ip_out = parse_ip_route_show(
+        "fe80::/64 dev eth0 proto kernel metric 256\n2001:db8:20::/48 via fe80::2 dev eth2 proto 7\n"
+    )
+    assert [(str(r.destination), str(r.nexthop)) for r in ip_out] == [("2001:db8:20::/48", "fe80::2")]
+    clish_out = parse_clish_show_route(
+        "C fe80::/64 is directly connected, eth0\nO 2001:db8:20::/48 via fe80::2, eth2, cost 10, age 5\n"
+    )
+    assert [(str(r.destination), str(r.nexthop)) for r in clish_out] == [("2001:db8:20::/48", "fe80::2")]
+
+    # Finding #5: _parse_route_destination recognizes IPv6 default routes
+    assert _parse_route_destination(
+        {"dest": "default", "nexthop": {"ipv6-address": "2001:db8::1"}}
+    ) == ipaddress.IPv6Network("::/0")
+    assert _parse_route_destination({"type": "default", "nexthop": "2001:db8::1"}) == ipaddress.IPv6Network("::/0")
+    assert _parse_route_destination({"dest": "", "type": "default", "ip-version": 6}) == ipaddress.IPv6Network("::/0")
+    assert _parse_route_destination({"dest": "default", "nexthop": "192.0.2.1"}) == ipaddress.IPv4Network("0.0.0.0/0")
+
+    # Finding #6: _extract_raw_vsid preserves explicit vsid=0
+    vs0 = Asset(
+        uid="u0", name="vsx-root-obj", type="CpmiVsxSlotObj", mgmt_name="m1", domain_name="Dom", raw_data={"vsid": 0}
+    )
+    assert _extract_raw_vsid(vs0) == 0

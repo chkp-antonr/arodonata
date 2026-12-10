@@ -183,6 +183,13 @@ def summarize_gateway_interfaces(
                 interface_name=first.interface_name,
                 interface_ipv4=first.interface_ipv4,
                 interface_mask_length=first.interface_mask_length,
+                interface_ipv6=next(
+                    (e.interface_ipv6 for e in group_entries if e.interface_ipv6), first.interface_ipv6
+                ),
+                interface_ipv6_mask_length=next(
+                    (e.interface_ipv6_mask_length for e in group_entries if e.interface_ipv6_mask_length is not None),
+                    first.interface_ipv6_mask_length,
+                ),
                 topology_zone=zone,
                 leads_to_dmz=any(e.leads_to_dmz for e in group_entries),
                 anti_spoofing_mode=next(
@@ -307,7 +314,9 @@ def _diagnose_gateway_interface(
                     )
                 )
     elif "interface ip and net mask" in mode_lower or mode_lower == "connected":
-        if nif.ipv4_address is None or nif.mask_length is None:
+        has_v4 = nif.ipv4_address is not None and nif.mask_length is not None
+        has_v6 = nif.ipv6_address is not None and nif.ipv6_mask_length is not None
+        if not has_v4 and not has_v6:
             diags.append(
                 _make_diagnostic(
                     asset,
@@ -318,7 +327,7 @@ def _diagnose_gateway_interface(
                     anti_spoofing_mode=nif.anti_spoofing_mode,
                     message=(
                         f"Interface {nif.interface_name!r} on {asset.name!r} uses connected IP/netmask "
-                        "topology but is missing a valid IPv4 address or mask length."
+                        "topology but is missing a valid IPv4/IPv6 address or mask length."
                     ),
                 )
             )

@@ -99,6 +99,7 @@ class FileReplayCliMock(GatewayCliPort):
                 if (
                     current_id is not None
                     and current_id > 0
+                    and current_id != 500
                     and current_id not in seen_vsids
                     and (not current_type or "switch" not in current_type.lower())
                 ):

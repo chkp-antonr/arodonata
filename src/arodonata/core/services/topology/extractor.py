@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
+from typing import Literal
 
 from arodonata.core.events import DomainSyncProgressEvent, SyncProgressEvent
 from arodonata.core.models.assets import Asset
@@ -20,7 +21,7 @@ from arodonata.core.models.topology import (
     TopologyZone,
 )
 from arodonata.core.ports import ApiPort, RulebaseRefreshPort
-from arodonata.core.primitives import MAX_IPV4_INT
+from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT
 from arodonata.core.services._asset_linking import (
     VSX_CHILD_TYPES,
     _extract_interfaces_from_generic,
@@ -185,6 +186,9 @@ def _make_topology_entry(
     installed_pol: str | None,
     pkg_names: Sequence[str],
     now: datetime,
+    ip_version: Literal[4, 6] = 4,
+    interface_ipv6: str | None = None,
+    interface_ipv6_mask_length: int | None = None,
 ) -> GatewayTopologyEntry:
     """Construct a `GatewayTopologyEntry` with shared gateway and policy metadata."""
     return GatewayTopologyEntry(
@@ -194,8 +198,11 @@ def _make_topology_entry(
         gateway_name=asset.name,
         gateway_type=asset.type,
         interface_name=interface_name,
+        ip_version=ip_version,
         interface_ipv4=interface_ipv4,
         interface_mask_length=interface_mask_length,
+        interface_ipv6=interface_ipv6,
+        interface_ipv6_mask_length=interface_ipv6_mask_length,
         topology_zone=topology_zone,
         leads_to_dmz=leads_to_dmz,
         anti_spoofing_mode=anti_spoofing_mode,
@@ -305,8 +312,9 @@ def _extract_vs_static_route_entries(
     installed_pol: str | None,
     pkg_names: Sequence[str],
     now: datetime,
+    connected_v6_by_if: dict[str, tuple[_NormalizedInterface, ipaddress.IPv6Network]] | None = None,
 ) -> tuple[list[GatewayTopologyEntry], set[str], set[str]]:
-    """Extract VSX Virtual System static route entries and track routed / default-routed interfaces."""
+    """Extract VSX Virtual System IPv4/IPv6 static route entries and track routed / default-routed interfaces."""
     routed_if_names: set[str] = set()
     external_routed_if_names: set[str] = set()
     vs_route_entries: list[GatewayTopologyEntry] = []
@@ -325,13 +333,20 @@ def _extract_vs_static_route_entries(
                     target_nif = nif
                     break
         elif nh_ip is not None:
-            # Find the VS interface whose connected subnet contains the next-hop IP
+            # Find the VS interface whose connected subnet contains the next-hop IP in the matching family
             best_plen = -1
-            for if_name, (nif, c_net) in connected_by_if.items():
-                if nh_ip in c_net and c_net.prefixlen > best_plen:
-                    best_plen = c_net.prefixlen
-                    target_if_name = if_name
-                    target_nif = nif
+            if isinstance(nh_ip, ipaddress.IPv4Address):
+                for if_name, (nif, c_net) in connected_by_if.items():
+                    if nh_ip in c_net and c_net.prefixlen > best_plen:
+                        best_plen = c_net.prefixlen
+                        target_if_name = if_name
+                        target_nif = nif
+            elif isinstance(nh_ip, ipaddress.IPv6Address) and connected_v6_by_if:
+                for if_name, (nif, c_net6) in connected_v6_by_if.items():
+                    if nh_ip in c_net6 and c_net6.prefixlen > best_plen:
+                        best_plen = c_net6.prefixlen
+                        target_if_name = if_name
+                        target_nif = nif
 
         if not target_if_name:
             continue
@@ -341,22 +356,28 @@ def _extract_vs_static_route_entries(
         is_default = dest_net.prefixlen == 0 and int(dest_net.network_address) == 0
         if is_default:
             external_routed_if_names.add(target_if_name)
+        ip_ver: Literal[4, 6] = 6 if dest_net.version == 6 else 4
+        default_cidr = "::/0" if ip_ver == 6 else "0.0.0.0/0"
+        max_ip = MAX_IPV6_INT if ip_ver == 6 else MAX_IPV4_INT
         vs_route_entries.append(
             _make_topology_entry(
                 mgmt_name=mgmt_name,
                 domain_name=domain_name,
                 asset=asset,
                 interface_name=target_if_name,
+                ip_version=ip_ver,
                 interface_ipv4=target_nif.ipv4_address if target_nif else None,
                 interface_mask_length=target_nif.mask_length if target_nif else None,
+                interface_ipv6=target_nif.ipv6_address if target_nif else None,
+                interface_ipv6_mask_length=target_nif.ipv6_mask_length if target_nif else None,
                 topology_zone="external" if is_default else "internal",
                 leads_to_dmz=target_nif.leads_to_dmz if target_nif else False,
                 anti_spoofing_mode=target_nif.anti_spoofing_mode if target_nif else "unknown",
                 source_type="vs_static_route",
                 source_ref=nh_ref,
-                cidr_or_range="0.0.0.0/0" if is_default else str(dest_net),
+                cidr_or_range=default_cidr if is_default else str(dest_net),
                 ip_first_int=0 if is_default else int(dest_net.network_address),
-                ip_last_int=MAX_IPV4_INT if is_default else int(dest_net.broadcast_address),
+                ip_last_int=max_ip if is_default else int(dest_net.broadcast_address),
                 prefix_len=0 if is_default else dest_net.prefixlen,
                 installed_pol=installed_pol,
                 pkg_names=pkg_names,
@@ -382,34 +403,65 @@ def _extract_interface_and_vpn_entries(
     installed_pol: str | None,
     pkg_names: Sequence[str],
     now: datetime,
+    connected_v6_by_if: dict[str, tuple[_NormalizedInterface, ipaddress.IPv6Network]] | None = None,
 ) -> list[GatewayTopologyEntry]:
-    """Build static interface entries (`external`, `specific`, `connected`), merge VS routes, and expand VPN domains."""
+    """Build static IPv4/IPv6 interface entries (`external`, `specific`, `connected`), merge VS routes, and expand VPN domains."""
     gw_entries: list[GatewayTopologyEntry] = []
 
     for nif in norm_ifs:
         if nif.is_external:
-            gw_entries.append(
-                _make_topology_entry(
-                    mgmt_name=mgmt_name,
-                    domain_name=domain_name,
-                    asset=asset,
-                    interface_name=nif.interface_name,
-                    interface_ipv4=nif.ipv4_address,
-                    interface_mask_length=nif.mask_length,
-                    topology_zone="external",
-                    leads_to_dmz=nif.leads_to_dmz,
-                    anti_spoofing_mode=nif.anti_spoofing_mode,
-                    source_type="external_interface",
-                    source_ref="leads-to-internet",
-                    cidr_or_range="0.0.0.0/0",
-                    ip_first_int=0,
-                    ip_last_int=MAX_IPV4_INT,
-                    prefix_len=0,
-                    installed_pol=installed_pol,
-                    pkg_names=pkg_names,
-                    now=now,
+            if nif.ipv4_address is not None or nif.ipv6_address is None:
+                gw_entries.append(
+                    _make_topology_entry(
+                        mgmt_name=mgmt_name,
+                        domain_name=domain_name,
+                        asset=asset,
+                        interface_name=nif.interface_name,
+                        ip_version=4,
+                        interface_ipv4=nif.ipv4_address,
+                        interface_mask_length=nif.mask_length,
+                        interface_ipv6=nif.ipv6_address,
+                        interface_ipv6_mask_length=nif.ipv6_mask_length,
+                        topology_zone="external",
+                        leads_to_dmz=nif.leads_to_dmz,
+                        anti_spoofing_mode=nif.anti_spoofing_mode,
+                        source_type="external_interface",
+                        source_ref="leads-to-internet",
+                        cidr_or_range="0.0.0.0/0",
+                        ip_first_int=0,
+                        ip_last_int=MAX_IPV4_INT,
+                        prefix_len=0,
+                        installed_pol=installed_pol,
+                        pkg_names=pkg_names,
+                        now=now,
+                    )
                 )
-            )
+            if nif.ipv6_address is not None:
+                gw_entries.append(
+                    _make_topology_entry(
+                        mgmt_name=mgmt_name,
+                        domain_name=domain_name,
+                        asset=asset,
+                        interface_name=nif.interface_name,
+                        ip_version=6,
+                        interface_ipv4=nif.ipv4_address,
+                        interface_mask_length=nif.mask_length,
+                        interface_ipv6=nif.ipv6_address,
+                        interface_ipv6_mask_length=nif.ipv6_mask_length,
+                        topology_zone="external",
+                        leads_to_dmz=nif.leads_to_dmz,
+                        anti_spoofing_mode=nif.anti_spoofing_mode,
+                        source_type="external_interface",
+                        source_ref="leads-to-internet",
+                        cidr_or_range="::/0",
+                        ip_first_int=0,
+                        ip_last_int=MAX_IPV6_INT,
+                        prefix_len=0,
+                        installed_pol=installed_pol,
+                        pkg_names=pkg_names,
+                        now=now,
+                    )
+                )
             continue
 
         mode_lower = nif.behind_mode.lower()
@@ -422,7 +474,7 @@ def _extract_interface_and_vpn_entries(
             )
             if not expanded and nif.specific_inline_cidr:
                 try:
-                    inline_net = ipaddress.IPv4Network(nif.specific_inline_cidr, strict=False)
+                    inline_net = ipaddress.ip_network(nif.specific_inline_cidr, strict=False)
                     inline_ref = nif.specific_network_ref or nif.specific_network_uid or str(inline_net)
                     expanded = [
                         (
@@ -448,14 +500,18 @@ def _extract_interface_and_vpn_entries(
                     specific_network=spec_target,
                 )
             for cidr_str, lo_int, hi_int, plen, src_ref in expanded:
+                entry_ver: Literal[4, 6] = 6 if (":" in cidr_str or hi_int > MAX_IPV4_INT) else 4
                 gw_entries.append(
                     _make_topology_entry(
                         mgmt_name=mgmt_name,
                         domain_name=domain_name,
                         asset=asset,
                         interface_name=nif.interface_name,
+                        ip_version=entry_ver,
                         interface_ipv4=nif.ipv4_address,
                         interface_mask_length=nif.mask_length,
+                        interface_ipv6=nif.ipv6_address,
+                        interface_ipv6_mask_length=nif.ipv6_mask_length,
                         topology_zone="internal",
                         leads_to_dmz=nif.leads_to_dmz,
                         anti_spoofing_mode=nif.anti_spoofing_mode,
@@ -471,7 +527,7 @@ def _extract_interface_and_vpn_entries(
                     )
                 )
         elif "interface ip and net mask" in mode_lower or mode_lower == "connected":
-            # If this VS interface was marked external via a 0.0.0.0/0 default route,
+            # If this VS interface was marked external via a default route,
             # still record its connected subnet unless it is purely an external warp link.
             if nif.interface_name in connected_by_if:
                 _, c_net = connected_by_if[nif.interface_name]
@@ -481,8 +537,11 @@ def _extract_interface_and_vpn_entries(
                         domain_name=domain_name,
                         asset=asset,
                         interface_name=nif.interface_name,
+                        ip_version=4,
                         interface_ipv4=nif.ipv4_address,
                         interface_mask_length=nif.mask_length,
+                        interface_ipv6=nif.ipv6_address,
+                        interface_ipv6_mask_length=nif.ipv6_mask_length,
                         topology_zone="internal",
                         leads_to_dmz=nif.leads_to_dmz,
                         anti_spoofing_mode=nif.anti_spoofing_mode,
@@ -492,6 +551,33 @@ def _extract_interface_and_vpn_entries(
                         ip_first_int=int(c_net.network_address),
                         ip_last_int=int(c_net.broadcast_address),
                         prefix_len=c_net.prefixlen,
+                        installed_pol=installed_pol,
+                        pkg_names=pkg_names,
+                        now=now,
+                    )
+                )
+            if connected_v6_by_if and nif.interface_name in connected_v6_by_if:
+                _, c_net6 = connected_v6_by_if[nif.interface_name]
+                gw_entries.append(
+                    _make_topology_entry(
+                        mgmt_name=mgmt_name,
+                        domain_name=domain_name,
+                        asset=asset,
+                        interface_name=nif.interface_name,
+                        ip_version=6,
+                        interface_ipv4=nif.ipv4_address,
+                        interface_mask_length=nif.mask_length,
+                        interface_ipv6=nif.ipv6_address,
+                        interface_ipv6_mask_length=nif.ipv6_mask_length,
+                        topology_zone="internal",
+                        leads_to_dmz=nif.leads_to_dmz,
+                        anti_spoofing_mode=nif.anti_spoofing_mode,
+                        source_type="interface_connected",
+                        source_ref="connected",
+                        cidr_or_range=str(c_net6),
+                        ip_first_int=int(c_net6.network_address),
+                        ip_last_int=int(c_net6.broadcast_address),
+                        prefix_len=c_net6.prefixlen,
                         installed_pol=installed_pol,
                         pkg_names=pkg_names,
                         now=now,
@@ -525,11 +611,16 @@ def _extract_interface_and_vpn_entries(
             internal_gw_entries = [e for e in gw_entries if e.topology_zone == "internal"]
             norm_if_by_name = {n.interface_name: n for n in norm_ifs}
             for cidr_str, lo_int, hi_int, plen, src_ref in vpn_expanded:
+                vpn_ver: Literal[4, 6] = 6 if (":" in cidr_str or hi_int > MAX_IPV4_INT) else 4
                 covering_internal = [
-                    e for e in internal_gw_entries if e.ip_first_int <= lo_int and hi_int <= e.ip_last_int
+                    e
+                    for e in internal_gw_entries
+                    if e.ip_version == vpn_ver and e.ip_first_int <= lo_int and hi_int <= e.ip_last_int
                 ]
                 overlapping_internal = [
-                    e for e in internal_gw_entries if not (e.ip_last_int < lo_int or e.ip_first_int > hi_int)
+                    e
+                    for e in internal_gw_entries
+                    if e.ip_version == vpn_ver and not (e.ip_last_int < lo_int or e.ip_first_int > hi_int)
                 ]
                 if covering_internal:
                     best_cov = min(
@@ -551,8 +642,11 @@ def _extract_interface_and_vpn_entries(
                         domain_name=domain_name,
                         asset=asset,
                         interface_name=vpn_if_name,
+                        ip_version=vpn_ver,
                         interface_ipv4=bound_nif.ipv4_address if bound_nif else None,
                         interface_mask_length=bound_nif.mask_length if bound_nif else None,
+                        interface_ipv6=bound_nif.ipv6_address if bound_nif else None,
+                        interface_ipv6_mask_length=bound_nif.ipv6_mask_length if bound_nif else None,
                         topology_zone="internal",
                         leads_to_dmz=bound_nif.leads_to_dmz if bound_nif else False,
                         anti_spoofing_mode=bound_nif.anti_spoofing_mode if bound_nif else "unknown",
@@ -652,13 +746,20 @@ async def _extract_domain_topology_entries(
             snapshot=dom_snapshot,
         )
 
-        # Map connected subnets per interface so VS static routes can resolve next-hop IPs
+        # Map connected IPv4 and IPv6 subnets per interface so VS static routes can resolve next-hop IPs
         connected_by_if: dict[str, tuple[_NormalizedInterface, ipaddress.IPv4Network]] = {}
+        connected_v6_by_if: dict[str, tuple[_NormalizedInterface, ipaddress.IPv6Network]] = {}
         for nif in norm_ifs:
             if nif.ipv4_address is not None and nif.mask_length is not None:
                 try:
                     c_net = ipaddress.IPv4Network(f"{nif.ipv4_address}/{nif.mask_length}", strict=False)
                     connected_by_if[nif.interface_name] = (nif, c_net)
+                except ValueError:
+                    pass
+            if nif.ipv6_address is not None and nif.ipv6_mask_length is not None:
+                try:
+                    c_net6 = ipaddress.IPv6Network(f"{nif.ipv6_address}/{nif.ipv6_mask_length}", strict=False)
+                    connected_v6_by_if[nif.interface_name] = (nif, c_net6)
                 except ValueError:
                     pass
 
@@ -673,6 +774,7 @@ async def _extract_domain_topology_entries(
                 raw_routes=raw_routes,
                 norm_ifs=norm_ifs,
                 connected_by_if=connected_by_if,
+                connected_v6_by_if=connected_v6_by_if,
                 installed_pol=installed_pol,
                 pkg_names=pkg_names,
                 now=now,
@@ -684,6 +786,7 @@ async def _extract_domain_topology_entries(
             asset=asset,
             norm_ifs=norm_ifs,
             connected_by_if=connected_by_if,
+            connected_v6_by_if=connected_v6_by_if,
             routed_if_names=routed_if_names,
             external_routed_if_names=external_routed_if_names,
             vs_route_entries=vs_route_entries,

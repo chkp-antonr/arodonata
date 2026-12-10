@@ -1246,7 +1246,7 @@ class ThreatRuleRecord(SQLModel, table=True):
 
 
 class GatewayTopologyRecord(SQLModel, table=True):
-    """Cached pre-expanded IPv4 topology interval behind a gateway interface in `arodonata_gateway_topology`."""
+    """Cached pre-expanded IPv4/IPv6 topology interval behind a gateway interface in `arodonata_gateway_topology`."""
 
     __tablename__ = "arodonata_gateway_topology"
 
@@ -1259,19 +1259,26 @@ class GatewayTopologyRecord(SQLModel, table=True):
     gateway_name: str = Field(index=True)
     gateway_type: str = Field(default="simple-gateway")
     interface_name: str = Field(index=True)
+    ip_version: int = Field(default=4, index=True)
     interface_ipv4: str | None = Field(default=None)
     interface_mask_length: int | None = Field(default=None)
+    interface_ipv6: str | None = Field(default=None)
+    interface_ipv6_mask_length: int | None = Field(default=None)
     topology_zone: str = Field(default="internal", index=True)
     leads_to_dmz: bool = Field(default=False)
     anti_spoofing_mode: str = Field(default="unknown")
     source_type: str = Field(default="interface_connected", index=True)
     source_ref: str = Field(default="")
     cidr_or_range: str = Field(default="")
-    ip_first_int: int = Field(
-        sa_column=Column(BigInteger, nullable=False, index=True),
+    ip_first_hex: str = Field(default="", index=True)
+    ip_last_hex: str = Field(default="", index=True)
+    ip_first_int: int | None = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True, index=True),
     )
-    ip_last_int: int = Field(
-        sa_column=Column(BigInteger, nullable=False, index=True),
+    ip_last_int: int | None = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True, index=True),
     )
     prefix_len: int = Field(default=32)
     updated_at: datetime = Field(
@@ -1309,7 +1316,7 @@ class TopologyAnnotationRecord(SQLModel, table=True):
 
 
 class TopologyNetworkExclusionRecord(SQLModel, table=True):
-    """Persistent global or per-gateway IPv4 network exclusion in `arodonata_topology_network_exclusions`."""
+    """Persistent global or per-gateway IPv4/IPv6 network exclusion in `arodonata_topology_network_exclusions`."""
 
     __tablename__ = "arodonata_topology_network_exclusions"
 
@@ -1319,9 +1326,12 @@ class TopologyNetworkExclusionRecord(SQLModel, table=True):
     domain_name: str = Field(default="*", index=True)
     gateway_uid: str = Field(default="*", index=True)
     gateway_name: str = Field(default="", index=True)
+    ip_version: int = Field(default=4, index=True)
     cidr_or_range: str = Field(index=True)
-    ip_first_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
-    ip_last_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
+    ip_first_hex: str = Field(default="", index=True)
+    ip_last_hex: str = Field(default="", index=True)
+    ip_first_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
+    ip_last_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
     enabled: bool = Field(default=True, index=True)
     comment: str = Field(default="")
     updated_at: datetime = Field(
@@ -2476,6 +2486,34 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 - **GIVEN** concurrent `replace_domain_rulebase()` writes and `get_domain_rulebase()` / `get_domain_rulebase_packages()` reads
 - **WHEN** the reader loads package layers, layers, sections, and rules
 - **THEN** all `SELECT` statements SHALL run within one consistent snapshot transaction (`REPEATABLE READ` read-only on PostgreSQL / explicit `BEGIN` on SQLite) so mixed old/new rulebase snapshots cannot be returned
+
+### Requirement: ElasticXL Platform, Virtual Switch and Log Server Roles, CPVersion Normalization, and `vs_slot_obj` Linking
+
+**ID**: REQ-CACHE-029\
+**Intent**: Align asset role/platform classification, nested MDS version parsing, and cross-domain VSX slot linking with observed R81.20–R82.20 Check Point API payloads.\
+**Non-goals**: Live gateway SSH/CPRID route collection target selection (`REQ-TOPO-033`).
+
+`Asset` normalization and classification SHALL map `hardware="ElasticXL"` to `platform_family="elasticxl"`, classify Domain Log Servers (`logging-and-status=True`, `network-policy-management=False`, even if `secondary=True`) as `asset_role="log_server"`, mark L2-only VSX Virtual Switches as `asset_role="virtual_switch"` (`is_policy_target=False`), unwrap nested `CPVersion` dicts, and correlate standalone `vs_slot_obj` assets across domains in `VSXRelationshipManager`.
+
+#### Scenario: SCN-CACHE-029-1 — ElasticXL Platform, Domain Log Server Role, and CPVersion Dict Extraction
+
+- **GIVEN** raw Check Point responses containing an ElasticXL gateway (`hardware="ElasticXL"`), a Domain Log Server (`logging-and-status=True`, `secondary=True`, `network-policy-management=False`), and an MDS object whose `version` field is a nested `CPVersion` dict (`{"name": "R82.20", "display-name": "R82.20", "type": "CPVersion"}`)
+- **WHEN** `Asset.from_cp_dict()` normalizes and classifies those objects
+- **THEN** the ElasticXL asset SHALL receive `platform_family="elasticxl"`
+- **AND** the Domain Log Server SHALL receive `asset_role="log_server"` (not `"management_server"`), and the MDS `version` SHALL normalize to `"R82.20"`
+
+#### Scenario: SCN-CACHE-029-2 — Virtual Switch Non-Policy-Target Classification
+
+- **GIVEN** a Legacy VSX Virtual Switch (`CpmiVsClusterNetobj` or `CpmiVsNetobj`) with `ipv4-address=None`, `ipv6-address=None`, and empty `network-security-blades={}`
+- **WHEN** `Asset` classification runs
+- **THEN** the asset SHALL receive `asset_role="virtual_switch"`, `is_policy_target=False`, and `is_execution_target=False`
+
+#### Scenario: SCN-CACHE-029-3 — Cross-Domain `vs_slot_obj` Asset Correlation
+
+- **GIVEN** a cross-domain Virtual System (`CpmiVsClusterNetobj` with `parent_asset_id=None` in `Dom-App`) and a corresponding standalone `vs_slot_obj` asset linked to the parent VSX chassis in `Dom-Core`
+- **WHEN** `VSXRelationshipManager.reconcile_cross_domain()` reconciles cached assets across domains for that management server
+- **THEN** the cross-domain Virtual System SHALL receive the parent VSX chassis's `parent_uid`, `parent_name`, `parent_id`, and `parent_asset_id`
+- **AND** the `vs_slot_obj` stub SHALL remain excluded from `is_policy_target=True`
 
 
 ---
@@ -5070,6 +5108,120 @@ Targeted `refresh_topology(collect_routes=True)` SHALL record domains with `fail
 - **THEN** unfiltered all-`None` deletion SHALL raise `ValidationError` unless `all=True` or `scope="global"` is explicitly passed, preserving the non-reseeded global default
 - **AND** `reconcile_gateway_topology()` SHALL forward `include_global=(domain == "Global")` to `collect_gateway_routes()` and align client/service defaults
 
+### Requirement: VSX Netns-Safe Bundle Execution, Environment Sourcing, and L3 VS CLISH Collection
+
+**ID**: REQ-TOPO-030\
+**Intent**: Ensure VSX and VSNext route collection switches network namespaces reliably in non-login shells and captures dynamic routing protocols per Virtual System.\
+**Non-goals**: Parsing Gaia route text formats (`REQ-TOPO-031`) or resolving VSX parent targets (`REQ-TOPO-033`).
+
+Generated gateway route-collection scripts SHALL source `/etc/profile.d/CP.sh` and `/etc/profile.d/vsenv.sh` when readable, switch Virtual Systems outside pipeline subshells around `vsenv`, restore `vsenv 0` on exit, capture IPv4 and IPv6 kernel routes, run `clish` IPv4/IPv6 route commands inside L3 VS contexts (`vsid > 0`, skipping Virtual Switches), and prefer `clish` over `gclish` on ElasticXL SMO.
+
+#### Scenario: SCN-TOPO-030-1 — Netns-Safe VS Iteration and Namespace Restoration
+
+- **GIVEN** a multi-VS Legacy VSX or VSNext gateway where `vsenv` invokes `vsset $$ $VSID` against the parent shell PID
+- **WHEN** the repository bundle script iterates Virtual System slices
+- **THEN** the loop SHALL execute `vsenv` in the main shell rather than a pipeline subshell so each VS slice captures its own network namespace routes
+- **AND** the script SHALL restore `vsenv 0` before exiting
+
+#### Scenario: SCN-TOPO-030-2 — Environment Sourcing in Non-Login SSH Shells
+
+- **GIVEN** a non-login SSH session (`bash -s`) where `/etc/profile.d/vsenv.sh` is not pre-loaded
+- **WHEN** any route-collection script checks `vsenv` availability or switches VS context
+- **THEN** the script SHALL source `/etc/profile.d/CP.sh` and `/etc/profile.d/vsenv.sh` when readable before invoking `command -v vsenv`
+- **AND** VSX detection SHALL succeed without falling back to non-VSX single-context collection
+
+#### Scenario: SCN-TOPO-030-3 — L3 Virtual System CLISH Collection and Virtual Switch Skipping
+
+- **GIVEN** a VSX or VSNext chassis with L3 Virtual Systems (`vsid > 0`) and a `Virtual Switch` context (such as `VSID 500`)
+- **WHEN** `TopologyService.collect_gateway_routes()` runs route collection on the chassis or ElasticXL SMO
+- **THEN** the script SHALL run `clish -c "show route"` and `clish -c "show ipv6 route"` inside each L3 VS context and prefer `clish` over `gclish` on ElasticXL SMO
+- **AND** `Virtual Switch` contexts SHALL remain skipped during CLI route collection
+
+### Requirement: Gaia `proto 7`, Multi-Version CLISH, and Non-Data Route Filtering
+
+**ID**: REQ-TOPO-031\
+**Intent**: Classify Gaia R81.20–R82.20 dynamic and static routes accurately while stripping non-data control-plane, sync, loopback, and VSX internal kernel subnets.\
+**Non-goals**: IPv6 database schema changes and LPM matching (`REQ-TOPO-032`).
+
+Live route parsing SHALL map Gaia Linux `proto 7` without misclassifying logical static routes as connected, prefer `clish` protocol tags (`S`, `O`, `O E`, `B`, `C`) over `ip route`, parse R81.20 (`via 0.0.0.0` as `nexthop=None`), R82+ (`cost None`, `active age`), wrapped comments/IPv6 BGP rows, and `gclish` SGM headers, and exclude loopbacks (`loop*`), sync/IPC/mgmt-switch interfaces, and VSX kernel-only internal subnets.
+
+#### Scenario: SCN-TOPO-031-1 — Gaia `proto 7` Mapping and CLISH Protocol Precedence
+
+- **GIVEN** combined `ip route` output containing `proto 7` routes (including logical static routes without `via`) alongside `clish` output (`S`, `O`, `O E`, `B`, `C`)
+- **WHEN** `TopologyService.collect_gateway_routes()` parses the route tables
+- **THEN** logical static `proto 7` routes without `via` SHALL normalize as `gaia_static_route` rather than `connected_route`
+- **AND** matching `clish` protocol classifications (`ospf_route`, `bgp_route`, `gaia_static_route`, `connected_route`) SHALL take precedence over generic `proto 7` fallback entries
+
+#### Scenario: SCN-TOPO-031-2 — Multi-Version CLISH, Wrapped BGP, and `gclish` Edge Cases
+
+- **GIVEN** live output across R81.20 (`age`, `via 0.0.0.0`), R82+ (`cost None`, `active age`), wrapped interface comment tokens (`Lic`), wrapped two-line IPv6 BGP peer rows, and `gclish` `1_01:`/`1_02:` SGM headers
+- **WHEN** the CLI route parsers process those outputs
+- **THEN** `via 0.0.0.0` logical static routes SHALL store `nexthop=None`, `cost None` BGP routes SHALL parse cleanly without failing, and wrapped comment lines SHALL NOT create spurious routes
+- **AND** `gclish` SGM headers (`1_01:`, `1_02:`) and two-line IPv6 BGP peer entries SHALL parse without parse failures or leaked errors
+
+#### Scenario: SCN-TOPO-031-3 — Non-Data Interface and Legacy VSX Internal Subnet Filtering
+
+- **GIVEN** route tables containing `loop00`, ElasticXL/VSNext/ClusterXL/VSX sync or IPC interfaces (`Sync`, `eth*-Sync`, `cpfifo_*`, `br500`, `wrpj*`, `(S)` sync flags), and Legacy VSX kernel-only subnets (`192.168.196.0/28`..`48/28`, `fd9a::1ffe::/112`) absent from `clish`
+- **WHEN** live routes are parsed into topology entries
+- **THEN** routes referencing loopback, sync, IPC, or `mgmt-switch` interfaces SHALL be excluded from L3 topology entries
+- **AND** Legacy VSX kernel-only internal cluster subnets absent from `clish` SHALL be excluded so they do not pollute L3 topology
+
+### Requirement: Dual-Stack IPv4/IPv6 Topology Persistence, Extraction, Exclusions, and Flow Matching
+
+**ID**: REQ-TOPO-032\
+**Intent**: Provide first-class IPv6 and dual-stack topology extraction, storage, exclusions, reconciliation, and candidate gateway prediction alongside IPv4.\
+**Non-goals**: Packet-level NAT64/NAT46 header rewriting simulation beyond IPv6 prefix visibility.
+
+`GatewayTopologyEntry`, `TopologyNetworkExclusion`, and SQL topology persistence SHALL support `ip_version` (`4` or `6`), IPv6 interface metadata, and portable 128-bit sortable hex bounds alongside nullable IPv4 integer bounds without 64-bit overflow, extract static and live IPv6 routes, isolate LPM, exclusions, and reconciliation by `ip_version`, and match IPv6, dual-stack IPv6, and NAT64 endpoints in `TopologyService.find_affected_gateways()`.
+
+#### Scenario: SCN-TOPO-032-1 — Portable 128-Bit IPv6 Persistence on SQLite and PostgreSQL
+
+- **GIVEN** IPv6 `GatewayTopologyEntry` and `TopologyNetworkExclusion` records whose 128-bit bounds exceed signed 64-bit `BIGINT` limits
+- **WHEN** entries are persisted and queried through SQL cache storage
+- **THEN** SQL records SHALL store `ip_version`, fixed-width sortable 128-bit hex bounds (`ip_first_hex`, `ip_last_hex`), and nullable IPv4 integer bounds without integer overflow
+- **AND** IPv6 intervals SHALL round-trip identically between Python models and SQL storage
+
+#### Scenario: SCN-TOPO-032-2 — Static and Live IPv6 Topology Extraction and Scoped Exclusions
+
+- **GIVEN** gateways with IPv6 interface subnets, IPv6 `specific` objects/groups, VSX IPv6 static routes, external `::/0` interfaces, live IPv6 routes, and `ip_version=6` exclusions
+- **WHEN** `TopologyService.refresh_gateway_topology()`, `collect_gateway_routes()`, and `reconcile_gateway_topology()` run
+- **THEN** static and live IPv6 prefixes SHALL be extracted, filtered by `ip_version=6` exclusions, and reconciled strictly within `ip_version=6`
+- **AND** `::/0` and `0.0.0.0/0` intervals SHALL remain isolated so IPv4 and IPv6 ranges never collide
+
+#### Scenario: SCN-TOPO-032-3 — IPv6, Dual-Stack IPv6, and NAT64 Flow Matching
+
+- **GIVEN** cached static and live IPv6 topology covering multi-hop paths, dual-stack IPv6 segments, and NAT64 IPv6 destination prefixes (such as `2001:db8:192:64::/96`)
+- **WHEN** `TopologyService.find_affected_gateways()` evaluates IPv6 source and destination flows
+- **THEN** the service SHALL return matching gateway candidates with accurate `src_interface`, `dst_interface`, and LPM confidence metadata
+- **AND** IPv4 topology intervals SHALL NOT satisfy or conflict with IPv6 queries
+
+### Requirement: Cross-Domain VSX Target Resolution, VSNext VGW Resilience, and Virtual Switch Exclusion
+
+**ID**: REQ-TOPO-033\
+**Intent**: Ensure CLI route collection reaches cross-domain VSX systems and VSNext Virtual Gateways cleanly while ignoring L2-only Virtual Switches.\
+**Non-goals**: Reclassifying `Asset` models in cache storage (`REQ-CACHE-029`).
+
+`TopologyService` route target resolution and collection SHALL resolve cross-domain Legacy VSX Virtual Systems to their parent VSX chassis members across domains, support VSNext Virtual Gateways whose SSH port 22 refuses connections via configured or discovered SMO chassis execution and `cprid` `run-script` fallback with clear diagnostics, and exclude `virtual_switch` assets from topology indexing and route collection.
+
+#### Scenario: SCN-TOPO-033-1 — Cross-Domain Legacy VSX CLI Target Resolution
+
+- **GIVEN** a Legacy VSX Virtual System managed in one domain (such as `Dom-App`) whose parent VSX chassis and members reside in another domain (such as `Dom-Core`)
+- **WHEN** `resolve_gateway_cli_targets()` or `TopologyService.collect_gateway_routes()` targets the cross-domain Virtual System
+- **THEN** CLI targets SHALL resolve to the physical VSX cluster members across domains rather than falling back to the unroutable Virtual System object
+
+#### Scenario: SCN-TOPO-033-2 — VSNext Virtual Gateway SSH Refusal Handling and Fallback
+
+- **GIVEN** a VSNext Virtual Gateway whose management IP refuses direct SSH port 22 connections because `sshd` runs only on its parent SMO chassis (`VS 0`)
+- **WHEN** `TopologyService.collect_gateway_routes()` collects routes for the Virtual Gateway
+- **THEN** collection SHALL execute via a configured or discovered parent SMO chassis context when available, or attempt `cprid` `run-script` fallback when `fallback_to_cprid=True`
+- **AND** when neither SMO mapping nor `cprid` succeeds, failure diagnostics SHALL surface an actionable VSNext SMO requirement error without leaking secrets
+
+#### Scenario: SCN-TOPO-033-3 — Virtual Switch Exclusion from Topology and Route Collection
+
+- **GIVEN** a Legacy VSX or VSNext `virtual_switch` asset (such as `vsw207`) in a domain inventory
+- **WHEN** `TopologyService.refresh_gateway_topology()` or `collect_gateway_routes()` runs for that domain
+- **THEN** the `virtual_switch` asset SHALL be excluded from policy-gateway topology extraction and live route collection targets
+
 
 ---
 
@@ -5645,6 +5797,33 @@ Continuous integration on `master_v2` pushes and pull requests SHALL run ruff li
 - **WHEN** CI workflow permissions, action references, and dependency installation commands are inspected
 - **THEN** `docs.yml` SHALL restrict workflow-level permissions to `contents: read` and grant `pages: write` / `id-token: write` only on `deploy`
 - **AND** both workflows SHALL pin `uses:` references to full 40-char commit SHAs and pass `--locked` to `uv sync`
+
+### Requirement: Live-Lab API and CLI Replay Fidelity and Example Domain Normalization
+
+**ID**: REQ-ITEST-028\
+**Intent**: Keep offline replay fixtures and SDK examples faithful to real R81.20–R82.20 Check Point platforms and environment variable conventions.\
+**Non-goals**: Requiring live Check Point lab connectivity for unit test suites (`REQ-ITEST-006`).
+
+The `arodonata.testing` dataset and `FileReplayApiMock` SHALL emulate live R81.20–R82.20 shapes (ElasticXL `simple-gateway`, unlinked VSNext VGWs, `vs_slot_obj`, Virtual Switch, `*_dls`, `CPVersion` dicts, member-only Sync, `show-global-domain` selector validation, and `proto 7`/R81.20/R82+/IPv6/`VSID 500`/kernel-noise CLI fixtures), and `examples/03_gateway_relationships.py` SHALL normalize `EXAMPLE_DOMAIN=""` to `None`.
+
+#### Scenario: SCN-ITEST-028-1 — Live-Lab Platform API Shapes in Replay Dataset
+
+- **GIVEN** the deterministic dataset generated by `arodonata.testing`
+- **WHEN** dataset fixtures are loaded or served via `FileReplayApiMock`
+- **THEN** the dataset SHALL include ElasticXL (`hardware="ElasticXL"`), unlinked VSNext VGWs, cross-domain `vs_slot_obj` records, a `Virtual Switch`, Domain Log Server (`*_dls`), `show-mdss` `CPVersion` dicts, and ClusterXL member-only Sync interfaces
+
+#### Scenario: SCN-ITEST-028-2 — Realistic CLI Outputs and `show-global-domain` Selector Validation
+
+- **GIVEN** `FileReplayApiMock` handling Management API and gateway CLI replay requests
+- **WHEN** `show-global-domain` is invoked with `{}` OR CLI route collection queries R81.20, R82+, VSX, ElasticXL, and VSNext targets
+- **THEN** `FileReplayApiMock` SHALL reject empty `show-global-domain` payloads matching Check Point MDS behavior
+- **AND** CLI fixtures SHALL emit realistic `proto 7`, R81.20 `via 0.0.0.0`, R82+ `cost None`, IPv6 routes, wrapped IPv6 BGP peers, `VSID 500`, and VSX kernel-only internal subnet lines
+
+#### Scenario: SCN-ITEST-028-3 — Empty `EXAMPLE_DOMAIN` Normalization in Example 03
+
+- **GIVEN** `EXAMPLE_DOMAIN=""` set in the environment or `.env.lib`
+- **WHEN** `examples/03_gateway_relationships.py` resolves `target_domain`
+- **THEN** an empty string SHALL normalize to `None` so `get_gateways(domain=None)` queries all cached domains instead of filtering by `domain=""`
 
 
 ---
@@ -6987,6 +7166,33 @@ Post-send login failures SHALL fail closed without CMA failover or credential re
 - **WHEN** keepalive or cleanup executes
 - **THEN** `keepalive_sid()` SHALL return `False` without evicting the cached SID row on local slot timeout or unsent transport errors
 - **AND** failed `shielded_best_effort`, `logout_sid`, or `SessionCleaner` `discard` calls SHALL log SID-redacted `WARNING` messages (skipping cleaner eviction on failed discard), while non-numeric `changes`/`locks` rows SHALL be treated safely as non-discardable rather than aborting cleanup
+
+### Requirement: HA Multi-MDS Peer Deduplication and Explicit `show-global-domain` Payload Contract
+
+**ID**: REQ-SESS-023\
+**Intent**: Prevent duplicate cached domain trees and 70-second Check Point login rate-limit bursts when both HA MDS peers are configured, while upholding the R82.20 `show-global-domain` parameter requirement.\
+**Non-goals**: Disabling explicit single-server queries (`mgmt_name=<peer>`) or modifying failover peer probing (`REQ-SESS-001`).
+
+When multiple configured management servers belong to the same MDS HA cluster (sharing `show-mdss` member IPs or identical domain UIDs and `active_ip`), unscoped multi-server operations (`mgmt_name=None`) SHALL deduplicate active domain ownership to each domain's active MDS owner when `ArodonataSettings.deduplicate_ha_mds_domains=True`, log a `WARNING`, and every `show-global-domain` request SHALL include an explicit `name` or `uid` selector rather than `{}`.
+
+#### Scenario: SCN-SESS-023-1 — HA MDS Peer Domain Deduplication Under Unscoped Multi-Server Sync
+
+- **GIVEN** two configured management servers (`mds6a`, `mds6b`) forming one MDS HA cluster whose domains share identical domain UIDs and `active_ip` values
+- **WHEN** domain discovery or unscoped multi-server sync (`mgmt_name=None`) runs with `deduplicate_ha_mds_domains=True`
+- **THEN** each domain SHALL be assigned once to the server matching its `active_mds_ip` (or deterministic primary fallback) without triggering redundant peer logins for the same domain
+- **AND** a `WARNING` message SHALL inform the operator about the deduplicated HA MDS configuration
+
+#### Scenario: SCN-SESS-023-2 — Independent MDS Isolation and Explicit `mgmt_name` Preservation
+
+- **GIVEN** two independent non-HA MDS servers OR an explicit call specifying `mgmt_name="mds6b"`
+- **WHEN** discovery or domain-scoped operations execute
+- **THEN** independent MDS servers SHALL remain isolated and explicit `mgmt_name` calls SHALL query the requested server directly
+
+#### Scenario: SCN-SESS-023-3 — Non-Empty Selector on `show-global-domain`
+
+- **GIVEN** global domain discovery executing against an MDS or R82.20 server that rejects empty `{}` `show-global-domain` payloads
+- **WHEN** `show-global-domain` is dispatched
+- **THEN** the payload SHALL always contain an explicit `name` or `uid` selector (such as `{"name": "Global", "details-level": "full"}`)
 
 
 ---

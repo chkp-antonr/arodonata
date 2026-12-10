@@ -148,8 +148,9 @@ async def test_default_network_exclusion_seeded_once_and_crud_validation(tmp_pat
         )
         assert {e.cidr_or_range for e in both} == {"198.51.100.0/24", "10.99.0.10-10.99.0.20"}
 
-    # Validation errors for invalid CIDRs, 0.0.0.0/0, and missing gateway target
-    for bad_cidr in ("", "*", "default", "0.0.0.0/0", "not-a-cidr", "2001:db8::/32"):
+    # Validation errors for invalid CIDRs, 0.0.0.0/0, ::/0, and missing gateway target
+    assert TopologyNetworkExclusion(scope="global", cidr_or_range="2001:db8::/32").ip_version == 6
+    for bad_cidr in ("", "*", "default", "0.0.0.0/0", "::/0", "not-a-cidr"):
         with pytest.raises((ValidationError, ValueError)):
             TopologyNetworkExclusion(scope="global", cidr_or_range=bad_cidr)
 

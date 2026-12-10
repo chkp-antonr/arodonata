@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from weakref import WeakKeyDictionary
 
 import arlogi
@@ -32,7 +32,7 @@ from arodonata.core.ports import (
     SyncStatePort,
     TopologyCachePort,
 )
-from arodonata.core.primitives import normalize_str_sequence
+from arodonata.core.primitives import MAX_IPV4_INT, normalize_str_sequence
 from arodonata.core.services.sync_coordinator import resolve_loop_state
 
 # Shared logger instances preserved at canonical legacy logger names so monkeypatching methods on
@@ -121,16 +121,23 @@ class _NormalizedInterface:
     specific_inline_cidr: str | None
     has_explicit_topology: bool
     anti_spoofing_mode: AntiSpoofingMode = "unknown"
+    ipv6_address: str | None = None
+    ipv6_mask_length: int | None = None
 
 
 @dataclass(frozen=True)
 class _ResolvedEndpointInterval:
-    """Resolved query IPv4 interval derived from a caller-supplied source or destination string."""
+    """Resolved query IPv4 or IPv6 interval derived from a caller-supplied source or destination string."""
 
     query_raw: str
     cidr_or_range: str
     ip_first_int: int
     ip_last_int: int
+    ip_version: Literal[4, 6] = 4
+
+    def __post_init__(self) -> None:
+        if self.ip_version == 4 and (":" in self.cidr_or_range or self.ip_last_int > MAX_IPV4_INT):
+            object.__setattr__(self, "ip_version", 6)
 
 
 @dataclass(frozen=True)

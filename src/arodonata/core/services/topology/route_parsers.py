@@ -13,7 +13,7 @@ from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import utc_now
 from arodonata.core.models.scripts import decode_base64_task_message
 from arodonata.core.models.topology import GatewayCliResult, GatewayTopologyEntry, TopologySourceType, TopologyZone
-from arodonata.core.primitives import MAX_IPV4_INT
+from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT
 from arodonata.core.services.topology.route_scripts import (
     ROUTE_LIMIT_MARKER,
     VS_END_MARKER,
@@ -39,6 +39,7 @@ _IP_ROUTE_PROTO_MAP: dict[str, TopologySourceType] = {
     "ospf": "ospf_route",
     "rip": "clish_route",
     "routed": "clish_route",
+    "7": "gaia_static_route",
     "gated": "gaia_static_route",
     "static": "gaia_static_route",
     "boot": "gaia_static_route",
@@ -46,6 +47,18 @@ _IP_ROUTE_PROTO_MAP: dict[str, TopologySourceType] = {
 }
 
 _SKIP_IF_NAMES: frozenset[str] = frozenset({"lo", "loopback"})
+_EXCLUDED_IF_RE = re.compile(
+    r"^(?:lo|loopback|loop\d+|sync|.*-sync|cpfifo_.*|br500|wrpj.*)$",
+    re.IGNORECASE,
+)
+_CPHAPROB_SYNC_IF_RE = re.compile(
+    r"^\s*(?P<ifname>[A-Za-z0-9_.:-]+)\s+.*\((?:LS|S)\)(?:\s|$)",
+    re.IGNORECASE,
+)
+_GCLISH_SGM_PREFIX_RE = re.compile(r"^\d+_\d+:\s*")
+_VSX_INTERNAL_V4_NET = ipaddress.IPv4Network("192.168.196.0/24")
+_VSX_INTERNAL_V6_NET = ipaddress.IPv6Network("fd9a::/16")
+
 _SKIP_ROUTE_KEYWORDS: frozenset[str] = frozenset(
     {
         "local",
@@ -61,14 +74,14 @@ _SKIP_ROUTE_KEYWORDS: frozenset[str] = frozenset(
 
 _CLISH_ROUTE_RE = re.compile(
     r"^(?P<code>(?:O\s+(?:IA|E[12]?|N[12]?)|B\s+D|[CSRBOKAI]))\s+"
-    r"(?P<dest>\d+\.\d+\.\d+\.\d+(?:/\d+)?|(?i:default))\s+"
-    r"(?:(?i:is\s+directly\s+connected),\s*(?P<conn_if>\S+)"
-    r"|(?i:via)\s+(?P<nh>\d+\.\d+\.\d+\.\d+),\s*(?P<via_if>[^,\s]+))",
+    r"(?P<dest>[0-9a-fA-F:.]+(?:/\d+)?|(?i:default))"
+    r"(?:\s+(?:(?i:is\s+directly\s+connected),\s*(?P<conn_if>\S+)"
+    r"|(?i:via)\s+(?P<nh>[0-9a-fA-F:.%A-Za-z0-9_-]+),\s*(?P<via_if>[^,\s]+))|\s*$)",
 )
 
 
 _CLISH_CONT_RE = re.compile(
-    r"^via\s+(?P<nh>\d+\.\d+\.\d+\.\d+),\s*(?P<via_if>[^,\s]+)",
+    r"^(?:(?i:is\s+directly\s+connected),\s*(?P<conn_if>\S+)|via\s+(?P<nh>[0-9a-fA-F:.%A-Za-z0-9_-]+),\s*(?P<via_if>[^,\s]+))",
     re.IGNORECASE,
 )
 
@@ -344,10 +357,60 @@ def decode_cprid_task_output(data: dict[str, Any]) -> tuple[bool, str, str]:
     return not any_failed, stdout_str, stderr_str
 
 
+def _extract_cphaprob_sync_interfaces(output: str) -> set[str]:
+    """Extract interface names flagged as `(S)` or `(LS)` in `cphaprob -a if` output."""
+    sync_ifs: set[str] = set()
+    for raw_line in output.splitlines():
+        m = _CPHAPROB_SYNC_IF_RE.match(raw_line)
+        if m:
+            sync_ifs.add(m.group("ifname").strip().lower())
+    return sync_ifs
+
+
+def _is_excluded_interface(if_name: str, sync_ifs: set[str] | frozenset[str] | None = None) -> bool:
+    """Return `True` for loopback, sync, IPC, `mgmt-switch` (`br500`), or `(S)`/`(LS)` interfaces."""
+    clean = if_name.strip().rstrip(",")
+    if not clean:
+        return True
+    low = clean.lower()
+    if low in _SKIP_IF_NAMES or _EXCLUDED_IF_RE.match(clean):
+        return True
+    return bool(sync_ifs and low in sync_ifs)
+
+
+def _is_vsx_kernel_internal_subnet(dest: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    """Return `True` for Legacy VSX kernel-only internal cluster subnets (`192.168.196.*/28`, `fd9a:*:1ffe::/112`)."""
+    if dest.version == 4:
+        return dest.prefixlen == 28 and dest.subnet_of(_VSX_INTERNAL_V4_NET)
+    return dest.prefixlen == 112 and dest.subnet_of(_VSX_INTERNAL_V6_NET) and ":1ffe:" in dest.exploded.lower()
+
+
+def _parse_nexthop_ip(
+    raw_nh: str | None,
+    *,
+    ip_version: int,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse a nexthop IPv4/IPv6 address, normalizing `0.0.0.0` and `::` logical placeholders to `None`."""
+    if not raw_nh:
+        return None
+    cleaned = raw_nh.strip().split("%", 1)[0]
+    if not cleaned:
+        return None
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if addr.version != ip_version:
+        return None
+    if addr.is_unspecified:
+        return None
+    return addr
+
+
 def _build_ip_cli_route(
-    dest_net: ipaddress.IPv4Network,
+    dest_net: ipaddress.IPv4Network | ipaddress.IPv6Network,
     dev_name: str,
-    via_ip: ipaddress.IPv4Address | None,
+    via_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
     proto_str: str,
     scope_str: str,
 ) -> ParsedCliRoute:
@@ -370,11 +433,12 @@ def _parse_ip_route_tokens(
     tokens: list[str],
     *,
     start_idx: int,
-    dest_net: ipaddress.IPv4Network,
+    dest_net: ipaddress.IPv4Network | ipaddress.IPv6Network,
     base_proto: str = "",
     base_scope: str = "",
+    sync_ifs: set[str] | None = None,
 ) -> tuple[list[ParsedCliRoute], str, str]:
-    """Parse attributes and single/multi-`nexthop` legs from `ip -4 route show` tokens."""
+    """Parse attributes and single/multi-`nexthop` legs from `ip -4/-6 route show` tokens."""
     proto_str = base_proto
     scope_str = base_scope
     leg_slices: list[list[str]] = []
@@ -404,7 +468,7 @@ def _parse_ip_route_tokens(
     parsed: list[ParsedCliRoute] = []
     for leg in leg_slices:
         dev_name: str | None = None
-        via_ip: ipaddress.IPv4Address | None = None
+        via_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
         j = 0
         while j < len(leg):
             lt = leg[j].lower()
@@ -412,25 +476,28 @@ def _parse_ip_route_tokens(
                 dev_name = leg[j + 1].strip()
                 j += 2
             elif lt == "via" and j + 1 < len(leg):
-                try:
-                    via_ip = ipaddress.IPv4Address(leg[j + 1].strip())
-                except ValueError:
-                    via_ip = None
+                via_ip = _parse_nexthop_ip(leg[j + 1], ip_version=dest_net.version)
                 j += 2
             else:
                 j += 1
-        if dev_name and dev_name.lower() not in _SKIP_IF_NAMES:
+        if dev_name and not _is_excluded_interface(dev_name, sync_ifs):
             parsed.append(_build_ip_cli_route(dest_net, dev_name, via_ip, proto_str, scope_str))
     return parsed, proto_str, scope_str
 
 
-def parse_ip_route_show(output: str) -> list[ParsedCliRoute]:
-    """Parse Linux/Gaia `ip -4 route show` output into `ParsedCliRoute` items (including multi-line ECMP)."""
+def parse_ip_route_show(
+    output: str,
+    *,
+    default_ip_version: Literal[4, 6] | None = None,
+    sync_ifs: set[str] | None = None,
+) -> list[ParsedCliRoute]:
+    """Parse Linux/Gaia `ip -4/-6 route show` output into `ParsedCliRoute` items (including multi-line ECMP)."""
+    eff_sync_ifs = sync_ifs if sync_ifs is not None else _extract_cphaprob_sync_interfaces(output)
     routes: list[ParsedCliRoute] = []
-    active_ecmp: tuple[ipaddress.IPv4Network, str, str] | None = None
+    active_ecmp: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, str, str] | None = None
 
     for raw_line in output.splitlines():
-        line = raw_line.strip()
+        line = _GCLISH_SGM_PREFIX_RE.sub("", raw_line).strip()
         if not line or line.startswith("===") or line.startswith("_vs_error=") or line.startswith("#"):
             active_ecmp = None
             continue
@@ -442,13 +509,14 @@ def parse_ip_route_show(output: str) -> list[ParsedCliRoute]:
         first_tok = tokens[0].lower()
         if first_tok == "nexthop":
             if active_ecmp is not None:
-                dest_net, proto_str, scope_str = active_ecmp
+                ecmp_dest, proto_str, scope_str = active_ecmp
                 legs, _, _ = _parse_ip_route_tokens(
                     tokens,
                     start_idx=1,
-                    dest_net=dest_net,
+                    dest_net=ecmp_dest,
                     base_proto=proto_str,
                     base_scope=scope_str,
+                    sync_ifs=eff_sync_ifs,
                 )
                 routes.extend(legs)
             continue
@@ -459,25 +527,26 @@ def parse_ip_route_show(output: str) -> list[ParsedCliRoute]:
 
         dest_tok = tokens[0]
         if dest_tok.lower() == "default":
-            dest_net = ipaddress.IPv4Network("0.0.0.0/0")
+            use_v6 = default_ip_version == 6 or (default_ip_version is None and any(":" in tok for tok in tokens[1:]))
+            dest_net: ipaddress.IPv4Network | ipaddress.IPv6Network = (
+                ipaddress.IPv6Network("::/0") if use_v6 else ipaddress.IPv4Network("0.0.0.0/0")
+            )
         else:
+            clean_dest = dest_tok.split("%", 1)[0]
             try:
-                if "/" in dest_tok:
-                    dest_net = ipaddress.IPv4Network(dest_tok, strict=False)
-                else:
-                    addr = ipaddress.IPv4Address(dest_tok)
-                    dest_net = (
-                        ipaddress.IPv4Network("0.0.0.0/0")
-                        if str(addr) == "0.0.0.0"
-                        else ipaddress.IPv4Network(f"{addr}/32", strict=False)
-                    )
+                dest_net = ipaddress.ip_network(clean_dest, strict=False)
             except ValueError:
                 continue
 
-        if dest_net.is_loopback or dest_net.is_multicast:
+        if dest_net.is_loopback or dest_net.is_multicast or (dest_net.version == 6 and dest_net.is_link_local):
             continue
 
-        legs, proto_str, scope_str = _parse_ip_route_tokens(tokens, start_idx=1, dest_net=dest_net)
+        legs, proto_str, scope_str = _parse_ip_route_tokens(
+            tokens,
+            start_idx=1,
+            dest_net=dest_net,
+            sync_ifs=eff_sync_ifs,
+        )
         if legs:
             routes.extend(legs)
         else:
@@ -485,13 +554,21 @@ def parse_ip_route_show(output: str) -> list[ParsedCliRoute]:
     return routes
 
 
-def parse_clish_show_route(output: str) -> list[ParsedCliRoute]:
-    """Parse Gaia `clish -c "show route"` output into `ParsedCliRoute` items (including ECMP continuations)."""
+def parse_clish_show_route(
+    output: str,
+    *,
+    default_ip_version: Literal[4, 6] | None = None,
+    sync_ifs: set[str] | None = None,
+) -> list[ParsedCliRoute]:
+    """Parse Gaia `clish -c "show route"` and `show ipv6 route` output (including R81.20/R82+/gclish/ECMP)."""
+    eff_sync_ifs = sync_ifs if sync_ifs is not None else _extract_cphaprob_sync_interfaces(output)
     routes: list[ParsedCliRoute] = []
-    active_header: tuple[str, ipaddress.IPv4Network] | None = None
+    active_header: tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network] | None = None
 
     for raw_line in output.splitlines():
-        line = raw_line.strip()
+        stripped_sgm = _GCLISH_SGM_PREFIX_RE.sub("", raw_line)
+        is_indented = bool(stripped_sgm) and stripped_sgm[0].isspace()
+        line = stripped_sgm.strip()
         if not line or line.startswith("===") or line.startswith("Codes:") or line.startswith("_vs_error="):
             active_header = None
             continue
@@ -501,23 +578,24 @@ def parse_clish_show_route(output: str) -> list[ParsedCliRoute]:
             if active_header is not None:
                 cont = _CLISH_CONT_RE.match(line)
                 if cont:
-                    code, dest_net = active_header
-                    via_if = (cont.group("via_if") or "").strip().rstrip(",")
-                    if via_if and via_if.lower() not in _SKIP_IF_NAMES:
-                        try:
-                            nh_ip: ipaddress.IPv4Address | None = ipaddress.IPv4Address(cont.group("nh"))
-                        except ValueError:
-                            nh_ip = None
+                    code, cont_dest = active_header
+                    if_raw = cont.group("conn_if") or cont.group("via_if") or ""
+                    if_name = if_raw.strip().rstrip(",")
+                    if if_name and not _is_excluded_interface(if_name, eff_sync_ifs):
+                        nh_ip = _parse_nexthop_ip(cont.group("nh"), ip_version=cont_dest.version)
                         src_type = _CLISH_PROTOCOL_MAP.get(code.split()[0], "clish_route")
                         routes.append(
                             ParsedCliRoute(
-                                destination=dest_net,
-                                interface_name=via_if,
+                                destination=cont_dest,
+                                interface_name=if_name,
                                 nexthop=nh_ip,
                                 source_type=src_type,
                                 protocol_label=f"clish:{code}",
                             )
                         )
+                    continue
+                if is_indented or line in {"Lic"}:
+                    # Wrapped comment/license column on continuation line — preserve active_header and skip cleanly
                     continue
             active_header = None
             continue
@@ -528,35 +606,31 @@ def parse_clish_show_route(output: str) -> list[ParsedCliRoute]:
         nh_raw = m.group("nh")
         via_if = m.group("via_if")
 
-        if dest_raw.lower() == "default" or dest_raw == "0.0.0.0/0" or dest_raw == "0.0.0.0":
-            dest_net = ipaddress.IPv4Network("0.0.0.0/0")
+        if dest_raw.lower() == "default":
+            use_v6 = default_ip_version == 6 or (default_ip_version is None and bool(nh_raw and ":" in nh_raw))
+            dest_net: ipaddress.IPv4Network | ipaddress.IPv6Network = (
+                ipaddress.IPv6Network("::/0") if use_v6 else ipaddress.IPv4Network("0.0.0.0/0")
+            )
         else:
             try:
-                dest_net = (
-                    ipaddress.IPv4Network(dest_raw, strict=False)
-                    if "/" in dest_raw
-                    else ipaddress.IPv4Network(f"{dest_raw}/32", strict=False)
-                )
+                dest_net = ipaddress.ip_network(dest_raw, strict=False)
             except ValueError:
                 active_header = None
                 continue
 
-        if dest_net.is_loopback or dest_net.is_multicast:
+        if dest_net.is_loopback or dest_net.is_multicast or (dest_net.version == 6 and dest_net.is_link_local):
             active_header = None
             continue
 
         active_header = (code, dest_net)
         if_name = (conn_if or via_if or "").strip().rstrip(",")
-        if not if_name or if_name.lower() in _SKIP_IF_NAMES:
+        if not if_name:
+            # Header-only two-line wrapped route; wait for continuation line
+            continue
+        if _is_excluded_interface(if_name, eff_sync_ifs):
             continue
 
-        nh_ip = None
-        if nh_raw:
-            try:
-                nh_ip = ipaddress.IPv4Address(nh_raw)
-            except ValueError:
-                nh_ip = None
-
+        nh_ip = _parse_nexthop_ip(nh_raw, ip_version=dest_net.version)
         src_type = _CLISH_PROTOCOL_MAP.get(code.split()[0], "clish_route")
         routes.append(
             ParsedCliRoute(
@@ -570,53 +644,124 @@ def parse_clish_show_route(output: str) -> list[ParsedCliRoute]:
     return routes
 
 
+def parse_clish_bgp_peers(output: str) -> list[dict[str, str]]:
+    """Parse Gaia `clish -c "show bgp peers"` output including wrapped two-line IPv6 peer rows."""
+    peers: list[dict[str, str]] = []
+    pending_peer: str | None = None
+    for raw_line in output.splitlines():
+        stripped_sgm = _GCLISH_SGM_PREFIX_RE.sub("", raw_line)
+        line = stripped_sgm.strip()
+        if (
+            not line
+            or line.startswith("===")
+            or line.startswith("Peer")
+            or line.startswith("Flags")
+            or line.startswith("---")
+        ):
+            pending_peer = None
+            continue
+        tokens = line.split()
+        if len(tokens) == 1:
+            try:
+                addr = ipaddress.ip_address(tokens[0].split("%", 1)[0])
+                pending_peer = addr.compressed
+                continue
+            except ValueError:
+                pending_peer = None
+                continue
+        if pending_peer is not None and tokens[0].isdigit():
+            peers.append(
+                {
+                    "peer": pending_peer,
+                    "as": tokens[0],
+                    "state": tokens[1] if len(tokens) > 1 else "",
+                }
+            )
+            pending_peer = None
+            continue
+        pending_peer = None
+        try:
+            addr = ipaddress.ip_address(tokens[0].split("%", 1)[0])
+        except ValueError:
+            continue
+        if len(tokens) >= 2 and tokens[1].isdigit():
+            peers.append(
+                {
+                    "peer": addr.compressed,
+                    "as": tokens[1],
+                    "state": tokens[2] if len(tokens) > 2 else "",
+                }
+            )
+    return peers
+
+
+def _extract_marker_section(stdout: str, start_marker: str, end_marker: str) -> str:
+    if start_marker not in stdout:
+        return ""
+    after_start = stdout.split(start_marker, 1)[1]
+    return after_start.split(end_marker, 1)[0]
+
+
 def parse_combined_cli_routes_with_status(
     stdout: str,
     *,
     max_routes: int | None = None,
     require_markers: bool = False,
 ) -> tuple[list[ParsedCliRoute], bool]:
-    """Parse combined `ip -4 route show` and `clish -c "show route"` stdout and report whether `max_routes` truncated any entry."""
+    """Parse combined IPv4/IPv6 `ip route` and `clish` stdout and report whether `max_routes` truncated any entry."""
     if require_markers and "===ARODONATA_IP_ROUTE_START===" not in stdout:
         raise ValueError("route_output_malformed: missing ===ARODONATA_IP_ROUTE_START=== marker.")
-    ip_section = stdout
-    clish_section = ""
 
-    if "===ARODONATA_IP_ROUTE_START===" in stdout:
-        after_start = stdout.split("===ARODONATA_IP_ROUTE_START===", 1)[1]
-        ip_section = after_start.split("===ARODONATA_IP_ROUTE_END===", 1)[0]
+    sync_ifs = _extract_cphaprob_sync_interfaces(stdout)
+    has_ip_markers = "===ARODONATA_IP_ROUTE_START===" in stdout or "===ARODONATA_IP6_ROUTE_START===" in stdout
+    if has_ip_markers:
+        ip4_section = _extract_marker_section(stdout, "===ARODONATA_IP_ROUTE_START===", "===ARODONATA_IP_ROUTE_END===")
+        ip6_section = _extract_marker_section(
+            stdout, "===ARODONATA_IP6_ROUTE_START===", "===ARODONATA_IP6_ROUTE_END==="
+        )
+        clish4_section = _extract_marker_section(
+            stdout, "===ARODONATA_CLISH_ROUTE_START===", "===ARODONATA_CLISH_ROUTE_END==="
+        )
+        clish6_section = _extract_marker_section(
+            stdout, "===ARODONATA_CLISH_IP6_ROUTE_START===", "===ARODONATA_CLISH_IP6_ROUTE_END==="
+        )
+        ip_routes = parse_ip_route_show(ip4_section, default_ip_version=4, sync_ifs=sync_ifs) + parse_ip_route_show(
+            ip6_section, default_ip_version=6, sync_ifs=sync_ifs
+        )
+        clish_routes = (
+            parse_clish_show_route(clish4_section, default_ip_version=4, sync_ifs=sync_ifs) if clish4_section else []
+        ) + (parse_clish_show_route(clish6_section, default_ip_version=6, sync_ifs=sync_ifs) if clish6_section else [])
+    else:
+        clish_section = _extract_marker_section(
+            stdout, "===ARODONATA_CLISH_ROUTE_START===", "===ARODONATA_CLISH_ROUTE_END==="
+        )
+        ip_routes = parse_ip_route_show(stdout, sync_ifs=sync_ifs)
+        clish_routes = parse_clish_show_route(clish_section or stdout, sync_ifs=sync_ifs)
 
-    if "===ARODONATA_CLISH_ROUTE_START===" in stdout:
-        after_clish = stdout.split("===ARODONATA_CLISH_ROUTE_START===", 1)[1]
-        clish_section = after_clish.split("===ARODONATA_CLISH_ROUTE_END===", 1)[0]
-    elif "===ARODONATA_IP_ROUTE_START===" not in stdout:
-        clish_section = stdout
+    clish_dests: set[tuple[int, str]] = {(cr.ip_version, str(cr.destination)) for cr in clish_routes}
 
-    ip_routes = parse_ip_route_show(ip_section)
-    clish_routes = parse_clish_show_route(clish_section) if clish_section else []
-
-    by_key: dict[tuple[str, str], ParsedCliRoute] = {}
+    by_key: dict[tuple[int, str, str], ParsedCliRoute] = {}
     eff_max = int(max_routes) if max_routes is not None and int(max_routes) > 0 else None
     truncated = ROUTE_LIMIT_MARKER in stdout
     for r in ip_routes:
-        key = (str(r.destination), r.interface_name)
+        if (r.ip_version, str(r.destination)) not in clish_dests and _is_vsx_kernel_internal_subnet(r.destination):
+            continue
+        key = (r.ip_version, str(r.destination), r.interface_name)
         if eff_max is not None and key not in by_key and len(by_key) >= eff_max:
             truncated = True
             break
         by_key[key] = r
 
     for cr in clish_routes:
-        key = (str(cr.destination), cr.interface_name)
+        key = (cr.ip_version, str(cr.destination), cr.interface_name)
         existing = by_key.get(key)
         if existing is None:
             if eff_max is not None and len(by_key) >= eff_max:
                 truncated = True
                 continue
             by_key[key] = cr
-        elif (
-            existing.source_type == "gaia_static_route" and cr.source_type in ("bgp_route", "ospf_route", "clish_route")
-        ) or (existing.source_type == "clish_route" and cr.source_type in ("bgp_route", "ospf_route")):
-            # Upgrade generic kernel/routed route to specific dynamic protocol discovered by clish
+        else:
+            # Authoritative clish protocol classification takes precedence over kernel/proto-7 fallback
             by_key[key] = cr
 
     return list(by_key.values()), truncated
@@ -695,6 +840,8 @@ def routes_to_topology_entries(
         else:
             src_ref = nh_part
 
+        default_cidr = "::/0" if dest_net.version == 6 else "0.0.0.0/0"
+        max_ip_int = MAX_IPV6_INT if dest_net.version == 6 else MAX_IPV4_INT
         entries.append(
             GatewayTopologyEntry(
                 mgmt_name=gateway_asset.mgmt_name,
@@ -705,6 +852,7 @@ def routes_to_topology_entries(
                 gateway_name=gateway_asset.name,
                 gateway_type=gateway_asset.type,
                 interface_name=if_name,
+                ip_version=sample_route.ip_version,
                 interface_ipv4=if_ip,
                 interface_mask_length=if_mask,
                 topology_zone=zone,
@@ -712,9 +860,9 @@ def routes_to_topology_entries(
                 anti_spoofing_mode=anti_spoof,  # type: ignore[arg-type]
                 source_type=sample_route.source_type,
                 source_ref=src_ref,
-                cidr_or_range="0.0.0.0/0" if is_default else str(dest_net),
+                cidr_or_range=default_cidr if is_default else str(dest_net),
                 ip_first_int=0 if is_default else int(dest_net.network_address),
-                ip_last_int=MAX_IPV4_INT if is_default else int(dest_net.broadcast_address),
+                ip_last_int=max_ip_int if is_default else int(dest_net.broadcast_address),
                 prefix_len=0 if is_default else dest_net.prefixlen,
                 installed_access_policy=installed_access_policy,
                 policy_packages=list(policy_packages),
@@ -729,6 +877,7 @@ __all__ = [
     "VsxBundleSlice",
     "decode_cprid_task_output",
     "extract_vs_slice_from_bundle",
+    "parse_clish_bgp_peers",
     "parse_clish_show_route",
     "parse_combined_cli_routes",
     "parse_combined_cli_routes_with_status",

@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **config,sessions**: Added `ArodonataSettings.deduplicate_ha_mds_domains` (`ARODONATA_DEDUPLICATE_HA_MDS_DOMAINS`, default `True`) to deduplicate shared domains across HA MDS cluster peers to active MDS owners during unscoped discovery/sync while preserving isolated independent MDS servers and explicit `mgmt_name=...` calls (`REQ-SESS-023`).
+- **config,topology**: Added `ArodonataSettings.vsnext_smo_map` (`ARODONATA_VSNEXT_SMO_MAP`) for explicit ElasticXL/SMO chassis mapping alongside inventory-based discovery, plus cross-domain `vs_slot_obj` parent resolution and `cprid` `run-script` fallback diagnostics when VSNext VGWs refuse direct SSH port 22 (`REQ-TOPO-033`).
+- **assets**: Added `"elasticxl"` to `AssetPlatform`, `"virtual_switch"` to `AssetRole` (excluded from policy and execution target sets), standalone `vs_slot_obj` cross-domain VSX reconciliation in `VSXRelationshipManager`, and nested `CPVersion` dict normalization in `Asset.from_cp_dict()` (`REQ-CACHE-029`).
+- **topology,storage**: Added full dual-stack IPv4/IPv6 support to `GatewayTopologyEntry`, `TopologyNetworkExclusion`, and `ParsedCliRoute` (`ip_version`, `interface_ipv6`, `interface_ipv6_mask_length`, sortable 128-bit `ip_first_hex`/`ip_last_hex` bounds, nullable `BigInteger` IPv4 bounds) with AF-isolated exclusions, IPv6 `"default"` route hint resolution, reconciliation, and flow/NAT64 matching (`REQ-TOPO-032`).
+- **testing,examples**: Extended enterprise replay dataset (`1.3.0`) and `FileReplayApiMock`/`FileReplayCliMock` with ElasticXL, unlinked VSNext VGWs, `vs_slot_obj`, Virtual Switch (`VSID 500`), `*_dls`, `CPVersion` dicts, member-only Sync, `show-global-domain` selector validation, and R81.20/R82+/IPv6/wrapped-BGP/kernel-noise CLI outputs (`REQ-ITEST-028`).
+
+### Fixed
+
+- **assets**: Excluded `"secondary"` from `_MGMT_POLICY_BLADE_KEYS` so `*_dls` Domain Log Servers classify accurately as `"log_server"` (`REQ-CACHE-029`).
+- **topology**: Updated VSX route collection scripts to source `/etc/profile.d/CP.sh` and `vsenv.sh`, avoid pipeline subshells around `vsenv`, restore `vsenv 0` on exit, query IPv4/IPv6 `ip` and `clish` tables on L3 VSs while skipping Virtual Switches (`VSID 500`) (`REQ-TOPO-030`), map Linux `proto 7` with `clish` precedence, handle R81.20 `via 0.0.0.0` / R82+ `cost None` / `gclish` headers / wrapped IPv6 BGP peers, exclude `loop*`/Sync/`cpfifo_*`/`br500`/`wrpj*`/`(S)`/`fe80::/64`/VSX internal kernel subnets (`REQ-TOPO-031`), and gate IPv6 `::/0` external entries on `nif.ipv6_address` plus IPv4-validated uncached `vsnext_smo_map` targets (`REQ-TOPO-032`, `REQ-TOPO-033`).
+- **examples**: Normalized empty `EXAMPLE_DOMAIN=""` to `None` in `examples/03_gateway_relationships.py` (`REQ-ITEST-028`).
+
 ## v2.8.1 (2026-12-10)
 
 ### Breaking Changes

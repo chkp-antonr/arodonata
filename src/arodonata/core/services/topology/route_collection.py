@@ -51,6 +51,7 @@ from arodonata.core.services.topology.route_scripts import (
     DEFAULT_ROUTE_COLLECT_REPOSITORY_SCRIPT_NAME,
     AutoScriptModeResolver,
     ParsedCliRoute,
+    _is_unlinked_vgw_candidate,
     build_route_collection_script,
     resolve_gateway_cli_targets,
 )
@@ -575,7 +576,26 @@ async def _collect_gateway_routes_impl(
         )
 
     async def _collect_for_gateway(gw_asset: Asset) -> tuple[GatewayRouteCollectionStatus, int]:
-        cli_targets = resolve_gateway_cli_targets(gw_asset, all_mgmt_assets)
+        cli_targets = resolve_gateway_cli_targets(
+            gw_asset,
+            all_mgmt_assets,
+            smo_mapping=settings.vsnext_smo_map or None,
+        )
+        if not cli_targets:
+            return (
+                GatewayRouteCollectionStatus(
+                    mgmt_name=gw_asset.mgmt_name,
+                    domain_name=gw_asset.domain_name,
+                    gateway_id=gw_asset.id,
+                    gateway_asset_id=gw_asset.asset_id,
+                    gateway_uid=gw_asset.uid,
+                    gateway_name=gw_asset.name,
+                    gateway_type=gw_asset.type,
+                    success=False,
+                    error="No CLI execution targets resolved for gateway asset",
+                ),
+                0,
+            )
         pre_known_sids = (
             await collect_known_sids(
                 cache,
@@ -614,7 +634,23 @@ async def _collect_gateway_routes_impl(
                 if cli_res.error_code:
                     node_error_codes.append(cli_res.error_code)
                 raw_node_err = f"{target.node_name}: {cli_res.error_message or cli_res.stderr or 'CLI command failed'}"
-                node_errors.append(redact_sid(raw_node_err, known_sids=known_sids) if known_sids else raw_node_err)
+                err_low = raw_node_err.lower()
+                if target.vs_name is not None and not target.node_uid and target.node_ipv4 is None:
+                    raw_node_err += (
+                        f" (uncached vsnext_smo_map target {target.node_name!r} was not found in cached "
+                        "inventory and is not an IPv4 address)"
+                    )
+                elif (
+                    target.vs_name is None
+                    and _is_unlinked_vgw_candidate(gw_asset)
+                    and any(tok in err_low for tok in ("refused", "port 22", "ssh", "timed out"))
+                ):
+                    raw_node_err += (
+                        " (VSNext Virtual Gateway requires execution via its parent ElasticXL SMO chassis "
+                        "VS 0 because sshd does not run on VGW port 22; configure vsnext_smo_map / "
+                        "ARODONATA_VSNEXT_SMO_MAP or enable cprid run-script fallback)"
+                    )
+                node_errors.append(redact_sid(raw_node_err, known_sids=known_sids))
                 continue
             raw_stdout = cli_res.stdout
             if not target.vs_name and "===ARODONATA_IP_ROUTE_START===" not in raw_stdout:

@@ -704,6 +704,14 @@ class ArodonataSettings(BaseSettings):
         default="arodonata-collect-routes-v1",
         validation_alias=AliasChoices("ARODONATA_CPRID_REPOSITORY_SCRIPT_NAME"),
     )
+    deduplicate_ha_mds_domains: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("ARODONATA_DEDUPLICATE_HA_MDS_DOMAINS"),
+    )
+    vsnext_smo_map: dict[str, str] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("ARODONATA_VSNEXT_SMO_MAP"),
+    )
 
     def __init__(self, **data: Any) -> None:
         model_fields = type(self).model_fields
@@ -755,6 +763,43 @@ class ArodonataSettings(BaseSettings):
         if not cleaned:
             raise ValueError("cprid_repository_script_name must not be blank.")
         return cleaned
+
+    @field_validator("vsnext_smo_map", mode="before")
+    @classmethod
+    def _parse_vsnext_smo_map(cls, value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return {}
+            if raw.startswith("{"):
+                try:
+                    decoded = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise ConfigurationError(f"Invalid JSON for vsnext_smo_map: {exc}") from exc
+                if not isinstance(decoded, Mapping):
+                    raise ConfigurationError("vsnext_smo_map JSON value must decode to an object.")
+                value = decoded
+            else:
+                parsed: dict[str, str] = {}
+                for item in raw.split(","):
+                    part = item.strip()
+                    if not part:
+                        continue
+                    if "=" not in part:
+                        raise ConfigurationError(
+                            f"Invalid vsnext_smo_map entry {part!r}; expected 'gateway=smo_chassis' or JSON object."
+                        )
+                    k, v = part.split("=", 1)
+                    if k.strip() and v.strip():
+                        parsed[k.strip()] = v.strip()
+                return parsed
+        if isinstance(value, Mapping):
+            return {str(k).strip(): str(v).strip() for k, v in value.items() if str(k).strip() and str(v).strip()}
+        raise ConfigurationError(
+            "vsnext_smo_map must be a mapping, JSON object string, or comma-separated key=value pairs."
+        )
 
     @model_validator(mode="before")
     @classmethod

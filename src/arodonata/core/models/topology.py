@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from arodonata.core.errors import redact_sid
 from arodonata.core.models.common import to_naive_utc, utc_now
-from arodonata.core.primitives import MAX_IPV4_INT, format_composite_id, parse_cidr_or_range_bounds
+from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT, format_composite_id, parse_ip_interval
 
 TopologySourceType = Literal[
     "interface_connected",
@@ -99,7 +99,7 @@ class ConfidenceDelta(BaseModel):
 
 
 class GatewayTopologyEntry(BaseModel):
-    """Normalized IPv4 interval behind a specific Check Point gateway/cluster/VS interface."""
+    """Normalized IPv4 or IPv6 interval behind a specific Check Point gateway/cluster/VS interface."""
 
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
@@ -112,8 +112,11 @@ class GatewayTopologyEntry(BaseModel):
     gateway_name: str
     gateway_type: str
     interface_name: str
+    ip_version: Literal[4, 6] = 4
     interface_ipv4: str | None = None
     interface_mask_length: int | None = None
+    interface_ipv6: str | None = None
+    interface_ipv6_mask_length: int | None = None
     topology_zone: TopologyZone = "internal"
     leads_to_dmz: bool = False
     anti_spoofing_mode: AntiSpoofingMode = "unknown"
@@ -128,6 +131,8 @@ class GatewayTopologyEntry(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
     def model_post_init(self, __context: Any) -> None:
+        if "ip_version" not in self.model_fields_set and (":" in self.cidr_or_range or self.ip_last_int > MAX_IPV4_INT):
+            self.ip_version = 6
         if not self.gateway_id:
             self.gateway_id = format_composite_id(self.mgmt_name, self.domain_name, self.gateway_uid)
         if not self.gateway_asset_id:
@@ -159,6 +164,8 @@ class GatewayInterfaceSummary(BaseModel):
     interface_name: str
     interface_ipv4: str | None = None
     interface_mask_length: int | None = None
+    interface_ipv6: str | None = None
+    interface_ipv6_mask_length: int | None = None
     topology_zone: TopologyZone
     leads_to_dmz: bool = False
     anti_spoofing_mode: AntiSpoofingMode = "unknown"
@@ -207,6 +214,7 @@ class AffectedGatewayCandidate(BaseModel):
     gateway_name: str
     gateway_type: str
     ipv4_address: str | None = None
+    ipv6_address: str | None = None
     parent_id: str | None = None
     parent_asset_id: str | None = None
     installed_access_policy: str | None = None
@@ -431,36 +439,39 @@ DEFAULT_TOPOLOGY_EXCLUDED_CIDRS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _canonicalize_exclusion_cidr_or_range(raw: str) -> tuple[str, int, int]:
-    """Validate and canonicalize an IPv4 CIDR, host IP, or start-end range into `(canonical, lo, hi)`."""
+def _canonicalize_exclusion_cidr_or_range(raw: str) -> tuple[str, Literal[4, 6], int, int]:
+    """Validate and canonicalize an IPv4 or IPv6 CIDR, host IP, or range into `(canonical, ip_version, lo, hi)`."""
     clean = (raw or "").strip()
     if not clean or clean == "*" or clean.lower() == "default":
-        raise ValueError("Network exclusion CIDR or IPv4 range must be a concrete IPv4 prefix, host, or range.")
+        raise ValueError("Network exclusion CIDR or IP range must be a concrete IPv4/IPv6 prefix, host, or range.")
 
     if "-" in clean and "/" not in clean:
-        bounds = parse_cidr_or_range_bounds(clean)
-        if bounds is None:
-            raise ValueError(f"Invalid IPv4 range for network exclusion: {raw!r}")
-        lo, hi, _ = bounds
-        canonical = f"{ipaddress.IPv4Address(lo)}-{ipaddress.IPv4Address(hi)}"
+        interval = parse_ip_interval(clean)
+        if interval is None:
+            raise ValueError(f"Invalid IP range for network exclusion: {raw!r}")
+        addr_cls = ipaddress.IPv6Address if interval.ip_version == 6 else ipaddress.IPv4Address
+        canonical = f"{addr_cls(interval.lo)}-{addr_cls(interval.hi)}"
+        ver: Literal[4, 6] = interval.ip_version
+        lo, hi = interval.lo, interval.hi
     else:
         try:
             net = ipaddress.ip_network(clean, strict=False)
         except ValueError as exc:
-            raise ValueError(f"Invalid IPv4 CIDR or address for network exclusion: {raw!r}") from exc
-        if not isinstance(net, ipaddress.IPv4Network):
-            raise ValueError(f"Only IPv4 networks and ranges are supported for network exclusions: {raw!r}")
+            raise ValueError(f"Invalid IP CIDR or address for network exclusion: {raw!r}") from exc
+        ver = 6 if net.version == 6 else 4
         lo = int(net.network_address)
         hi = int(net.broadcast_address)
         canonical = str(net)
 
-    if lo == 0 and hi == MAX_IPV4_INT:
+    if ver == 4 and lo == 0 and hi == MAX_IPV4_INT:
         raise ValueError("Cannot exclude 0.0.0.0/0 (entire IPv4 address space).")
-    return canonical, lo, hi
+    if ver == 6 and lo == 0 and hi == MAX_IPV6_INT:
+        raise ValueError("Cannot exclude ::/0 (entire IPv6 address space).")
+    return canonical, ver, lo, hi
 
 
 class TopologyNetworkExclusion(BaseModel):
-    """Persistent global or per-gateway IPv4 network exclusion with CIDR containment matching."""
+    """Persistent global or per-gateway IPv4/IPv6 network exclusion with CIDR containment matching."""
 
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
@@ -470,6 +481,7 @@ class TopologyNetworkExclusion(BaseModel):
     domain_name: str = "*"
     gateway_uid: str = "*"
     gateway_name: str = ""
+    ip_version: Literal[4, 6] = 4
     cidr_or_range: str
     ip_first_int: int = 0
     ip_last_int: int = 0
@@ -478,8 +490,9 @@ class TopologyNetworkExclusion(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
     def model_post_init(self, __context: Any) -> None:
-        canonical, lo, hi = _canonicalize_exclusion_cidr_or_range(self.cidr_or_range)
+        canonical, ver, lo, hi = _canonicalize_exclusion_cidr_or_range(self.cidr_or_range)
         self.cidr_or_range = canonical
+        self.ip_version = ver
         self.ip_first_int = lo
         self.ip_last_int = hi
 
@@ -541,8 +554,11 @@ class ExportedTopologyPrefix(BaseModel):
     gateway_name: str
     gateway_type: str
     interface_name: str
+    ip_version: Literal[4, 6] = 4
     interface_ipv4: str | None = None
     interface_mask_length: int | None = None
+    interface_ipv6: str | None = None
+    interface_ipv6_mask_length: int | None = None
     cidr_or_range: str
     prefix_len: int
     topology_zone: TopologyZone

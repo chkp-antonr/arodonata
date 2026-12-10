@@ -9,6 +9,7 @@ from typing import Any
 
 import arlogi
 
+from arodonata.core.config import ServerEndpointConfig
 from arodonata.core.errors import ServerIdentityError, redact_sid
 from arodonata.core.models.common import ApiCallResult, utc_now
 from arodonata.core.models.domains import (
@@ -145,6 +146,7 @@ async def fetch_global_domain_entry(
     mgmt_name: str,
     execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]],
     *,
+    global_name: str = "Global",
     default_host: str | None = None,
     mds_ip_by_name: dict[str, str] | None = None,
     mds_ip_by_domain: dict[str, str] | None = None,
@@ -152,9 +154,10 @@ async def fetch_global_domain_entry(
     require_uid: bool = True,
     fallback_uid: bool = False,
 ) -> DomainInfo | None:
-    """Query `show-global-domain` and parse it into a normalized `Global` `DomainInfo` row."""
+    """Query `show-global-domain` with an explicit selector and parse it into a `Global` `DomainInfo` row."""
+    eff_selector = global_name.strip() or "Global"
     try:
-        res = await execute_cmd("show-global-domain", {"name": "Global", "details-level": "full"})
+        res = await execute_cmd("show-global-domain", {"name": eff_selector, "details-level": "full"})
         if res.success and isinstance(res.data, dict) and (not require_uid or res.data.get("uid")):
             raw = dict(res.data)
             raw.setdefault("name", "Global")
@@ -501,3 +504,167 @@ async def discover_mds_domains(
         is_partial=is_partial,
         partial_error=partial_error,
     )
+
+
+_SYNTHETIC_DOMAIN_PREFIXES: tuple[str, ...] = ("smc:", "global:", "domain:")
+
+
+def extract_mds_cluster_ips(
+    domains: Sequence[DomainInfo],
+    mds_ip_by_name: Mapping[str, str] | None = None,
+) -> set[str]:
+    """Collect canonicalized MDS member IPs from `show-mdss` output and cached `DomainInfo.servers`."""
+    ips: set[str] = set()
+    if mds_ip_by_name:
+        for raw_ip in mds_ip_by_name.values():
+            canon = canonicalize_host(raw_ip)
+            if canon:
+                ips.add(canon)
+    for dom in domains:
+        for srv in dom.servers:
+            if not isinstance(srv, Mapping):
+                continue
+            mds_obj = srv.get("multi-domain-server")
+            raw_mds_ip = mds_obj.get("ipv4-address") if isinstance(mds_obj, Mapping) else None
+            if isinstance(raw_mds_ip, str) and raw_mds_ip.strip():
+                canon = canonicalize_host(raw_mds_ip)
+                if canon:
+                    ips.add(canon)
+    return ips
+
+
+def _logical_domain_key(dom: DomainInfo) -> tuple[str, str]:
+    if dom.is_global or dom.domain_type == "global" or dom.name == "Global":
+        return ("global", "Global")
+    if dom.uid and not dom.uid.startswith(_SYNTHETIC_DOMAIN_PREFIXES):
+        return ("uid", dom.uid)
+    return ("name", dom.name)
+
+
+def _select_ha_domain_winner(
+    candidates: Sequence[DomainInfo],
+    *,
+    server_hosts: Mapping[str, str],
+    owner_by_ip: Mapping[str, str],
+    mgmt_order: Mapping[str, int],
+) -> DomainInfo:
+    for cand in candidates:
+        cand_host = server_hosts.get(cand.mgmt_name)
+        mds_ip = canonicalize_host(cand.active_mds_ip or "")
+        if cand_host and mds_ip and cand_host == mds_ip:
+            return cand
+
+    for cand in candidates:
+        mds_ip = canonicalize_host(cand.active_mds_ip or "")
+        owner_mgmt = owner_by_ip.get(mds_ip) if mds_ip else None
+        if owner_mgmt:
+            return cand.model_copy(update={"mgmt_name": owner_mgmt, "id": f"{owner_mgmt}:{cand.name}"})
+
+    return min(candidates, key=lambda c: mgmt_order.get(c.mgmt_name, len(mgmt_order)))
+
+
+def deduplicate_ha_mds_domains(
+    domains: Sequence[DomainInfo],
+    servers: Mapping[str, ServerEndpointConfig],
+    *,
+    mds_cluster_ips_by_mgmt: Mapping[str, set[str]] | None = None,
+) -> tuple[list[DomainInfo], list[tuple[str, ...]]]:
+    """Deduplicate domains owned by HA MDS peer servers to each domain's active MDS owner."""
+    if len(servers) <= 1 or not domains:
+        return list(domains), []
+
+    server_names = list(servers.keys())
+    mgmt_order = {m: idx for idx, m in enumerate(server_names)}
+    server_hosts = {m: canonicalize_host(ep.host) for m, ep in servers.items() if canonicalize_host(ep.host)}
+    known_ips: dict[str, set[str]] = {
+        m: {canonicalize_host(ip) for ip in (mds_cluster_ips_by_mgmt or {}).get(m, ()) if canonicalize_host(ip)}
+        for m in server_names
+    }
+    by_mgmt: dict[str, list[DomainInfo]] = {m: [] for m in server_names}
+    for dom in domains:
+        if dom.mgmt_name in known_ips:
+            known_ips[dom.mgmt_name].update(extract_mds_cluster_ips([dom]))
+            by_mgmt[dom.mgmt_name].append(dom)
+
+    parent = {m: m for m in server_names}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if mgmt_order[ra] <= mgmt_order[rb]:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    for idx, m1 in enumerate(server_names):
+        h1 = server_hosts.get(m1, "")
+        ips1 = known_ips[m1]
+        for m2 in server_names[idx + 1 :]:
+            h2 = server_hosts.get(m2, "")
+            ips2 = known_ips[m2]
+            if (h2 and h2 in ips1) or (h1 and h1 in ips2) or bool(ips1 & ips2):
+                _union(m1, m2)
+
+    sigs_by_uid: dict[str, list[tuple[str, str]]] = {}
+    for dom in domains:
+        if dom.mgmt_name not in parent:
+            continue
+        if dom.is_global or dom.domain_type == "global" or dom.name == "Global":
+            continue
+        if not dom.uid or dom.uid.startswith(_SYNTHETIC_DOMAIN_PREFIXES):
+            continue
+        sig_ip = canonicalize_host(dom.active_ip or dom.active_mds_ip or "")
+        if sig_ip:
+            sigs_by_uid.setdefault(dom.uid, []).append((dom.mgmt_name, sig_ip))
+
+    for pairs in sigs_by_uid.values():
+        by_sig_ip: dict[str, list[str]] = {}
+        for m_name, sig_ip in pairs:
+            by_sig_ip.setdefault(sig_ip, []).append(m_name)
+        for peer_list in by_sig_ip.values():
+            if len(peer_list) > 1:
+                first_peer = peer_list[0]
+                for peer in peer_list[1:]:
+                    _union(first_peer, peer)
+
+    comp_members: dict[str, list[str]] = {}
+    for m_name in server_names:
+        comp_members.setdefault(_find(m_name), []).append(m_name)
+
+    ha_clusters = [tuple(members) for members in comp_members.values() if len(members) >= 2]
+    if not ha_clusters:
+        return list(domains), []
+
+    cluster_id_by_mgmt: dict[str, int] = {}
+    owner_by_cluster_ip: dict[int, dict[str, str]] = {}
+    for cid, members in enumerate(ha_clusters):
+        ip_owner: dict[str, str] = {}
+        for m_name in members:
+            cluster_id_by_mgmt[m_name] = cid
+            m_host = server_hosts.get(m_name)
+            if m_host and m_host not in ip_owner:
+                ip_owner[m_host] = m_name
+        owner_by_cluster_ip[cid] = ip_owner
+
+    result: list[DomainInfo] = [d for d in domains if d.mgmt_name not in cluster_id_by_mgmt]
+    for cid, members in enumerate(ha_clusters):
+        grouped: dict[tuple[str, str], list[DomainInfo]] = {}
+        for m_name in members:
+            for dom in by_mgmt[m_name]:
+                grouped.setdefault(_logical_domain_key(dom), []).append(dom)
+        for candidates in grouped.values():
+            result.append(
+                _select_ha_domain_winner(
+                    candidates,
+                    server_hosts=server_hosts,
+                    owner_by_ip=owner_by_cluster_ip[cid],
+                    mgmt_order=mgmt_order,
+                )
+            )
+    return result, ha_clusters

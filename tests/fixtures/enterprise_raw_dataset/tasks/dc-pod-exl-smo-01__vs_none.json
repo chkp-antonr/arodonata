@@ -1,0 +1,21 @@
+{
+  "tasks": [
+    {
+      "task-id": "task-dc-pod-exl-smo-01-0",
+      "task-name": "arodonata-route-collect-dc-pod-exl-smo-01",
+      "status": "succeeded",
+      "progress-percentage": 100,
+      "suppressed": false,
+      "task-details": [
+        {
+          "uid": "td-task-dc-pod-exl-smo-01-0",
+          "gatewayId": "dc-pod-exl-smo-01",
+          "statusCode": "succeeded",
+          "statusDescription": "succeeded",
+          "responseMessage": "PT09QVJPRE9OQVRBX0lQX1JPVVRFX1NUQVJUPT09CmRlZmF1bHQgdmlhIDE3Mi4yOS43LjI1NCBkZXYgZXRoMCBwcm90byA3CjEwLjE4Ny42MC4wLzI0IGRldiBldGgxIHByb3RvIGtlcm5lbCBzY29wZSBsaW5rIHNyYyAxMC4xODcuNjAuMQo9PT1BUk9ET05BVEFfSVBfUk9VVEVfRU5EPT09Cj09PUFST0RPTkFUQV9JUDZfUk9VVEVfU1RBUlQ9PT0KZGVmYXVsdCB2aWEgMjAwMTpkYjg6MjQwOjpmZSBkZXYgZXRoMCBwcm90byA3CjIwMDE6ZGI4OjI0MTo6LzY0IGRldiBldGgxIHByb3RvIGtlcm5lbCBtZXRyaWMgMjU2Cj09PUFST0RPTkFUQV9JUDZfUk9VVEVfRU5EPT09Cj09PUFST0RPTkFUQV9DTElTSF9ST1VURV9TVEFSVD09PQpDb2RlczogQyAtIENvbm5lY3RlZCwgUyAtIFN0YXRpYywgUiAtIFJJUCwgQiAtIEJHUCwgTyAtIE9TUEYsIEkgLSBJUy1JUywgQSAtIEFnZ3JlZ2F0ZSwgSyAtIEtlcm5lbApTKiAwLjAuMC4wLzAgdmlhIDE3Mi4yOS43LjI1NCwgZXRoMCwgY29zdCBOb25lLCBhZ2UgMTIwCkMgMTAuMTg3LjYwLjAvMjQgaXMgZGlyZWN0bHkgY29ubmVjdGVkLCBldGgxCj09PUFST0RPTkFUQV9DTElTSF9ST1VURV9FTkQ9PT0KPT09QVJPRE9OQVRBX0NMSVNIX0lQNl9ST1VURV9TVEFSVD09PQpDb2RlczogQyAtIENvbm5lY3RlZCwgUyAtIFN0YXRpYywgUiAtIFJJUCwgQiAtIEJHUCwgTyAtIE9TUEYsIEkgLSBJUy1JUywgQSAtIEFnZ3JlZ2F0ZSwgSyAtIEtlcm5lbApTIDo6LzAgdmlhIDIwMDE6ZGI4OjI0MDo6ZmUsIGV0aDAsIGNvc3QgTm9uZSwgYWdlIDEyMApDIDIwMDE6ZGI4OjI0MTo6LzY0IGlzIGRpcmVjdGx5IGNvbm5lY3RlZCwgZXRoMQpCIDIwMDE6ZGI4OjI0Mjo6LzQ4CiAgICB2aWEgMjAwMTpkYjg6MjQxOjoyNTQsIGV0aDEsIGNvc3QgTm9uZSwgYWdlIDQ1Cj09PUFST0RPTkFUQV9DTElTSF9JUDZfUk9VVEVfRU5EPT09Cg==",
+          "responseError": ""
+        }
+      ]
+    }
+  ]
+}

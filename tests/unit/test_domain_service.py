@@ -1122,3 +1122,291 @@ async def test_complete_domain_discovery_replaces_and_prunes_while_partial_keeps
     cached_after_prune = await cache.get_domains("mds1")
     assert sorted(d.name for d in cached_after_prune) == ["Branch", "Corp"]
     await db.close()
+
+
+@pytest.mark.spec("SCN-SESS-023-1")
+@pytest.mark.asyncio
+async def test_scn_sess_023_1_ha_mds_peer_deduplication_and_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SCN-SESS-023-1: HA MDS peers deduplicate unscoped discovery/sync to active owners and log one WARNING."""
+    import arlogi
+
+    from arodonata.core.models.domains import DomainInfo
+    from arodonata.core.services import domain_service as dom_mod
+    from arodonata.core.services.sync_coordinator import DomainSyncCoordinator
+
+    settings = ArodonataSettings(
+        mgmt_names=["mds6a", "mds6b"],
+        mgmt_servers=["10.6.0.10", "10.6.0.11"],
+        api_keys=["k1", "k2"],
+        deduplicate_ha_mds_domains=True,
+    )
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+
+        class _HaMdsApi(FakeApiPort):
+            async def api_call(
+                self,
+                mgmt_name: str,
+                command: str,
+                payload: dict[str, Any] | None = None,
+                *,
+                domain: str | None = None,
+                **kwargs: Any,
+            ) -> ApiCallResult:
+                self.calls.append((mgmt_name, command, payload, domain))
+                if command == "show-domains":
+                    return ApiCallResult(
+                        success=True,
+                        status_code=200,
+                        data={
+                            "total": 2,
+                            "objects": [
+                                {
+                                    "uid": "uid-dom-a",
+                                    "name": "Dom-A",
+                                    "domain-type": "domain",
+                                    "servers": [
+                                        {
+                                            "name": "cma-a-1",
+                                            "ipv4-address": "10.6.1.10",
+                                            "active": True,
+                                            "multi-domain-server": {"uid": "m1", "name": "mds-a"},
+                                        },
+                                        {
+                                            "name": "cma-a-2",
+                                            "ipv4-address": "10.6.2.10",
+                                            "active": False,
+                                            "multi-domain-server": {"uid": "m2", "name": "mds-b"},
+                                        },
+                                    ],
+                                },
+                                {
+                                    "uid": "uid-dom-b",
+                                    "name": "Dom-B",
+                                    "domain-type": "domain",
+                                    "servers": [
+                                        {
+                                            "name": "cma-b-2",
+                                            "ipv4-address": "10.6.2.20",
+                                            "active": True,
+                                            "multi-domain-server": {"uid": "m2", "name": "mds-b"},
+                                        },
+                                    ],
+                                },
+                            ],
+                        },
+                    )
+                if command == "show-mdss":
+                    return ApiCallResult(
+                        success=True,
+                        status_code=200,
+                        data={
+                            "total": 2,
+                            "objects": [
+                                {"uid": "m1", "name": "mds-a", "ipv4-address": "10.6.0.10"},
+                                {"uid": "m2", "name": "mds-b", "ipv4-address": "10.6.0.11"},
+                            ],
+                        },
+                    )
+                if command == "show-global-domain":
+                    return ApiCallResult(
+                        success=True,
+                        status_code=200,
+                        data={
+                            "uid": "uid-global",
+                            "name": "Global",
+                            "domain-type": "global domain",
+                            "servers": [
+                                {
+                                    "name": "global-a",
+                                    "ipv4-address": "10.6.0.10",
+                                    "active": True,
+                                    "multi-domain-server": {"name": "mds-a", "ipv4-address": "10.6.0.10"},
+                                }
+                            ],
+                        },
+                    )
+                return ApiCallResult(success=True, status_code=200, data={})
+
+        ha_api = _HaMdsApi()
+        warnings: list[str] = []
+        orig_warn = dom_mod.logger.warning
+        monkeypatch.setattr(dom_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(str(msg)))
+        _ = (arlogi, orig_warn)
+
+        svc = DomainService(settings=settings, api=ha_api, cache=cache, lock_port=lock_port)  # type: ignore[arg-type]
+        domains = await svc.get_domains(mgmt_name=None, include_global=True, cache_mode="smart")
+
+        # mds6b must NEVER have been queried during unscoped discovery because mds6a show-mdss covered 10.6.0.11
+        assert [c[0] for c in ha_api.calls if c[0] == "mds6b"] == []
+        by_name = {d.name: d for d in domains}
+        assert len(domains) == 3
+        assert by_name["Dom-A"].mgmt_name == "mds6a"
+        assert by_name["Dom-B"].mgmt_name == "mds6b"
+        assert by_name["Global"].mgmt_name == "mds6a"
+        assert len(warnings) == 1
+        assert "mds6a" in warnings[0] and "mds6b" in warnings[0]
+
+        # Calling refresh_domains(None) again does not duplicate warnings and keeps deduplicated sync targets
+        await svc.refresh_domains(mgmt_name=None, mode="force")
+        assert len(warnings) == 1
+        assert [c[0] for c in ha_api.calls if c[0] == "mds6b"] == []
+
+        coord = DomainSyncCoordinator(
+            settings=settings,
+            api=ha_api,  # type: ignore[arg-type]
+            cache=cache,
+            lock_port=lock_port,
+            domain_service=svc,
+        )
+        coord_targets = await coord.resolve_target_domains(mgmt_name=None, mode="cache")
+        assert {(d.name, d.mgmt_name) for d in coord_targets} == {("Dom-A", "mds6a"), ("Dom-B", "mds6b")}
+
+        # Signal 2 fallback (uid + active_ip match when active_mds_ip absent / fallback to primary)
+        await cache.replace_domains(
+            "mds6a",
+            [DomainInfo(mgmt_name="mds6a", uid="shared-uid", name="Dom-C", active_ip="10.6.1.30")],
+        )
+        await cache.replace_domains(
+            "mds6b",
+            [DomainInfo(mgmt_name="mds6b", uid="shared-uid", name="Dom-C", active_ip="10.6.1.30")],
+        )
+        sig2_svc = DomainService(settings=settings, api=ha_api, cache=cache, lock_port=lock_port)  # type: ignore[arg-type]
+        sig2_domains = await sig2_svc.get_domains(mgmt_name=None, cache_mode="cache")
+        assert [(d.name, d.mgmt_name) for d in sig2_domains] == [("Dom-C", "mds6a")]
+
+        # Disabled flag preserves per-server rows without deduplication
+        settings_off = settings.model_copy(update={"deduplicate_ha_mds_domains": False})
+        svc_off = DomainService(settings=settings_off, api=ha_api, cache=cache, lock_port=lock_port)  # type: ignore[arg-type]
+        domains_off = await svc_off.get_domains(mgmt_name=None, cache_mode="cache")
+        assert {(d.name, d.mgmt_name) for d in domains_off} == {("Dom-C", "mds6a"), ("Dom-C", "mds6b")}
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-SESS-023-2")
+@pytest.mark.asyncio
+async def test_scn_sess_023_2_independent_mds_isolation_and_explicit_mgmt_name() -> None:
+    """SCN-SESS-023-2: Independent MDS servers stay isolated and explicit mgmt_name queries bypass deduplication."""
+    from arodonata.core.models.domains import DomainInfo
+
+    settings = ArodonataSettings(
+        mgmt_names=["mds-ind-1", "mds-ind-2"],
+        mgmt_servers=["10.10.0.10", "10.20.0.10"],
+        api_keys=["k1", "k2"],
+        deduplicate_ha_mds_domains=True,
+    )
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        api = FakeApiPort()
+
+        await cache.replace_domains(
+            "mds-ind-1",
+            [
+                DomainInfo(
+                    mgmt_name="mds-ind-1",
+                    uid="uid-ind-corp-1",
+                    name="Corp",
+                    active_ip="10.10.1.5",
+                    active_mds_ip="10.10.0.10",
+                )
+            ],
+        )
+        await cache.replace_domains(
+            "mds-ind-2",
+            [
+                DomainInfo(
+                    mgmt_name="mds-ind-2",
+                    uid="uid-ind-corp-2",
+                    name="Corp",
+                    active_ip="10.20.1.5",
+                    active_mds_ip="10.20.0.10",
+                )
+            ],
+        )
+
+        svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)  # type: ignore[arg-type]
+        both = await svc.get_domains(mgmt_name=None, cache_mode="cache")
+        assert {(d.mgmt_name, d.uid) for d in both} == {
+            ("mds-ind-1", "uid-ind-corp-1"),
+            ("mds-ind-2", "uid-ind-corp-2"),
+        }
+
+        # Explicit mgmt_name queries that specific HA peer directly even after cluster warning
+        ha_settings = ArodonataSettings(
+            mgmt_names=["mds6a", "mds6b"],
+            mgmt_servers=["10.6.0.10", "10.6.0.11"],
+            api_keys=["k1", "k2"],
+            deduplicate_ha_mds_domains=True,
+        )
+
+        class _ExplicitApi(FakeApiPort):
+            async def api_call(
+                self,
+                mgmt_name: str,
+                command: str,
+                payload: dict[str, Any] | None = None,
+                *,
+                domain: str | None = None,
+                **kwargs: Any,
+            ) -> ApiCallResult:
+                self.calls.append((mgmt_name, command, payload, domain))
+                if command == "show-domains":
+                    return ApiCallResult(
+                        success=True,
+                        status_code=200,
+                        data={"total": 1, "objects": [{"uid": "uid-d1", "name": "Dom1", "domain-type": "domain"}]},
+                    )
+                if command == "show-global-domain":
+                    return ApiCallResult(success=False, status_code=404, error_message="missing")
+                return ApiCallResult(success=True, status_code=200, data={})
+
+        explicit_api = _ExplicitApi()
+        ha_svc = DomainService(settings=ha_settings, api=explicit_api, cache=cache, lock_port=lock_port)  # type: ignore[arg-type]
+        ha_svc._mds_cluster_ips["mds6a"] = {"10.6.0.10", "10.6.0.11"}
+        res_6b = await ha_svc.refresh_domains(mgmt_name="mds6b", mode="force")
+        assert any(c[0] == "mds6b" and c[1] == "show-domains" for c in explicit_api.calls)
+        assert [d.mgmt_name for d in res_6b] == ["mds6b"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-SESS-023-3")
+@pytest.mark.asyncio
+async def test_scn_sess_023_3_show_global_domain_requires_explicit_selector() -> None:
+    """SCN-SESS-023-3: show-global-domain discovery always dispatches a non-empty name/uid selector."""
+    from arodonata.core.services._domain_discovery import fetch_global_domain_entry
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    async def _exec(cmd: str, payload: dict[str, Any]) -> ApiCallResult:
+        if cmd == "show-global-domain":
+            seen_payloads.append(dict(payload))
+            if not (str(payload.get("name") or "").strip() or str(payload.get("uid") or "").strip()):
+                return ApiCallResult(
+                    success=False,
+                    status_code=400,
+                    error_code="err_validation_failed",
+                    error_message="Missing parameter: name or uid required",
+                )
+            return ApiCallResult(
+                success=True,
+                status_code=200,
+                data={"uid": "uid-global", "name": "Global", "domain-type": "global domain"},
+            )
+        return ApiCallResult(success=True, status_code=200, data={})
+
+    dom = await fetch_global_domain_entry("mds1", _exec)
+    dom_blank = await fetch_global_domain_entry("mds1", _exec, global_name="   ")
+    assert dom is not None and dom.name == "Global"
+    assert dom_blank is not None and dom_blank.name == "Global"
+    assert len(seen_payloads) == 2
+    for payload in seen_payloads:
+        assert payload.get("name") == "Global"
+        assert payload != {}

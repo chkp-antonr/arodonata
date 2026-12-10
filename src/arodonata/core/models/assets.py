@@ -20,6 +20,7 @@ AssetRole = Literal[
     "vsx_cluster",
     "vsx_cluster_member",
     "virtual_system",
+    "virtual_switch",
     "management_server",
     "mds",
     "log_server",
@@ -31,6 +32,7 @@ AssetPlatform = Literal[
     "gaia",
     "gaia_embedded",
     "maestro",
+    "elasticxl",
     "cloudguard",
     "open_server",
     "unknown",
@@ -73,11 +75,59 @@ _VENDOR_PLATFORM_KEYS: tuple[str, ...] = (
 _VENDOR_MAPPING_SUBKEYS: tuple[str, ...] = ("name", "type", "model", "vendor", "family", "platform")
 _MGMT_POLICY_BLADE_KEYS: tuple[str, ...] = (
     "network-policy-management",
-    "secondary",
     "primary",
     "smart-event-server",
     "smart-event-correlation",
 )
+
+
+def _normalize_cp_version(val: Any) -> str | None:
+    """Normalize a Check Point `version` field (string or `CPVersion` dict) into a string."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        stripped = val.strip()
+        return stripped or None
+    if isinstance(val, Mapping):
+        for key in ("display-name", "display_name", "name", "version", "version-str"):
+            sub = val.get(key)
+            if isinstance(sub, str) and sub.strip():
+                return sub.strip()
+        return None
+    return str(val).strip() or None
+
+
+def _is_l2_virtual_switch(
+    asset: Asset | Mapping[str, Any],
+    raw: Mapping[str, Any],
+    net_blades: Mapping[str, Any],
+) -> bool:
+    """Return `True` if a VS object represents an L2-only Virtual Switch rather than an L3 Virtual System."""
+    vs_hint = f"{raw.get('class-name') or ''} {raw.get('vs-type') or ''} {raw.get('vs_type') or ''}".lower()
+    if "switch" in vs_hint:
+        return True
+    if isinstance(asset, Asset):
+        ipv4 = asset.ipv4_address or raw.get("ipv4-address") or raw.get("ipv4_address")
+        ipv6 = asset.ipv6_address or raw.get("ipv6-address") or raw.get("ipv6_address")
+    else:
+        ipv4 = raw.get("ipv4-address") or raw.get("ipv4_address")
+        ipv6 = raw.get("ipv6-address") or raw.get("ipv6_address")
+    has_ip = bool((isinstance(ipv4, str) and ipv4.strip()) or (isinstance(ipv6, str) and ipv6.strip()))
+    if has_ip:
+        return False
+    has_net_blades = any(bool(v) for v in net_blades.values())
+    if has_net_blades:
+        return False
+    return (
+        "network-security-blades" in raw
+        or "network_security_blades" in raw
+        or (
+            isinstance(asset, Asset)
+            and not raw
+            and "network_security_blades" in asset.model_fields_set
+            and ("asset_role" not in asset.model_fields_set or asset.asset_role == "virtual_switch")
+        )
+    )
 
 
 def _extract_blades(source: Mapping[str, Any], *keys: str) -> Mapping[str, Any]:
@@ -133,8 +183,10 @@ def classify_asset_role(asset: Asset | Mapping[str, Any], *, parent_type: str | 
 
     if a_type == "interoperable-device":
         return "interoperable_device"
+    if a_type in {"virtual-switch", "virtual_switch", "CpmiVsSwitchNetobj"}:
+        return "virtual_switch"
     if a_type in {"virtual-system", "vs-netobj", "CpmiVsNetobj", "CpmiVsClusterNetobj"}:
-        return "virtual_system"
+        return "virtual_switch" if _is_l2_virtual_switch(asset, raw, net_blades) else "virtual_system"
     if a_type in {"vsx-cluster-member", "CpmiVsxClusterMember"}:
         return "vsx_cluster_member"
     if a_type in {"cluster-member", "CpmiClusterMember"}:
@@ -167,6 +219,8 @@ def classify_asset_role(asset: Asset | Mapping[str, Any], *, parent_type: str | 
         return "vsx_cluster" if "cluster" in lower_type else "vsx_gateway"
     if "checkpoint-host" in lower_type or "hostckp" in lower_type:
         return _classify_host_ckp_blades(mgmt_blades)
+    if "virtual-switch" in lower_type or "virtual_switch" in lower_type:
+        return "virtual_switch"
     if "virtual-system" in lower_type:
         return "virtual_system"
     if "cluster" in lower_type:
@@ -219,6 +273,8 @@ def classify_asset_platform(asset: Asset | Mapping[str, Any]) -> AssetPlatform:
         or _SMB_TOKEN_RE.search(combined)
     ):
         return "gaia_embedded"
+    if "elasticxl" in combined or "elastic-xl" in combined or "elastic xl" in combined:
+        return "elasticxl"
     if (
         "maestro" in combined
         or "scalable platform" in combined
@@ -360,7 +416,7 @@ class Asset(BaseModel):
             domain_name=domain_name,
             ipv4_address=data.get("ipv4-address") or data.get("ipv4_address"),
             ipv6_address=data.get("ipv6-address") or data.get("ipv6_address"),
-            version=data.get("version"),
+            version=_normalize_cp_version(data.get("version")),
             os_name=data.get("os-name") or data.get("os_name"),
             hardware=data.get("hardware"),
             sic_status=data.get("sic-status") or data.get("sic_status"),

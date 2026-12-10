@@ -178,9 +178,24 @@ def _link_parent_and_child_assets(
     return updated_parent, updated_child, changed
 
 
+def _is_vs_slot_asset(asset: Asset) -> bool:
+    """Return `True` if `asset` is a standalone VS slot stub (`vs_slot_obj` / `CpmiVsSlotObj`)."""
+    lower_type = asset.type.strip().lower()
+    if lower_type in {"vs_slot_obj", "cpmivsslotobj", "cpmivsxslotobj"}:
+        return True
+    if asset.type in VSX_CHILD_TYPES or asset.type in VSX_PARENT_TYPES or asset.type in CLUSTER_MEMBER_TYPES:
+        return False
+    return _is_slot_object(asset.raw_data)
+
+
 def _is_excluded_vsx_child(asset: Asset) -> bool:
     """Return `True` if `asset` must never be linked into a VSX parent's `virtual_system_uids`."""
-    return asset.type in CLUSTER_MEMBER_TYPES or "member" in asset.type.lower() or asset.type in VSX_PARENT_TYPES
+    return (
+        asset.type in CLUSTER_MEMBER_TYPES
+        or "member" in asset.type.lower()
+        or asset.type in VSX_PARENT_TYPES
+        or _is_vs_slot_asset(asset)
+    )
 
 
 def _extract_interfaces_from_generic(raw_obj: dict[str, Any]) -> list[dict[str, Any]]:
@@ -792,6 +807,85 @@ class VSXRelationshipManager:
             if parent_asset is not None and parent_asset.mgmt_name == curr.mgmt_name:
                 self._link_cross_domain_pair(by_id, by_mgmt_uid, by_asset_id, modified_ids, parent_asset.id, curr.id)
 
+    def _match_vs_slot_target(
+        self,
+        *,
+        curr_gw: Asset,
+        slot_name: str,
+        target_domain: str,
+        by_asset_id: dict[str, Asset],
+        by_name: dict[str, list[Asset]],
+    ) -> Asset | None:
+        """Resolve the target Virtual System asset for a VS slot metadata entry."""
+        candidate_names = [slot_name] if slot_name else []
+        if slot_name.startswith(f"{curr_gw.name}_"):
+            candidate_names.append(slot_name[len(curr_gw.name) + 1 :])
+
+        if target_domain:
+            for cand_name in candidate_names:
+                comp_key = f"{curr_gw.mgmt_name}:{target_domain}:{cand_name}"
+                cand = by_asset_id.get(comp_key)
+                if cand is not None and not _is_vs_slot_asset(cand) and not _is_excluded_vsx_child(cand):
+                    return cand
+
+        for cand_name in candidate_names:
+            matches = [
+                c
+                for c in by_name.get(cand_name, [])
+                if c.mgmt_name == curr_gw.mgmt_name
+                and c.id != curr_gw.id
+                and not _is_vs_slot_asset(c)
+                and not _is_excluded_vsx_child(c)
+            ]
+            if target_domain:
+                dom_matches = [
+                    c
+                    for c in matches
+                    if c.domain_name == target_domain
+                    or (
+                        isinstance(c.raw_data.get("domain"), dict)
+                        and str(c.raw_data["domain"].get("uid") or "") == target_domain
+                    )
+                ]
+                if dom_matches:
+                    return dom_matches[0]
+            elif matches:
+                vs_matches = [
+                    c
+                    for c in matches
+                    if c.type in VSX_CHILD_TYPES or "vs" in c.type.lower() or "virtual" in c.type.lower()
+                ]
+                return vs_matches[0] if vs_matches else matches[0]
+        return None
+
+    def _link_slot_to_vs_target(
+        self,
+        *,
+        curr_gw: Asset,
+        slot_payload: dict[str, Any],
+        slot_vs_asset: Asset | None,
+        by_id: dict[str, Asset],
+        by_mgmt_uid: dict[tuple[str, str], Asset],
+        by_asset_id: dict[str, Asset],
+        modified_ids: set[str],
+    ) -> None:
+        if (
+            slot_vs_asset is None
+            or slot_vs_asset.mgmt_name != curr_gw.mgmt_name
+            or _is_excluded_vsx_child(slot_vs_asset)
+            or slot_vs_asset.id == curr_gw.id
+            or slot_vs_asset.uid == curr_gw.uid
+        ):
+            return
+        self._link_cross_domain_pair(by_id, by_mgmt_uid, by_asset_id, modified_ids, curr_gw.id, slot_vs_asset.id)
+        curr_vs = by_id[slot_vs_asset.id]
+        merged_vs, changed = _merge_vs_slot_data(curr_vs, slot_payload)
+        if changed:
+            by_id[merged_vs.id] = merged_vs
+            by_mgmt_uid[(merged_vs.mgmt_name, merged_vs.uid)] = merged_vs
+            by_asset_id[merged_vs.asset_id] = merged_vs
+            modified_ids.add(merged_vs.id)
+
     def _reconcile_vs_slots(
         self,
         *,
@@ -800,74 +894,79 @@ class VSXRelationshipManager:
         by_asset_id: dict[str, Asset],
         by_name: dict[str, list[Asset]],
         modified_ids: set[str],
+        find_by_ref: Any,
     ) -> None:
         for asset in list(by_id.values()):
             curr_gw = by_id[asset.id]
             vs_slots = curr_gw.raw_data.get("vs_slots")
-            if not isinstance(vs_slots, list):
-                continue
-            for slot in vs_slots:
-                if not isinstance(slot, dict):
-                    continue
-                slot_name, target_domain = _parse_vs_slot_metadata(slot)
-                slot_vs_asset: Asset | None = None
-                candidate_names = [slot_name] if slot_name else []
-                if slot_name.startswith(f"{curr_gw.name}_"):
-                    candidate_names.append(slot_name[len(curr_gw.name) + 1 :])
-
-                if target_domain:
-                    for cand_name in candidate_names:
-                        comp_key = f"{curr_gw.mgmt_name}:{target_domain}:{cand_name}"
-                        if comp_key in by_asset_id:
-                            slot_vs_asset = by_asset_id[comp_key]
-                            break
-
-                if slot_vs_asset is None:
-                    for cand_name in candidate_names:
-                        matches = [
-                            c
-                            for c in by_name.get(cand_name, [])
-                            if c.mgmt_name == curr_gw.mgmt_name and c.id != curr_gw.id
-                        ]
-                        if target_domain:
-                            dom_matches = [
-                                c
-                                for c in matches
-                                if c.domain_name == target_domain
-                                or (
-                                    isinstance(c.raw_data.get("domain"), dict)
-                                    and str(c.raw_data["domain"].get("uid") or "") == target_domain
-                                )
-                            ]
-                            if dom_matches:
-                                slot_vs_asset = dom_matches[0]
-                                break
-                        elif matches:
-                            vs_matches = [
-                                c
-                                for c in matches
-                                if c.type in VSX_CHILD_TYPES or "vs" in c.type.lower() or "virtual" in c.type.lower()
-                            ]
-                            slot_vs_asset = vs_matches[0] if vs_matches else matches[0]
-                            break
-
-                if (
-                    slot_vs_asset is not None
-                    and slot_vs_asset.mgmt_name == curr_gw.mgmt_name
-                    and not _is_excluded_vsx_child(slot_vs_asset)
-                    and slot_vs_asset.id != curr_gw.id
-                    and slot_vs_asset.uid != curr_gw.uid
-                ):
-                    self._link_cross_domain_pair(
-                        by_id, by_mgmt_uid, by_asset_id, modified_ids, curr_gw.id, slot_vs_asset.id
+            if isinstance(vs_slots, list):
+                for slot in vs_slots:
+                    if not isinstance(slot, dict):
+                        continue
+                    slot_name, target_domain = _parse_vs_slot_metadata(slot)
+                    slot_vs_asset = self._match_vs_slot_target(
+                        curr_gw=curr_gw,
+                        slot_name=slot_name,
+                        target_domain=target_domain,
+                        by_asset_id=by_asset_id,
+                        by_name=by_name,
                     )
-                    curr_vs = by_id[slot_vs_asset.id]
-                    merged_vs, changed = _merge_vs_slot_data(curr_vs, slot)
-                    if changed:
-                        by_id[merged_vs.id] = merged_vs
-                        by_mgmt_uid[(merged_vs.mgmt_name, merged_vs.uid)] = merged_vs
-                        by_asset_id[merged_vs.asset_id] = merged_vs
-                        modified_ids.add(merged_vs.id)
+                    self._link_slot_to_vs_target(
+                        curr_gw=curr_gw,
+                        slot_payload=slot,
+                        slot_vs_asset=slot_vs_asset,
+                        by_id=by_id,
+                        by_mgmt_uid=by_mgmt_uid,
+                        by_asset_id=by_asset_id,
+                        modified_ids=modified_ids,
+                    )
+
+            if not _is_vs_slot_asset(curr_gw):
+                continue
+            parent_gw: Asset | None = None
+            if curr_gw.parent_id and curr_gw.parent_id in by_id:
+                parent_gw = by_id[curr_gw.parent_id]
+            elif curr_gw.parent_asset_id and curr_gw.parent_asset_id in by_asset_id:
+                parent_gw = by_asset_id[curr_gw.parent_asset_id]
+            elif curr_gw.parent_uid:
+                parent_gw = by_mgmt_uid.get((curr_gw.mgmt_name, curr_gw.parent_uid))
+            if parent_gw is None and curr_gw.parent_name:
+                parent_gw = find_by_ref(curr_gw.parent_name, curr_gw.mgmt_name, prefer_vsx_parent=True)
+            if parent_gw is None:
+                vsx_ref = _extract_vsx_parent_ref(curr_gw.raw_data, is_vs=True)
+                if vsx_ref is not None:
+                    parent_gw = find_by_ref(vsx_ref, curr_gw.mgmt_name, prefer_vsx_parent=True)
+            if parent_gw is None or parent_gw.mgmt_name != curr_gw.mgmt_name or parent_gw.type not in VSX_PARENT_TYPES:
+                continue
+
+            slot_payload = dict(curr_gw.raw_data)
+            slot_name, target_domain = _parse_vs_slot_metadata(slot_payload)
+            if not slot_name:
+                slot_name = curr_gw.name
+            slot_vs_asset = self._match_vs_slot_target(
+                curr_gw=parent_gw,
+                slot_name=slot_name,
+                target_domain=target_domain,
+                by_asset_id=by_asset_id,
+                by_name=by_name,
+            )
+            if slot_vs_asset is None and curr_gw.name and curr_gw.name != slot_name:
+                slot_vs_asset = self._match_vs_slot_target(
+                    curr_gw=parent_gw,
+                    slot_name=curr_gw.name,
+                    target_domain=target_domain,
+                    by_asset_id=by_asset_id,
+                    by_name=by_name,
+                )
+            self._link_slot_to_vs_target(
+                curr_gw=by_id[parent_gw.id],
+                slot_payload=slot_payload,
+                slot_vs_asset=slot_vs_asset,
+                by_id=by_id,
+                by_mgmt_uid=by_mgmt_uid,
+                by_asset_id=by_asset_id,
+                modified_ids=modified_ids,
+            )
 
     def reconcile_cross_domain(self, assets: Sequence[Asset]) -> list[Asset]:
         """Reconcile VSX parent-child relationships across domains within the same `mgmt_name`.
@@ -901,7 +1000,12 @@ class VSXRelationshipManager:
             find_by_ref=find_by_ref,
         )
         self._reconcile_vs_slots(
-            by_id=by_id, by_mgmt_uid=by_mgmt_uid, by_asset_id=by_asset_id, by_name=by_name, modified_ids=modified_ids
+            by_id=by_id,
+            by_mgmt_uid=by_mgmt_uid,
+            by_asset_id=by_asset_id,
+            by_name=by_name,
+            modified_ids=modified_ids,
+            find_by_ref=find_by_ref,
         )
         return [by_id[mid] for mid in modified_ids]
 

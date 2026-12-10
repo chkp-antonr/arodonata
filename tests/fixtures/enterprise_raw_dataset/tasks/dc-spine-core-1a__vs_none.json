@@ -12,7 +12,7 @@
           "gatewayId": "dc-spine-core-1a",
           "statusCode": "succeeded",
           "statusDescription": "succeeded",
-          "responseMessage": "PT09QVJPRE9OQVRBX0lQX1JPVVRFX1NUQVJUPT09CmRlZmF1bHQgdmlhIDE3Mi4yOS42LjI1NCBkZXYgZXRoMCBwcm90byBzdGF0aWMKMTAuMTg2LjEwLjAvMjQgZGV2IGV0aDEgcHJvdG8ga2VybmVsIHNjb3BlIGxpbmsgc3JjIDEwLjE4Ni4xMC4xCj09PUFST0RPTkFUQV9JUF9ST1VURV9FTkQ9PT0K",
+          "responseMessage": "PT09QVJPRE9OQVRBX0lQX1JPVVRFX1NUQVJUPT09CmRlZmF1bHQgdmlhIDE3Mi4yOS42LjI1NCBkZXYgZXRoMCBwcm90byBzdGF0aWMKMTAuMTg2LjEwLjAvMjQgZGV2IGV0aDEgcHJvdG8ga2VybmVsIHNjb3BlIGxpbmsgc3JjIDEwLjE4Ni4xMC4xCjE2OS4yNTQuMTAuMC8yNCBkZXYgZXRoMy1TeW5jIHByb3RvIGtlcm5lbCBzY29wZSBsaW5rCj09PUFST0RPTkFUQV9JUF9ST1VURV9FTkQ9PT0K",
           "responseError": ""
         }
       ]

@@ -1,0 +1,16 @@
+===ARODONATA_IP_ROUTE_START===
+default via 172.29.7.254 dev eth0 proto 7
+10.187.61.0/24 dev eth1 proto kernel scope link src 10.187.61.1
+===ARODONATA_IP_ROUTE_END===
+===ARODONATA_IP6_ROUTE_START===
+2001:db8:243::/64 dev eth1 proto kernel metric 256
+===ARODONATA_IP6_ROUTE_END===
+===ARODONATA_CLISH_ROUTE_START===
+Codes: C - Connected, S - Static, R - RIP, B - BGP, O - OSPF, I - IS-IS, A - Aggregate, K - Kernel
+S 0.0.0.0/0 via 0.0.0.0, eth0, cost 0, age 90
+C 10.187.61.0/24 is directly connected, eth1
+===ARODONATA_CLISH_ROUTE_END===
+===ARODONATA_CLISH_IP6_ROUTE_START===
+Codes: C - Connected, S - Static, R - RIP, B - BGP, O - OSPF, I - IS-IS, A - Aggregate, K - Kernel
+C 2001:db8:243::/64 is directly connected, eth1
+===ARODONATA_CLISH_IP6_ROUTE_END===

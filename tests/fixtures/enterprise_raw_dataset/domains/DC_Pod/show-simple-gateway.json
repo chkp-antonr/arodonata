@@ -122,5 +122,78 @@
         }
       }
     ]
+  },
+  "uid-dc-pod-exl-smo-01": {
+    "uid": "uid-dc-pod-exl-smo-01",
+    "name": "dc-pod-exl-smo-01",
+    "type": "simple-gateway",
+    "hardware": "ElasticXL",
+    "version": "R82.20",
+    "ipv4-address": "172.29.7.60",
+    "ipv6-address": "2001:db8:240::1",
+    "policy": {
+      "access-policy-installed": true,
+      "access-policy-name": "DC_Pod_Tier_Pkg"
+    },
+    "interfaces": [
+      {
+        "name": "eth0",
+        "ipv4-address": "172.29.7.60",
+        "ipv4-mask-length": 24,
+        "ipv6-address": "2001:db8:240::1",
+        "ipv6-mask-length": 64,
+        "topology": "external"
+      },
+      {
+        "name": "eth1",
+        "ipv4-address": "10.187.60.1",
+        "ipv4-mask-length": 24,
+        "topology": "internal",
+        "topology-settings": {
+          "ip-address-behind-this-interface": "network defined by the interface ip and net mask"
+        },
+        "anti-spoofing": true,
+        "anti-spoofing-settings": {
+          "action": "prevent"
+        },
+        "ipv6-address": "2001:db8:241::1",
+        "ipv6-mask-length": 64
+      }
+    ]
+  },
+  "uid-dc-pod-vgw-exl-01": {
+    "uid": "uid-dc-pod-vgw-exl-01",
+    "name": "dc-pod-vgw-exl-01",
+    "type": "simple-gateway",
+    "hardware": "Open server",
+    "version": "R82.20",
+    "ipv4-address": "172.29.7.61",
+    "policy": {
+      "access-policy-installed": true,
+      "access-policy-name": "DC_Pod_Tier_Pkg"
+    },
+    "interfaces": [
+      {
+        "name": "eth0",
+        "ipv4-address": "172.29.7.61",
+        "ipv4-mask-length": 24,
+        "topology": "external"
+      },
+      {
+        "name": "eth1",
+        "ipv4-address": "10.187.61.1",
+        "ipv4-mask-length": 24,
+        "topology": "internal",
+        "topology-settings": {
+          "ip-address-behind-this-interface": "network defined by the interface ip and net mask"
+        },
+        "anti-spoofing": true,
+        "anti-spoofing-settings": {
+          "action": "prevent"
+        },
+        "ipv6-address": "2001:db8:243::1",
+        "ipv6-mask-length": 64
+      }
+    ]
   }
 }

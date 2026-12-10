@@ -4,13 +4,27 @@
       "uid": "uid-mds-primary",
       "name": "mds-ent-primary",
       "type": "mds",
-      "ipv4-address": "10.250.0.10"
+      "ipv4-address": "10.250.0.10",
+      "version": {
+        "major": 82,
+        "minor": 20,
+        "display-name": "R82.20",
+        "name": "R82.20",
+        "type": "CPVersion"
+      }
     },
     {
       "uid": "uid-mds-standby",
       "name": "mds-ent-standby",
       "type": "mds",
-      "ipv4-address": "10.250.0.11"
+      "ipv4-address": "10.250.0.11",
+      "version": {
+        "major": 82,
+        "minor": 20,
+        "display-name": "R82.20",
+        "name": "R82.20",
+        "type": "CPVersion"
+      }
     }
   ],
   "from": 1,

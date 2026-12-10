@@ -1295,7 +1295,7 @@ During `refresh_assets` / `stream_refresh_assets`, `AssetRefreshService` runs `C
 
 - **Targeted On-Demand Extraction**: Expands interface specific-network groups on demand via targeted `show-object` / `show-group` lookups rather than downloading every host/network object in a domain.
 - **Live Route Collection**: Executes route collection scripts bounded by `route_collect_concurrency` (default `min(4, max(1, concurrent_limit // 2))`) and serialized per VSX physical chassis node, trying `GatewayCliPort` (SSH) first and falling back to Check Point `cprid` `run-script` (via `ScriptRepositoryService` in `"auto"` or `"repository"` mode, or inline bash).
-- **Reconciliation, Confidence & Matching**: Persists 64-bit IPv4 intervals into `arodonata_gateway_topology`, honors persistent `arodonata_topology_annotations` (`ignore`, `standby_dynamic`, `trust_static_topology`), computes `ConfidenceDelta` scores using `TopologyConfidenceWeights` and policy rule evidence, and exposes `reconcile_gateway_topology()`, `get_topology_diagnostics()`, `find_affected_gateways()`, and `export_topology_prefixes()`.
+- **Reconciliation, Confidence & Matching**: Persists dual-stack IPv4/IPv6 intervals (`GatewayTopologyEntry.ip_version`, sortable 128-bit `ip_first_hex`/`ip_last_hex` bounds, nullable 64-bit `ip_first_int`/`ip_last_int`) into `arodonata_gateway_topology`, honors persistent `arodonata_topology_annotations` (`ignore`, `standby_dynamic`, `trust_static_topology`), computes `ConfidenceDelta` scores using `TopologyConfidenceWeights` and policy rule evidence, and exposes `reconcile_gateway_topology()`, `get_topology_diagnostics()`, `find_affected_gateways()`, and `export_topology_prefixes()`.
 
 ## 7. Rulebase Snapshots & Selective Package Refresh
 
@@ -1878,6 +1878,8 @@ Arodonata v2 uses `ArodonataSettings` (`src/arodonata/core/config.py`) built on 
 | `trace_modules` | `ARODONATA_TRACE_MODULES` | `str` | `""` | OpenTelemetry module span gating rules (e.g. `"+arodonata.core,-arodonata.adapters.storage"`) |
 | `cprid_script_mode` | `ARODONATA_CPRID_SCRIPT_MODE` | `"inline" \| "repository" \| "auto"` | `"inline"` | Execution mode for Management API `cprid` `run-script` route collection |
 | `cprid_repository_script_name` | `ARODONATA_CPRID_REPOSITORY_SCRIPT_NAME` | `str` | `"arodonata-collect-routes-v1"` | Default Check Point Script Repository entry used in `"repository"` and `"auto"` modes |
+| `deduplicate_ha_mds_domains` | `ARODONATA_DEDUPLICATE_HA_MDS_DOMAINS` | `bool` | `True` | Deduplicate domains across configured HA MDS peers to active MDS owners during unscoped discovery/sync |
+| `vsnext_smo_map` | `ARODONATA_VSNEXT_SMO_MAP` | `dict[str, str]` (JSON/CSV) | `{}` | Optional mapping from unlinked VSNext Virtual Gateways to parent ElasticXL SMO chassis names or IPs (`VS 0`) |
 
 
 ---
@@ -2905,7 +2907,7 @@ Operational rules and field-proven edge cases for building Check Point automatio
 
 - **Native `Asset` Role, Platform & Relationship Classification**:
   - Arodonata's `Asset` model natively resolves ClusterXL (`CLUSTER_PARENT_TYPES` / `CLUSTER_MEMBER_TYPES`) and VSX (`VSX_PARENT_TYPES` / `VSX_CHILD_TYPES`) parent-child graphs, populating `parent_uid`, `parent_name`, `parent_id`, `parent_asset_id`, `member_uids`, `member_asset_ids`, `virtual_system_uids`, and `virtual_system_asset_ids`.
-  - Every `Asset` also carries vendor-neutral classification fields computed deterministically from Check Point API metadata (`type`, `management_blades`, `network_security_blades`, `os_name`, `hardware`, and vendor `raw_data` keys — ignoring customer-controlled `name`, `comments`, or `tags`): `asset_role` (`AssetRole`: `"gateway"`, `"cluster"`, `"cluster_member"`, `"vsx_gateway"`, `"vsx_cluster"`, `"vsx_cluster_member"`, `"virtual_system"`, `"management_server"`, `"mds"`, `"log_server"`, `"interoperable_device"`, `"unknown"`), `platform_family` (`AssetPlatform`: `"gaia"`, `"gaia_embedded"`, `"maestro"`, `"cloudguard"`, `"open_server"`, `"unknown"`), `is_policy_target` (`POLICY_TARGET_ROLES`), and `is_execution_target` (`EXECUTION_TARGET_ROLES`).
+  - Every `Asset` also carries vendor-neutral classification fields computed deterministically from Check Point API metadata (`type`, `management_blades`, `network_security_blades`, `os_name`, `hardware`, and vendor `raw_data` keys — ignoring customer-controlled `name`, `comments`, or `tags`): `asset_role` (`AssetRole`: `"gateway"`, `"cluster"`, `"cluster_member"`, `"vsx_gateway"`, `"vsx_cluster"`, `"vsx_cluster_member"`, `"virtual_system"`, `"virtual_switch"`, `"management_server"`, `"mds"`, `"log_server"`, `"interoperable_device"`, `"unknown"`), `platform_family` (`AssetPlatform`: `"gaia"`, `"gaia_embedded"`, `"maestro"`, `"elasticxl"`, `"cloudguard"`, `"open_server"`, `"unknown"`), `is_policy_target` (`POLICY_TARGET_ROLES`), and `is_execution_target` (`EXECUTION_TARGET_ROLES`). Note that `"virtual_switch"` (`VSID 500`, L2-only switches) and `*_dls` Domain Log Servers (`secondary=True`, `network-policy-management=False`) are excluded from policy targets.
   - Filter and group cached assets directly via `get_gateways(roles=..., platforms=...)`, `AssetRefreshService.get_assets(roles=..., platforms=...)`, or `query_objects(roles=..., platforms=..., is_policy_target=..., is_execution_target=..., group_by=["role", "platform"])` rather than re-implementing ad-hoc `Asset.type` or `raw_data` heuristics.
 - **Documented API Types vs. `Cpmi*` Generic Objects**: Standard `show-gateways-and-servers` responses can surface simplified documented types (`simple-gateway`, `simple-cluster`, `cluster-member`), whereas `show-generic-objects` and VSX queries expose internal `Cpmi*` classes (`CpmiGatewayCluster`, `CpmiClusterMember`, `CpmiVsxNetobj`, `CpmiVsxClusterNetobj`, `CpmiVsNetobj`, `CpmiVsSlotObj`). `classify_asset_role()` normalizes both forms uniformly into `AssetRole`.
 - **Cluster Member Hardware Inheritance**: Cluster member objects returned by Check Point APIs frequently omit `hardware`, `os_name`, or `version` fields on the member itself; `ClusterRelationshipManager.enrich()` automatically inherits missing `hardware`, `os_name`, and `version` from the parent cluster (`Asset.parent_uid`) without overwriting explicit member values, promotes VSX cluster members to `"vsx_cluster_member"`, and recomputes `platform_family`, `is_policy_target`, and `is_execution_target`.
@@ -2973,6 +2975,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- **config,sessions**: Added `ArodonataSettings.deduplicate_ha_mds_domains` (`ARODONATA_DEDUPLICATE_HA_MDS_DOMAINS`, default `True`) to deduplicate shared domains across HA MDS cluster peers to active MDS owners during unscoped discovery/sync while preserving isolated independent MDS servers and explicit `mgmt_name=...` calls (`REQ-SESS-023`).
+- **config,topology**: Added `ArodonataSettings.vsnext_smo_map` (`ARODONATA_VSNEXT_SMO_MAP`) for explicit ElasticXL/SMO chassis mapping alongside inventory-based discovery, plus cross-domain `vs_slot_obj` parent resolution and `cprid` `run-script` fallback diagnostics when VSNext VGWs refuse direct SSH port 22 (`REQ-TOPO-033`).
+- **assets**: Added `"elasticxl"` to `AssetPlatform`, `"virtual_switch"` to `AssetRole` (excluded from policy and execution target sets), standalone `vs_slot_obj` cross-domain VSX reconciliation in `VSXRelationshipManager`, and nested `CPVersion` dict normalization in `Asset.from_cp_dict()` (`REQ-CACHE-029`).
+- **topology,storage**: Added full dual-stack IPv4/IPv6 support to `GatewayTopologyEntry`, `TopologyNetworkExclusion`, and `ParsedCliRoute` (`ip_version`, `interface_ipv6`, `interface_ipv6_mask_length`, sortable 128-bit `ip_first_hex`/`ip_last_hex` bounds, nullable `BigInteger` IPv4 bounds) with AF-isolated exclusions, IPv6 `"default"` route hint resolution, reconciliation, and flow/NAT64 matching (`REQ-TOPO-032`).
+- **testing,examples**: Extended enterprise replay dataset (`1.3.0`) and `FileReplayApiMock`/`FileReplayCliMock` with ElasticXL, unlinked VSNext VGWs, `vs_slot_obj`, Virtual Switch (`VSID 500`), `*_dls`, `CPVersion` dicts, member-only Sync, `show-global-domain` selector validation, and R81.20/R82+/IPv6/wrapped-BGP/kernel-noise CLI outputs (`REQ-ITEST-028`).
+
+### Fixed
+
+- **assets**: Excluded `"secondary"` from `_MGMT_POLICY_BLADE_KEYS` so `*_dls` Domain Log Servers classify accurately as `"log_server"` (`REQ-CACHE-029`).
+- **topology**: Updated VSX route collection scripts to source `/etc/profile.d/CP.sh` and `vsenv.sh`, avoid pipeline subshells around `vsenv`, restore `vsenv 0` on exit, query IPv4/IPv6 `ip` and `clish` tables on L3 VSs while skipping Virtual Switches (`VSID 500`) (`REQ-TOPO-030`), map Linux `proto 7` with `clish` precedence, handle R81.20 `via 0.0.0.0` / R82+ `cost None` / `gclish` headers / wrapped IPv6 BGP peers, exclude `loop*`/Sync/`cpfifo_*`/`br500`/`wrpj*`/`(S)`/`fe80::/64`/VSX internal kernel subnets (`REQ-TOPO-031`), and gate IPv6 `::/0` external entries on `nif.ipv6_address` plus IPv4-validated uncached `vsnext_smo_map` targets (`REQ-TOPO-032`, `REQ-TOPO-033`).
+- **examples**: Normalized empty `EXAMPLE_DOMAIN=""` to `None` in `examples/03_gateway_relationships.py` (`REQ-ITEST-028`).
 
 ## v2.8.1 (2026-12-10)
 

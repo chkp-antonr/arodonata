@@ -161,6 +161,8 @@ trace_modules: str = ''
 topology_confidence_weights: TopologyConfidenceWeights = TopologyConfidenceWeights()
 cprid_script_mode: CpridScriptMode = 'inline'
 cprid_repository_script_name: str = 'arodonata-collect-routes-v1'
+deduplicate_ha_mds_domains: bool = True
+vsnext_smo_map: dict[str, str] = {}
 ```
 
 ## 3. Core Models (`Asset`, `CPObject`, `CPService`, `DomainInfo`)

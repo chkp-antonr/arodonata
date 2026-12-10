@@ -241,6 +241,8 @@ trace_modules: str = Field(default='', validation_alias=AliasChoices('ARODONATA_
 topology_confidence_weights: TopologyConfidenceWeights = Field(default_factory=TopologyConfidenceWeights, validation_alias=AliasChoices('ARODONATA_TOPOLOGY_CONFIDENCE_WEIGHTS'))
 cprid_script_mode: CpridScriptMode = Field(default='inline', validation_alias=AliasChoices('ARODONATA_CPRID_SCRIPT_MODE'))
 cprid_repository_script_name: str = Field(default='arodonata-collect-routes-v1', validation_alias=AliasChoices('ARODONATA_CPRID_REPOSITORY_SCRIPT_NAME'))
+deduplicate_ha_mds_domains: bool = Field(default=True, validation_alias=AliasChoices('ARODONATA_DEDUPLICATE_HA_MDS_DOMAINS'))
+vsnext_smo_map: dict[str, str] = Field(default_factory=dict, validation_alias=AliasChoices('ARODONATA_VSNEXT_SMO_MAP'))
 ```
 ##### Methods
 
@@ -1830,7 +1832,7 @@ detail: str = ''
 ```
 #### class `GatewayTopologyEntry(BaseModel)`
 
-Normalized IPv4 interval behind a specific Check Point gateway/cluster/VS interface.
+Normalized IPv4 or IPv6 interval behind a specific Check Point gateway/cluster/VS interface.
 
 ##### Fields / Class Variables
 
@@ -1844,8 +1846,11 @@ gateway_uid: str
 gateway_name: str
 gateway_type: str
 interface_name: str
+ip_version: Literal[4, 6] = 4
 interface_ipv4: str | None = None
 interface_mask_length: int | None = None
+interface_ipv6: str | None = None
+interface_ipv6_mask_length: int | None = None
 topology_zone: TopologyZone = 'internal'
 leads_to_dmz: bool = False
 anti_spoofing_mode: AntiSpoofingMode = 'unknown'
@@ -1882,6 +1887,8 @@ gateway_type: str
 interface_name: str
 interface_ipv4: str | None = None
 interface_mask_length: int | None = None
+interface_ipv6: str | None = None
+interface_ipv6_mask_length: int | None = None
 topology_zone: TopologyZone
 leads_to_dmz: bool = False
 anti_spoofing_mode: AntiSpoofingMode = 'unknown'
@@ -1932,6 +1939,7 @@ gateway_uid: str
 gateway_name: str
 gateway_type: str
 ipv4_address: str | None = None
+ipv6_address: str | None = None
 parent_id: str | None = None
 parent_asset_id: str | None = None
 installed_access_policy: str | None = None
@@ -2140,7 +2148,7 @@ _No docstring._
 
 #### class `TopologyNetworkExclusion(BaseModel)`
 
-Persistent global or per-gateway IPv4 network exclusion with CIDR containment matching.
+Persistent global or per-gateway IPv4/IPv6 network exclusion with CIDR containment matching.
 
 ##### Fields / Class Variables
 
@@ -2151,6 +2159,7 @@ mgmt_name: str = '*'
 domain_name: str = '*'
 gateway_uid: str = '*'
 gateway_name: str = ''
+ip_version: Literal[4, 6] = 4
 cidr_or_range: str
 ip_first_int: int = 0
 ip_last_int: int = 0
@@ -2179,8 +2188,11 @@ gateway_uid: str
 gateway_name: str
 gateway_type: str
 interface_name: str
+ip_version: Literal[4, 6] = 4
 interface_ipv4: str | None = None
 interface_mask_length: int | None = None
+interface_ipv6: str | None = None
+interface_ipv6_mask_length: int | None = None
 cidr_or_range: str
 prefix_len: int
 topology_zone: TopologyZone
@@ -2623,6 +2635,10 @@ Integral floats (e.g. `24.0`) are accepted when `allow_prefix_int=True`.
 
 Convert an integer prefix length (`0..32`) into a dotted-quad IPv4 subnet mask string.
 
+##### `def ip_int_to_hex(val: int) -> str`
+
+Encode an IPv4 or IPv6 integer (`0..MAX_IPV6_INT`) as a 32-char zero-padded lowercase hex string.
+
 ##### `def effective_range_prefix_len(ip_first_int: int, ip_last_int: int, *, bits: int = 32) -> int`
 
 Compute an effective specificity (`0..bits`) from an IPv4 or IPv6 integer interval span.
@@ -2736,13 +2752,21 @@ Safely parse server-reported `total` domain count without throwing on malformed 
 
 Query `show-mdss` on the system domain (with `standard` RBAC fallback) to map MDS names/UIDs/domains to IPs.
 
-##### `async def fetch_global_domain_entry(mgmt_name: str, execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, default_host: str | None = None, mds_ip_by_name: dict[str, str] | None = None, mds_ip_by_domain: dict[str, str] | None = None, now_fn: Callable[[], datetime] = utc_now, require_uid: bool = True, fallback_uid: bool = False) -> DomainInfo | None`
+##### `async def fetch_global_domain_entry(mgmt_name: str, execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, global_name: str = 'Global', default_host: str | None = None, mds_ip_by_name: dict[str, str] | None = None, mds_ip_by_domain: dict[str, str] | None = None, now_fn: Callable[[], datetime] = utc_now, require_uid: bool = True, fallback_uid: bool = False) -> DomainInfo | None`
 
-Query `show-global-domain` and parse it into a normalized `Global` `DomainInfo` row.
+Query `show-global-domain` with an explicit selector and parse it into a `Global` `DomainInfo` row.
 
 ##### `async def discover_mds_domains(mgmt_name: str, execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, existing_domains: Sequence[DomainInfo], default_host: str | None = None, use_default_host_on_parse: bool = True, fallback_uid: bool = False, need_mdss_for_global: bool = False, now_fn: Callable[[], datetime] = utc_now, on_mds_ip: Callable[[str], None] | None = None, log: Any = logger) -> MdsDiscoveryResult`
 
 Execute bounded `show-domains` (with RBAC fallback) and `show-mdss` discovery.
+
+##### `def extract_mds_cluster_ips(domains: Sequence[DomainInfo], mds_ip_by_name: Mapping[str, str] | None = None) -> set[str]`
+
+Collect canonicalized MDS member IPs from `show-mdss` output and cached `DomainInfo.servers`.
+
+##### `def deduplicate_ha_mds_domains(domains: Sequence[DomainInfo], servers: Mapping[str, ServerEndpointConfig], *, mds_cluster_ips_by_mgmt: Mapping[str, set[str]] | None = None) -> tuple[list[DomainInfo], list[tuple[str, ...]]]`
+
+Deduplicate domains owned by HA MDS peer servers to each domain's active MDS owner.
 
 #### class `MdsDiscoveryResult`
 
@@ -3540,9 +3564,9 @@ Pure CIDR containment helpers and cache loaders for global and per-gateway netwo
 
 Return True if an enabled `TopologyNetworkExclusion` applies to the given gateway.
 
-##### `def is_interval_excluded(*, mgmt_name: str, domain_name: str, gateway_uid: str, gateway_name: str, ip_first_int: int, ip_last_int: int, exclusions: Sequence[TopologyNetworkExclusion], gateway_id: str = '', gateway_asset_id: str = '') -> bool`
+##### `def is_interval_excluded(*, mgmt_name: str, domain_name: str, gateway_uid: str, gateway_name: str, ip_first_int: int, ip_last_int: int, exclusions: Sequence[TopologyNetworkExclusion], ip_version: Literal[4, 6] = 4, gateway_id: str = '', gateway_asset_id: str = '') -> bool`
 
-Return True if `[ip_first_int, ip_last_int]` (excluding `0.0.0.0/0`) is contained in any active exclusion.
+Return True if `[ip_first_int, ip_last_int]` (excluding `0.0.0.0/0` and `::/0`) is contained in any active exclusion.
 
 ##### `def is_entry_excluded(entry: GatewayTopologyEntry, exclusions: Sequence[TopologyNetworkExclusion]) -> bool`
 
@@ -3710,17 +3734,21 @@ Extract a specific Virtual System slice from VSX bundle output, or return origin
 
 Extract and Base64-decode `responseMessage` / `responseError` from Check Point `run-script` / `show-task`.
 
-##### `def parse_ip_route_show(output: str) -> list[ParsedCliRoute]`
+##### `def parse_ip_route_show(output: str, *, default_ip_version: Literal[4, 6] | None = None, sync_ifs: set[str] | None = None) -> list[ParsedCliRoute]`
 
-Parse Linux/Gaia `ip -4 route show` output into `ParsedCliRoute` items (including multi-line ECMP).
+Parse Linux/Gaia `ip -4/-6 route show` output into `ParsedCliRoute` items (including multi-line ECMP).
 
-##### `def parse_clish_show_route(output: str) -> list[ParsedCliRoute]`
+##### `def parse_clish_show_route(output: str, *, default_ip_version: Literal[4, 6] | None = None, sync_ifs: set[str] | None = None) -> list[ParsedCliRoute]`
 
-Parse Gaia `clish -c "show route"` output into `ParsedCliRoute` items (including ECMP continuations).
+Parse Gaia `clish -c "show route"` and `show ipv6 route` output (including R81.20/R82+/gclish/ECMP).
+
+##### `def parse_clish_bgp_peers(output: str) -> list[dict[str, str]]`
+
+Parse Gaia `clish -c "show bgp peers"` output including wrapped two-line IPv6 peer rows.
 
 ##### `def parse_combined_cli_routes_with_status(stdout: str, *, max_routes: int | None = None, require_markers: bool = False) -> tuple[list[ParsedCliRoute], bool]`
 
-Parse combined `ip -4 route show` and `clish -c "show route"` stdout and report whether `max_routes` truncated any entry.
+Parse combined IPv4/IPv6 `ip route` and `clish` stdout and report whether `max_routes` truncated any entry.
 
 ##### `def parse_combined_cli_routes(stdout: str, *, max_routes: int | None = None) -> list[ParsedCliRoute]`
 
@@ -3756,42 +3784,34 @@ Route-collection bash script builders, argument formatting, VSX target resolutio
 
 ##### `def build_route_collection_script(vsid: int | None = None, vs_name: str | None = None, *, max_routes: int | None = None) -> str`
 
-Build a safe bash script for collecting IPv4 routes from Gaia OS or a VSX Virtual System context.
+Build a safe bash script for collecting IPv4 and IPv6 routes from Gaia OS or a VSX Virtual System context.
 
-When `vsid` is specified (`> 0`), switches context via `vsenv "$vsid" >/dev/null 2>&1 </dev/null`
-and verifies that `$FWDIR` contains `printf "CTX%05d" "$vsid"` before querying routes, redirecting
-stdin from `/dev/null` so nested loops or parent shells never lose stdin. When `vsid` is `None`
-but `vs_name` is set, dynamically resolves `vsid` via `vsx stat -l` on `VS0` and fails cleanly
-if the VSID cannot be resolved. When `max_routes` (`> 0`) is specified, caps CLI output lines via
-`awk` and skips `clish -c "show route"` on BGP full-view / large tables (`> 10000` kernel routes).
+When `vsid` is specified (`> 0`) or `vs_name` is set, sources `/etc/profile.d/CP.sh` and
+`/etc/profile.d/vsenv.sh` when readable, restores `vsenv 0` on exit, switches context via
+`vsenv "$vsid" >/dev/null 2>&1 </dev/null`, and verifies `$FWDIR` contains `CTX%05d` before
+collecting IPv4/IPv6 kernel routes and `clish` routes (preferring `clish` over `gclish`).
 
 ##### `def build_route_collection_repository_script(*, default_max_routes: int = DEFAULT_REPOSITORY_MAX_ROUTES, default_skip_threshold: int = DEFAULT_CLISH_SKIP_THRESHOLD) -> str`
 
 Build the canonical self-detecting bash script (`arodonata-collect-routes-v1`) for Check Point Script Repository.
 
-Execution modes:
-- Zero-argument (`$# -eq 0`): auto-detects VSX via `vsx stat -l </dev/null 2>/dev/null`.
-  - On VSX chassis: iterates all L3 Virtual Systems / Virtual Routers (`VSID > 0`, skipping Virtual Switches),
-    emitting a bundle delimited by `===ARODONATA_VSX_BUNDLE_START===` ... `===ARODONATA_VSX_BUNDLE_END===`
-    with per-VS markers `===ARODONATA_VS_START vsid=<id> name=<name>===` ... `===ARODONATA_VS_END===`
-    and isolating failed `vsenv` contexts with `===ARODONATA_VS_ERROR vsid=<id> name=<name> error=<err>===`.
-  - On non-VSX gateways: executes with built-in route limit (`default_max_routes`) and clish skip threshold.
-- Parameterized (`$# -gt 0`): preserves backward-compatible positional argument handling:
-  - `$1`: `max_routes` (digits-only; `0` or empty = unlimited)
-  - `$2`: `vsid` (digits-only; `0` or empty = host / non-VSX)
-  - `$3`: `vs_name` (optional Virtual System name resolved dynamically via `vsx stat -l` when `vsid=0`)
+Sources `/etc/profile.d/CP.sh` and `/etc/profile.d/vsenv.sh` when readable before detecting VSX.
+Iterates Virtual Systems without pipeline subshells around `vsenv` so `vsset $$ $VSID` mutates
+the active shell namespace, skips Virtual Switches (including `VSID 500`), restores `vsenv 0`
+on exit, and collects IPv4/IPv6 kernel and `clish` routes inside each L3 VS (`vsid >= 0`).
 
 ##### `def format_route_collection_repository_args(target: GatewayCliTarget, *, max_routes: int | None = None) -> str`
 
 Format safe positional `args` (`<max_routes> <vsid> [<vs_name>]`) for `arodonata-collect-routes-v1`.
 
-##### `def resolve_gateway_cli_targets(gateway_asset: Asset, all_assets: Sequence[Asset]) -> list[GatewayCliTarget]`
+##### `def resolve_gateway_cli_targets(gateway_asset: Asset, all_assets: Sequence[Asset], *, smo_mapping: Mapping[str, str] | None = None) -> list[GatewayCliTarget]`
 
-Resolve a policy-enforcing gateway, cluster, or VSX Virtual System into concrete CLI execution targets.
+Resolve a policy-enforcing gateway, cluster, or VSX/VSNext Virtual System into CLI execution targets.
 
-- `simple-gateway` -> `[gateway_asset]`
-- `simple-cluster` / `CpmiGatewayCluster` -> each `cluster-member` linked to the cluster (or the cluster itself if no members exist in cache)
-- `virtual-system` / `CpmiVsNetobj` / `CpmiVsClusterNetobj` -> the physical VSX parent (`VS0`) or its cluster members, carrying `vsid` and `vs_name`
+- `virtual_switch` -> `[]` (L2-only switch excluded from CLI route collection)
+- `simple-gateway` -> `[gateway_asset]` (or ElasticXL SMO chassis/members when mapped/discovered for VSNext VGW)
+- `simple-cluster` / `CpmiGatewayCluster` -> each `cluster-member` linked to the cluster
+- `virtual-system` / `CpmiVsNetobj` / `CpmiVsClusterNetobj` -> cross-domain physical VSX parent (`VS0`) or members
 
 #### class `AutoScriptModeResolver`
 
@@ -3824,16 +3844,17 @@ Release the in-flight probe slot if the prober exited before resolving.
 ```python
 @dataclass(frozen=True)
 ```
-Normalized IPv4 route entry parsed from `ip -4 route show` or `clish -c "show route"`.
+Normalized IPv4 or IPv6 route entry parsed from `ip` or `clish` output.
 
 ##### Fields / Class Variables
 
 ```python
-destination: ipaddress.IPv4Network
+destination: ipaddress.IPv4Network | ipaddress.IPv6Network
 interface_name: str
-nexthop: ipaddress.IPv4Address | None
+nexthop: ipaddress.IPv4Address | ipaddress.IPv6Address | None
 source_type: TopologySourceType
 protocol_label: str
+ip_version: Literal[4, 6] = 4
 ```
 ### `arodonata/core/services/topology/scoring.py`
 
@@ -6111,7 +6132,7 @@ updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(
 ```
 #### class `GatewayTopologyRecord(SQLModel)`
 
-Cached pre-expanded IPv4 topology interval behind a gateway interface in `arodonata_gateway_topology`.
+Cached pre-expanded IPv4/IPv6 topology interval behind a gateway interface in `arodonata_gateway_topology`.
 
 ##### Fields / Class Variables
 
@@ -6125,16 +6146,21 @@ gateway_uid: str = Field(index=True)
 gateway_name: str = Field(index=True)
 gateway_type: str = Field(default='simple-gateway')
 interface_name: str = Field(index=True)
+ip_version: int = Field(default=4, index=True)
 interface_ipv4: str | None = Field(default=None)
 interface_mask_length: int | None = Field(default=None)
+interface_ipv6: str | None = Field(default=None)
+interface_ipv6_mask_length: int | None = Field(default=None)
 topology_zone: str = Field(default='internal', index=True)
 leads_to_dmz: bool = Field(default=False)
 anti_spoofing_mode: str = Field(default='unknown')
 source_type: str = Field(default='interface_connected', index=True)
 source_ref: str = Field(default='')
 cidr_or_range: str = Field(default='')
-ip_first_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
-ip_last_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
+ip_first_hex: str = Field(default='', index=True)
+ip_last_hex: str = Field(default='', index=True)
+ip_first_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
+ip_last_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
 prefix_len: int = Field(default=32)
 updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
 ```
@@ -6163,7 +6189,7 @@ updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(
 ```
 #### class `TopologyNetworkExclusionRecord(SQLModel)`
 
-Persistent global or per-gateway IPv4 network exclusion in `arodonata_topology_network_exclusions`.
+Persistent global or per-gateway IPv4/IPv6 network exclusion in `arodonata_topology_network_exclusions`.
 
 ##### Fields / Class Variables
 
@@ -6174,9 +6200,12 @@ mgmt_name: str = Field(default='*', index=True)
 domain_name: str = Field(default='*', index=True)
 gateway_uid: str = Field(default='*', index=True)
 gateway_name: str = Field(default='', index=True)
+ip_version: int = Field(default=4, index=True)
 cidr_or_range: str = Field(index=True)
-ip_first_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
-ip_last_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
+ip_first_hex: str = Field(default='', index=True)
+ip_last_hex: str = Field(default='', index=True)
+ip_first_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
+ip_last_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
 enabled: bool = Field(default=True, index=True)
 comment: str = Field(default='')
 updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
@@ -9546,9 +9575,9 @@ Write UTF-8 text content to `path`, creating parent directories.
 
 Build a Check Point `show-task` JSON payload with Base64-encoded CLI stdout.
 
-##### `def make_cli_output(ip_routes: list[str], clish_routes: list[str] | None = None) -> str`
+##### `def make_cli_output(ip_routes: Sequence[str], clish_routes: Sequence[str] | None = None, *, ipv6_ip_routes: Sequence[str] | None = None, clish_ipv6_routes: Sequence[str] | None = None, cphaprob_lines: Sequence[str] | None = None) -> str`
 
-Render delimited `ip -4 route show` and optional `clish -c "show route"` CLI output.
+Render delimited `ip -4/-6 route show`, `clish`, and optional `cphaprob` CLI output.
 
 ##### `def make_internal_if(name: str, ip_addr: str) -> dict[str, Any]`
 
@@ -9647,9 +9676,9 @@ chassis2_vs_uids: list[str] = field(default_factory=list)
 
 Initialize `vsx stat -l` output buffer for VSX chassis `host_name`.
 
-###### `def append_vsx_stat(self, host_name: str, vs_id: int, vs_name: str) -> None`
+###### `def append_vsx_stat(self, host_name: str, vs_id: int, vs_name: str, *, vs_type: str = 'Virtual System') -> None`
 
-Append a Virtual System entry to `vsx stat -l` output for `host_name`.
+Append a Virtual System (or Virtual Switch) entry to `vsx stat -l` output for `host_name`.
 
 ###### `def add_gw(self, domain: str, gw: dict[str, Any], *, full_detail: dict[str, Any] | None = None) -> None`
 
