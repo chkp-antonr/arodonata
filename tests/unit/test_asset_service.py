@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -630,8 +631,8 @@ async def test_asset_service_reconcile_lock_timeout_empty_types_and_vsx_fallback
 
     # DA-017: child with stale remote parent_uid still links local parent by vsx_ref
     class _EmptyGenApi:
-        async def api_query(self, *args: Any, **kwargs: Any) -> ApiCallResult:
-            return ApiCallResult(success=True, data={"objects": []})
+        async def api_query(self, *args: Any, **kwargs: Any) -> ApiQueryResult:
+            return ApiQueryResult(success=True, objects=[])
 
     parent = Asset(
         id="m:d:vsx-local",
@@ -756,3 +757,89 @@ async def test_vsx_reconciliation_uses_formal_asset_cache_port_and_fails_closed_
     await svc_fail_closed._reconcile_cross_domain_vsx_for_mgmt("mds1")
     assert upsert_called is False
     assert any("update_assets_vsx_links" in w for w in warnings)
+
+
+@pytest.mark.spec("SCN-CACHE-028-1")
+async def test_vsx_generic_objects_fail_closed_and_pending_reconcile_marker(tmp_path: Path) -> None:
+    """SCN-CACHE-028-1: VSX generic query failures abort assets sync; busy reconcile lock persists pending marker."""
+    import contextlib
+
+    from arodonata.adapters.storage import DatabaseManager, SqlCacheAdapter, SqlLockAdapter
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.errors import LockAcquisitionError
+    from arodonata.core.models.domains import DomainInfo
+    from arodonata.core.services import DomainService, DomainSyncCoordinator
+
+    db = DatabaseManager(f"sqlite+aiosqlite:///{tmp_path / 'vsx_failclosed.db'}")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret", cache_ttl=3600)
+    await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d1", name="Corp", active_ip="10.1.0.1")])
+
+    # 1. Non-unsupported show-generic-objects failure causes assets sync status='failed'
+    class _FailingVsxApi(AssetFakeApi):
+        async def api_query(self, mgmt_name: str, command: str, **kwargs: Any) -> ApiQueryResult:
+            if command == "show-gateways-and-servers":
+                return ApiQueryResult(
+                    success=True,
+                    objects=[{"uid": "vsx-1", "name": "VSX_GW", "type": "CpmiVsxNetobj"}],
+                    total=1,
+                )
+            if command == "show-generic-objects":
+                payload = kwargs.get("payload") or {}
+                if payload.get("class-name") == "CpmiVsxClusterNetobj":
+                    return ApiQueryResult(
+                        success=False,
+                        code="generic_err_object_not_found",
+                        error_message="class unsupported",
+                    )
+                return ApiQueryResult(success=False, code="internal_server_error", error_message="500 backend down")
+            return await super().api_query(mgmt_name, command, **kwargs)
+
+    api = _FailingVsxApi()
+    dom_svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+    dom_svc.tracker.mark_refreshed("mds1")
+    coord = DomainSyncCoordinator(settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=dom_svc)
+    svc = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+
+    outcome = await svc.refresh_assets(mgmt_name="mds1", domains=["Corp"], mode="force")
+    assert "mds1:Corp" in outcome.failed_domains
+    st = await cache.get_sync_state("mds1", "Corp", "assets", "*")
+    assert st is None or st.status != "ok"
+
+    # 2. Busy lock on reconcile persists vsx_reconcile_pending, consumed on next refresh even if wrote_any=False
+    class _LockControl:
+        busy = True
+
+        @contextlib.asynccontextmanager
+        async def lock(self, lock_key: str, **_kw: Any) -> Any:
+            if self.busy and lock_key.startswith("vsx-reconcile:"):
+                raise LockAcquisitionError("lock busy", lock_key=lock_key)
+            yield "owner-1"
+
+    lock_ctl = _LockControl()
+    api2 = AssetFakeApi()
+    api2.gateways_by_domain["Corp"] = [
+        {"uid": "vsx-p1", "name": "VSX_PARENT", "type": "vsx-gateway"},
+        {"uid": "vs-c1", "name": "VS_CHILD", "type": "virtual-system", "main-ip-address": "10.9.9.1"},
+    ]
+    # Note: fake link via virtual-system-uids after initial write so cross-domain reconcile detects change
+    dom_svc2 = DomainService(settings=settings, api=api2, cache=cache, lock_port=lock_port)
+    dom_svc2.tracker.mark_refreshed("mds1")
+    coord2 = DomainSyncCoordinator(
+        settings=settings, api=api2, cache=cache, lock_port=lock_port, domain_service=dom_svc2
+    )
+    svc2 = AssetRefreshService(settings=settings, api=api2, cache=cache, coordinator=coord2, lock_port=lock_ctl)  # type: ignore[arg-type]
+
+    await svc2.refresh_assets(mgmt_name="mds1", domains=["Corp"], mode="force")
+    pending = await cache.get_sync_state("mds1", "__global__", "assets", "vsx_reconcile_pending")
+    assert pending is not None and pending.object_count == 1 and pending.status == "failed"
+
+    # Now free the lock and run smart refresh where Corp is already up-to-date (wrote_any=False) -> still reconciles!
+    lock_ctl.busy = False
+    outcome2 = await svc2.refresh_assets(mgmt_name="mds1", domains=["Corp"], mode="smart")
+    assert "mds1:Corp" in outcome2.skipped_domains
+    cleared = await cache.get_sync_state("mds1", "__global__", "assets", "vsx_reconcile_pending")
+    assert cleared is not None and cleared.object_count == 0 and cleared.status == "ok"
+    await db.close()

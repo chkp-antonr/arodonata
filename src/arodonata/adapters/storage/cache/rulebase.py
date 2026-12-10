@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
@@ -301,6 +301,20 @@ class RulebaseCacheMixin(SqlCacheBase):
 
         return c_access + c_nat + c_https + c_threat
 
+    async def _begin_snapshot_read(self, session: AsyncSession) -> None:
+        """Start a consistent read snapshot transaction across multi-table SELECT queries."""
+        if self._db.engine.dialect.name == "postgresql":
+            await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            return
+        conn = await session.connection()
+        if conn.dialect.name == "sqlite":
+            pool_conn = await conn.get_raw_connection()
+            driver_conn = getattr(pool_conn, "driver_connection", None)
+            in_tx = bool(getattr(driver_conn, "in_transaction", False)) if driver_conn is not None else False
+            if not in_tx:
+                await session.execute(text("BEGIN"))
+
     @traced
     async def get_domain_rulebase_packages(
         self,
@@ -310,6 +324,7 @@ class RulebaseCacheMixin(SqlCacheBase):
         """Load only `package_layers` and distinct NAT package stubs for `(mgmt_name, domain_name)` without loading rule tables."""
         span_attrs(mgmt_name=mgmt_name, domain=domain_name)
         async with self._db.session() as session:
+            await self._begin_snapshot_read(session)
             pkg_rows = (
                 (
                     await session.execute(
@@ -373,6 +388,7 @@ class RulebaseCacheMixin(SqlCacheBase):
         """Load the cached `DomainRulebaseSnapshot` for `(mgmt_name, domain_name)`."""
         span_attrs(mgmt_name=mgmt_name, domain=domain_name)
         async with self._db.session() as session:
+            await self._begin_snapshot_read(session)
             pkg_rows = (
                 (
                     await session.execute(

@@ -1095,10 +1095,12 @@ def compute_rule_diff(
     diffs: dict[str, FieldChange] = {}
     update_payload: dict[str, Any] = {}
 
-    new_name = desired.get("new_name") or desired.get("new-name")
-    if isinstance(new_name, str) and new_name.strip() and new_name.strip() != existing.name:
-        diffs["name"] = FieldChange(field="name", old_value=existing.name, new_value=new_name.strip())
-        update_payload["new-name"] = new_name.strip()
+    raw_new_name = desired.get("new_name") if "new_name" in desired else desired.get("new-name")
+    clean_new_name = raw_new_name.strip() if isinstance(raw_new_name, str) and raw_new_name.strip() else None
+    if clean_new_name is not None:
+        if clean_new_name != existing.name:
+            diffs["name"] = FieldChange(field="name", old_value=existing.name, new_value=clean_new_name)
+            update_payload["new-name"] = clean_new_name
     elif "name" in desired and desired["name"] is not None:
         req_name = str(desired["name"]).strip()
         if req_name and req_name != existing.name:

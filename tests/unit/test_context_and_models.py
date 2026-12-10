@@ -291,3 +291,45 @@ async def test_write_session_lifecycle_propagates_cancellation_and_discards_on_p
             ws3, api_call_fn=_api_call_presend_fail, logout_fn=_logout_cancel, domain="Corp", publish_on_exit=False
         ):
             pass
+
+
+@pytest.mark.spec("SCN-SESS-022-1")
+async def test_auth_context_identity_key_pbkdf2_and_evicted_error_omits_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-SESS-022-1: Password identity_key uses PBKDF2-HMAC-SHA256 and InvalidCredentialsError omits the digest."""
+    import hashlib
+    import hmac
+
+    from arodonata.adapters.checkpoint.session_credentials import resolve_auth_credentials
+    from arodonata.core.config import ArodonataSettings, ServerEndpointConfig
+    from arodonata.core.context import _AUTH_IDENTITY_HMAC_KEY
+    from arodonata.core.errors import InvalidCredentialsError
+
+    monkeypatch.delenv("ARODONATA_SID_CACHE_KEY", raising=False)
+    auth = AuthContext(username="alice", password="pw-alice", user_id="alice")
+    legacy_msg = b"credential|alice|alice|alice:pw-alice"
+    legacy_digest = hmac.new(_AUTH_IDENTITY_HMAC_KEY, legacy_msg, hashlib.sha256).hexdigest()[:24]
+    assert auth.identity_key.startswith("alice:")
+    assert len(auth.identity_key) == len("alice:") + 24
+    assert auth.identity_key != f"alice:{legacy_digest}"
+    assert auth.identity_key == AuthContext(username="alice", password="pw-alice", user_id="alice").identity_key
+
+    monkeypatch.setenv("ARODONATA_SID_CACHE_KEY", "install-secret-1")
+    peppered = auth.identity_key
+    assert peppered != f"alice:{legacy_digest}"
+
+    endpoint = ServerEndpointConfig(name="mds1", host="10.0.0.1", port=443)
+    with pytest.raises(InvalidCredentialsError) as exc_info:
+        await resolve_auth_credentials(
+            mgmt_name="mds1",
+            domain="Corp",
+            settings=ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k"),
+            endpoint=endpoint,
+            auth_provider=None,
+            evicted_identities={("mds1", peppered)},
+            explicit_auth=auth,
+        )
+    digest_suffix = peppered.split(":", 1)[1]
+    assert "alice" in str(exc_info.value)
+    assert digest_suffix not in str(exc_info.value)

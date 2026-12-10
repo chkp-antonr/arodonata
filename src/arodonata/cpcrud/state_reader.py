@@ -17,10 +17,11 @@ Implements `HybridStateReader`:
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from arodonata.core.errors import ServerIdentityError
-from arodonata.core.models.rulebase import RulebaseType
+from arodonata.core.models.rulebase import RulebaseSectionEntry, RulebaseType
 from arodonata.cpcrud._state_reader_common import (
     OBJECT_ITEM_TYPES,
     SERVICE_ITEM_TYPES,
@@ -93,6 +94,7 @@ class HybridStateReader(_ObjectLookupMixin, _ServiceLookupMixin):
                 seen_names.add(eff.name)
 
         seen_vrule_ids: set[int] = set()
+        sections: Sequence[RulebaseSectionEntry] | None = getattr(paged, "sections", None)
         for v_rule in virt_map.values():
             if id(v_rule) in seen_vrule_ids:
                 continue
@@ -107,47 +109,12 @@ class HybridStateReader(_ObjectLookupMixin, _ServiceLookupMixin):
             anchor = (anchor_map.get(f"uid:{v_rule.uid}") if v_rule.uid else None) or (
                 anchor_map.get(f"name:{v_rule.name}") if v_rule.name else None
             )
-            insert_idx: int | None = None
-            if isinstance(anchor, dict):
-                if "above" in anchor:
-                    target = str(anchor["above"])
-                    insert_idx = next(
-                        (i for i, r in enumerate(merged_rules) if r.uid == target or (r.name and r.name == target)),
-                        None,
-                    )
-                elif "below" in anchor:
-                    target = str(anchor["below"])
-                    found_i = next(
-                        (i for i, r in enumerate(merged_rules) if r.uid == target or (r.name and r.name == target)),
-                        None,
-                    )
-                    if found_i is not None:
-                        insert_idx = found_i + 1
-                elif "bottom" in anchor:
-                    sec_target = str(anchor["bottom"])
-                    sec_indices = [
-                        i
-                        for i, r in enumerate(merged_rules)
-                        if r.section_name == sec_target or r.section_uid == sec_target
-                    ]
-                    if sec_indices:
-                        last_i = sec_indices[-1]
-                        if is_cleanup_rule(merged_rules[last_i], obj_dict=paged.objects_dictionary):
-                            insert_idx = last_i
-                        else:
-                            insert_idx = last_i + 1
-                elif "top" in anchor:
-                    sec_target = str(anchor["top"])
-                    sec_indices = [
-                        i
-                        for i, r in enumerate(merged_rules)
-                        if r.section_name == sec_target or r.section_uid == sec_target
-                    ]
-                    insert_idx = sec_indices[0] if sec_indices else 0
-            elif isinstance(anchor, int) and not isinstance(anchor, bool):
-                insert_idx = max(0, min(anchor - 1, len(merged_rules)))
-            elif isinstance(anchor, str) and anchor.strip().lower() == "top":
-                insert_idx = 0
+            insert_idx = _resolve_virtual_insert_index(
+                anchor,
+                merged_rules,
+                sections=sections,
+                obj_dict=paged.objects_dictionary,
+            )
 
             if insert_idx is None:
                 insert_idx = len(merged_rules)
@@ -248,6 +215,100 @@ class HybridStateReader(_ObjectLookupMixin, _ServiceLookupMixin):
                 f"{res.error_message or res.error_code or f'HTTP {res.status_code}'}"
             )
         return res.data if isinstance(res.data, dict) else {}
+
+
+def _find_section_rule_indices(
+    sec_target: str,
+    merged_rules: Sequence[Any],
+    sections: Sequence[RulebaseSectionEntry] | None,
+) -> list[int]:
+    """Locate indices of rules belonging to section `sec_target` via rule fields or `sections` metadata."""
+    sec_indices = [i for i, r in enumerate(merged_rules) if r.section_name == sec_target or r.section_uid == sec_target]
+    if sec_indices or not sections:
+        return sec_indices
+    for sec in sections:
+        if sec.name == sec_target or sec.uid == sec_target:
+            uid_set = set(sec.rule_uids)
+            if uid_set:
+                return [i for i, r in enumerate(merged_rules) if r.uid in uid_set]
+            break
+    return []
+
+
+def _resolve_empty_section_anchor_index(
+    sec_target: str,
+    *,
+    merged_rules: Sequence[Any],
+    sections: Sequence[RulebaseSectionEntry] | None,
+    obj_dict: Mapping[str, Mapping[str, Any]] | None,
+) -> int | None:
+    """Resolve an insert index for a known empty section based on section ordering metadata."""
+    if not sections:
+        return None
+    sec_pos = next(
+        (idx for idx, sec in enumerate(sections) if sec.name == sec_target or sec.uid == sec_target),
+        None,
+    )
+    if sec_pos is None:
+        return None
+    # Insert right before the first rule of any subsequent non-empty section, or before cleanup rule.
+    later_ids = {s.uid for s in sections[sec_pos + 1 :] if s.uid} | {s.name for s in sections[sec_pos + 1 :] if s.name}
+    later_rule_uids = {uid for s in sections[sec_pos + 1 :] for uid in s.rule_uids}
+    for i, r in enumerate(merged_rules):
+        if r.section_uid in later_ids or r.section_name in later_ids or r.uid in later_rule_uids:
+            return i
+    if merged_rules and is_cleanup_rule(merged_rules[-1], obj_dict=obj_dict):
+        return len(merged_rules) - 1
+    return len(merged_rules)
+
+
+def _resolve_virtual_insert_index(
+    anchor: Any,
+    merged_rules: Sequence[Any],
+    *,
+    sections: Sequence[RulebaseSectionEntry] | None = None,
+    obj_dict: Mapping[str, Mapping[str, Any]] | None = None,
+) -> int | None:
+    """Resolve insertion index in `merged_rules` for a virtually planned rule placement anchor."""
+    if isinstance(anchor, dict):
+        if "above" in anchor:
+            target = str(anchor["above"])
+            return next(
+                (i for i, r in enumerate(merged_rules) if r.uid == target or (r.name and r.name == target)),
+                None,
+            )
+        if "below" in anchor:
+            target = str(anchor["below"])
+            found_i = next(
+                (i for i, r in enumerate(merged_rules) if r.uid == target or (r.name and r.name == target)),
+                None,
+            )
+            return found_i + 1 if found_i is not None else None
+        if "bottom" in anchor:
+            sec_target = str(anchor["bottom"])
+            sec_indices = _find_section_rule_indices(sec_target, merged_rules, sections)
+            if sec_indices:
+                last_i = sec_indices[-1]
+                if is_cleanup_rule(merged_rules[last_i], obj_dict=obj_dict):
+                    return last_i
+                return last_i + 1
+            return _resolve_empty_section_anchor_index(
+                sec_target, merged_rules=merged_rules, sections=sections, obj_dict=obj_dict
+            )
+        if "top" in anchor:
+            sec_target = str(anchor["top"])
+            sec_indices = _find_section_rule_indices(sec_target, merged_rules, sections)
+            if sec_indices:
+                return sec_indices[0]
+            empty_idx = _resolve_empty_section_anchor_index(
+                sec_target, merged_rules=merged_rules, sections=sections, obj_dict=obj_dict
+            )
+            return empty_idx if empty_idx is not None else 0
+    elif isinstance(anchor, int) and not isinstance(anchor, bool):
+        return max(0, min(anchor - 1, len(merged_rules)))
+    elif isinstance(anchor, str) and anchor.strip().lower() == "top":
+        return 0
+    return None
 
 
 __all__ = [

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -2079,9 +2080,10 @@ async def test_public_method_wrappers_preserve_monkeypatch_consistency(
             return await orig_snap(mgmt_name, domain_name, **kwargs)
 
         monkeypatch.setattr(client.rulebase_source, "ensure_and_load_snapshot", _spy_snap)
-        await client.rulebase_source._ensure_and_load_snapshot("mds1", "Corp")
+        await client.rulebase_source.ensure_and_load_snapshot("mds1", "Corp")
         await client.rulebase_source.locate_rules("mds1", "Corp", cache_mode="cache")
         assert snap_calls == ["mds1:Corp", "mds1:Corp"]
+        assert not hasattr(client.rulebase_source, "_ensure_and_load_snapshot")
 
         mode_calls: list[str] = []
 
@@ -4069,5 +4071,111 @@ async def test_staged_cancellation_clears_inflight_key_and_live_show_object_uses
                 assert retry_res["published"] is True
             finally:
                 client.cpcrud.publish_staged_session = orig_pub_staged  # type: ignore[method-assign]
+
+        # SCN-CPCRUD-030-3: cpcrud_apply rejects retry_remaining > 0 alongside no_publish=True
+        bad_retry = await server.call_tool(
+            "cpcrud_apply",
+            {"plan": plan_res, "no_publish": True, "retry_remaining": 1},
+        )
+        assert bad_retry.is_error is True
+        assert "no_publish" in _get_tool_text(bad_retry)
     finally:
         await client.close()
+
+
+@pytest.mark.spec("SCN-MCP-023-1")
+@pytest.mark.asyncio
+async def test_staged_registry_lock_cancellation_and_eviction_loop_shielded(tmp_path: Path) -> None:
+    """SCN-MCP-023-1: StagedSessionRegistry shields batch discard on lock cancellation and mid-eviction cancellation."""
+    import asyncio
+
+    from arodonata.cpcrud.models import StagedSessionInfo
+    from arodonata.mcp.tools._cpcrud_registry import PlanStore, StagedSessionRegistry
+
+    registry = StagedSessionRegistry(max_entries=2)
+    discarded_uids: list[str] = []
+    first_discard_entered = asyncio.Event()
+    allow_first_discard = asyncio.Event()
+
+    class _FakeCpcrud:
+        async def discard_staged_session(
+            self,
+            _m: str,
+            _d: str,
+            *,
+            session_uid: str,
+            sid: str | None = None,
+            server_ip: str | None = None,
+            force_disconnect: bool = False,
+        ) -> Any:
+            _ = (sid, server_ip, force_disconnect)
+            if session_uid == "ev-1":
+                first_discard_entered.set()
+                await allow_first_discard.wait()
+            discarded_uids.append(session_uid)
+            return ApiCallResult(success=True, data={})
+
+    class _FakeCache:
+        async def list_sids(self, **_kw: Any) -> list[Any]:
+            return []
+
+    class _FakeClient:
+        cpcrud = _FakeCpcrud()
+        cache = _FakeCache()
+
+    fake_client = _FakeClient()
+
+    # 1. Pre-populate 2 staged entries so inserting 2 new ones triggers 2 evictions
+    for suid in ("ev-1", "ev-2"):
+        registry.sessions[("caller-1", "mds1", "Corp", suid)] = StagedSessionInfo(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            sid=f"sid-{suid}",
+            server_ip="10.0.0.1",
+            session_uid=suid,
+            owner_key="caller-1",
+        )
+
+    new_batch = [
+        StagedSessionInfo(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            sid=f"sid-{suid}",
+            server_ip="10.0.0.1",
+            session_uid=suid,
+            owner_key="caller-1",
+        )
+        for suid in ("new-1", "new-2")
+    ]
+
+    # Cancel caller mid-eviction loop while ev-1 discard is running -> BOTH ev-1 AND ev-2 finish discarding!
+    task_ev = asyncio.create_task(registry.store_batch(fake_client, "caller-1", new_batch))  # type: ignore[arg-type]
+    await first_discard_entered.wait()
+    task_ev.cancel()
+    allow_first_discard.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task_ev
+    # Give shielded loop a turn to complete ev-2 discard
+    await asyncio.sleep(0.05)
+    assert discarded_uids == ["ev-1", "ev-2"]
+
+    # 2. Cancelled while waiting on registry.lock -> newly created batch sessions are still discarded!
+    discarded_uids.clear()
+    cancel_batch = [
+        StagedSessionInfo(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            sid="sid-c1",
+            server_ip="10.0.0.1",
+            session_uid="c-1",
+            owner_key="caller-1",
+        )
+    ]
+    async with registry.lock:
+        task_lock = asyncio.create_task(registry.store_batch(fake_client, "caller-1", cancel_batch))  # type: ignore[arg-type]
+        await asyncio.sleep(0.01)
+        task_lock.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_lock
+    assert discarded_uids == ["c-1"]
+    assert isinstance(PlanStore(), PlanStore)

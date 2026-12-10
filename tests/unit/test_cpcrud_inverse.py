@@ -658,8 +658,9 @@ def test_inverse_restores_empty_description_and_additional_categories_on_update(
     )
     plan = Plan(actions=[act])
     inv = build_inverse_template(plan)
-    assert len(inv["objects"]) == 1
-    rev = inv["objects"][0]
+    assert "objects" not in inv
+    assert len(inv["operations"]) == 1
+    rev = inv["operations"][0]
     assert rev["operation"] == "set"
     assert rev["description"] == ""
     assert rev["additional-categories"] == []
@@ -716,7 +717,8 @@ def test_inverse_preserves_ipv6_network_and_range_fields() -> None:
 
     inv = build_inverse_template(plan)
     assert validate_template(inv) == []
-    by_type = {op["type"]: op for op in inv["objects"]}
+    assert "objects" not in inv
+    by_type = {op["type"]: op for op in inv["operations"]}
     assert by_type["network"]["subnet6"] == "2001:db8:1::"
     assert by_type["network"]["mask-length6"] == 48
     assert by_type["address-range"]["ipv6-address-first"] == "2001:db8::1"

@@ -134,3 +134,37 @@ def test_sse_event_encode_strips_control_chars_and_redacts_sids() -> None:
     assert "secret-sid-456" not in wire
     assert REDACTED_PLACEHOLDER in lines[0]
     assert REDACTED_PLACEHOLDER in lines[1]
+
+
+@pytest.mark.spec("SCN-CLIENT-023-3")
+def test_sse_encode_escapes_unicode_separators_and_redacts_custom_scalars() -> None:
+    """SCN-CLIENT-023-3: SSEEvent.encode emits single-line ASCII JSON and redacts custom scalars."""
+    from arodonata.core.errors import sanitize_mapping
+
+    class _CustomObj:
+        def __str__(self) -> str:
+            return "obj sid=custom-secret-sid-123"
+
+    ev = SSEEvent(
+        event="progress",
+        data={
+            "msg": "line1\u2028forged: event\u2029next\u0085x",
+            "obj": _CustomObj(),
+            "count": 42,
+        },
+    )
+    wire = ev.encode()
+    lines = wire.rstrip("\n").split("\n")
+    assert len(lines) == 2
+    assert lines[1].startswith("data: ")
+    assert "\u2028" not in lines[1]
+    assert "\u2029" not in lines[1]
+    assert "\u0085" not in lines[1]
+    assert "custom-secret-sid-123" not in lines[1]
+    assert REDACTED_PLACEHOLDER in lines[1]
+
+    sanitized = sanitize_mapping({"o": _CustomObj(), "n": 7, "ok": True})
+    assert sanitized["n"] == 7
+    assert sanitized["ok"] is True
+    assert "custom-secret-sid-123" not in str(sanitized["o"])
+    assert REDACTED_PLACEHOLDER in str(sanitized["o"])

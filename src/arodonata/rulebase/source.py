@@ -239,22 +239,6 @@ class CachedRulebaseSource:
             age = max(0.0, (self._now() - st.synced_at).total_seconds())
         return snapshot, st.last_session_uid, st.last_published_at, st.status, age
 
-    async def _ensure_and_load_snapshot(
-        self,
-        mgmt_name: str,
-        domain_name: str,
-        *,
-        cache_mode: CacheMode = "cache",
-        cache_ttl: float | None = None,
-    ) -> tuple[DomainRulebaseSnapshot, str | None, datetime | None, SyncStatus, float | None]:
-        """Forwarding wrapper preserving `_ensure_and_load_snapshot` compatibility with `ensure_and_load_snapshot`."""
-        return await self.ensure_and_load_snapshot(
-            mgmt_name,
-            domain_name,
-            cache_mode=cache_mode,
-            cache_ttl=cache_ttl,
-        )
-
     async def _ensure_and_load_package_snapshot(
         self,
         mgmt_name: str,

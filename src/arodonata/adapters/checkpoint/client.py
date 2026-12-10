@@ -143,15 +143,17 @@ class AMgmtClient:
             )
             self._owns_engine = self._db.owns_engine
 
-        self._cache: CachePort = cache if cache is not None else SqlCacheAdapter(self._db)
+        self._cache: CachePort = (
+            cache
+            if cache is not None
+            else SqlCacheAdapter(
+                self._db,
+                sid_cache_encryption_key=self._settings.sid_cache_encryption_key,
+            )
+        )
         self._lock_port: LockPort = lock_port if lock_port is not None else SqlLockAdapter(self._db)
 
-        self._trust_policy = trust_policy or TrustPolicy(
-            mode=self._settings.tls_trust,
-            known_hosts_path=self._settings.tls_known_hosts_path,
-            pinned_fingerprints=self._settings.tls_fingerprints,
-            default_port=self._settings.mgmt_port,
-        )
+        self._trust_policy = trust_policy or TrustPolicy.from_settings(self._settings)
         if transport is not None:
             self._transport = transport
             self._connection_pool = connection_pool or transport.connection_pool
@@ -493,7 +495,7 @@ class AMgmtClient:
         ctx.raw_target_ip = refreshed.active_ip
         ctx.tls_identity_host = pinned.tls_identity_host
         if ctx.using_cached_sid:
-            await self._cache.evict_sid(mgmt_name, dom_key, auth_identity=ctx.active_auth_identity)
+            await self._login_coordinator.evict_cached_sid(mgmt_name, dom_key, auth_identity=ctx.active_auth_identity)
             new_sid, ro_ip = await self._login_coordinator.get_readonly_session(
                 mgmt_name,
                 domain,
@@ -526,7 +528,7 @@ class AMgmtClient:
     ) -> ApiCallResult:
         """Evict expired cached RO SID, re-login, re-resolve target/MDS IPs + TLS identity, and retry once."""
         endpoint = self._login_coordinator.get_server_endpoint(mgmt_name)
-        await self._cache.evict_sid(mgmt_name, dom_key, auth_identity=ctx.active_auth_identity)
+        await self._login_coordinator.evict_cached_sid(mgmt_name, dom_key, auth_identity=ctx.active_auth_identity)
         new_sid, ro_ip = await self._login_coordinator.get_readonly_session(
             mgmt_name,
             domain,
@@ -553,7 +555,7 @@ class AMgmtClient:
         res: ApiCallResult,
         clean_cmd: str,
         wait_for_task: bool,
-        timeout: float | None,
+        task_timeout: float | None,
         ctx: _ResolvedCallSession,
     ) -> ApiCallResult:
         """Poll asynchronous Check Point tasks via `TaskWaiter` when `wait_for_task=True`."""
@@ -584,7 +586,7 @@ class AMgmtClient:
         return await self._task_waiter.wait_for_tasks(
             task_ids,
             _poll_show_task,
-            timeout=timeout if timeout is not None else self._settings.task_timeout,
+            timeout=task_timeout if task_timeout is not None else self._settings.task_timeout,
             initial_result=res,
             known_sids=[ctx.active_sid] if ctx.active_sid else None,
         )
@@ -601,6 +603,7 @@ class AMgmtClient:
         server_ip: str | None = None,
         wait_for_task: bool = True,
         timeout: float | None = None,
+        task_timeout: float | None = None,
     ) -> ApiCallResult:
         """Execute a single Check Point Management API command (`/web_api/<command>`).
 
@@ -701,9 +704,9 @@ class AMgmtClient:
 
         # If keepalive returned success=False, evict immediately from sid_cache
         if clean_cmd == "keepalive" and not res.success and ctx.using_cached_sid:
-            await self._cache.evict_sid(mgmt_name, dom_key, auth_identity=ctx.active_auth_identity)
+            await self._login_coordinator.evict_cached_sid(mgmt_name, dom_key, auth_identity=ctx.active_auth_identity)
 
-        res = await self._poll_task_if_needed(res, clean_cmd, wait_for_task, timeout, ctx)
+        res = await self._poll_task_if_needed(res, clean_cmd, wait_for_task, task_timeout, ctx)
 
         # Update WriteSession overlay on mutation commands
         if ctx.active_ws is not None and (sid is None or sid == ctx.active_ws.sid):

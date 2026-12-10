@@ -617,9 +617,16 @@ async def _collect_gateway_routes_impl(
                 node_errors.append(redact_sid(raw_node_err, known_sids=known_sids) if known_sids else raw_node_err)
                 continue
             raw_stdout = cli_res.stdout
+            if not target.vs_name and "===ARODONATA_IP_ROUTE_START===" not in raw_stdout:
+                node_error_codes.append("route_output_malformed")
+                node_errors.append(
+                    f"{target.node_name}: route_output_malformed (missing ===ARODONATA_IP_ROUTE_START=== marker)"
+                )
+                continue
             parsed_routes, was_truncated = parse_combined_cli_routes_with_status(
                 raw_stdout,
                 max_routes=max_routes,
+                require_markers=not target.vs_name,
             )
             if was_truncated:
                 truncation_warnings.append(

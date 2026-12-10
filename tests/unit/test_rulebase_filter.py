@@ -286,3 +286,60 @@ def test_rulebase_filter_icmp_and_icmp6_protocol_and_type_tokens() -> None:
     # Unqualified icmp6/128 also resolves via service catalog
     res_unq_icmp6 = filter_numbered_rulebase(access_pkg, filter_query="icmp6/128", objects=objects, services=services)
     assert [r.uid for r in res_unq_icmp6.rules] == ["r-v6-host", "r-v6-grp"]
+
+
+@pytest.mark.spec("SCN-RULE-016-2")
+def test_cpcrud_export_rejects_missing_nat_package_and_skips_or_rejects_placeholder() -> None:
+    """SCN-RULE-016-2: rule_to_cpcrud_operation rejects empty NAT package & place-holder rules; filter skips place-holders."""
+    from arodonata.core.errors import ValidationError
+    from arodonata.core.models.rulebase import AccessRuleEntry, NatRuleEntry
+    from arodonata.rulebase.filter import filter_numbered_rulebase, rule_to_cpcrud_operation
+    from arodonata.rulebase.models import NumberedLayerRulebase, NumberedRule
+
+    missing_pkg_nat = NatRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        package_uid="",
+        package_name="",
+        uid="nat-missing-pkg",
+        position=1,
+    )
+    with pytest.raises(ValidationError, match="package metadata"):
+        rule_to_cpcrud_operation(missing_pkg_nat)
+
+    ph_rule = AccessRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Global",
+        layer_uid="l-glob",
+        layer_name="GlobalNet",
+        uid="r-ph",
+        rule_type="place-holder",
+        name="Global Placeholder",
+        position=1,
+    )
+    with pytest.raises(ValidationError, match="placeholder"):
+        rule_to_cpcrud_operation(ph_rule)
+
+    numbered_ph = NumberedRule.from_access_entry(ph_rule, rule_number="1")
+    numbered_ok = NumberedRule(
+        uid="r-real",
+        name="AllowHTTP",
+        rule_number="2",
+        position=2,
+        rulebase_type="access",
+        layer_uid="l-glob",
+        layer_name="GlobalNet",
+        action="Accept",
+    )
+    rb = NumberedLayerRulebase(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layer_uid="l-glob",
+        layer_name="GlobalNet",
+        rulebase_type="access",
+        rules=[numbered_ph, numbered_ok],
+        flat_rules=[numbered_ph, numbered_ok],
+    )
+    filtered = filter_numbered_rulebase(rb, output_format="cpcrud")
+    assert len(filtered.raw_items) == 1
+    assert filtered.raw_items[0]["uid"] == "r-real"

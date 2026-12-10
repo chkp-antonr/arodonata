@@ -148,12 +148,7 @@ class ApiTransport:
     ) -> None:
         self._settings = settings or ArodonataSettings()
         self._max_response_bytes = max(1024, int(getattr(self._settings, "max_response_bytes", 67_108_864)))
-        self._trust_policy = trust_policy or TrustPolicy(
-            mode=self._settings.tls_trust,
-            known_hosts_path=self._settings.tls_known_hosts_path,
-            pinned_fingerprints=self._settings.tls_fingerprints,
-            default_port=self._settings.mgmt_port,
-        )
+        self._trust_policy = trust_policy or TrustPolicy.from_settings(self._settings)
         self._pool = connection_pool or VerifiedConnectionPool(
             max_idle_seconds=KEEPALIVE_IDLE_LIMIT_SECONDS,
         )
@@ -296,7 +291,7 @@ class ApiTransport:
         verified_fp = pooled_entry.fingerprint if pooled_entry is not None else ""
         if pooled_entry is not None and tls_identity_host is not None:
             try:
-                self._trust_policy.verify_fingerprint(
+                await self._trust_policy.verify_fingerprint_async(
                     host,
                     port,
                     pooled_entry.fingerprint,
@@ -331,7 +326,7 @@ class ApiTransport:
                     request_sent=False,
                     known_sids=known_sids,
                 ) from exc
-            verified_fp = self._trust_policy.verify_der(
+            verified_fp = await self._trust_policy.verify_der_async(
                 host,
                 port,
                 der_cert,
@@ -351,82 +346,34 @@ class ApiTransport:
                 read_timeout=read_timeout,
                 reused_entry=pooled_entry,
             )
-        except (ServerIdentityError, ApiTimeoutError, TransportError):
+        except Exception as exc:
             if pooled_entry is not None:
                 pooled_entry.close()
-            raise
-        except aiohttp.ClientPayloadError as exc:
-            if pooled_entry is not None:
-                pooled_entry.close()
-            self._pool.close_host(host, port)
-            raise TransportError(
-                f"HTTP response payload truncated on {host}:{port} during {command!r}: "
-                f"{redact_sid(str(exc), known_sids)}. Request was NOT re-sent.",
-                phase="read",
-                request_sent=True,
-                retryable_readonly_read=True,
-                known_sids=known_sids,
-            ) from exc
-        except (ConnectionResetError, aiohttp.ServerDisconnectedError) as exc:
-            if pooled_entry is not None:
-                pooled_entry.close()
-            self._pool.close_host(host, port)
-            raise TransportError(
-                f"Connection to {host}:{port} failed during {command!r} ({type(exc).__name__}: {exc}). "
-                "Request was NOT re-sent.",
-                phase="post-send",
-                request_sent=True,
-                retryable_readonly_read=True,
-                known_sids=known_sids,
-            ) from exc
-        except BrokenPipeError as exc:
-            if pooled_entry is not None:
-                pooled_entry.close()
-            self._pool.close_host(host, port)
-            raise TransportError(
-                f"Connection to {host}:{port} failed during {command!r} ({type(exc).__name__}: {exc}). "
-                "Request was NOT re-sent.",
-                phase="post-send",
-                request_sent=True,
-                retryable_readonly_read=False,
-                known_sids=known_sids,
-            ) from exc
-        except TimeoutError as exc:
-            if pooled_entry is not None:
-                pooled_entry.close()
-            self._pool.close_host(host, port)
-            raise ApiTimeoutError(
-                f"Socket read timed out after {read_timeout}s waiting for {command!r} from {host}:{port}. "
-                "Warning: the command may still have run on the server; request was NOT re-sent.",
-                phase="read",
-                request_sent=True,
+            mapped = self._map_transport_exception(
+                exc,
                 host=host,
                 port=port,
                 command=command,
+                connect_timeout=connect_timeout,
+                read_timeout=read_timeout,
                 known_sids=known_sids,
-            ) from exc
-        except OSError as exc:
-            if pooled_entry is not None:
-                pooled_entry.close()
-            self._pool.close_host(host, port)
-            raise TransportError(
-                f"Transport error communicating with {host}:{port} on {command!r}: {exc}",
-                phase="post-send",
-                request_sent=True,
-                retryable_readonly_read=False,
-                known_sids=known_sids,
-            ) from exc
+            )
+            if mapped is exc:
+                raise
+            raise mapped from exc
 
         if 300 <= raw_resp.status < 400:
             if pooled_entry is not None:
                 pooled_entry.close()
             if new_entry is not None:
                 new_entry.close()
+            self._pool.close_host(host, port)
             raise TransportError(
                 f"Unexpected HTTP redirect (status {raw_resp.status}) from {host}:{port} on {command!r}. "
                 "Redirects are forbidden.",
                 phase="post-send",
                 request_sent=True,
+                retryable_readonly_read=False,
                 known_sids=known_sids,
             )
 
@@ -462,6 +409,106 @@ class ApiTransport:
             session_scope=session_scope,
         )
         return _parse_cp_json_response(raw_resp.status, raw_resp.body)
+
+    def _map_transport_exception(
+        self,
+        exc: Exception,
+        *,
+        host: str,
+        port: int,
+        command: str,
+        connect_timeout: float,
+        read_timeout: float,
+        known_sids: tuple[str, ...] | None,
+    ) -> Exception:
+        """Map raw socket/aiohttp exceptions consistently across aiohttp and custom-sender paths."""
+        if isinstance(exc, (ServerIdentityError, ApiTimeoutError, TransportError, ConfigurationError)):
+            return exc
+        if isinstance(exc, aiohttp.ConnectionTimeoutError):
+            return ApiTimeoutError(
+                f"TCP/TLS connection to {host}:{port} timed out after {connect_timeout}s during 'connect' phase.",
+                phase="connect",
+                request_sent=False,
+                host=host,
+                port=port,
+                command=command,
+                known_sids=known_sids,
+            )
+        if isinstance(exc, (aiohttp.SocketTimeoutError, aiohttp.ServerTimeoutError, TimeoutError)):
+            self._pool.close_host(host, port)
+            return ApiTimeoutError(
+                f"Socket read timed out after {read_timeout}s waiting for {command!r} from {host}:{port}. "
+                "Warning: the command may still have run on the server; request was NOT re-sent.",
+                phase="read",
+                request_sent=True,
+                host=host,
+                port=port,
+                command=command,
+                known_sids=known_sids,
+            )
+        if isinstance(exc, aiohttp.ClientConnectorError):
+            os_err = getattr(exc, "os_error", None)
+            if isinstance(os_err, ServerIdentityError):
+                return os_err
+            if isinstance(os_err, TimeoutError):
+                return ApiTimeoutError(
+                    f"TCP/TLS connection to {host}:{port} timed out after {connect_timeout}s during 'connect' phase.",
+                    phase="connect",
+                    request_sent=False,
+                    host=host,
+                    port=port,
+                    command=command,
+                    known_sids=known_sids,
+                )
+            return TransportError(
+                f"Failed to connect to {host}:{port} for {command!r}: {redact_sid(str(exc), known_sids)}",
+                phase="connect",
+                request_sent=False,
+                known_sids=known_sids,
+            )
+        if isinstance(exc, aiohttp.ClientPayloadError):
+            self._pool.close_host(host, port)
+            return TransportError(
+                f"HTTP response payload truncated on {host}:{port} during {command!r}: "
+                f"{redact_sid(str(exc), known_sids)}. Request was NOT re-sent.",
+                phase="read",
+                request_sent=True,
+                retryable_readonly_read=True,
+                known_sids=known_sids,
+            )
+        if isinstance(exc, (ConnectionResetError, aiohttp.ServerDisconnectedError)):
+            self._pool.close_host(host, port)
+            return TransportError(
+                f"Connection reset or closed by peer {host}:{port} during {command!r}: "
+                f"{redact_sid(str(exc), known_sids)}. Request was NOT re-sent.",
+                phase="post-send",
+                request_sent=True,
+                retryable_readonly_read=True,
+                known_sids=known_sids,
+            )
+        if isinstance(exc, (BrokenPipeError, aiohttp.ClientOSError)):
+            self._pool.close_host(host, port)
+            is_conn_reset = isinstance(exc, aiohttp.ClientOSError) and (
+                getattr(exc, "errno", None) == errno.ECONNRESET or isinstance(exc.__cause__, ConnectionResetError)
+            )
+            return TransportError(
+                f"Connection reset or closed by peer {host}:{port} during {command!r}: "
+                f"{redact_sid(str(exc), known_sids)}. Request was NOT re-sent.",
+                phase="post-send",
+                request_sent=True,
+                retryable_readonly_read=is_conn_reset,
+                known_sids=known_sids,
+            )
+        if isinstance(exc, (aiohttp.ClientError, OSError)):
+            self._pool.close_host(host, port)
+            return TransportError(
+                f"HTTP transport error on {host}:{port} during {command!r}: {redact_sid(str(exc), known_sids)}",
+                phase="post-send",
+                request_sent=True,
+                retryable_readonly_read=False,
+                known_sids=known_sids,
+            )
+        return exc
 
     def _abort_oversize_response(
         self,
@@ -579,92 +626,19 @@ class ApiTransport:
                             )
                         chunks.append(chunk)
                     raw_body = b"".join(chunks)
-        except ServerIdentityError:
-            raise
-        except aiohttp.ConnectionTimeoutError as exc:
-            raise ApiTimeoutError(
-                f"TCP/TLS connection to {host}:{port} timed out after {connect_timeout}s during 'connect' phase.",
-                phase="connect",
-                request_sent=False,
+        except Exception as exc:
+            mapped = self._map_transport_exception(
+                exc,
                 host=host,
                 port=port,
                 command=command,
+                connect_timeout=connect_timeout,
+                read_timeout=read_timeout,
                 known_sids=known_sids,
-            ) from exc
-        except (aiohttp.SocketTimeoutError, aiohttp.ServerTimeoutError, TimeoutError) as exc:
-            self._pool.close_host(host, port)
-            raise ApiTimeoutError(
-                f"Socket read timed out after {read_timeout}s waiting for {command!r} from {host}:{port}. "
-                "Warning: the command may still have run on the server; request was NOT re-sent.",
-                phase="read",
-                request_sent=True,
-                host=host,
-                port=port,
-                command=command,
-                known_sids=known_sids,
-            ) from exc
-        except aiohttp.ClientConnectorError as exc:
-            os_err = getattr(exc, "os_error", None)
-            if isinstance(os_err, ServerIdentityError):
-                raise os_err from exc
-            if isinstance(os_err, TimeoutError):
-                raise ApiTimeoutError(
-                    f"TCP/TLS connection to {host}:{port} timed out after {connect_timeout}s during 'connect' phase.",
-                    phase="connect",
-                    request_sent=False,
-                    host=host,
-                    port=port,
-                    command=command,
-                    known_sids=known_sids,
-                ) from exc
-            raise TransportError(
-                f"Failed to connect to {host}:{port} for {command!r}: {redact_sid(str(exc), known_sids)}",
-                phase="connect",
-                request_sent=False,
-                known_sids=known_sids,
-            ) from exc
-        except aiohttp.ClientPayloadError as exc:
-            self._pool.close_host(host, port)
-            raise TransportError(
-                f"HTTP response payload truncated on {host}:{port} during {command!r}: "
-                f"{redact_sid(str(exc), known_sids)}",
-                phase="read",
-                request_sent=True,
-                retryable_readonly_read=True,
-                known_sids=known_sids,
-            ) from exc
-        except (ConnectionResetError, aiohttp.ServerDisconnectedError) as exc:
-            self._pool.close_host(host, port)
-            raise TransportError(
-                f"Connection reset or closed by peer {host}:{port} during {command!r}: "
-                f"{redact_sid(str(exc), known_sids)}. Request was NOT re-sent.",
-                phase="post-send",
-                request_sent=True,
-                retryable_readonly_read=True,
-                known_sids=known_sids,
-            ) from exc
-        except (BrokenPipeError, aiohttp.ClientOSError) as exc:
-            self._pool.close_host(host, port)
-            is_conn_reset = isinstance(exc, aiohttp.ClientOSError) and (
-                getattr(exc, "errno", None) == errno.ECONNRESET or isinstance(exc.__cause__, ConnectionResetError)
             )
-            raise TransportError(
-                f"Connection reset or closed by peer {host}:{port} during {command!r}: "
-                f"{redact_sid(str(exc), known_sids)}. Request was NOT re-sent.",
-                phase="post-send",
-                request_sent=True,
-                retryable_readonly_read=is_conn_reset,
-                known_sids=known_sids,
-            ) from exc
-        except aiohttp.ClientError as exc:
-            self._pool.close_host(host, port)
-            raise TransportError(
-                f"HTTP transport error on {host}:{port} during {command!r}: {redact_sid(str(exc), known_sids)}",
-                phase="post-send",
-                request_sent=True,
-                retryable_readonly_read=False,
-                known_sids=known_sids,
-            ) from exc
+            if mapped is exc:
+                raise
+            raise mapped from exc
         finally:
             if pool_ctx_token is not None:
                 _transport_pool_ctx.reset(pool_ctx_token)

@@ -982,3 +982,50 @@ async def test_refresh_package_rulebase_missing_package_fails_closed_without_sta
         assert all("Typo_Nonexistent_Pkg" not in st.item_type for st in all_states)
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-RULE-016-1")
+@pytest.mark.asyncio
+async def test_collector_and_refresh_record_rbac_partial_last_error_notice() -> None:
+    """SCN-RULE-016-1: RBAC-denied rulebase listing commands record `rbac_partial:` in DomainSyncState.last_error with status='ok'."""
+    from arodonata.core.models.common import ApiCallResult, ApiQueryResult
+
+    db = DatabaseManager(engine="sqlite+aiosqlite:///:memory:")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+
+    class _RbacPartialApi:
+        async def api_call(self, _m: str, cmd: str, _p: Any = None, **_kw: Any) -> ApiCallResult:
+            if cmd == "show-last-published-session":
+                return ApiCallResult(success=True, data={"uid": "sess-rbac", "publish-time": {"posix": 1700000000000}})
+            if cmd == "show-session":
+                return ApiCallResult(success=True, data={"locks": 0, "changes": 0})
+            return ApiCallResult(success=True, data={})
+
+        async def api_query(self, _m: str, cmd: str, **_kw: Any) -> ApiQueryResult:
+            if cmd == "show-https-layers":
+                return ApiQueryResult(
+                    success=False,
+                    code="err_permission_denied",
+                    error_message="Permission denied for show-https-layers",
+                )
+            return ApiQueryResult(success=True, objects=[], total=0)
+
+    api = _RbacPartialApi()
+    ds = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)  # type: ignore[arg-type]
+    ds.tracker.mark_refreshed("mds1")
+    await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d-corp", name="Corp", active_ip="10.1.0.1")])
+    coord = DomainSyncCoordinator(settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=ds)  # type: ignore[arg-type]
+    svc = RulebaseRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)  # type: ignore[arg-type]
+
+    try:
+        outcome = await svc.refresh_rulebases(mgmt_name="mds1", domains=["Corp"], mode="force")
+        assert outcome.refreshed_domains == ["mds1:Corp"]
+        st = await cache.get_sync_state("mds1", "Corp", "rulebase", "*")
+        assert st is not None
+        assert st.status == "ok"
+        assert st.last_error == "rbac_partial: show-https-layers"
+    finally:
+        await db.close()

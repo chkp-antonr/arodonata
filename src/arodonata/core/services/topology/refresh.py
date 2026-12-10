@@ -321,6 +321,35 @@ async def _stream_targeted_gateway_refresh(
                     repository_script_args_fn=repository_script_args_fn,
                 )
                 count += route_outcome.total_routes
+                if route_outcome.failed_gateways > 0:
+                    known_sid_list = await coordinator._collect_known_sids(dom.mgmt_name)
+                    route_errs = [
+                        redact_sid(
+                            gw.error or gw.error_code or f"{gw.gateway_name}: route collection failed",
+                            known_sids=known_sid_list or None,
+                        )
+                        for gw in route_outcome.gateways
+                        if not gw.success
+                    ]
+                    err_str = (
+                        f"Live route collection failed for {route_outcome.failed_gateways} gateway(s) in {dom_label}"
+                        + (f": {'; '.join(route_errs)}" if route_errs else "")
+                    )
+                    failed_domains[dom_label] = err_str
+                    logger.warning(
+                        err_str,
+                        mgmt_name=dom.mgmt_name,
+                        domain_name=dom.name,
+                    )
+                    yield DomainSyncFailedEvent(
+                        scope="topology",
+                        mgmt_name=dom.mgmt_name,
+                        domain=dom.name,
+                        item_type="gateway-topology",
+                        error=err_str,
+                        message=err_str,
+                    )
+                    continue
 
             refreshed_domains.append(dom_label)
             total_items += count

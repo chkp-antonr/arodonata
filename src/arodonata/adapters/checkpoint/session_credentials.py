@@ -43,6 +43,11 @@ def build_login_payload(
     return payload
 
 
+def _principal_label(auth: AuthContext) -> str:
+    """Return a non-secret principal label for error messages without exposing credential digests."""
+    return auth.user_id or auth.username or "api_key"
+
+
 async def resolve_auth_credentials(
     *,
     mgmt_name: str,
@@ -57,7 +62,7 @@ async def resolve_auth_credentials(
     if explicit_auth is not None:
         if (mgmt_name, explicit_auth.identity_key) in evicted_identities:
             raise InvalidCredentialsError(
-                f"Credentials for {explicit_auth.identity_key!r} on {mgmt_name!r} were previously rejected and evicted."
+                f"Credentials for {_principal_label(explicit_auth)!r} on {mgmt_name!r} were previously rejected and evicted."
             )
         return explicit_auth
 
@@ -65,7 +70,7 @@ async def resolve_auth_credentials(
     if ctx_auth is not None:
         if (mgmt_name, ctx_auth.identity_key) in evicted_identities:
             raise InvalidCredentialsError(
-                f"Credentials for {ctx_auth.identity_key!r} on {mgmt_name!r} were previously rejected and evicted."
+                f"Credentials for {_principal_label(ctx_auth)!r} on {mgmt_name!r} were previously rejected and evicted."
             )
         return ctx_auth
 
@@ -74,7 +79,7 @@ async def resolve_auth_credentials(
         provided = await auth_provider.get_credentials(mgmt_name, domain, user=user_ctx)
         if (mgmt_name, provided.identity_key) in evicted_identities:
             raise InvalidCredentialsError(
-                f"Credentials for {provided.identity_key!r} on {mgmt_name!r} were previously rejected and evicted."
+                f"Credentials for {_principal_label(provided)!r} on {mgmt_name!r} were previously rejected and evicted."
             )
         return provided
 

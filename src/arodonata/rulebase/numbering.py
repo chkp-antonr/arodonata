@@ -394,15 +394,58 @@ def resolve_package_identity(
     return None
 
 
-def _find_layer_entry(
+def _resolve_placeholder_domain_layer(
+    raw_ph_uid: str | None,
+    *,
+    fallback_uid: str | None,
+    allowed_uids: set[str] | None,
+    is_placeholder: bool = True,
+) -> str | None:
+    """Resolve the target domain layer UID for a Global `place-holder` rule."""
+    if not is_placeholder:
+        return None
+    if raw_ph_uid and allowed_uids and raw_ph_uid not in allowed_uids and fallback_uid:
+        return fallback_uid
+    return raw_ph_uid or fallback_uid
+
+
+def _expand_sub_layer_entries(
     snapshot: DomainRulebaseSnapshot,
-    layer_name_or_uid: str,
-    rulebase_type: RulebaseType | None = None,
-) -> RulebaseLayerEntry | None:
-    return _SnapshotNumberingIndex.from_snapshot(snapshot).find_layer(
-        layer_name_or_uid,
+    sub_layer_uid: str,
+    *,
+    rulebase_type: RulebaseType,
+    rule_num: str,
+    package_uid: str | None,
+    package_name: str | None,
+    parent_rule_uid: str,
+    allowed_domain_layer_uids: set[str] | None,
+    expand_placeholders: bool,
+    expand_inline_layers: bool,
+    snapshot_session_uid: str | None,
+    snapshot_published_at: datetime | None,
+    sync_status: SyncStatus,
+    visited: set[str],
+    index: _SnapshotNumberingIndex,
+) -> tuple[list[NumberedRule], list[NumberedSection]]:
+    """Expand a nested inline or placeholder layer into `(children, nested_sections)`."""
+    sub_rb = number_layer_rulebase(
+        snapshot,
+        sub_layer_uid,
         rulebase_type=rulebase_type,
+        prefix=f"{rule_num}.",
+        package_uid=package_uid,
+        package_name=package_name,
+        parent_rule_uid=parent_rule_uid,
+        allowed_domain_layer_uids=allowed_domain_layer_uids,
+        expand_placeholders=expand_placeholders,
+        expand_inline_layers=expand_inline_layers,
+        snapshot_session_uid=snapshot_session_uid,
+        snapshot_published_at=snapshot_published_at,
+        sync_status=sync_status,
+        _visited_layers=visited,
+        _index=index,
     )
+    return list(sub_rb.rules), list(sub_rb.sections)
 
 
 def _build_sections_for_layer(
@@ -495,25 +538,19 @@ def number_layer_rulebase(
             nested_sections: list[NumberedSection] = []
 
             # 1. Global placeholder expansion in package context
-            raw_ph_uid = entry.placeholder_domain_layer_uid
-            if (
-                raw_ph_uid
-                and allowed_domain_layer_uids
-                and raw_ph_uid not in allowed_domain_layer_uids
-                and fallback_domain_layer_uid
-            ):
-                target_dom_layer_uid: str | None = fallback_domain_layer_uid
-            else:
-                target_dom_layer_uid = raw_ph_uid or (
-                    fallback_domain_layer_uid if entry.rule_type == "place-holder" else None
-                )
+            target_dom_layer_uid = _resolve_placeholder_domain_layer(
+                entry.placeholder_domain_layer_uid,
+                fallback_uid=fallback_domain_layer_uid,
+                allowed_uids=allowed_domain_layer_uids,
+                is_placeholder=(entry.rule_type == "place-holder"),
+            )
             if expand_placeholders and entry.rule_type == "place-holder" and target_dom_layer_uid:
                 if target_dom_layer_uid not in visited:
-                    sub_rb = number_layer_rulebase(
+                    children, nested_sections = _expand_sub_layer_entries(
                         snapshot,
                         target_dom_layer_uid,
                         rulebase_type="access",
-                        prefix=f"{rule_num}.",
+                        rule_num=rule_num,
                         package_uid=package_uid,
                         package_name=package_name,
                         parent_rule_uid=entry.uid,
@@ -523,32 +560,29 @@ def number_layer_rulebase(
                         snapshot_session_uid=snapshot_session_uid,
                         snapshot_published_at=snapshot_published_at,
                         sync_status=sync_status,
-                        _visited_layers=visited,
-                        _index=index,
+                        visited=visited,
+                        index=index,
                     )
-                    children.extend(sub_rb.rules)
-                    nested_sections.extend(sub_rb.sections)
 
             # 2. Inline layer expansion
             elif expand_inline_layers and entry.inline_layer_uid and entry.inline_layer_uid not in visited:
-                inline_rb = number_layer_rulebase(
+                children, nested_sections = _expand_sub_layer_entries(
                     snapshot,
                     entry.inline_layer_uid,
                     rulebase_type="access",
-                    prefix=f"{rule_num}.",
+                    rule_num=rule_num,
                     package_uid=package_uid,
                     package_name=package_name,
                     parent_rule_uid=entry.uid,
+                    allowed_domain_layer_uids=None,
                     expand_placeholders=expand_placeholders,
                     expand_inline_layers=True,
                     snapshot_session_uid=snapshot_session_uid,
                     snapshot_published_at=snapshot_published_at,
                     sync_status=sync_status,
-                    _visited_layers=visited,
-                    _index=index,
+                    visited=visited,
+                    index=index,
                 )
-                children.extend(inline_rb.rules)
-                nested_sections.extend(inline_rb.sections)
 
             numbered = NumberedRule.from_access_entry(
                 entry,
@@ -583,24 +617,23 @@ def number_layer_rulebase(
             children = []
             nested_sections = []
             if expand_inline_layers and h_entry.inline_layer_uid and h_entry.inline_layer_uid not in visited:
-                inline_rb = number_layer_rulebase(
+                children, nested_sections = _expand_sub_layer_entries(
                     snapshot,
                     h_entry.inline_layer_uid,
                     rulebase_type="https",
-                    prefix=f"{rule_num}.",
+                    rule_num=rule_num,
                     package_uid=package_uid,
                     package_name=package_name,
                     parent_rule_uid=h_entry.uid,
+                    allowed_domain_layer_uids=None,
                     expand_placeholders=expand_placeholders,
                     expand_inline_layers=True,
                     snapshot_session_uid=snapshot_session_uid,
                     snapshot_published_at=snapshot_published_at,
                     sync_status=sync_status,
-                    _visited_layers=visited,
-                    _index=index,
+                    visited=visited,
+                    index=index,
                 )
-                children.extend(inline_rb.rules)
-                nested_sections.extend(inline_rb.sections)
 
             numbered = NumberedRule.from_https_entry(
                 h_entry,
@@ -759,15 +792,11 @@ def number_package_rulebase(
 
     for pl in pkg_layers:
         for ar in index.placeholders_for_layer(pl.layer_uid, pl.layer_name):
-            if (
-                ar.placeholder_domain_layer_uid
-                and allowed_dom_uids
-                and ar.placeholder_domain_layer_uid not in allowed_dom_uids
-                and fallback_dom_layer_uid
-            ):
-                resolved_dom_uid: str | None = fallback_dom_layer_uid
-            else:
-                resolved_dom_uid = ar.placeholder_domain_layer_uid or fallback_dom_layer_uid
+            resolved_dom_uid = _resolve_placeholder_domain_layer(
+                ar.placeholder_domain_layer_uid,
+                fallback_uid=fallback_dom_layer_uid,
+                allowed_uids=allowed_dom_uids,
+            )
             if resolved_dom_uid and resolved_dom_uid != pl.layer_uid:
                 embedded_domain_layer_uids.add(resolved_dom_uid)
 

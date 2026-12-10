@@ -2249,3 +2249,34 @@ async def test_unlocked_probe_touch_never_regresses_concurrent_worker_sync_state
         assert final_state.object_count == 25
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-028-2")
+async def test_verify_session_clean_fails_closed_even_on_unsupported_mock_text() -> None:
+    """SCN-CACHE-028-2: verify_session_clean must fail closed on command_not_found / unknown command responses."""
+    from arodonata.core.errors import DirtySessionError
+    from arodonata.core.services.sync.probe import verify_session_clean
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+
+    class _UnsupportedShowSessionApi:
+        async def api_call(self, *_a: Any, **_kw: Any) -> ApiCallResult:
+            return ApiCallResult(
+                success=False,
+                status_code=400,
+                error_code="command_not_found",
+                error_message="Unknown command show-session (not implemented) sid=secret-probe-sid",
+            )
+
+    try:
+        with pytest.raises(DirtySessionError, match="Failed to verify session cleanliness"):
+            await verify_session_clean(
+                api=_UnsupportedShowSessionApi(),  # type: ignore[arg-type]
+                cache=cache,
+                mgmt_name="mds1",
+                domain_name="Corp",
+            )
+    finally:
+        await db.close()

@@ -1647,3 +1647,40 @@ def test_same_name_distinct_uid_layers_synthetic_registration_and_location_pruni
     locs = num_mod.locate_rules_in_snapshot(snap, layer_uids=["Network"])
     found_layer_uids = {loc.layer_uid for loc in locs.layer_prefixes["Network"]}
     assert found_layer_uids == {"l-net-1", "l-net-2", "l-net-4"}
+
+
+@pytest.mark.spec("SCN-RULE-016-2")
+def test_placeholder_domain_layer_helper_and_retired_test_wrappers() -> None:
+    """SCN-RULE-016-2: _resolve_placeholder_domain_layer helper & retired test-only numbering/source wrappers."""
+    import arodonata.rulebase.numbering as num_mod
+    import arodonata.rulebase.source as src_mod
+
+    assert (
+        num_mod._resolve_placeholder_domain_layer(
+            "dom-foreign",
+            fallback_uid="dom-local",
+            allowed_uids={"dom-local"},
+            is_placeholder=True,
+        )
+        == "dom-local"
+    )
+    assert (
+        num_mod._resolve_placeholder_domain_layer(
+            "dom-local",
+            fallback_uid="dom-other",
+            allowed_uids={"dom-local"},
+            is_placeholder=True,
+        )
+        == "dom-local"
+    )
+    assert (
+        num_mod._resolve_placeholder_domain_layer(
+            "dom-local",
+            fallback_uid="dom-other",
+            allowed_uids={"dom-local"},
+            is_placeholder=False,
+        )
+        is None
+    )
+    assert not hasattr(num_mod, "_find_layer_entry")
+    assert not hasattr(src_mod.CachedRulebaseSource, "_ensure_and_load_snapshot")

@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
+import arlogi
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
 from arodonata.core.errors import (
@@ -29,6 +32,7 @@ if TYPE_CHECKING:
     from arodonata.core.ports import ApiPort
 
 SYSTEM_DOMAIN_KEY = "System Data"
+logger = arlogi.get_logger("arodonata.core.context")
 
 SERVICE_COMMAND_TYPES: frozenset[str] = frozenset(
     {
@@ -83,6 +87,21 @@ def normalize_domain_key(domain: str | None) -> str:
 _AUTH_IDENTITY_HMAC_KEY = b"arodonata-v2-auth-identity-hmac-key"
 
 
+@lru_cache(maxsize=1024)
+def _derive_credential_identity_digest(
+    user_id: str,
+    username: str,
+    secret_hash: bytes,
+    pepper_hash: bytes,
+) -> str:
+    """Derive a slow PBKDF2-HMAC-SHA256 24-hex digest for username/password credentials."""
+    salt = hashlib.sha256(
+        b"arodonata-v2-auth-identity-pbkdf2|" + user_id.encode() + b"|" + username.encode() + b"|" + pepper_hash
+    ).digest()
+    dk = hashlib.pbkdf2_hmac("sha256", secret_hash, salt, 200_000)
+    return dk.hex()[:24]
+
+
 class AuthContext(BaseModel):
     """Runtime authentication credentials propagated via `contextvars`."""
 
@@ -106,12 +125,27 @@ class AuthContext(BaseModel):
 
     @property
     def identity_key(self) -> str:
-        """Stable non-secret HMAC-SHA256 identifier bound to the resolved credentials (`C4`)."""
-        mode = "api_key" if self.api_key else "credential"
-        secret_material = self.api_key or f"{self.username or ''}:{self.password or ''}"
-        msg = f"{mode}|{self.user_id or ''}|{self.username or ''}|{secret_material}".encode()
-        digest = hmac.new(_AUTH_IDENTITY_HMAC_KEY, msg, hashlib.sha256).hexdigest()[:24]
+        """Stable cryptographic identifier bound to the resolved credentials (`C4`)."""
+        pepper_raw = os.environ.get("ARODONATA_SID_CACHE_KEY", "").encode("utf-8")
+        pepper_hash = hashlib.sha256(pepper_raw).digest()
         principal = self.user_id or self.username or "api_key"
+        if self.api_key:
+            msg = f"api_key|{self.user_id or ''}|{self.username or ''}|{self.api_key}".encode()
+            hmac_key = (
+                hashlib.sha256(_AUTH_IDENTITY_HMAC_KEY + pepper_hash).digest()
+                if pepper_raw
+                else _AUTH_IDENTITY_HMAC_KEY
+            )
+            digest = hmac.new(hmac_key, msg, hashlib.sha256).hexdigest()[:24]
+            return f"{principal}:{digest}"
+        msg = f"credential|{self.user_id or ''}|{self.username or ''}|{self.username or ''}:{self.password or ''}".encode()
+        secret_hash = hashlib.sha256(msg).digest()
+        digest = _derive_credential_identity_digest(
+            self.user_id or "",
+            self.username or "",
+            secret_hash,
+            pepper_hash,
+        )
         return f"{principal}:{digest}"
 
     def __repr__(self) -> str:
@@ -548,14 +582,24 @@ def write_session_context(session: WriteSession) -> Iterator[WriteSession]:
         _current_write_session.reset(token)
 
 
-async def shielded_best_effort(awaitable: Awaitable[Any]) -> None:
-    """Await a cleanup coroutine under `asyncio.shield`, propagating cancellation and TLS identity failures."""
+async def shielded_best_effort[T](
+    awaitable: Awaitable[T],
+    *,
+    known_sids: Sequence[str] | None = None,
+    label: str | None = None,
+) -> T | None:
+    """Await a cleanup coroutine under `asyncio.shield`, logging non-identity failures visibly."""
     try:
-        await asyncio.shield(awaitable)
+        return await asyncio.shield(awaitable)
     except ServerIdentityError:
         raise
-    except Exception:
-        pass
+    except Exception as exc:
+        desc = label or "Shielded cleanup"
+        logger.warning(
+            f"{desc} failed: {redact_sid(str(exc), known_sids=known_sids)}",
+            error_type=type(exc).__name__,
+        )
+        return None
 
 
 @asynccontextmanager

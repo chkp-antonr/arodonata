@@ -257,6 +257,7 @@ class DomainRulebaseSnapshot(BaseModel):
     nat_rules: list[NatRuleEntry] = Field(default_factory=list)
     https_rules: list[HttpsRuleEntry] = Field(default_factory=list)
     threat_rules: list[ThreatRuleEntry] = Field(default_factory=list)
+    rbac_denied_commands: list[str] = Field(default_factory=list)
 
 
 class PolicyPackageInfo(BaseModel):

@@ -883,3 +883,71 @@ def test_trust_store_validates_nearest_existing_ancestor_before_mkdir(tmp_path: 
         assert not (unsafe_root / "missing_c").exists()
     finally:
         os.chmod(unsafe_root, 0o700)
+
+
+@pytest.mark.spec("SCN-TRANS-014-3")
+async def test_trust_store_bounded_flock_mtime_miss_and_async_offload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-TRANS-014-3: Bounded LOCK_NB timeout, stat-gated miss re-reads, TrustPolicy.from_settings, and async offload."""
+    import threading
+
+    from arodonata.core.config import ArodonataSettings
+
+    der, fp = _make_der("async-offload")
+    kh = tmp_path / "known_hosts.json"
+    store = TrustStore(path=kh, trust_mode="tofu", lock_timeout_seconds=0.05)
+    store.record("10.0.0.1", 443, fp, persist=True)
+
+    # 1. Miss on unchanged stat signature does NOT re-read disk
+    read_calls = 0
+    orig_read = store._read_entries_from_disk
+
+    def _counting_read() -> dict[str, Any]:
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read()
+
+    monkeypatch.setattr(store, "_read_entries_from_disk", _counting_read)
+    assert store.get("10.0.0.99", 443) is None
+    assert store.get("10.0.0.99", 443) is None
+    assert read_calls == 0
+
+    # Sibling update modifies stat signature -> triggers one re-read
+    sibling = TrustStore(path=kh, trust_mode="tofu")
+    sibling.record("10.0.0.99", 443, fp, persist=True)
+    assert store.get("10.0.0.99", 443) is not None
+    assert read_calls == 1
+
+    # 2. Contended LOCK_NB times out cleanly with TrustStoreError on POSIX
+    if os.name != "nt":
+        import fcntl
+
+        lock_path = kh.parent / f".{kh.name}.lock"
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(TrustStoreError, match="Timed out waiting"):
+                store.record("10.0.0.2", 443, fp, persist=True)
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+    # 3. TrustPolicy.from_settings + verify_der_async runs off the event loop thread
+    settings = ArodonataSettings(
+        tls_trust="pinned",
+        tls_known_hosts_path=str(kh),
+        tls_fingerprints=f"10.0.0.1:443={fp}",
+    )
+    pol = TrustPolicy.from_settings(settings)
+    loop_tid = threading.get_ident()
+    seen_tids: list[int] = []
+    orig_verify = pol.verify_der
+
+    def _spy_verify(host: str, port: int, der_cert: bytes | None, *, identity_host: str | None = None) -> str:
+        seen_tids.append(threading.get_ident())
+        return orig_verify(host, port, der_cert, identity_host=identity_host)
+
+    monkeypatch.setattr(pol, "verify_der", _spy_verify)
+    assert await pol.verify_der_async("10.0.0.1", 443, der) == fp
+    assert seen_tids and seen_tids[0] != loop_tid

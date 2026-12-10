@@ -21,12 +21,14 @@ Manual CLI usage (ad-hoc live testing):
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import logging
 import os
+import secrets
 import sys
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -38,28 +40,108 @@ STATE_FILE = Path(__file__).parent / "_tmp" / "session_guard_state.json"
 STATE_VERSION = 1
 
 
+def _ensure_state_dir(state_file: Path) -> Path:
+    """Create and tighten `state_file.parent` (`0700`) while refusing symlinks."""
+    state_dir = state_file.parent
+    if state_dir.is_symlink():
+        raise RuntimeError(f"Refusing to use symlinked session guard directory: {state_dir}")
+    state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    if state_file.is_symlink():
+        raise RuntimeError(f"Refusing to use symlinked session guard state file: {state_file}")
+    return state_dir
+
+
+@contextmanager
+def _acquire_guard_lock(state_file: Path) -> Iterator[None]:
+    """Acquire an exclusive non-blocking advisory lock alongside `state_file`."""
+    state_dir = _ensure_state_dir(state_file)
+    lock_path = state_dir / f"{state_file.stem}.lock"
+    if lock_path.is_symlink():
+        raise RuntimeError(f"Refusing to use symlinked session guard lock file: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    os.chmod(lock_path, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.lseek(fd, 0, os.SEEK_SET)
+            holder = os.read(fd, 64).decode("utf-8", errors="replace").strip() or "unknown"
+            raise RuntimeError(
+                f"Another session guard run is already active on {state_file} (holder_pid={holder})."
+            ) from exc
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        os.fsync(fd)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _write_state_file(
     mgmt_name: str,
     domains: list[str],
     baseline: dict[str, dict[str, Any]],
 ) -> None:
-    """Persist scope-tagged baseline state for crash recovery."""
+    """Persist scope-tagged baseline state atomically (`0600` temp file + `os.replace`) for crash recovery."""
     payload = {
         "version": STATE_VERSION,
         "mgmt_name": mgmt_name,
         "domains": sorted(domains),
+        "pid": os.getpid(),
         "baseline": baseline,
     }
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    state_dir = _ensure_state_dir(STATE_FILE)
+    encoded = json.dumps(payload, indent=2).encode("utf-8")
+    tmp_path = state_dir / f".{STATE_FILE.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        try:
+            view = memoryview(encoded)
+            written = 0
+            while written < len(encoded):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, STATE_FILE)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _load_and_validate_state(
     mgmt_name: str,
     domains: list[str],
 ) -> dict[str, dict[str, Any]]:
-    """Read and validate the persisted recovery scope before restoring."""
-    raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    """Read and validate the persisted recovery scope before restoring, failing closed on corruption."""
+    if STATE_FILE.is_symlink():
+        raise RuntimeError(f"Refusing to read symlinked session guard state file: {STATE_FILE}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(STATE_FILE, flags)
+    try:
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+        raw_text = b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
+
+    try:
+        raw = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Corrupt session guard state file {STATE_FILE}: {exc}. "
+            "Inspect or remove the file manually before continuing."
+        ) from exc
     if (
         not isinstance(raw, dict)
         or raw.get("version") != STATE_VERSION
@@ -202,26 +284,26 @@ async def guarded_session(
     domains: list[str],
 ) -> AsyncIterator[dict[str, dict[str, Any]]]:
     """Snapshot ``domains`` before running work and revert back to baseline on exit."""
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if STATE_FILE.exists():
-        recovered_baseline = _load_and_validate_state(mgmt_name, domains)
-        log.warning(
-            "Recovered baseline from previous unclean run (%s) -- restoring before continuing.",
-            STATE_FILE,
-        )
-        await _restore_to_baseline(client, mgmt_name, recovered_baseline)
-        baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
-        _write_state_file(mgmt_name, domains, baseline)
-    else:
-        baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
-        _write_state_file(mgmt_name, domains, baseline)
+    with _acquire_guard_lock(STATE_FILE):
+        if STATE_FILE.exists() or STATE_FILE.is_symlink():
+            recovered_baseline = _load_and_validate_state(mgmt_name, domains)
+            log.warning(
+                "Recovered baseline from previous unclean run (%s) -- restoring before continuing.",
+                STATE_FILE,
+            )
+            await _restore_to_baseline(client, mgmt_name, recovered_baseline)
+            baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
+            _write_state_file(mgmt_name, domains, baseline)
+        else:
+            baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
+            _write_state_file(mgmt_name, domains, baseline)
 
-    try:
-        yield baseline
-    finally:
-        reverted = await _restore_to_baseline(client, mgmt_name, baseline)
-        log.warning("Reverted domains to baseline: %s", reverted or "none (no drift)")
-        STATE_FILE.unlink(missing_ok=True)
+        try:
+            yield baseline
+        finally:
+            reverted = await _restore_to_baseline(client, mgmt_name, baseline)
+            log.warning("Reverted domains to baseline: %s", reverted or "none (no drift)")
+            STATE_FILE.unlink(missing_ok=True)
 
 
 async def _main() -> None:
@@ -238,19 +320,20 @@ async def _main() -> None:
     mgmt_name = sys.argv[1] if len(sys.argv) > 1 else settings.mgmt_names[0]
     domains = sys.argv[2:] or [os.environ.get("EXAMPLE_DOMAIN") or os.environ.get("TEST_DOMAIN_A", "Domain4")]
 
-    async with ArodonataClient(settings=settings) as client:
-        if STATE_FILE.exists():
-            baseline = _load_and_validate_state(mgmt_name, domains)
-            print(f"Found saved baseline in {STATE_FILE} -- reverting {list(baseline)} to it now.")
-            reverted = await _restore_to_baseline(client, mgmt_name, baseline)
-            print(f"Reverted domains: {reverted or 'none (no drift)'}")
-            STATE_FILE.unlink(missing_ok=True)
-            print("Baseline file removed. Guard cycle complete.")
-        else:
-            baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
-            _write_state_file(mgmt_name, domains, baseline)
-            print(f"Saved baseline for {list(baseline)} to {STATE_FILE}.")
-            print("Do your manual work now, then re-run this script (same args) to revert.")
+    with _acquire_guard_lock(STATE_FILE):
+        async with ArodonataClient(settings=settings) as client:
+            if STATE_FILE.exists() or STATE_FILE.is_symlink():
+                baseline = _load_and_validate_state(mgmt_name, domains)
+                print(f"Found saved baseline in {STATE_FILE} -- reverting {list(baseline)} to it now.")
+                reverted = await _restore_to_baseline(client, mgmt_name, baseline)
+                print(f"Reverted domains: {reverted or 'none (no drift)'}")
+                STATE_FILE.unlink(missing_ok=True)
+                print("Baseline file removed. Guard cycle complete.")
+            else:
+                baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
+                _write_state_file(mgmt_name, domains, baseline)
+                print(f"Saved baseline for {list(baseline)} to {STATE_FILE}.")
+                print("Do your manual work now, then re-run this script (same args) to revert.")
 
 
 if __name__ == "__main__":

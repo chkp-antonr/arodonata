@@ -7,8 +7,10 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
+import arlogi
+
 from arodonata.core.context import AuthContext, UserContext, shielded_best_effort
-from arodonata.core.errors import ValidationError
+from arodonata.core.errors import ValidationError, redact_sid
 from arodonata.core.events import CPCRUDActionEvent, CPCRUDEvent
 from arodonata.core.models.common import to_naive_utc
 from arodonata.core.ports import ApiPort
@@ -246,11 +248,14 @@ def _select_staged_eviction_key(
     return None
 
 
+logger = arlogi.get_logger(__name__)
+
+
 async def _discard_and_logout_staged_info(api: ApiPort, info: StagedSessionInfo) -> None:
     """Shielded discard, logout, and SID redaction cleanup for an evicted staged session."""
     if not info.sid:
         return
-    await shielded_best_effort(
+    discard_res = await shielded_best_effort(
         api.api_call(
             info.mgmt_name,
             "discard",
@@ -258,14 +263,32 @@ async def _discard_and_logout_staged_info(api: ApiPort, info: StagedSessionInfo)
             domain=info.domain_name or None,
             sid=info.sid,
             server_ip=info.server_ip or None,
-        )
+        ),
+        known_sids=[info.sid],
+        label=f"Staged discard {info.mgmt_name}:{info.domain_name}",
     )
+    if discard_res is None or not discard_res.success:
+        err_msg = (
+            redact_sid(
+                discard_res.error_message or f"HTTP {discard_res.status_code}",
+                known_sids=[info.sid],
+            )
+            if discard_res is not None
+            else "discard call returned None"
+        )
+        logger.warning(
+            f"Staged session discard failed on '{info.mgmt_name}:{info.domain_name}': {err_msg}",
+            mgmt_name=info.mgmt_name,
+            domain=info.domain_name,
+        )
     await shielded_best_effort(
         api.logout_sid(
             info.mgmt_name,
             info.sid,
             server_ip=info.server_ip or None,
-        )
+        ),
+        known_sids=[info.sid],
+        label=f"Staged logout {info.mgmt_name}:{info.domain_name}",
     )
     info.clear_sid()
 

@@ -480,7 +480,10 @@ class DomainService:
             )
             return await self._cache.get_domains(mgmt_name, include_global=True)
 
-        await self._cache.upsert_domains(discovered)
+        if discovery.saw_objects_list or discovery.is_single_domain:
+            await self._cache.replace_domains(mgmt_name, discovered)
+        else:
+            await self._cache.upsert_domains(discovered)
         refreshed_at = self._tracker.mark_refreshed(mgmt_name, now, target_seq=pre_discovery_seq)
         await self._cache.upsert_sync_state(
             DomainSyncState(

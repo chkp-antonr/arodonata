@@ -3517,3 +3517,136 @@ async def test_integer_rule_position_anchors_virtual_rule_before_bottom_rule() -
         assert plan.actions[1].payload["position"] == "bottom"
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-030-1", "SCN-CPCRUD-030-2")
+@pytest.mark.asyncio
+async def test_where_used_cross_layer_isolation_exclusive_buckets_and_idempotent_rename() -> None:
+    """SCN-CPCRUD-030-1 / SCN-CPCRUD-030-2: cross-layer rule isolation, exclusive buckets, and idempotent rename."""
+    from arodonata.core.errors import ValidationError
+    from arodonata.core.models.rulebase import AccessRuleEntry
+    from arodonata.cpcrud.differ import compute_rule_diff
+    from arodonata.cpcrud.validator import validate_template
+
+    # 1. DA-003: Exclusive template buckets rejected by schema/validator & Planner
+    mixed_ops = validate_template(
+        {
+            "mgmt_name": "mds1",
+            "domain": "Corp",
+            "operations": [{"type": "host", "name": "H1", "ipv4-address": "10.0.0.1"}],
+            "objects": [{"type": "host", "name": "H2", "ipv4-address": "10.0.0.2"}],
+        }
+    )
+    assert mixed_ops
+    mixed_targets_domains = validate_template(
+        {
+            "targets": [{"domain": "Corp", "objects": [{"type": "host", "name": "H1", "ipv4-address": "10.0.0.1"}]}],
+            "domains": [{"domain": "Branch", "objects": [{"type": "host", "name": "H2", "ipv4-address": "10.0.0.2"}]}],
+        }
+    )
+    assert mixed_targets_domains
+
+    # 2. DA-026: Already-renamed rule with {uid, name: Old, new_name: New} produces no rename diff back to Old
+    already_renamed = AccessRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layer_uid="l1",
+        layer_name="Network",
+        uid="r-ren-1",
+        rule_number="1",
+        position=1,
+        name="NewRuleName",
+    )
+    diffs, payload = compute_rule_diff(
+        {"uid": "r-ren-1", "name": "OldRuleName", "new_name": "NewRuleName"},
+        already_renamed,
+        rulebase_type="access",
+    )
+    assert diffs == {}
+    assert payload == {}
+
+    # 3. DA-002: Deleting rule 'Shared' in LayerB must not hide live rule UID 'r-live-a' named 'Shared' in LayerA
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+
+    orig_call = api.api_call
+
+    async def _cross_layer_api(
+        mgmt_name: str,
+        command: str,
+        payload: dict[str, Any] | None = None,
+        **kw: Any,
+    ) -> ApiCallResult:
+        if command == "where-used":
+            return ApiCallResult(
+                success=True,
+                data={
+                    "used-directly": {
+                        "access-control-rules": [
+                            {"rule": {"uid": "r-live-a", "name": "SharedRule"}, "layer": "LayerA", "position": 1}
+                        ]
+                    },
+                    "used-indirectly": {},
+                },
+            )
+        if command == "show-access-rulebase":
+            name = (payload or {}).get("name") or "Network"
+            if name == "LayerB":
+                return ApiCallResult(
+                    success=True,
+                    data={
+                        "uid": "lb",
+                        "name": "LayerB",
+                        "total": 1,
+                        "to": 1,
+                        "rulebase": [
+                            {
+                                "uid": "r-del-b",
+                                "name": "SharedRule",
+                                "type": "access-rule",
+                                "rule-number": 1,
+                                "action": {"name": "Accept"},
+                            }
+                        ],
+                    },
+                )
+            return ApiCallResult(success=True, data={"uid": "la", "name": name, "total": 0, "to": 0, "rulebase": []})
+        return await orig_call(mgmt_name, command, payload, **kw)
+
+    api.api_call = _cross_layer_api  # type: ignore[method-assign]
+    await _seed_fresh_cache(
+        cache,
+        session_uid=api.published_uid,
+        objects=[
+            CPObject(
+                mgmt_name="mds1", domain_name="Corp", uid="h-ref", name="H_Ref", type="host", ipv4_address="10.1.1.9"
+            )
+        ],
+    )
+    planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")  # type: ignore[arg-type]
+    try:
+        with pytest.raises(ValidationError, match="combine"):
+            await planner.decide(
+                {
+                    "domain": "Corp",
+                    "operations": [{"type": "host", "name": "H1", "ipv4-address": "10.0.0.1"}],
+                    "objects": [{"type": "host", "name": "H2", "ipv4-address": "10.0.0.2"}],
+                }
+            )
+        plan = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "operations": [
+                    {"operation": "delete", "type": "access-rule", "layer": "LayerB", "name": "SharedRule"},
+                    {"operation": "delete", "type": "host", "name": "H_Ref", "check_where_used": True},
+                ],
+            }
+        )
+        assert plan.actions[0].outcome == Outcome.DELETE
+        assert plan.actions[1].outcome == Outcome.ERROR
+        assert "SharedRule" in (plan.actions[1].error or "")
+    finally:
+        await db.close()

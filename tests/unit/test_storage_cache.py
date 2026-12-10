@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, inspect, text
@@ -263,3 +264,213 @@ async def test_legacy_null_asset_classification_matches_sql_pushdown_filters(tmp
         assert [a.uid for a in rows] == ["gw-leg"]
     finally:
         await db1.close()
+
+
+@pytest.mark.spec("SCN-CONFIG-014-1", "SCN-CONFIG-014-2")
+async def test_sid_cache_encryption_at_rest_and_non_persistent_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-CONFIG-014-1 / SCN-CONFIG-014-2: AES-256-GCM SID encryption, fail-closed decrypt, and in-memory mode."""
+    import builtins
+
+    from sqlalchemy import select
+
+    from arodonata.adapters.checkpoint.client import AMgmtClient
+    from arodonata.adapters.storage import DatabaseManager, SqlCacheAdapter
+    from arodonata.adapters.storage.tables import SIDCacheRecord
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.errors import CacheError, ConfigurationError
+    from arodonata.core.models.common import ApiCallResult, utc_now
+    from arodonata.core.models.domains import SIDCacheEntry
+
+    db = DatabaseManager(f"sqlite+aiosqlite:///{tmp_path / 'enc_sid.db'}")
+    await db.initialize()
+    try:
+        # 1. Missing cryptography fails closed with ConfigurationError
+        real_import = builtins.__import__
+
+        def _block_crypto(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name.startswith("cryptography"):
+                raise ImportError("blocked cryptography")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", _block_crypto)
+        with pytest.raises(ConfigurationError, match="arodonata\\[crypto\\]"):
+            SqlCacheAdapter(db, sid_cache_encryption_key="enc-key-1")
+        monkeypatch.undo()
+
+        # 2. Encrypted SID round-trip & fail-closed on wrong key / tamper
+        cache = SqlCacheAdapter(db, sid_cache_encryption_key="enc-key-1")
+        now = utc_now()
+        entry = SIDCacheEntry(
+            id="mds1:System Data:u1:abc",
+            mgmt_name="mds1",
+            domain_name="System Data",
+            sid="plain-secret-sid-123",
+            server_ip="10.0.0.1",
+            auth_identity="u1:abc",
+            created_at=now,
+            last_used_at=now,
+        )
+        await cache.upsert_sid(entry)
+
+        async with db.session() as session:
+            raw_row = (await session.execute(select(SIDCacheRecord))).scalar_one()
+            assert raw_row.sid.startswith("v1:")
+            assert "plain-secret-sid-123" not in raw_row.sid
+
+        fetched = await cache.get_sid("mds1", "System Data", auth_identity="u1:abc")
+        assert fetched is not None and fetched.sid == "plain-secret-sid-123"
+        listed = await cache.list_sids("mds1")
+        assert [e.sid for e in listed] == ["plain-secret-sid-123"]
+
+        wrong_cache = SqlCacheAdapter(db, sid_cache_encryption_key="wrong-key")
+        with pytest.raises(CacheError, match="decrypt"):
+            await wrong_cache.get_sid("mds1", "System Data", auth_identity="u1:abc")
+    finally:
+        await db.close()
+
+    # 3. persist_sid_cache=False keeps SIDs in process memory only
+    monkeypatch.setenv("ARODONATA_LAB", "1")
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="secret",
+        tls_trust="lab-memory",
+        persist_sid_cache=False,
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'mem_sid.db'}",
+    )
+    client = AMgmtClient(settings)
+    await client.initialize(run_startup_cleanup=False)
+    try:
+        login_calls = 0
+
+        async def _fake_exec(_host: str, cmd: str, _p: Any = None, **_kw: Any) -> ApiCallResult:
+            nonlocal login_calls
+            if cmd == "login":
+                login_calls += 1
+                return ApiCallResult(success=True, status_code=200, data={"sid": f"mem-sid-{login_calls}", "uid": "u1"})
+            return ApiCallResult(success=True, status_code=200, data={"objects": []})
+
+        monkeypatch.setattr(client.transport, "execute", _fake_exec)
+        r1 = await client.api_call("mds1", "show-hosts")
+        r2 = await client.api_call("mds1", "show-hosts")
+        assert r1.success and r2.success
+        assert login_calls == 1
+        assert await client.cache.list_sids() == []
+        assert len(await client.login_coordinator.list_cached_sids()) == 1
+    finally:
+        await client.close(logout=True)
+
+
+@pytest.mark.spec("SCN-CACHE-028-3")
+async def test_rulebase_reads_run_inside_snapshot_transaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SCN-CACHE-028-3: get_domain_rulebase & get_domain_rulebase_packages execute inside a snapshot transaction."""
+    from arodonata.core.models.rulebase import (
+        AccessRuleEntry,
+        DomainRulebaseSnapshot,
+        NatRuleEntry,
+        RulebaseLayerEntry,
+        RulebasePackageLayerEntry,
+    )
+
+    db = DatabaseManager(f"sqlite+aiosqlite:///{tmp_path / 'rulebase_snap.db'}")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    try:
+        await cache.replace_domain_rulebase(
+            DomainRulebaseSnapshot(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_layers=[
+                    RulebasePackageLayerEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        package_uid="pkg-1",
+                        package_name="Standard",
+                        rulebase_type="access",
+                        layer_uid="layer-1",
+                        layer_name="Network",
+                        position=1,
+                    )
+                ],
+                layers=[
+                    RulebaseLayerEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        uid="layer-1",
+                        name="Network",
+                        rulebase_type="access",
+                        layer_type="access-layer",
+                    )
+                ],
+                access_rules=[
+                    AccessRuleEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        layer_uid="layer-1",
+                        layer_name="Network",
+                        uid="rule-1",
+                        rule_number="1",
+                        position=1,
+                        name="R1",
+                    )
+                ],
+                nat_rules=[
+                    NatRuleEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        package_uid="pkg-1",
+                        package_name="Standard",
+                        uid="nat-1",
+                        position=1,
+                    )
+                ],
+            )
+        )
+
+        # Track executed snapshot statements during both rulebase read methods
+        executed_sql: list[str] = []
+        orig_begin = cache._begin_snapshot_read
+
+        async def _spy_begin(session: Any) -> None:
+            conn = await session.connection()
+            pool_conn = await conn.get_raw_connection()
+            driver_conn = getattr(pool_conn, "driver_connection", None)
+            before_tx = getattr(driver_conn, "in_transaction", None)
+            await orig_begin(session)
+            after_tx = getattr(driver_conn, "in_transaction", None)
+            executed_sql.append(f"in_tx={before_tx}->{after_tx}")
+
+        monkeypatch.setattr(cache, "_begin_snapshot_read", _spy_begin)
+
+        full_snap = await cache.get_domain_rulebase("mds1", "Corp")
+        pkg_snap = await cache.get_domain_rulebase_packages("mds1", "Corp")
+        assert len(full_snap.access_rules) == 1
+        assert len(pkg_snap.package_layers) == 1
+        assert executed_sql == ["in_tx=False->True", "in_tx=False->True"]
+
+        # Also exercise the PostgreSQL branch logic cleanly
+        class _FakePgDialect:
+            name = "postgresql"
+
+        class _FakePgEngine:
+            dialect = _FakePgDialect()
+
+        pg_calls: list[Any] = []
+
+        class _FakeSession:
+            async def connection(self, execution_options: Any = None) -> None:
+                pg_calls.append(("connection", execution_options))
+
+            async def execute(self, stmt: Any) -> None:
+                pg_calls.append(("execute", str(stmt)))
+
+        fake_cache = SqlCacheAdapter(db)
+        monkeypatch.setattr(db, "_engine", _FakePgEngine())
+        await fake_cache._begin_snapshot_read(_FakeSession())  # type: ignore[arg-type]
+        assert pg_calls[0] == ("connection", {"isolation_level": "REPEATABLE READ"})
+        assert "SET TRANSACTION READ ONLY" in pg_calls[1][1]
+    finally:
+        monkeypatch.undo()
+        await db.close()

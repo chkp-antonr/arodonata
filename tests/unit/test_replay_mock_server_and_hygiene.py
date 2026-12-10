@@ -405,3 +405,57 @@ async def test_otel_spans_and_zero_sid_or_secret_leakage(request: pytest.Fixture
     for token in forbidden_tokens:
         assert token not in call_log_dump
         assert token not in repr_dump
+
+
+@pytest.mark.spec("SCN-ITEST-027-2")
+@pytest.mark.asyncio
+async def test_mock_server_explicit_test_control_token_blocks_sid_fallback_and_warns_non_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-ITEST-027-2: --test-control-token rejects X-chkp-sid fallback on /__testing__/* and non-loopback warns."""
+    from typing import Any
+
+    import arodonata.testing.mock_server as ms_mod
+
+    warn_calls: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(ms_mod.logger, "warning", lambda msg, **kw: warn_calls.append((str(msg), dict(kw))))
+    assert ms_mod._is_loopback_host("127.0.0.1") is True
+    assert ms_mod._is_loopback_host("localhost") is True
+    assert ms_mod._is_loopback_host("0.0.0.0") is False
+
+    # Non-loopback start() emits warning when enable_test_control=True
+    async with CheckPointReplayHttpServer(host="0.0.0.0", port=0, enable_test_control=True):
+        pass
+    assert any(kw.get("host") == "0.0.0.0" for _msg, kw in warn_calls)
+
+    async with CheckPointReplayHttpServer(
+        host="127.0.0.1",
+        port=0,
+        enable_test_control=True,
+        test_control_token="explicit-ctrl-secret-93",
+    ) as srv:
+        root_url = f"https://127.0.0.1:{srv.port}"
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as http:
+            async with http.post(
+                f"{root_url}/web_api/login",
+                json={"user": "admin", "password": "pw", "domain": "Branch"},
+            ) as login_resp:
+                assert login_resp.status == 200
+                active_sid = (await login_resp.json())["sid"]
+
+            # Active X-chkp-sid alone is REJECTED (401) when explicit test_control_token is configured
+            async with http.get(
+                f"{root_url}/__testing__/call-log",
+                headers={"X-chkp-sid": active_sid},
+            ) as sid_only_resp:
+                assert sid_only_resp.status == 401
+                err_body = await sid_only_resp.json()
+                assert err_body["code"] == "generic_err_missing_required_header"
+
+            # Explicit X-Arodonata-Test-Token succeeds
+            async with http.get(
+                f"{root_url}/__testing__/call-log",
+                headers={"X-Arodonata-Test-Token": "explicit-ctrl-secret-93"},
+            ) as ok_resp:
+                assert ok_resp.status == 200
+                assert "calls" in (await ok_resp.json())

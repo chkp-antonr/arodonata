@@ -69,6 +69,7 @@ from arodonata.core.errors import (
     ApiTimeoutError,
     AuthenticationError,
     ConfigurationError,
+    RateLimitTimeoutError,
     ServerIdentityError,
     TransportError,
     redact_sid,
@@ -126,6 +127,75 @@ class LoginCoordinator:
         self._readonly_tls_identity_hosts: dict[tuple[str, str], str] = {}
         self._known_mds_ips: dict[str, set[str]] = defaultdict(set)
         self._cleaning_max_sessions: set[str] = set()
+        self._memory_sids: dict[str, SIDCacheEntry] = {}
+
+    async def get_cached_sid(
+        self,
+        mgmt_name: str,
+        domain_name: str,
+        *,
+        auth_identity: str | None = None,
+    ) -> SIDCacheEntry | None:
+        """Fetch a cached shared read-only SID entry from DB or in-memory store (`persist_sid_cache=False`)."""
+        if not self._settings.persist_sid_cache:
+            if auth_identity is not None:
+                entry = self._memory_sids.get(f"{mgmt_name}:{domain_name}:{auth_identity}")
+                return entry if (entry is not None and entry.auth_identity == auth_identity) else None
+            entry = self._memory_sids.get(f"{mgmt_name}:{domain_name}")
+            if entry is not None:
+                return entry
+            matches = [
+                e for e in self._memory_sids.values() if e.mgmt_name == mgmt_name and e.domain_name == domain_name
+            ]
+            if not matches:
+                return None
+            return max(matches, key=lambda e: e.last_used_at)
+        return await self._cache.get_sid(mgmt_name, domain_name, auth_identity=auth_identity)
+
+    async def upsert_cached_sid(self, entry: SIDCacheEntry) -> None:
+        """Persist a cached shared read-only SID entry to DB or in-memory store (`persist_sid_cache=False`)."""
+        if not self._settings.persist_sid_cache:
+            key = entry.id or (
+                f"{entry.mgmt_name}:{entry.domain_name}:{entry.auth_identity}"
+                if entry.auth_identity is not None
+                else f"{entry.mgmt_name}:{entry.domain_name}"
+            )
+            self._memory_sids[key] = entry.model_copy(update={"id": key})
+            return
+        await self._cache.upsert_sid(entry)
+
+    async def evict_cached_sid(
+        self,
+        mgmt_name: str,
+        domain_name: str,
+        *,
+        auth_identity: str | None = None,
+        row_id: str | None = None,
+    ) -> bool:
+        """Evict a cached shared read-only SID entry from DB or in-memory store (`persist_sid_cache=False`)."""
+        if not self._settings.persist_sid_cache:
+            if row_id is not None:
+                return self._memory_sids.pop(row_id, None) is not None
+            if auth_identity is not None:
+                return self._memory_sids.pop(f"{mgmt_name}:{domain_name}:{auth_identity}", None) is not None
+            removed = False
+            for k in [
+                key
+                for key, val in self._memory_sids.items()
+                if val.mgmt_name == mgmt_name and val.domain_name == domain_name and val.auth_identity is None
+            ]:
+                self._memory_sids.pop(k, None)
+                removed = True
+            return removed
+        return await self._cache.evict_sid(mgmt_name, domain_name, auth_identity=auth_identity, row_id=row_id)
+
+    async def list_cached_sids(self, mgmt_name: str | None = None) -> list[SIDCacheEntry]:
+        """List cached shared read-only SIDs from DB or in-memory store (`persist_sid_cache=False`)."""
+        if not self._settings.persist_sid_cache:
+            if mgmt_name is None:
+                return list(self._memory_sids.values())
+            return [e for e in self._memory_sids.values() if e.mgmt_name == mgmt_name]
+        return await self._cache.list_sids(mgmt_name=mgmt_name)
 
     @staticmethod
     def _nonsecret_auth_fallback(auth: AuthContext) -> str:
@@ -373,7 +443,7 @@ class LoginCoordinator:
         lock_key = f"{mgmt_name}:{dom_key}:{identity}"
 
         if not force_new:
-            cached = await self._cache.get_sid(mgmt_name, dom_key, auth_identity=identity)
+            cached = await self.get_cached_sid(mgmt_name, dom_key, auth_identity=identity)
             if cached is not None and self._is_sid_entry_usable(cached, auth):
                 if cached.tls_identity_host:
                     self._readonly_tls_identity_hosts[(mgmt_name, cached.sid)] = cached.tls_identity_host
@@ -382,7 +452,7 @@ class LoginCoordinator:
 
         async with self._domain_login_locks[lock_key]:
             if not force_new:
-                cached = await self._cache.get_sid(mgmt_name, dom_key, auth_identity=identity)
+                cached = await self.get_cached_sid(mgmt_name, dom_key, auth_identity=identity)
                 if cached is not None and self._is_sid_entry_usable(cached, auth):
                     if cached.tls_identity_host:
                         self._readonly_tls_identity_hosts[(mgmt_name, cached.sid)] = cached.tls_identity_host
@@ -413,7 +483,7 @@ class LoginCoordinator:
                 last_used_at=now,
                 expires_at=now + timedelta(seconds=self._settings.session_expire_seconds),
             )
-            await self._cache.upsert_sid(entry)
+            await self.upsert_cached_sid(entry)
             span_attrs(sid_reused=False, server_ip=resolved_ip)
             return sid, resolved_ip
 
@@ -790,7 +860,7 @@ class LoginCoordinator:
         dom_key = normalize_domain_key(domain)
         cached: SIDCacheEntry | None = None
         if sid:
-            for entry in await self._cache.list_sids(mgmt_name=mgmt_name):
+            for entry in await self.list_cached_sids(mgmt_name=mgmt_name):
                 if entry.sid == sid:
                     cached = entry
                     break
@@ -799,7 +869,7 @@ class LoginCoordinator:
                 resolved_identity = (await self.resolve_credentials(mgmt_name, domain)).identity_key
             except Exception:
                 return False
-            cached = await self._cache.get_sid(mgmt_name, dom_key, auth_identity=resolved_identity)
+            cached = await self.get_cached_sid(mgmt_name, dom_key, auth_identity=resolved_identity)
         target_sid = sid or (cached.sid if cached is not None else None)
         if not target_sid:
             return False
@@ -833,9 +903,20 @@ class LoginCoordinator:
                 )
         except ServerIdentityError:
             raise
+        except RateLimitTimeoutError:
+            return False
+        except TransportError as exc:
+            if exc.request_sent and cached is not None and cached.sid == target_sid:
+                await self.evict_cached_sid(
+                    mgmt_name,
+                    cached.domain_name,
+                    auth_identity=cached.auth_identity,
+                    row_id=cached.id or None,
+                )
+            return False
         except Exception:
             if cached is not None and cached.sid == target_sid:
-                await self._cache.evict_sid(
+                await self.evict_cached_sid(
                     mgmt_name,
                     cached.domain_name,
                     auth_identity=cached.auth_identity,
@@ -845,7 +926,7 @@ class LoginCoordinator:
 
         if not res.success:
             if cached is not None and cached.sid == target_sid:
-                await self._cache.evict_sid(
+                await self.evict_cached_sid(
                     mgmt_name,
                     cached.domain_name,
                     auth_identity=cached.auth_identity,
@@ -861,7 +942,7 @@ class LoginCoordinator:
                     "expires_at": now + timedelta(seconds=self._settings.session_expire_seconds),
                 }
             )
-            await self._cache.upsert_sid(updated)
+            await self.upsert_cached_sid(updated)
         return True
 
     @traced
@@ -870,7 +951,7 @@ class LoginCoordinator:
         sweep_key = f"keepalive:{mgmt_name or '*'}"
 
         async def _do_sweep() -> dict[str, bool]:
-            entries = await self._cache.list_sids(mgmt_name=mgmt_name)
+            entries = await self.list_cached_sids(mgmt_name=mgmt_name)
             outcomes: dict[str, bool] = {}
             for entry in entries:
                 ok = await self.keepalive_sid(
@@ -896,7 +977,7 @@ class LoginCoordinator:
         if not sid:
             return False
         dedicated_ip = self._active_dedicated_sids.get((mgmt_name, sid))
-        cached_entries = await self._cache.list_sids(mgmt_name=mgmt_name)
+        cached_entries = await self.list_cached_sids(mgmt_name=mgmt_name)
         matching_entries = [entry for entry in cached_entries if entry.sid == sid]
         cached_entry = matching_entries[0] if matching_entries else None
         explicit_ip = server_ip or dedicated_ip or (cached_entry.server_ip if cached_entry is not None else None)
@@ -914,7 +995,7 @@ class LoginCoordinator:
         )
 
         for entry in matching_entries:
-            await self._cache.evict_sid(
+            await self.evict_cached_sid(
                 entry.mgmt_name,
                 entry.domain_name,
                 auth_identity=entry.auth_identity,
@@ -938,10 +1019,20 @@ class LoginCoordinator:
                 self._active_dedicated_sids.pop((mgmt_name, sid), None)
                 self._dedicated_tls_identity_hosts.pop((mgmt_name, sid), None)
                 self._readonly_tls_identity_hosts.pop((mgmt_name, sid), None)
+            else:
+                logger.warning(
+                    f"Logout failed on '{mgmt_name}': {redact_sid(res.error_message or f'HTTP {res.status_code}', (sid,))}",
+                    mgmt_name=mgmt_name,
+                    error_code=res.error_code,
+                )
             return res.success
         except ServerIdentityError:
             raise
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                f"Failed to log out session on '{mgmt_name}': {redact_sid(str(exc), (sid,))}",
+                mgmt_name=mgmt_name,
+            )
             return False
         finally:
             self._transport.connection_pool.close_session_scope(scope)
@@ -966,7 +1057,7 @@ class LoginCoordinator:
                 )
 
         if include_cached_readonly:
-            for entry in await self._cache.list_sids():
+            for entry in await self.list_cached_sids():
                 ok = False
                 try:
                     ok = await self.logout_sid(entry.mgmt_name, entry.sid, server_ip=entry.server_ip)
@@ -985,7 +1076,7 @@ class LoginCoordinator:
                 else:
                     self._readonly_tls_identity_hosts.pop((entry.mgmt_name, entry.sid), None)
                     with suppress(Exception):
-                        await self._cache.evict_sid(
+                        await self.evict_cached_sid(
                             entry.mgmt_name,
                             entry.domain_name,
                             auth_identity=entry.auth_identity,

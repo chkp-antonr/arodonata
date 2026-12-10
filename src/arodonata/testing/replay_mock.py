@@ -457,9 +457,10 @@ class FileReplayApiMock(ApiPort):
         server_ip: str | None = None,
         wait_for_task: bool = True,
         timeout: float | None = None,
+        task_timeout: float | None = None,
     ) -> ApiCallResult:
         """Execute a single Check Point Management API command with stateful sessions, overlays, and OTEL spans."""
-        _ = (server_ip, timeout)
+        _ = (server_ip, timeout, task_timeout)
         clean_cmd = validate_command_name(command)
         req = dict(payload) if payload else {}
         binding = self._sid_bindings.get(sid) if sid is not None else None

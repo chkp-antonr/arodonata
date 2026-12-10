@@ -411,10 +411,10 @@ class TopologyService:
         *,
         domains: Sequence[str] | str | None = None,
         gateways: Sequence[str] | str | None = None,
-        include_global: bool = True,
+        include_global: bool = False,
         gateway_cli: GatewayCliPort | GatewayCliCallable | None = None,
         fallback_to_cprid: bool = True,
-        timeout: float = 30.0,
+        timeout: float = 45.0,
         concurrency: int | None = None,
         cprid_script_mode: CpridScriptMode | None = None,
         repository_script_name: str | None = None,
@@ -481,6 +481,7 @@ class TopologyService:
         mgmt_name: str | None = None,
         domain: str | None = None,
         gateway_uid: str | None = None,
+        all: bool = False,  # noqa: A002
     ) -> int:
         """Delete persistent `TopologyAnnotation` records by ID or filter."""
         return await _diagnostics.delete_topology_annotations(
@@ -489,6 +490,7 @@ class TopologyService:
             mgmt_name=mgmt_name,
             domain=domain,
             gateway_uid=gateway_uid,
+            all=all,
         )
 
     @traced
@@ -530,6 +532,7 @@ class TopologyService:
         mgmt_name: str | None = None,
         domain: str | None = None,
         gateway_uid: str | None = None,
+        all: bool = False,  # noqa: A002
     ) -> int:
         """Delete persistent `TopologyNetworkExclusion` records by ID or filter."""
         return await _diagnostics.delete_topology_network_exclusions(
@@ -539,6 +542,7 @@ class TopologyService:
             mgmt_name=mgmt_name,
             domain=domain,
             gateway_uid=gateway_uid,
+            all=all,
         )
 
     @traced

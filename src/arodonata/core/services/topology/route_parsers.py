@@ -292,6 +292,8 @@ def decode_cprid_task_output(data: dict[str, Any]) -> tuple[bool, str, str]:
     """Extract and Base64-decode `responseMessage` / `responseError` from Check Point `run-script` / `show-task`."""
     if not isinstance(data, dict):
         return False, "", "Empty task response payload"
+    if not any(k in data for k in ("tasks", "task-details", "status", "responseMessage", "response-message", "output")):
+        return False, "", "cprid_empty_payload"
 
     tasks: list[dict[str, Any]] = []
     if isinstance(data.get("tasks"), list):
@@ -572,8 +574,11 @@ def parse_combined_cli_routes_with_status(
     stdout: str,
     *,
     max_routes: int | None = None,
+    require_markers: bool = False,
 ) -> tuple[list[ParsedCliRoute], bool]:
     """Parse combined `ip -4 route show` and `clish -c "show route"` stdout and report whether `max_routes` truncated any entry."""
+    if require_markers and "===ARODONATA_IP_ROUTE_START===" not in stdout:
+        raise ValueError("route_output_malformed: missing ===ARODONATA_IP_ROUTE_START=== marker.")
     ip_section = stdout
     clish_section = ""
 

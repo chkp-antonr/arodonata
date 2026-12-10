@@ -513,6 +513,7 @@ async def reconcile_gateway_topology(
         await collect_routes_fn(
             mgmt_name=mgmt_name,
             domain=domain,
+            include_global=(domain == "Global"),
             gateways=gateways,
             gateway_cli=gateway_cli,
             fallback_to_cprid=fallback_to_cprid,

@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from arodonata.core.errors import ValidationError
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.rulebase import (
     AccessRuleEntry,
@@ -589,6 +590,11 @@ def rule_to_cpcrud_operation(
     (`NAT_ANY_OBJECT_UID`) sentinel UIDs so the resulting dict passes
     `CPCRUDService.validate()` and `Planner.decide()` without false diffs.
     """
+    if getattr(rule, "rule_type", None) == "place-holder":
+        raise ValidationError(
+            f"Cannot export Global placeholder rule {rule.name or rule.uid!r} as an executable CPCRUD rule operation."
+        )
+
     is_nat = isinstance(rule, NatRuleEntry) or (isinstance(rule, NumberedRule) and rule.rulebase_type == "nat")
     is_https = isinstance(rule, HttpsRuleEntry) or (isinstance(rule, NumberedRule) and rule.rulebase_type == "https")
     is_threat = isinstance(rule, ThreatRuleEntry) or (isinstance(rule, NumberedRule) and rule.rulebase_type == "threat")
@@ -629,7 +635,9 @@ def rule_to_cpcrud_operation(
                 eff_pkg = rule.package_name or rule.package_uid
             elif isinstance(rule, NumberedRule):
                 eff_pkg = rule.package_name or rule.layer_name or rule.package_uid or rule.layer_uid
-        op["package"] = eff_pkg or "Standard"
+        if not eff_pkg or not str(eff_pkg).strip():
+            raise ValidationError("NAT rule CPCRUD export requires non-empty package metadata.")
+        op["package"] = str(eff_pkg).strip()
 
         raw = rule.raw_data or {}
         method_raw = getattr(rule, "method", None) or raw.get("method") or "static"
@@ -742,7 +750,11 @@ def filter_numbered_rulebase(
         pkg_ctx = rulebase.package_name
 
     if output_format == "cpcrud":
-        raw_items = [rule_to_cpcrud_operation(r, package=pkg_ctx) for r in matched_rules]
+        raw_items = [
+            rule_to_cpcrud_operation(r, package=pkg_ctx)
+            for r in matched_rules
+            if getattr(r, "rule_type", None) != "place-holder"
+        ]
         rendered = json.dumps(raw_items, indent=2)
     else:
         if output_format == "markdown":

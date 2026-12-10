@@ -448,17 +448,17 @@ Coordinates cross-process critical sections (per-domain cache refreshes, `LoginG
 
 #### 3. `arodonata_sid_cache` (`SIDCacheRecord`)
 
-Persistent shared read-only Check Point session store. Strictly omits `sid` from `__repr__` and `__str__`.
+Persistent shared read-only Check Point session store. Strictly omits `sid` from `__repr__` and `__str__`. When sharing a PostgreSQL database with host applications, isolate `arodonata_sid_cache` in a dedicated schema/role with least-privilege `SELECT`/`UPDATE`/`DELETE` grants, enable `ARODONATA_SID_CACHE_KEY` (`sid_cache_encryption_key` with `arodonata[crypto]`) to encrypt `sid` at rest via AES-256-GCM, or set `ARODONATA_PERSIST_SID_CACHE=false` for in-memory-only SID reuse.
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
 | `id` | `str` | `PK` | Composite key `"{mgmt_name}:{domain_name}:{auth_identity}"` (or `"{mgmt_name}:{domain_name}"` when `auth_identity` is `None`) |
 | `mgmt_name` | `str` | `INDEX` | Management server logical name |
 | `domain_name` | `str` | `INDEX` | Normalized domain name (`"System Data"` / `SYSTEM_DOMAIN_KEY` for SMS or MDS system domain) |
-| `sid` | `str` | `repr=False` | Check Point session token (redacted in all representations) |
+| `sid` | `str` | `repr=False` | Check Point session token (redacted in all representations; AES-256-GCM encrypted when `sid_cache_encryption_key` is configured) |
 | `server_ip` | `str` | `NOT NULL` | Active CMA or MDS IP where this session resides |
 | `session_uid` | `str \| None` | — | Check Point session UID from `login` response |
-| `auth_identity` | `str \| None` | — | Non-secret `AuthContext.identity_key` (`"{principal}:{24-char-hmac-sha256}"`) bound to the credential |
+| `auth_identity` | `str \| None` | — | Credential-bound `AuthContext.identity_key` (`"{principal}:{24-char-digest}"` derived via `PBKDF2-HMAC-SHA256` for passwords or `HMAC-SHA256` for API keys; treat password-derived digests as sensitive) |
 | `created_at` | `datetime` | `NOT NULL` | Naive UTC creation timestamp |
 | `last_used_at` | `datetime` | `NOT NULL` | Naive UTC last API call timestamp |
 | `expires_at` | `datetime \| None` | — | Naive UTC local expiry (`last_used_at + session_expire_seconds`) |
@@ -1393,7 +1393,7 @@ Arodonata v2 solves all three problems with **progressive disclosure**, **multi-
 | **Policy & Rulebase** | `locate_rules` | Resolves rule UIDs or layer UIDs into exact SmartConsole hierarchical rule numbers (`1`, `2.1`) and package/layer paths across a domain |
 | **Gateway Topology** | `locate_gateways` | Matches IP/CIDR targets against cached gateway topology intervals (`arodonata_gateway_topology`), annotations, and network exclusions |
 | **Audit & Compliance** | `change_report` | Collects and renders auditable session change reports (`SessionScope` or `RangeScope`) in `markdown`, `json`, or `html` with full `sid` redaction |
-| **Escape Hatch** | `api_call` | Executes direct Check Point Web API commands (`where-used`, `show-sessions`, `verify-policy`). Enforces a strict read-only command allowlist when `ARODONATA_MCP_ALLOW_WRITE_API=false`, and isolates allowed write calls in a dedicated session |
+| **Escape Hatch** | `api_call` | Executes direct Check Point Web API commands (`where-used`, `show-sessions`, `keepalive`). Enforces a strict read-only command allowlist when `ARODONATA_MCP_ALLOW_WRITE_API=false`, and isolates allowed write calls in a dedicated session |
 | **API Reference** | `api_reference` | Inspects built-in Check Point Management Web API command schemas, required/optional parameters, and examples offline |
 | **Opt-in CPCRUD** | `cpcrud_validate` | Offline JSON Schema validation of declarative CPCRUD templates (`ARODONATA_MCP_CPCRUD=true`) |
 | **Opt-in CPCRUD** | `cpcrud_plan` | Generates a deterministic CPCRUD `Plan` signed with an in-memory **HMAC-SHA256** key (`plan_signature` + `plan_id`) |
@@ -1484,7 +1484,7 @@ app.mount("/mcp", mcp_asgi)
 | `ARODONATA_MCP_ENABLE_DNS_REBINDING_PROTECTION` | `bool` | `True` | Enforces `Host` (`HTTP 421`) and `Origin` (`HTTP 403`) header allowlists |
 | `ARODONATA_MCP_ALLOWED_HOSTS` | `list[str]` (CSV) | `127.0.0.1:*,localhost:*,[::1]:*` | Permitted `Host` headers (validates numeric ports on wildcard `:port` patterns) |
 | `ARODONATA_MCP_ALLOWED_ORIGINS` | `list[str]` (CSV) | `http(s)://localhost:*`, `127.0.0.1:*` | Permitted browser `Origin` headers |
-| `ARODONATA_MCP_ALLOW_WRITE_API` | `bool` | `False` | When `False`, `api_call` permits only the explicit read-only allowlist (`show-*`, `where-used`, `verify-policy`); when `True`, mutating calls run in an isolated dedicated session |
+| `ARODONATA_MCP_ALLOW_WRITE_API` | `bool` | `False` | When `False`, `api_call` permits only the explicit read-only allowlist (`show-*`, `where-used`, `keepalive`); when `True`, mutating calls run in an isolated dedicated session |
 | `ARODONATA_MCP_CPCRUD` | `bool` | `False` | Registers the 5 tamper-proof HMAC-signed CPCRUD tools (`cpcrud_validate`, `cpcrud_plan`, `cpcrud_apply`, `cpcrud_inverse`, `cpcrud_staged_session`) |
 | `ARODONATA_MCP_ALLOW_INSECURE_UNAUTHENTICATED` | `bool` | `False` | Explicit opt-in required to pair `ARODONATA_MCP_AUTH_MODE=none` with non-loopback `host`, disabled DNS rebinding protection, wildcard or non-loopback allowlist entries, `allow_write_api=true`, or `cpcrud=true` (emits a `SECURITY WARNING`) |
 | `ARODONATA_MCP_TOOL_RATE_LIMIT_PER_MINUTE` | `int` | `120` | Sliding-window per-caller (`client_id[:user_id]`) tool invocation limit per minute across all MCP tools (`0` disables enforcement) |
@@ -2450,6 +2450,33 @@ Multi-MDS target domain resolution SHALL trigger forced discovery whenever any r
 - **WHEN** `search_objects()`, `find_object()`, `resolve_group_with_members()`, or `query_objects()` runs
 - **THEN** local search and lookup paths SHALL push domain/type filters to SQL, enforce `max_cache_scan_rows` fail-closed (using a lightweight distinct-domain probe for implicit domain detection), and return migrated legacy asset rows matching role/platform/target filters
 
+### Requirement: Fail-Closed VSX Enrichment, Strict Session Cleanliness Probe, and Consistent Rulebase Snapshot Reads
+
+**ID**: REQ-CACHE-028\
+**Intent**: Prevent incomplete VSX enrichment, fail-open `show-session` text bypasses, skipped lock-contended VSX reconciles, and torn multi-table rulebase reads from corrupting shared cache state.\
+**Non-goals**: Changing `DomainSyncCoordinator` locking order (`REQ-CACHE-003`, `REQ-CACHE-004`).
+
+VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-class responses (propagating transport, auth, and server errors), cross-domain VSX reconciliation SHALL persist a pending marker when lock-contended, `verify_session_clean()` SHALL fail closed on every `show-session` failure, and `get_domain_rulebase()` reads SHALL execute inside a consistent snapshot transaction.
+
+#### Scenario: SCN-CACHE-028-1 — Transient VSX generic-object failures do not commit status='ok' and contended VSX reconcile retries
+
+- **GIVEN** a VSX domain where `show-generic-objects` encounters a transient timeout/5xx error (vs explicit unsupported-class response), OR cross-domain VSX reconcile hits `LockAcquisitionError`
+- **WHEN** `refresh_assets()` runs across domains
+- **THEN** transport, auth, and 5xx `show-generic-objects` failures SHALL propagate (recording `status="failed"` rather than `status="ok"`) while explicit unsupported-class responses remain tolerated
+- **AND** lock-contended cross-domain VSX reconciliation SHALL record a per-management pending marker so a subsequent `refresh_assets()` executes reconciliation even when `wrote_any` is `False`
+
+#### Scenario: SCN-CACHE-028-2 — verify_session_clean fails closed on command_not_found, unknown command, and not implemented errors
+
+- **GIVEN** a `show-session` response returning `success=False` with `"command_not_found"`, `"unknown command"`, or `"not implemented"` error text
+- **WHEN** `DomainSyncCoordinator` or topology refresh calls `verify_session_clean()` before writing shared cache tables
+- **THEN** `verify_session_clean()` SHALL raise `DirtySessionError` with `sid`s redacted rather than returning silently
+
+#### Scenario: SCN-CACHE-028-3 — Rulebase cache reads execute in a consistent snapshot transaction
+
+- **GIVEN** concurrent `replace_domain_rulebase()` writes and `get_domain_rulebase()` / `get_domain_rulebase_packages()` reads
+- **WHEN** the reader loads package layers, layers, sections, and rules
+- **THEN** all `SELECT` statements SHALL run within one consistent snapshot transaction (`REPEATABLE READ` read-only on PostgreSQL / explicit `BEGIN` on SQLite) so mixed old/new rulebase snapshots cannot be returned
+
 
 ---
 
@@ -2748,6 +2775,21 @@ Markdown cell and inline sanitizers across reports and rulebase filters MUST esc
 - **WHEN** `build_change_report()` or `render_change_report()` renders HTML or Markdown output
 - **THEN** neither the rendered HTML nor Markdown document SHALL contain the raw SID or secret values
 - **AND** `RenderOptions` fields themselves SHALL store the sanitized values upon instantiation
+
+### Requirement: Change Report Rulebase Refresh Failure Live Fallback and Warning Visibility
+
+**ID**: REQ-REPORT-012\
+**Intent**: Ensure failed coordinator rulebase warming during change-report placement still attempts read-only live published-rulebase fallback and records SID-redacted warnings.\
+**Non-goals**: Changing placement numbering rules (`REQ-REPORT-003`) or HTML/Markdown escaping (`REQ-REPORT-002`).
+
+When coordinator rulebase warming fails during change-report placement, the placement resolver SHALL leave `warmed_via_coordinator` unset, fall back to read-only live published-rulebase collection, and append SID-redacted `ReportWarning` entries for refresh and fallback failures.
+
+#### Scenario: SCN-REPORT-012-1 — Failed coordinator rulebase warming falls through to live published-rulebase fallback with ReportWarning
+
+- **GIVEN** `get_change_report()` running against a cold cache where `refresh_rulebase_fn()` raises an error (other than `ServerIdentityError`)
+- **WHEN** placement resolves rulebase numbering
+- **THEN** `warmed_via_coordinator` SHALL remain `False` so `collect_domain_rulebase_snapshot()` still executes as a read-only live fallback
+- **AND** SID-redacted `ReportWarning` entries SHALL be recorded in `report.warnings` for refresh failure (and any live-fallback failure)
 
 
 ---
@@ -3194,6 +3236,34 @@ Top-level `import arodonata` MUST succeed in base installations lacking the opti
 - **THEN** nested exceptions inside `BaseExceptionGroup.exceptions` SHALL be scrubbed before OpenTelemetry span recording
 - **AND** `"session_id"`, `"passwd"`, `"tokens"`, and `*_token` / `*_tokens` / `*_api_keys` entries SHALL be masked
 
+### Requirement: Comprehensive Secret Redaction, Nested Close Disposal, Warm-Up Cancellation, and Safe SSE Encoding
+
+**ID**: REQ-CLIENT-023\
+**Intent**: Close text/URL secret-redaction gaps, guarantee `close()` transport/DB disposal under outer cancellation, prevent stale `"running"` warm-up entries, and ensure valid SID-redacted SSE JSON frames.\
+**Non-goals**: Changing public `ArodonataClient` signatures (`REQ-CLIENT-001`..`REQ-CLIENT-022`).
+
+`redact_sid()` and `mask_database_url()` SHALL redact suffix-named secrets, Basic/bare Bearer/X-API-Key headers, empty-user URLs, and sensitive query parameters; `ArodonataClient.close()` SHALL nest `try/finally` disposal; pre-step cancelled warm-up tasks SHALL transition to `"cancelled"`; and `SSEEvent.encode()` SHALL emit single-line JSON with redacted fallback values.
+
+#### Scenario: SCN-CLIENT-023-1 — Secret redaction covers refresh_token, Basic/bare Bearer, X-API-Key, empty-user URLs, and DSN query passwords
+
+- **GIVEN** text or URLs containing `refresh_token=sec`, `client_secret: sec`, `Authorization: Basic dXNlcjpwYXNz`, bare `Bearer tok`, `X-API-Key: abc`, `redis://:pw@host`, or `postgresql://u@host/db?password=pw`
+- **WHEN** `redact_sid()`, `sanitize_mapping()`, or `mask_database_url()` processes those strings or mappings
+- **THEN** every secret value SHALL be replaced with `REDACTED_PLACEHOLDER` while preserving non-sensitive parameters and structure
+
+#### Scenario: SCN-CLIENT-023-2 — Outer cancellation during close() still runs transport/logout and pre-step warm-up cancel marks status cancelled
+
+- **GIVEN** an `ArodonataClient` with an active warm-up task cancelled during `asyncio.wait_for(client.close(), ...)` OR cancelled immediately after `start_object_cache_warmup()` before its first step
+- **WHEN** `close()` unwinds or the cancelled warm-up task's done callback runs
+- **THEN** `close()` SHALL still invoke `_api.close()` and `_db.close()` via nested `try/finally` cleanup
+- **AND** `get_warmup_status()` SHALL mark pre-step cancelled flights `"cancelled"` with `completed_at` populated so status entries do not stay `"running"` forever
+
+#### Scenario: SCN-CLIENT-023-3 — SSEEvent.encode preserves single-line JSON for U+2028/U+2029/U+0085 and redacts non-JSON objects
+
+- **GIVEN** a `DomainEvent` or `SSEEvent` whose payload contains Unicode line separators (`U+2028`, `U+2029`, `U+0085`) or a non-JSON Python object in `details` containing `sid=secret_sid`
+- **WHEN** `to_sse_event()` and `SSEEvent.encode()` serialize the frame
+- **THEN** `encode()` SHALL emit a single valid JSON `data:` line without splitting on `U+2028`/`U+2029`/`U+0085`
+- **AND** non-JSON fallback values SHALL pass through `redact_sid()` before appearing in the SSE frame
+
 
 ---
 
@@ -3477,6 +3547,28 @@ The system SHALL support hierarchical dotted-prefix span gating via `ARODONATA_T
 
 - **WHEN** `ArodonataSettings` receives `default_object_types=[]`, JSON `"[]"`, comma-only `" , , "`, or non-object types such as `"service-tcp"` or `"gateway"`
 - **THEN** settings initialization SHALL fail immediately with `ConfigurationError`
+
+### Requirement: Optional At-Rest SID Cache Encryption, Non-Persistent SID Mode, and Identity Pepper
+
+**ID**: REQ-CONFIG-014\
+**Intent**: Protect cached read-only SIDs and credential digests at rest in shared PostgreSQL or SQLite deployments and allow opting out of persistent SID storage.\
+**Non-goals**: Changing SQLite `0700`/`0600` file-permission hardening (`SCN-CACHE-001-4`) or transport TLS pinning (`REQ-TRANS-002`).
+
+`ArodonataSettings` SHALL expose optional `sid_cache_encryption_key` (`SecretStr`, `ARODONATA_SID_CACHE_KEY`), optional `persist_sid_cache` (`bool = True`), and masked `repr()`/`model_dump()` handling, failing closed when encryption is enabled without `cryptography` or on decryption failure while keeping SIDs in process memory when `persist_sid_cache=False`.
+
+#### Scenario: SCN-CONFIG-014-1 — Optional AES-256-GCM encryption protects arodonata_sid_cache at rest and fails closed on decrypt error
+
+- **GIVEN** `ArodonataSettings(sid_cache_encryption_key=...)` with `arodonata[crypto]` installed
+- **WHEN** a read-only SID is cached in `arodonata_sid_cache` and subsequently read back or tampered with
+- **THEN** the persisted `sid` column SHALL store an encrypted ciphertext envelope (never plaintext `sid`), decrypt cleanly with the matching key, and raise a non-secret configuration/cache error (without returning corrupted SIDs or leaking keys) if decryption fails or `cryptography` is missing
+- **AND** `repr(settings)` and `settings.model_dump()` SHALL mask `sid_cache_encryption_key`
+
+#### Scenario: SCN-CONFIG-014-2 — Non-persistent SID mode keeps SIDs in memory only and identity_key binds optional key
+
+- **GIVEN** `ArodonataSettings(persist_sid_cache=False)` or `ARODONATA_SID_CACHE_KEY` configured
+- **WHEN** read-only sessions are cached and reused across calls on the client instance
+- **THEN** `arodonata_sid_cache` database rows SHALL NOT be written when `persist_sid_cache=False` while in-process read-only SID reuse and logout remain operational
+- **AND** `AuthContext.identity_key` SHALL incorporate the configured installation key when present
 
 
 ---
@@ -4307,6 +4399,35 @@ Local MDSM CPCRUD value-conflict and single lookups SHALL honor inherited `Globa
 - **THEN** staged `show-session {}` failures SHALL return a SID-redacted `ApiCallResult(success=False)` while propagating `ServerIdentityError`, and `discard` SHALL propagate `CancelledError` and `ServerIdentityError`
 - **AND** `parse_service_expression("TCP_App_HTTPS:tcp/8443")` and sibling prefixed custom names SHALL parse as custom-named services while rejecting bare invalid `TCP_70000`
 
+### Requirement: Layer-Isolated Where-Used Overlays, Exclusive Template Buckets, No-Publish Retry Safety, and Discard Visibility
+
+**ID**: REQ-CPCRUD-030\
+**Intent**: Prevent cross-layer rule-deletion overlay false positives, silent drops of mixed CPCRUD template buckets, fragmented `no_publish` retry sessions, reverse-rename oscillation, empty-section anchor drift, and silent discard failures.\
+**Non-goals**: Changing single-bucket template semantics (`REQ-CPCRUD-006`) or publish-mode retry loops (`REQ-CPCRUD-010`).
+
+CPCRUD `check_where_used` SHALL isolate rule-deletion overlays by UID and `(rulebase_type, layer)`, template validation/planning SHALL reject mixed buckets while `build_inverse_template()` emits only `operations`, `compute_rule_diff()` SHALL remain idempotent on applied renames, `retry_remaining > 0` with `no_publish=True` SHALL be rejected, and failed discards SHALL stay visible.
+
+#### Scenario: SCN-CPCRUD-030-1 — check_where_used isolates deleted rule names by UID and layer while matching empty-section virtual anchors
+
+- **GIVEN** a rule `"Allow-Web"` deleted or renamed in `LayerB` while an untouched rule `"Allow-Web"` (`uid="r-A"`) in `LayerA` references host `H`, OR a rule created with `{"bottom": "EmptySection"}`
+- **WHEN** `plan()` checks `check_where_used: true` on `H` or resolves intra-plan virtual rule ordering
+- **THEN** `check_where_used` SHALL NOT treat `r-A` (or a same-named typed object) as deleted and SHALL emit `ERROR`
+- **AND** intra-plan virtual rule placement SHALL consult `sections` metadata so `{"bottom": "EmptySection"}` matches `resolve_rule_position()`
+
+#### Scenario: SCN-CPCRUD-030-2 — Mixed CPCRUD template buckets are rejected, inverse emits operations only, and rule renames are idempotent
+
+- **GIVEN** a template mixing `operations` with typed buckets, mixing root buckets with `targets`/`domains`, or specifying both `targets` and `domains`, OR an already-applied UID-keyed rule rename `{uid, name: "Old", new_name: "New"}`
+- **WHEN** schema validation, `validate_template()`, `plan()`, `build_inverse_template()`, or `compute_rule_diff()` runs
+- **THEN** mixed templates SHALL raise `ValidationError` rather than silently dropping buckets
+- **AND** `build_inverse_template()` SHALL emit `operations` without duplicate typed buckets, and `compute_rule_diff()` SHALL NOT emit a reverse rename when `new_name == existing.name`
+
+#### Scenario: SCN-CPCRUD-030-3 — retry_remaining with no_publish is rejected and failed session discards do not mark discarded=True
+
+- **GIVEN** `Executor.stream_apply(..., no_publish=True, retry_remaining=1)` OR an unpublished session whose `discard` returns `ApiCallResult(success=False)` or fails
+- **WHEN** execution validates inputs or runs shielded discard cleanup
+- **THEN** `retry_remaining > 0` with `no_publish=True` SHALL fail fast with `ValidationError`
+- **AND** failed `discard` calls SHALL NOT set `ws.discarded = True` and SHALL emit a SID-redacted warning in results/events before logout
+
 
 ---
 
@@ -4922,6 +5043,33 @@ Filter-based `delete_topology_network_exclusions()` with gateway filters SHALL p
 - **THEN** `stdout`, `stderr`, `error_message`, and `bundle_stdout` SHALL redact both active and cached SIDs uniformly
 - **AND** failed VSX bundle slices SHALL resolve `error_code` to `vsx_bundle_run_failed` (never `vs_context_error`) so coalesced followers remain `success=False`
 
+### Requirement: Targeted Route Failure Surfacing, Fail-Closed Malformed CLI Parsing, Safe Unfiltered Delete Guards, and Default Parity
+
+**ID**: REQ-TOPO-029\
+**Intent**: Prevent failed targeted route refreshes and marker-less empty CLI output from reporting success or wiping cached live routes, block accidental all-row exclusion/annotation wipes, and eliminate `include_global` default drift during reconciliation.\
+**Non-goals**: Changing LPM/ECMP scoring (`REQ-TOPO-004`) or VSX route script formatting (`REQ-TOPO-007`).
+
+Targeted `refresh_topology(collect_routes=True)` SHALL record domains with `failed_gateways > 0` in `failed_domains` with redacted logs, empty/marker-less non-VSX CLI output and empty CPRID payloads SHALL fail closed without deleting cached live routes, unfiltered deletes SHALL require explicit confirmation, and `reconcile_gateway_topology()` SHALL forward `include_global`.
+
+#### Scenario: SCN-TOPO-029-1 — Targeted refresh_topology(collect_routes=True) surfaces route collection failures
+
+- **GIVEN** a targeted `refresh_topology(domain="DomA", collect_routes=True)` run where gateway route collection fails (`failed_gateways > 0`)
+- **WHEN** the targeted refresh completes
+- **THEN** the refresh SHALL emit a SID-redacted `WARNING` log, record `"DomA"` in `RefreshOutcome.failed_domains`, and omit `"DomA"` from `refreshed_domains`
+
+#### Scenario: SCN-TOPO-029-2 — Empty or marker-less non-VSX CLI output fails closed without wiping cached live routes
+
+- **GIVEN** a gateway with previously cached live routes where `cprid` returns an unexpected payload lacking task/message keys or non-VSX CLI stdout lacks `===ARODONATA_IP_ROUTE_START===`
+- **WHEN** `decode_cprid_task_output()` and route collection process the output
+- **THEN** collection SHALL treat the node result as failed (`route_output_malformed`) and preserve existing cached live routes rather than calling `replace_domain_topology(..., [])`
+
+#### Scenario: SCN-TOPO-029-3 — Unfiltered exclusion/annotation deletes require confirmation and reconcile forwards include_global
+
+- **GIVEN** a library call to `delete_topology_network_exclusions()` or `delete_topology_annotations()` with `ids=None` and all filter/scope parameters `None`, OR `reconcile_gateway_topology(domain=None, collect_routes=True)`
+- **WHEN** deletion or reconciliation runs
+- **THEN** unfiltered all-`None` deletion SHALL raise `ValidationError` unless `all=True` or `scope="global"` is explicitly passed, preserving the non-reseeded global default
+- **AND** `reconcile_gateway_topology()` SHALL forward `include_global=(domain == "Global")` to `collect_gateway_routes()` and align client/service defaults
+
 
 ---
 
@@ -5469,6 +5617,35 @@ Continuous integration on `master_v2` pushes and pull requests SHALL run ruff li
 - **WHEN** documentation, governance files, and doc-parity tests are evaluated
 - **THEN** `docs/CAPABILITIES.md`, `docs/architecture/database-schema.md`, `README.md`, `AGENTS.md`, and generated `docs-notebooklm/*` bundles SHALL match the shipped table count, tool count, CI gates, and middleware symbols with zero drift
 
+### Requirement: Hardened Embedded MCP Example, Atomic Lab Guard Locking, Replay Parity, and CI Supply-Chain Controls
+
+**ID**: REQ-ITEST-027\
+**Intent**: Eliminate hardcoded credentials and header-spoofed principals in `examples/12_mcp_embedded.py`, prevent concurrent clobbering of `examples/_session_guard.py`, enforce domain isolation and test-control token strictness in testing doubles, and harden CI workflows.\
+**Non-goals**: Changing live lab integration test topology (`REQ-ITEST-011`..`REQ-ITEST-016`).
+
+`examples/12_mcp_embedded.py` SHALL require an explicit `ACME_HOST_API_KEY` with constant-time verification and credential-bound principals (`cpcrud=False` default), `examples/_session_guard.py` SHALL use atomic `0600`/`0700` symlink-safe writes and run locking, replay `show-session`/`show-changes` SHALL enforce domain binding, and GitHub workflows SHALL use least-privilege job permissions, SHA-pinned actions, and `uv sync --locked`.
+
+#### Scenario: SCN-ITEST-027-1 — Embedded MCP example fails fast without ACME_HOST_API_KEY and lab guard writes atomically under lock
+
+- **GIVEN** `examples/12_mcp_embedded.py` invoked without `ACME_HOST_API_KEY` (or with valid credential mapping) and `examples/_session_guard.py` writing state under concurrent runs
+- **WHEN** the example authenticates or `_write_state_file()` / `guarded_session()` executes
+- **THEN** `examples/12_mcp_embedded.py` SHALL fail fast without a hardcoded default token, compare bearer tokens with `hmac.compare_digest`, derive principal from the credential rather than `X-Client-ID`, and default `cpcrud=False`
+- **AND** `examples/_session_guard.py` SHALL write state atomically (`0700` dir, `O_CREAT|O_EXCL|O_NOFOLLOW` `0600` temp file + `os.replace`), guard concurrent runs with an advisory lock/PID check, and handle `JSONDecodeError` fail-closed
+
+#### Scenario: SCN-ITEST-027-2 — Replay emulator show-session/show-changes enforce domain binding and mock_server honors --test-control-token
+
+- **GIVEN** a SID bound to domain `"Branch"` calling `show-session` or `show-changes` for a staged session in `"Corp"`, OR `mock_server` started with `--enable-test-control --test-control-token <tok>`
+- **WHEN** the replay endpoint or `/__testing__/*` authorization executes
+- **THEN** `resolve_session_by_uid()` and `handle_show_changes()` SHALL reject cross-domain bindings with `generic_err_object_not_found`
+- **AND** `_authorize_testing_request()` SHALL require `X-Arodonata-Test-Token` without falling back to `X-chkp-sid` whenever `--test-control-token` is configured (and warn on non-loopback `--enable-test-control` binds)
+
+#### Scenario: SCN-ITEST-027-3 — GitHub Actions workflows enforce least-privilege job permissions, SHA pinning, and locked uv sync
+
+- **GIVEN** `.github/workflows/docs.yml` and `.github/workflows/specs.yml`
+- **WHEN** CI workflow permissions, action references, and dependency installation commands are inspected
+- **THEN** `docs.yml` SHALL restrict workflow-level permissions to `contents: read` and grant `pages: write` / `id-token: write` only on `deploy`
+- **AND** both workflows SHALL pin `uses:` references to full 40-char commit SHAs and pass `--locked` to `uv sync`
+
 
 ---
 
@@ -5692,7 +5869,7 @@ When `ARODONATA_MCP_CPCRUD=true`, the MCP server SHALL verify caller-bound HMAC 
 **Intent**: Give callers actionable domain-validation errors, block unauthorized `api_call` writes, and keep `sid`s out of all MCP failures.\
 **Non-goals**: Transport-level command-name validation (`REQ-TRANS-001`) or ASGI auth (`REQ-MCP-001`).
 
-MCP tools SHALL pre-validate explicit `domain` arguments against `arodonata_domains`, return actionable `ToolFailure` responses on unknown domains or `InvalidCredentialsError`, restrict `api_call` to a read-only allowlist unless `ARODONATA_MCP_ALLOW_WRITE_API=true` (running allowed writes in isolated dedicated sessions), and redact active `sid` values and secrets from all error messages.
+MCP tools SHALL pre-validate explicit `domain` arguments against `arodonata_domains`, return actionable `ToolFailure` responses on unknown domains or `InvalidCredentialsError`, restrict `api_call` to read-only `show-*` commands plus `where-used` and `keepalive` unless `ARODONATA_MCP_ALLOW_WRITE_API=true` (running allowed writes in isolated dedicated sessions), and redact active `sid` values and secrets from all error messages.
 
 #### Scenario: SCN-MCP-010-1 — Unknown domain or rejected login returns actionable ToolFailure
 
@@ -5703,7 +5880,7 @@ MCP tools SHALL pre-validate explicit `domain` arguments against `arodonata_doma
 #### Scenario: SCN-MCP-010-2 — Write API protection and SID masking on error
 
 - **WHEN** `api_call` is invoked with `ARODONATA_MCP_ALLOW_WRITE_API=false`, or with a write command while `ARODONATA_MCP_ALLOW_WRITE_API=true`, or when an error contains an active or just-closed dedicated session SID (including `LoginCoordinator.active_dedicated_sids`)
-- **THEN** with `ALLOW_WRITE_API=false`, `api_call` SHALL permit ONLY explicit read-only allowlisted commands (rejecting traversal, writes, `publish`, `discard`, `logout`, and unlisted commands)
+- **THEN** with `ALLOW_WRITE_API=false`, `api_call` SHALL permit ONLY `show-*` commands plus `where-used` and `keepalive` (rejecting traversal, writes, `publish`, `discard`, `logout`, `verify-policy`, and unlisted commands)
 - **AND** with `ALLOW_WRITE_API=true`, mutating `api_call` calls SHALL run in an isolated dedicated session (never shared `arodonata_sid_cache`) with bounded `timeout`
 - **AND** any active or dedicated `sid` collected via `ArodonataClient.get_active_dedicated_sids()` or tracked by `api_call` SHALL be redacted before logging or returning to the MCP client
 
@@ -5912,7 +6089,7 @@ MCP `list_objects` and `list_services` MUST enforce type caps (`<= 20`) and live
 **Intent**: Prevent cross-tenant principal misattribution in `auth_mode="host"` ASGI apps, eliminate silent live-flag drops and uncharged/overcharged quota edges, stop dedicated session leaks on failed `logout` calls, and formalize single-process state boundaries.\
 **Non-goals**: Base MCP bearer authentication (`REQ-MCP-001`) or per-client quota bucket limits (`REQ-MCP-012`).
 
-In `auth_mode="host"`, `create_asgi_app()` SHALL default to `stateless_http=True` and reject explicit `stateless_http=False` unless `allow_stateful_host_auth=True`. `show_rulebase` catalog mode SHALL report ignored live-only flags and roll back unused live quota on warm hits; `get_known_domain_names(refresh_if_empty=True)` SHALL charge live quota internally; failed `api_call("logout")` SHALL still run shielded `logout_sid()`; process-local state boundaries SHALL be explicit.
+In `auth_mode="host"`, `create_asgi_app()` SHALL default to `stateless_http=True`, reject `stateless_http=False` unless `allow_stateful_host_auth=True`, and reject unbound HTTP `UserContext` requests with `401`. `show_rulebase` catalog mode SHALL report ignored live-only flags and roll back unused live quota; `get_known_domain_names(refresh_if_empty=True)` SHALL charge live quota internally; failed `api_call("logout")` SHALL still run `logout_sid()`.
 
 #### Scenario: SCN-MCP-021-1 — Host-mode ASGI defaults to stateless_http=True and preserves per-request principal attribution
 
@@ -5962,6 +6139,27 @@ Force-mode MCP collection and search tools SHALL enforce proportional multi-serv
 - **WHEN** cleanup runs, `show_object` resolves the live lookup, or the quota tracker reaches capacity
 - **THEN** `in_flight_staged_keys` SHALL be cleared even if cancellation occurs before lock re-acquisition
 - **AND** `show_object` SHALL route name lookups through name-capable commands or fail closed before charging live quota, while quota capacity eviction SHALL evict only idle buckets and reject unknown clients with `rate_limit_exceeded` once all tracked buckets hold active consumption
+
+### Requirement: Staged-Session Registration Cancellation Safety, Host-Mode Unbound Rejection, and Registry Modularity
+
+**ID**: REQ-MCP-023\
+**Intent**: Prevent orphaned server sessions when `cpcrud_apply` cancels during staged registration or eviction, enforce fail-closed ASGI principal binding in `auth_mode="host"`, and centralize CPCRUD registry and SID-redaction helpers.\
+**Non-goals**: Changing direct in-process `create_mcp_server` `"anonymous"` fallback (`REQ-MCP-012`) or cross-process distributed state (`REQ-MCP-021`).
+
+`cpcrud_apply(no_publish=True, keep_session=True)` SHALL shield new-batch rollback and every popped eviction/capacity discard against `CancelledError` and `ServerIdentityError`, `create_asgi_app(auth_mode="host")` SHALL return HTTP `401` when `UserContext` has neither `client_id` nor `user_id`, and docs SHALL omit `verify-policy` from read-only examples.
+
+#### Scenario: SCN-MCP-023-1 — Cancellation or ServerIdentityError during staged registration or eviction discards all affected server sessions
+
+- **GIVEN** `staged_session_store` at `MAX_STORED_PLANS` or contended `staged_store_lock` when `cpcrud_apply(no_publish=True, keep_session=True)` completes `apply()`
+- **WHEN** the caller is cancelled or hits `ServerIdentityError` while waiting on the lock or mid-way through popped eviction/cap-error discards
+- **THEN** every newly created or popped staged session SHALL be discarded via shielded cleanup rather than remaining open and unregistered on the management server
+
+#### Scenario: SCN-MCP-023-2 — Host-mode ASGI app fails closed with 401 when UserContext is unbound while direct in-process calls retain fallback
+
+- **GIVEN** `create_asgi_app(auth_mode="host")` receiving an HTTP request where enclosing middleware failed to bind `UserContext` (`client_id=None, user_id=None`)
+- **WHEN** the ASGI app processes the MCP endpoint request
+- **THEN** it SHALL return HTTP `401` before executing any MCP tool rather than merging callers under `"anonymous"`
+- **AND** direct in-process `create_mcp_server` / `mcp_tool_guard` callers without HTTP transport SHALL continue defaulting to `"anonymous"`, while `docs/mcp/index.md` omits `verify-policy` from read-only `api_call` examples
 
 
 ---
@@ -6155,7 +6353,7 @@ Rulebase synchronization SHALL paginate `show-access-layers`, `show-https-layers
 **Intent**: Prevent rulebase collection from committing truncated 50-item fallbacks as `"ok"`, bound pagination against infinite loops and `total` drift, unify fallback UIDs, and preserve package prefixes for empty embedded layers.\
 **Non-goals**: Hierarchical SmartConsole rule numbering syntax (`REQ-RULE-004`).
 
-Rulebase snapshot collection SHALL fail closed on `paging_inconsistent` and non-RBAC errors without 50-item unpaginated fallbacks, bound `fetch_paged_rulebase` against infinite loops and `total` drift, emit consistent synthetic fallback UIDs, and preserve package prefixes for empty Global-placeholder and unnamed inline layers.
+Rulebase snapshot collection SHALL fail closed on `paging_inconsistent` and non-RBAC errors without 50-item unpaginated fallbacks (recording RBAC-denied listing commands visibly while treating RBAC-denied listings as authoritative empty slices for the read identity), bound `fetch_paged_rulebase` against infinite loops and `total` drift, emit consistent synthetic fallback UIDs, and preserve package prefixes for empty embedded layers.
 
 #### Scenario: SCN-RULE-009-1 — Fail-closed paging_inconsistent handling, bounded pagination, and total drift detection
 
@@ -6297,6 +6495,28 @@ Rulebase snapshot indexing and pruning SHALL preserve every distinct-UID layer s
 - **WHEN** the paging call raises `RuntimeError`
 - **THEN** the error message SHALL have the owned session SID redacted prior to exception propagation and OpenTelemetry span recording
 
+### Requirement: Strict Paginated Collection Without Unpaginated Fallback, Observable RBAC Denials, and Strict CPCRUD Rule Export
+
+**ID**: REQ-RULE-016\
+**Intent**: Eliminate the forbidden unpaginated `api_call` fallback in `list_collection_with_fallback()`, surface RBAC-denied rulebase listings in sync state, and prevent unsafe `"Standard"` or `access-rule` defaults during rule-to-CPCRUD export.\
+**Non-goals**: Changing SmartConsole hierarchical numbering (`REQ-RULE-004`) or rulebase filter matching (`REQ-RULE-008`).
+
+`list_collection_with_fallback()` SHALL NOT fall back to unpaginated total-unchecked `api_call` results, RBAC-denied package/layer listings SHALL record observable degraded metadata in rulebase sync state, `rule_to_cpcrud_operation()` SHALL reject/omit unknown NAT packages and `place-holder` rules, and numbering SHALL share placeholder/inline helpers.
+
+#### Scenario: SCN-RULE-016-1 — Unpaginated api_call fallback removed and RBAC-denied listings surfaced in sync state
+
+- **GIVEN** `api_query()` failing with `"not supported"` / `"unknown command"` during `list_collection_with_fallback()`, OR `show-https-layers` returning an RBAC permission denial during rulebase sync
+- **WHEN** `list_collection_with_fallback()` or rulebase coordinator sync executes
+- **THEN** `list_collection_with_fallback()` SHALL fail closed rather than returning an unpaginated first-page `api_call` slice without `total` verification
+- **AND** RBAC-denied listings under `strict=False` SHALL treat the denied collection as an authoritative empty slice while recording the denied listing command in sync-state metadata
+
+#### Scenario: SCN-RULE-016-2 — rule_to_cpcrud_operation avoids 'Standard' NAT fallback and placeholder collapse with shared numbering helpers
+
+- **GIVEN** a NAT rule lacking package metadata or a `place-holder` access rule passed to `rule_to_cpcrud_operation()`, alongside package/layer placeholder numbering
+- **WHEN** `rule_to_cpcrud_operation()` exports the rule or `numbering.py` resolves placeholder/inline layers
+- **THEN** `rule_to_cpcrud_operation()` SHALL raise `ValidationError` (or omit `"package"` when absent rather than defaulting to `"Standard"`) and SHALL reject `place-holder` rules explicitly rather than emitting plain `"access-rule"`
+- **AND** package and layer numbering SHALL share one placeholder domain-layer resolution helper and one inline-layer recursion helper with consistent results
+
 
 ---
 
@@ -6427,16 +6647,16 @@ The client SHALL serialize logins per hosting MDS member (`active_mds_ip`, falli
 ### Requirement: Login Throttle Cooldown and Fast Credential Rejection
 
 **ID**: REQ-SESS-006\
-**Intent**: Coordinate login throttle cooldowns across queued callers while failing fast on wrong credentials, locked accounts, or post-send read timeouts.\
+**Intent**: Coordinate login throttle cooldowns across in-process queued callers while failing fast on wrong credentials, locked accounts, or post-send read timeouts.\
 **Non-goals**: Per-MDS login lock release during CMA failover (`REQ-SESS-005`).
 
-The client SHALL enforce a shared per-MDS throttle cooldown inside the login gate with a `WARNING` log on login throttling or read-phase timeout, retry HTTP 429 throttling within `login_max_wait`, fail closed without re-transmitting credentials on post-send read-phase timeouts, and raise `InvalidCredentialsError` immediately without retrying when credentials are rejected or an administrator account is locked.
+The client SHALL enforce a process-local per-MDS throttle cooldown inside the login gate with a `WARNING` log on login throttling or read-phase timeout, retry HTTP 429 throttling within `login_max_wait`, fail closed without re-transmitting credentials on post-send read-phase timeouts, and raise `InvalidCredentialsError` immediately without retrying when credentials are rejected or an administrator account is locked.
 
 #### Scenario: SCN-SESS-006-1 — Throttled login waits out Check Point throttle window
 
 - **WHEN** a login attempt is rejected for Check Point login throttling or times out during the read phase
 - **THEN** the per-MDS login gate SHALL record the cooldown (`login_throttle_window`, default `70s`, or `2.0s` read-timeout backoff) and log a `WARNING` with server IP, non-secret administrator principal (resolved from credentials or Check Point login response `'user-name'`, falling back to `'api_key'`), and cooldown duration
-- **AND** HTTP 429 throttled callers SHALL release the gate before sleeping and retrying within `login_max_wait` (default `900s`), whereas read-phase login timeouts SHALL fail closed with `AuthenticationError` without automatic credential re-transmission while queued or subsequent callers wait out the recorded cooldown
+- **AND** HTTP 429 throttled callers SHALL release the gate before sleeping and retrying within `login_max_wait` (default `900s`), whereas read-phase login timeouts SHALL fail closed with `AuthenticationError` without automatic credential re-transmission while queued or subsequent in-process callers wait out the recorded cooldown
 
 #### Scenario: SCN-SESS-006-2 — Credential rejection or locked account fails fast with InvalidCredentialsError
 
@@ -6668,12 +6888,12 @@ HTTP-response domain failover during login MUST resolve switched targets through
 **Intent**: Prevent distributed `LoginGate` locks from expiring mid-throttle cooldown and prevent legacy NULL-identity cache rows from wildcard-wiping other administrators' shared read-only SIDs.\
 **Non-goals**: Login throttle backoff semantics (`REQ-SESS-006`) or concurrency slot FIFO queues (`REQ-SESS-007`).
 
-`LoginGate` distributed lock TTL SHALL account for `login_throttle_window` alongside connection and login timeouts, and post-acquire cooldown waits SHALL NOT hold an expiring distributed gate lock across the throttle sleep. `evict_sid()` SHALL NEVER perform an implicit cross-identity wildcard delete when `auth_identity=None`; `auth_identity=None` SHALL delete only legacy `auth_identity IS NULL` rows, and session logout/keepalive/cleanup paths SHALL evict matched rows by primary key.
+`LoginGate` distributed lock TTL SHALL cover `login_throttle_window` alongside connection and login timeouts, releasing the distributed lock during post-acquire process-local cooldown sleeps while serializing logins across workers. `evict_sid()` SHALL NEVER wildcard-delete across identities when `auth_identity=None` (deleting only `auth_identity IS NULL` rows), and session cleanup paths SHALL evict matched rows by primary key.
 
 #### Scenario: SCN-SESS-019-1 — LoginGate lock TTL covers login_throttle_window and avoids expiring mid-cooldown
 
 - **GIVEN** a client configured with an elevated `login_throttle_window` (e.g., `180s`) and a distributed `LockPort`
-- **WHEN** `LoginGate` is constructed and a queued login encounters a post-acquire throttle cooldown
+- **WHEN** `LoginGate` is constructed and a queued login encounters a post-acquire process-local throttle cooldown
 - **THEN** the `LoginGate` distributed lock TTL SHALL include `login_throttle_window` (distinct from request slot locks)
 - **AND** any post-acquire cooldown wait SHALL release the distributed lock before sleeping and re-acquire within the remaining wait budget so concurrent workers cannot reclaim an expired gate lock mid-login
 
@@ -6739,6 +6959,35 @@ Post-send login failures SHALL fail closed without CMA failover or credential re
 - **THEN** `keepalive` SHALL resolve the domain's cached active IP rather than the MDS system IP
 - **AND** session cleanup SHALL paginate `show-sessions` beyond 100 entries and log a warning and return `False` if bounded pagination truncates
 
+### Requirement: Hardened Auth Identity Derivation, Domain Pruning, and Safe Keepalive and Cleanup Handling
+
+**ID**: REQ-SESS-022\
+**Intent**: Prevent offline password guessing from cached `auth_identity` keys, prune deleted MDS domains on complete discovery, preserve healthy SIDs during local congestion, and surface cleanup failures.\
+**Non-goals**: Optional SID column encryption (`REQ-CONFIG-014`).
+
+`AuthContext.identity_key` SHALL derive username/password keys via a slow KDF (`pbkdf2_hmac`) without exposing `identity_key` in `InvalidCredentialsError` messages, complete domain discovery SHALL atomically prune deleted domains, `keepalive_sid()` SHALL preserve cached SIDs on local congestion errors, and cleanup failures SHALL log redacted warnings.
+
+#### Scenario: SCN-SESS-022-1 — AuthContext.identity_key uses slow KDF for passwords and stays omitted from InvalidCredentialsError
+
+- **GIVEN** username/password `AuthContext` credentials resolved during authentication or evicted after rejection
+- **WHEN** `identity_key` is computed and `InvalidCredentialsError` is raised for evicted credentials
+- **THEN** `identity_key` SHALL derive via memoized `pbkdf2_hmac` (distinct per password and user, without relying on fast unsalted SHA-256)
+- **AND** `InvalidCredentialsError` messages SHALL identify the management server and non-secret username/principal without interpolating raw `identity_key` digests
+
+#### Scenario: SCN-SESS-022-2 — Complete domain discovery atomically prunes deleted domains while partial discovery stays upsert-only
+
+- **GIVEN** `arodonata_domains` containing cached domain `DeletedDom` alongside active domains for `"mds1"`
+- **WHEN** complete (`is_partial=False`) domain discovery returns only active domains, vs partial (`is_partial=True`) discovery failing mid-pagination
+- **THEN** complete discovery SHALL atomically delete `DeletedDom` for `"mds1"` and upsert discovered rows in one transaction
+- **AND** partial discovery SHALL remain upsert-only and keep existing domain rows intact
+
+#### Scenario: SCN-SESS-022-3 — Local congestion does not evict keepalive SIDs and cleanup logs failures with safe field coercion
+
+- **GIVEN** `keepalive_sid()` encountering `RateLimitTimeoutError` or `TransportError(request_sent=False)`, or `SessionCleaner` / `WriteSession` encountering failed `discard`/`logout` or non-numeric `changes`/`locks`
+- **WHEN** keepalive or cleanup executes
+- **THEN** `keepalive_sid()` SHALL return `False` without evicting the cached SID row on local slot timeout or unsent transport errors
+- **AND** failed `shielded_best_effort`, `logout_sid`, or `SessionCleaner` `discard` calls SHALL log SID-redacted `WARNING` messages (skipping cleaner eviction on failed discard), while non-numeric `changes`/`locks` rows SHALL be treated safely as non-discardable rather than aborting cleanup
+
 
 ---
 
@@ -6758,12 +7007,13 @@ Defines the native `asyncio` Check Point Management API HTTPS transport (`AMgmtC
 **Intent**: Block path traversal, query injection, and malformed API commands on the client before opening connections, logging in, or touching pools.\
 **Non-goals**: Payload schema validation against Check Point API reference (`REQ-APIREF-004`).
 
-`AMgmtClient` transport and `api_call` execution SHALL validate every Check Point Web API command string against `^[a-z0-9]+(-[a-z0-9]+)*$` before `is_readonly_command()` classification, login, or request URL construction, rejecting whitespace, slashes, traversal, percent-encoding, and uppercase characters.
+`AMgmtClient` transport and `api_call` execution SHALL strip at most one leading `/web_api/` or `web_api/` prefix and validate the resulting Check Point Web API command string against `^[a-z0-9]+(-[a-z0-9]+)*$` before `is_readonly_command()` classification, login, or request URL construction, rejecting whitespace, remaining slashes, traversal, percent-encoding, and uppercase characters.
 
 #### Scenario: SCN-TRANS-001-1 — Path traversal or malformed command rejected before network I/O
 
-- **WHEN** `AMgmtClient.api_call` or transport execution receives a command violating `^[a-z0-9]+(-[a-z0-9]+)*$` (such as `"show-hosts/../publish"`, `"show-x/%2e%2e/publish"`, `"../../gaia_api/v1.7/run-script"`, `"show-hosts?x=1"`, `" show-hosts "`, or `"SHOW-HOSTS"`)
+- **WHEN** `AMgmtClient.api_call` or transport execution receives a command violating `^[a-z0-9]+(-[a-z0-9]+)*$` after single leading `/web_api/` or `web_api/` normalization (such as `"show-hosts/../publish"`, `"show-x/%2e%2e/publish"`, `"../../gaia_api/v1.7/run-script"`, `"show-hosts?x=1"`, `" show-hosts "`, or `"SHOW-HOSTS"`)
 - **THEN** the client SHALL raise `ValidationError` immediately before `is_readonly_command()` classification, session login, connection acquisition, or sending any network bytes
+- **AND** a single leading `"/web_api/publish"` or `"web_api/show-hosts"` prefix SHALL normalize cleanly to `"publish"` or `"show-hosts"` before classification
 
 ### Requirement: Pre-Request TLS Certificate Fingerprint Verification
 
@@ -7010,10 +7260,10 @@ Port-less entries in `ARODONATA_TLS_FINGERPRINTS` MUST bind to `settings.mgmt_po
 ### Requirement: Bare TLS Fingerprint Global Anchor Semantics
 
 **ID**: REQ-TRANS-011\
-**Intent**: Document and verify the trust boundary when operators configure host-less bare SHA-256 fingerprints in `ARODONATA_TLS_FINGERPRINTS`.\
-**Non-goals**: Keyed `host:port=FINGERPRINT` matching (`REQ-TRANS-002`) or known-hosts file persistence (`REQ-TRANS-003`).
+**Intent**: Document and verify the trust boundary when operators configure host-less bare SHA-256 fingerprints or keyed pins in `ARODONATA_TLS_FINGERPRINTS`.\
+**Non-goals**: Direct per-host `host:port=FINGERPRINT` matching (`REQ-TRANS-002`) or known-hosts file persistence (`REQ-TRANS-003`).
 
-Host-less (bare) SHA-256 entries configured in `ARODONATA_TLS_FINGERPRINTS` SHALL register as global `*:<idx>` trust anchors accepted for any managed host across `"tofu"`, `"pinned"`, and `"lab"` modes via known-identity matching (`SCN-TRANS-002-2`), whereas `host:port=FINGERPRINT` entries SHALL remain strictly bound to their specified host and port.
+Host-less (bare) SHA-256 entries configured in `ARODONATA_TLS_FINGERPRINTS` SHALL register as global `*:<idx>` trust anchors across `"tofu"`, `"pinned"`, and `"lab-memory"` modes, while keyed `host:port=FINGERPRINT` entries SHALL reject mismatches strictly on their specified `host:port` and serve as known-identity anchors (`SCN-TRANS-002-2`) for otherwise unpinned addresses.
 
 #### Scenario: SCN-TRANS-011-1 — Bare fingerprint acts as global cluster anchor in pinned mode while keyed pin stays host-bound
 
@@ -7077,3 +7327,31 @@ Explicit `ARODONATA_TLS_FINGERPRINTS` pins SHALL check unpinned counterpart keys
 - **WHEN** the command is retried on the replacement session or target
 - **THEN** bounded fresh-socket retry protection SHALL apply identically to the initial call while mutating commands remain single-attempt
 - **AND** transport response reading SHALL enforce streaming byte caps with no unbounded buffered fallback path
+
+### Requirement: Separate Task Polling Budget, Ordered DNS Selection, and Non-Blocking Trust Store I/O
+
+**ID**: REQ-TRANS-014\
+**Intent**: Prevent HTTP per-call timeouts from truncating long-running `show-task` waits, avoid arbitrary IPv6 string bias on dual-stack hosts, and prevent synchronous trust-store disk locks from stalling the asyncio event loop.\
+**Non-goals**: Changing `task_timeout` default (`900s`) or relaxing pre-request TLS fingerprint checks (`REQ-TRANS-002`).
+
+`AMgmtClient.api_call()` SHALL poll asynchronous tasks under `settings.task_timeout` (or an explicit `task_timeout` override) rather than the HTTP `timeout` budget, DNS pinning SHALL preserve `getaddrinfo()` candidate order instead of lexicographical string sorting, and TLS verification SHALL offload trust-store file I/O off the event loop with bounded non-blocking locking and unified transport error mapping.
+
+#### Scenario: SCN-TRANS-014-1 — Per-call HTTP timeout does not truncate show-task polling under task_timeout
+
+- **GIVEN** `AMgmtClient` configured with `task_timeout=60.0` and a command returning a `task-id`
+- **WHEN** `api_call(..., timeout=1.0, wait_for_task=True)` executes and `show-task` finishes after `3s`
+- **THEN** HTTP request execution SHALL enforce the `1.0s` `timeout` while `show-task` polling SHALL continue under the separate `task_timeout` budget (`60.0s`) until completion
+- **AND** explicit `task_timeout` overrides (when supplied) SHALL govern polling independently of HTTP `timeout`
+
+#### Scenario: SCN-TRANS-014-2 — Dual-stack DNS pinning preserves resolution candidate order over lexicographical IPv6 bias
+
+- **GIVEN** a management hostname whose `getaddrinfo()` resolution returns IPv4 `203.0.113.5` before IPv6 `2001:db8::5`
+- **WHEN** target resolution selects the pinned IP literal for connection
+- **THEN** candidate selection SHALL preserve resolution order and select `203.0.113.5` rather than choosing `"2001:db8::5"` by string sort order
+
+#### Scenario: SCN-TRANS-014-3 — Trust-store disk I/O runs off the event loop with bounded lock retries and unified transport error mapping
+
+- **GIVEN** a TLS handshake or pooled connection check interacting with `TrustStore` on disk alongside custom/aiohttp transport error mapping
+- **WHEN** `TrustStore` acquires its file lock, checks mtime/size on cache misses, or persists TOFU entries
+- **THEN** blocking file I/O SHALL run outside the asyncio event loop via `asyncio.to_thread` using bounded non-blocking `LOCK_NB` retries (raising `TrustStoreError` on lock timeout) and mtime/size-gated miss checks
+- **AND** `ApiTransport` custom-sender and `aiohttp` paths SHALL share one transport exception mapper so `ECONNRESET` and 3xx classifications match

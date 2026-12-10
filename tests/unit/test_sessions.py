@@ -2395,3 +2395,161 @@ async def test_keepalive_routes_customer_domain_and_session_cleaner_paginates(
         assert any("duplicate show-sessions page" in w for w in warn_events)
     finally:
         await client.close()
+
+
+@pytest.mark.spec("SCN-SESS-022-3")
+async def test_keepalive_non_eviction_and_redacted_best_effort_warnings_and_cleaner_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-SESS-022-3: keepalive preserves SIDs on unsent/rate-limit errors; best-effort/cleaner log redacted warnings."""
+    import asyncio
+
+    from arodonata.adapters.checkpoint import session_cleaner as sc_mod
+    from arodonata.adapters.checkpoint import sessions as sess_mod
+    from arodonata.core import context as ctx_mod
+    from arodonata.core.context import shielded_best_effort
+    from arodonata.core.errors import RateLimitTimeoutError
+
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    await client.db.initialize()
+    try:
+        coord = client.login_coordinator
+        secret_sid = "keepalive-secret-sid-xyz"
+        identity_corp = (await coord.resolve_credentials("mds1", "Corp")).identity_key
+        await coord.upsert_cached_sid(
+            SIDCacheEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                sid=secret_sid,
+                server_ip="10.0.0.1",
+                session_uid="keep-uid-1",
+                auth_identity=identity_corp,
+                created_at=rig.wall,
+                last_used_at=rig.wall,
+            )
+        )
+
+        # 1a. RateLimitTimeoutError -> returns False, preserves cached SID
+        def _raise_rate_limit(_rec: dict[str, Any]) -> Any:
+            raise RateLimitTimeoutError(
+                f"rate limit timeout for sid={secret_sid}",
+                known_sids=(secret_sid,),
+            )
+
+        server.handlers.append(_raise_rate_limit)
+        assert await coord.keepalive_sid("mds1", domain="Corp") is False
+        assert await coord.get_cached_sid("mds1", "Corp", auth_identity=identity_corp) is not None
+
+        # 1b. TransportError(request_sent=False) -> returns False, preserves cached SID
+        def _raise_unsent(_rec: dict[str, Any]) -> Any:
+            raise TransportError(
+                f"dial timeout before send sid={secret_sid}",
+                phase="connect",
+                request_sent=False,
+                known_sids=(secret_sid,),
+            )
+
+        server.handlers.append(_raise_unsent)
+        assert await coord.keepalive_sid("mds1", domain="Corp") is False
+        assert await coord.get_cached_sid("mds1", "Corp", auth_identity=identity_corp) is not None
+
+        # 1c. TransportError(request_sent=True) -> returns False, evicts cached SID
+        def _raise_sent(_rec: dict[str, Any]) -> Any:
+            raise TransportError(
+                "reset mid-flight",
+                phase="post-send",
+                request_sent=True,
+            )
+
+        server.handlers.append(_raise_sent)
+        assert await coord.keepalive_sid("mds1", domain="Corp") is False
+        assert await coord.get_cached_sid("mds1", "Corp", auth_identity=identity_corp) is None
+
+        # 2. shielded_best_effort returns value on success and logs SID-redacted WARNING on failure
+        ctx_warns: list[str] = []
+        monkeypatch.setattr(ctx_mod.logger, "warning", lambda msg, **_kw: ctx_warns.append(str(msg)))
+        ok_val = await shielded_best_effort(
+            asyncio.sleep(0, result="ok-value"),
+            label="unit-success",
+        )
+        assert ok_val == "ok-value"
+
+        async def _boom() -> None:
+            raise RuntimeError(f"boom with sid={secret_sid}")
+
+        fail_val = await shielded_best_effort(
+            _boom(),
+            label="unit-fail",
+            known_sids=(secret_sid,),
+        )
+        assert fail_val is None
+        assert len(ctx_warns) == 1
+        assert "unit-fail" in ctx_warns[0]
+        assert secret_sid not in ctx_warns[0]
+
+        # 3. logout_sid emits SID-redacted WARNING when logout returns failure
+        sess_warns: list[str] = []
+        monkeypatch.setattr(sess_mod.logger, "warning", lambda msg, **_kw: sess_warns.append(str(msg)))
+        server.handlers.append((500, {"message": f"logout failed sid={secret_sid}"}))
+        assert await coord.logout_sid("mds1", sid=secret_sid, server_ip="10.0.0.1") is False
+        assert any("logout" in w.lower() for w in sess_warns)
+        assert all(secret_sid not in w for w in sess_warns)
+
+        # 4. SessionCleaner _safe_int skips malformed rows and failed discard preserves cached SID
+        identity_branch = (await coord.resolve_credentials("mds1", "Branch")).identity_key
+        await coord.upsert_cached_sid(
+            SIDCacheEntry(
+                mgmt_name="mds1",
+                domain_name="Branch",
+                sid="branch-cached-sid",
+                server_ip="10.0.0.1",
+                session_uid="discard-fail-uid",
+                auth_identity=identity_branch,
+                created_at=rig.wall - timedelta(hours=2),
+                last_used_at=rig.wall - timedelta(hours=2),
+                expires_at=rig.wall - timedelta(seconds=10),
+            )
+        )
+        sc_warns: list[str] = []
+        monkeypatch.setattr(sc_mod.logger, "warning", lambda msg, **_kw: sc_warns.append(str(msg)))
+        server.calls.clear()
+        server.handlers.extend(
+            [
+                (200, {"sid": "cleanup-sid-3", "uid": "cleanup-uid-3"}),
+                (
+                    200,
+                    {
+                        "total": 2,
+                        "objects": [
+                            {
+                                "uid": "malformed-uid",
+                                "application": "arodonata",
+                                "session-name": "arodonata-malformed",
+                                "changes": "not-an-int",
+                                "locks": 0,
+                            },
+                            {
+                                "uid": "discard-fail-uid",
+                                "application": "arodonata",
+                                "session-name": "arodonata-discard-fail",
+                                "changes": "0",
+                                "locks": "0",
+                            },
+                        ],
+                    },
+                ),
+                (500, {"message": "cannot discard cleanup-sid-3"}),
+                (200, {"message": "logged out"}),
+            ]
+        )
+        cleaned = await client.session_cleaner.cleanup_server_sessions("mds1")
+        assert cleaned is True
+        discard_calls = [c for c in server.calls if c["command"] == "discard"]
+        assert [c["payload"]["uid"] for c in discard_calls] == ["discard-fail-uid"]
+        assert any("cleanup-sid-3" not in w and "discard" in w.lower() for w in sc_warns)
+        # Cached SID entry for discard-fail-uid must NOT be evicted because discard failed
+        assert await coord.get_cached_sid("mds1", "Branch", auth_identity=identity_branch) is not None
+    finally:
+        await client.close()

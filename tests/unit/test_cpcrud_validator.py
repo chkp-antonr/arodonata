@@ -105,6 +105,8 @@ targets:
       - type: host
         name: h1
         ip-address: 192.0.2.10
+  - mgmt_name: mds1
+    domain: Corp
     operations:
       - operation: delete
         type: host
@@ -169,7 +171,7 @@ def test_parse_template_input_rejects_non_dict_or_str() -> None:
 
 def test_validate_template_application_site_in_objects_services_and_operations() -> None:
     """`validate_template` accepts `application-site` in `objects`, `services`, and `operations` and rejects missing `url-list`/`application-signature`."""
-    valid_tpl: dict[str, Any] = {
+    valid_typed_tpl: dict[str, Any] = {
         "version": 1,
         "mgmt_name": "mds1",
         "domain": "Corp",
@@ -193,6 +195,13 @@ def test_validate_template_application_site_in_objects_services_and_operations()
                 "urls_defined_as_regular_expression": False,
             }
         ],
+    }
+    assert validate_template(valid_typed_tpl) == []
+
+    valid_ops_tpl: dict[str, Any] = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Corp",
         "operations": [
             {
                 "operation": "add",
@@ -208,7 +217,7 @@ def test_validate_template_application_site_in_objects_services_and_operations()
             },
         ],
     }
-    assert validate_template(valid_tpl) == []
+    assert validate_template(valid_ops_tpl) == []
 
     # R5: action="present" (default) without url-list/application-signature is allowed by static validation
     # so existing application-site objects can be updated (comments/description/color) or checked for presence.

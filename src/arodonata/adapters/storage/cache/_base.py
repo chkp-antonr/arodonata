@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from pydantic import SecretStr
 from sqlalchemy import Table, insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -14,16 +18,73 @@ from sqlmodel import SQLModel
 from arodonata.adapters.storage.cache.mappers import _sync_state_to_row
 from arodonata.adapters.storage.database import DatabaseManager
 from arodonata.adapters.storage.tables import DomainSyncStateRecord
+from arodonata.core.errors import CacheError, ConfigurationError
 from arodonata.core.models.domains import DomainSyncState
 
 _BATCH_ROWS = 500
+_SID_ENC_PREFIX = "v1:"
 
 
 class SqlCacheBase:
     """Shared base class holding `DatabaseManager` and batched SQL Core helpers."""
 
-    def __init__(self, db: DatabaseManager) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        *,
+        sid_cache_encryption_key: str | SecretStr | None = None,
+    ) -> None:
         self._db = db
+        raw_key = (
+            sid_cache_encryption_key.get_secret_value()
+            if isinstance(sid_cache_encryption_key, SecretStr)
+            else sid_cache_encryption_key
+        )
+        self._sid_aesgcm: Any | None = None
+        if raw_key:
+            try:
+                from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            except ImportError as exc:
+                raise ConfigurationError(
+                    "sid_cache_encryption_key requires the 'cryptography' package (install arodonata[crypto])."
+                ) from exc
+            derived = hashlib.sha256(b"arodonata-v2-sid-aesgcm|" + raw_key.encode("utf-8")).digest()
+            self._sid_aesgcm = AESGCM(derived)
+
+    def _sid_aad(self, *, mgmt_name: str, domain_name: str, auth_identity: str | None) -> bytes:
+        return f"{mgmt_name}:{domain_name}:{auth_identity or ''}".encode()
+
+    def _encrypt_sid(self, sid: str, *, mgmt_name: str, domain_name: str, auth_identity: str | None) -> str:
+        """Encrypt `sid` via AES-256-GCM when `sid_cache_encryption_key` is configured."""
+        if self._sid_aesgcm is None or not sid:
+            return sid
+        nonce = os.urandom(12)
+        aad = self._sid_aad(mgmt_name=mgmt_name, domain_name=domain_name, auth_identity=auth_identity)
+        ct = self._sid_aesgcm.encrypt(nonce, sid.encode("utf-8"), aad)
+        return (
+            _SID_ENC_PREFIX
+            + base64.urlsafe_b64encode(nonce).decode("ascii")
+            + ":"
+            + base64.urlsafe_b64encode(ct).decode("ascii")
+        )
+
+    def _decrypt_sid(self, stored: str, *, mgmt_name: str, domain_name: str, auth_identity: str | None) -> str:
+        """Decrypt `stored` SID ciphertext fail-closed when `sid_cache_encryption_key` is configured."""
+        if self._sid_aesgcm is None or not stored:
+            return stored
+        if not stored.startswith(_SID_ENC_PREFIX):
+            raise CacheError("Failed to decrypt cached SID entry from arodonata_sid_cache.")
+        parts = stored[len(_SID_ENC_PREFIX) :].split(":", 1)
+        if len(parts) != 2:
+            raise CacheError("Failed to decrypt cached SID entry from arodonata_sid_cache.")
+        try:
+            nonce = base64.urlsafe_b64decode(parts[0].encode("ascii"))
+            ct = base64.urlsafe_b64decode(parts[1].encode("ascii"))
+            aad = self._sid_aad(mgmt_name=mgmt_name, domain_name=domain_name, auth_identity=auth_identity)
+            plaintext = self._sid_aesgcm.decrypt(nonce, ct, aad)
+            return str(plaintext.decode("utf-8"))
+        except Exception as exc:
+            raise CacheError("Failed to decrypt cached SID entry from arodonata_sid_cache.") from exc
 
     @property
     def db(self) -> DatabaseManager:

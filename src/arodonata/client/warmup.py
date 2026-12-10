@@ -206,7 +206,11 @@ class CacheWarmupCoordinator:
             self._tasks.discard(done_task)
             if self._flights.get(flight_key) is done_task:
                 self._flights.pop(flight_key, None)
-            if not done_task.cancelled():
+            if done_task.cancelled():
+                if status_entry.status == "running":
+                    status_entry.status = "cancelled"
+                    status_entry.completed_at = self._now()
+            else:
                 with suppress(BaseException):
                     _ = done_task.exception()
 

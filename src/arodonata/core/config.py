@@ -10,13 +10,23 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from arodonata.core.errors import (
     REDACTED_PLACEHOLDER,
     ConfigurationError,
     MissingConfigurationError,
+    is_sensitive_key,
 )
 from arodonata.core.models.common import DEFAULT_OBJECT_TYPES, partition_entity_types
 from arodonata.core.models.scripts import CpridScriptMode
@@ -29,20 +39,30 @@ DEFAULT_TLS_KNOWN_HOSTS_PATH: str = str(Path.home() / ".config" / "arodonata" / 
 
 
 def mask_database_url(url: str) -> str:
-    """Mask password embedded in a database connection URL (`postgresql+asyncpg://user:***@host/db`)."""
+    """Mask passwords and sensitive query parameters embedded in a database connection URL."""
     if not url or "://" not in url:
         return url
     try:
         parsed = urllib.parse.urlsplit(url)
-        if parsed.password is None:
+        query_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) if parsed.query else []
+        has_sensitive_query = any(is_sensitive_key(k) and v for k, v in query_pairs)
+        if parsed.password is None and not has_sensitive_query:
             return url
-        user = urllib.parse.quote(parsed.username or "", safe="")
-        host_part = parsed.hostname or ""
-        if ":" in host_part and not host_part.startswith("["):
-            host_part = f"[{host_part}]"
-        port_suffix = f":{parsed.port}" if parsed.port is not None else ""
-        netloc = f"{user}:{REDACTED_PLACEHOLDER}@{host_part}{port_suffix}"
-        return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+        netloc = parsed.netloc
+        if parsed.password is not None:
+            user = urllib.parse.quote(parsed.username or "", safe="")
+            host_part = parsed.hostname or ""
+            if ":" in host_part and not host_part.startswith("["):
+                host_part = f"[{host_part}]"
+            port_suffix = f":{parsed.port}" if parsed.port is not None else ""
+            netloc = f"{user}:{REDACTED_PLACEHOLDER}@{host_part}{port_suffix}"
+        query_str = parsed.query
+        if has_sensitive_query:
+            query_str = "&".join(
+                f"{urllib.parse.quote(k, safe='')}={REDACTED_PLACEHOLDER if (is_sensitive_key(k) and v) else urllib.parse.quote(v, safe='')}"
+                for k, v in query_pairs
+            )
+        return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query_str, parsed.fragment))
     except Exception:
         return REDACTED_PLACEHOLDER
 
@@ -644,6 +664,14 @@ class ArodonataSettings(BaseSettings):
         ge=0,
         validation_alias=AliasChoices("ARODONATA_SQLITE_BUSY_TIMEOUT_MS"),
     )
+    sid_cache_encryption_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARODONATA_SID_CACHE_KEY"),
+    )
+    persist_sid_cache: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("ARODONATA_PERSIST_SID_CACHE"),
+    )
 
     # Optional CPCRUD schema override and default naming profile
     cpcrud_schema_path: str | None = Field(
@@ -882,6 +910,11 @@ class ArodonataSettings(BaseSettings):
         """Mask optional string credentials during Pydantic serialization."""
         return REDACTED_PLACEHOLDER if value else value
 
+    @field_serializer("sid_cache_encryption_key")
+    def _mask_sid_cache_encryption_key(self, value: SecretStr | None) -> str | None:
+        """Mask optional SID cache encryption key during Pydantic serialization."""
+        return REDACTED_PLACEHOLDER if (value is not None and value.get_secret_value()) else None
+
     @field_serializer("api_keys")
     def _mask_api_keys(self, value: list[str]) -> list[str]:
         """Mask configured API keys during Pydantic serialization."""
@@ -896,11 +929,12 @@ class ArodonataSettings(BaseSettings):
         fields_repr: list[str] = []
         for name in type(self).model_fields:
             val = getattr(self, name)
-            if name in ("api_keys", "api_key", "password"):
+            if name in ("api_keys", "api_key", "password", "sid_cache_encryption_key"):
+                raw_secret = val.get_secret_value() if isinstance(val, SecretStr) else val
                 masked: Any = (
-                    [REDACTED_PLACEHOLDER for _ in val]
-                    if isinstance(val, list) and val
-                    else (REDACTED_PLACEHOLDER if val else val)
+                    [REDACTED_PLACEHOLDER for _ in raw_secret]
+                    if isinstance(raw_secret, list) and raw_secret
+                    else (REDACTED_PLACEHOLDER if raw_secret else None if isinstance(val, SecretStr) else val)
                 )
                 fields_repr.append(f"{name}={masked!r}")
             elif name == "database_url" and isinstance(val, str):

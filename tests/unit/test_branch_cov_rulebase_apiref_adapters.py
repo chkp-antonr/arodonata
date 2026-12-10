@@ -50,11 +50,11 @@ from arodonata.core.services.topology.route_parsers import (
     parse_vsx_bundle_output,
 )
 from arodonata.rulebase.models import NumberedRule
-from arodonata.rulebase.numbering import _build_sections_for_layer, _find_layer_entry
+from arodonata.rulebase.numbering import _build_sections_for_layer, _SnapshotNumberingIndex
 
 
 def test_numbering_find_layer_entry_and_build_sections_fallbacks() -> None:
-    """Cover `_find_layer_entry` fallback paths across package_layers/rules/CI and `_build_sections_for_layer`."""
+    """Cover `_SnapshotNumberingIndex.find_layer` fallback paths across package_layers/rules/CI and `_build_sections_for_layer`."""
     snap = DomainRulebaseSnapshot(
         mgmt_name="mds1",
         domain_name="Corp",
@@ -105,17 +105,18 @@ def test_numbering_find_layer_entry_and_build_sections_fallbacks() -> None:
             )
         ],
     )
-    assert _find_layer_entry(snap, "   ") is None
-    assert _find_layer_entry(snap, "mainnet", rulebase_type="threat") is None
-    pkg_res = _find_layer_entry(snap, "pkgfallback")
+    idx = _SnapshotNumberingIndex.from_snapshot(snap)
+    assert idx.find_layer("   ") is None
+    assert idx.find_layer("mainnet", rulebase_type="threat") is None
+    pkg_res = idx.find_layer("pkgfallback")
     assert pkg_res is not None and pkg_res.uid == "l-pkg"
-    acc_res = _find_layer_entry(snap, "AccOnly")
+    acc_res = idx.find_layer("AccOnly")
     assert acc_res is not None and acc_res.uid == "l-acc-only"
-    https_res = _find_layer_entry(snap, "httpsonly")
+    https_res = idx.find_layer("httpsonly")
     assert https_res is not None and https_res.rulebase_type == "https"
-    threat_res = _find_layer_entry(snap, "threatonly")
+    threat_res = idx.find_layer("threatonly")
     assert threat_res is not None and threat_res.rulebase_type == "threat"
-    assert _find_layer_entry(snap, "unknown-layer") is None
+    assert idx.find_layer("unknown-layer") is None
 
     top_rules = [
         NumberedRule(uid="r1", name="One", rule_number="1", position=1, section_uid="sec-b"),

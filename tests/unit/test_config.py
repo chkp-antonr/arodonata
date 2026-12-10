@@ -477,3 +477,44 @@ def test_default_object_types_env_kwarg_normalization_and_validation(
     for bad_type in ("service-tcp", "gateway"):
         with pytest.raises(ConfigurationError, match="network/object types"):
             ArodonataSettings(default_object_types=["host", bad_type])
+
+
+@pytest.mark.spec("SCN-CONFIG-014-1", "SCN-CONFIG-014-2")
+def test_sid_cache_encryption_key_and_persist_sid_cache_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SCN-CONFIG-014-1 / SCN-CONFIG-014-2: sid_cache_encryption_key masking and persist_sid_cache flag."""
+    monkeypatch.delenv("ARODONATA_SID_CACHE_KEY", raising=False)
+    monkeypatch.delenv("ARODONATA_PERSIST_SID_CACHE", raising=False)
+
+    defaults = ArodonataSettings()
+    assert defaults.sid_cache_encryption_key is None
+    assert defaults.persist_sid_cache is True
+
+    settings = ArodonataSettings(
+        sid_cache_encryption_key="super-secret-sid-enc-key",  # type: ignore[arg-type]
+        persist_sid_cache=False,
+    )
+    assert settings.persist_sid_cache is False
+    assert settings.sid_cache_encryption_key is not None
+    assert settings.sid_cache_encryption_key.get_secret_value() == "super-secret-sid-enc-key"
+    assert "super-secret-sid-enc-key" not in repr(settings)
+    assert "super-secret-sid-enc-key" not in settings.model_dump_json()
+    assert settings.model_dump()["sid_cache_encryption_key"] == REDACTED_PLACEHOLDER
+
+
+@pytest.mark.spec("SCN-CLIENT-023-1")
+def test_mask_database_url_redacts_query_secrets() -> None:
+    """SCN-CLIENT-023-1: mask_database_url scrubs password/api_key/token query parameters even without userinfo."""
+    from arodonata.core.config import mask_database_url
+
+    masked = mask_database_url(
+        "postgresql+asyncpg://db.internal:5432/cache?sslmode=verify-full&password=pgpw&token=t123"
+    )
+    assert "pgpw" not in masked
+    assert "t123" not in masked
+    assert "sslmode=verify-full" in masked
+    assert masked.count(REDACTED_PLACEHOLDER) == 2
+
+    masked_both = mask_database_url("postgresql+asyncpg://:userpw@db.internal/cache?api_key=k999")
+    assert "userpw" not in masked_both
+    assert "k999" not in masked_both
+    assert masked_both.count(REDACTED_PLACEHOLDER) == 2

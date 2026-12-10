@@ -57,9 +57,13 @@ mcp = [
     "starlette>=0.41.0",
     "uvicorn>=0.34.0",
 ]
+crypto = [
+    "cryptography>=44.0.0",
+]
 all = [
     "arlogi[otel]>=0.1.0",
     "asyncpg>=0.30.0",
+    "cryptography>=44.0.0",
     "mcp>=1.2.0",
     "starlette>=0.41.0",
     "uvicorn>=0.34.0",
