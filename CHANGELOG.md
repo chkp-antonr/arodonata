@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Breaking Changes
+
+- **cpcrud** (`DA-003`): Declarative CPCRUD templates now treat `operations` as mutually exclusive with object/rule buckets (`objects`, `access_rules`, `nat_rules`, `https_rules`, `threat_rules`). `TemplateValidator`, `compute_plan()`, and `build_inverse_template()` fail closed with `ValidationError` on mixed-bucket templates, and `build_inverse_template()` emits an `operations`-only template.
+- **mcp** (`DA-027`): `create_asgi_app(auth_mode="host")` now attaches `MCPHostPrincipalGuardMiddleware`, returning HTTP `401` when an enclosing host has not bound a non-empty `UserContext` (`client_id` or `user_id`). Direct in-process `create_mcp_server(..., auth_mode="host")` / `mcp_tool_guard` preserves the `"anonymous"` default.
+
+### Security
+
+- **sessions,storage** (`DA-004`, `DA-011`): Salted credential identity digests (`SHA-256` over `(auth_kind, key_or_user, api_key)`) and added optional AES-256-GCM SID-at-rest encryption (`ARODONATA_SID_CACHE_KEY` / `sid_cache_encryption_key` with `arodonata[crypto]`) and `ARODONATA_PERSIST_SID_CACHE=false` opt-out (`REQ-SESS-022`).
+- **errors,sse,config** (`DA-013`, `DA-023`): Extended `redact_sid()` / `sanitize_mapping()` credential patterns (`private_key`, `access_token`, `client_secret`, etc.) without false-redacting `vsid`, scrubbed `mask_database_url()` query parameters, and hardened `SSEEvent.encode()` to emit single-line JSON with `ensure_ascii=True` (`REQ-CLIENT-023`).
+- **mcp,examples,ci** (`DA-005`, `DA-012`, `DA-021`, `DA-030`, `DA-037`): Removed the hardcoded token from `examples/12_mcp_embedded.py` (requiring `ACME_HOST_API_KEY`, `hmac.compare_digest`, credential-derived principals, and `cpcrud=False`), added atomic `0700`/`0600` symlink-safe locking to `examples/_session_guard.py`, removed `verify-policy` from `docs/mcp/index.md`, required `X-Arodonata-Test-Token` without `X-chkp-sid` fallback when `--test-control-token` is explicitly set in `mock_server.py`, and pinned all CI GitHub Actions to 40-char commit SHAs with least-privilege job permissions and `uv sync --locked` (`REQ-ITEST-027`).
+
+### Fixed
+
+- **transport,tls** (`DA-010`, `DA-022`, `DA-029`, `DA-040`, `DA-047`): Decoupled `task_timeout` across `ApiPort` and `ClientTransport` signatures, preserved `getaddrinfo()` DNS resolution order while rejecting literal IP bypasses (`_select_preferred_ip`), and consolidated TOFU/TLS pin & connector wiring (`REQ-TRANS-014`).
+- **sessions,domains** (`DA-006`, `DA-018`, `DA-024`, `DA-041`): Restricted `replace_domains()` pruning to confirmed full `show-domains` / single-domain responses, shielded `logout_sid` best-effort cleanup, checked `keepalive_sid()` `ApiCallResult.success`, and hardened `SessionCleaner` pagination (`REQ-SESS-022`).
+- **cache,sync,rulebase,topology** (`DA-001`, `DA-009`, `DA-014`, `DA-015`, `DA-025`, `DA-031`, `DA-032`, `DA-033`, `DA-034`, `DA-039`, `DA-044`, `DA-046`): Raised `CacheError` on non-unsupported VSX object fetch failures, removed unsafe `is_unsupported_mock` fast-path, added `REPEATABLE READ READ ONLY` / SQLite `BEGIN` snapshot isolation for cached rulebase reads (`REQ-CACHE-028`), removed unpaginated rulebase pager fallback, propagated `rbac_denied_commands`, rejected empty NAT package and `place-holder` rulebase filters (`REQ-RULE-016`), surfaced partial gateway route failures and `cprid` empty/missing-marker outputs without wiping cached routes, added `all=True` delete guard, and unified `collect_gateway_routes()` defaults (`REQ-TOPO-029`).
+- **cpcrud,reports,mcp,testing** (`DA-002`, `DA-007`, `DA-008`, `DA-016`, `DA-017`, `DA-019`, `DA-020`, `DA-026`, `DA-028`, `DA-042`, `DA-043`, `DA-045`, `DA-048`): Isolated CPCRUD state reader UIDs/layers and virtual insert offsets, fixed reverse rename diffs, rejected `retry_remaining > 0` with `no_publish`, checked `_shielded_discard` results (`REQ-CPCRUD-030`), closed clients inside nested `try/finally` and handled warmup cancellation (`REQ-CLIENT-023`), extracted `PlanStore`/`StagedSessionRegistry` with shielded cancellation cleanup (`REQ-MCP-023`), set `warmed_via_coordinator` only after refresh succeeds and emitted redacted `ReportWarning`s on fallback failure (`REQ-REPORT-012`), and enforced domain binding on replay `show-session`/`show-changes` (`REQ-ITEST-027`).
+
 ## v2.8.0 (2026-12-09)
 
 ### Feat

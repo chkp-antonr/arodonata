@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from typing import Any
 
+from arodonata.core.errors import ValidationError
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import CacheMode
 from arodonata.core.models.objects import CPObject
@@ -524,11 +525,16 @@ async def delete_topology_annotations(
     mgmt_name: str | None = None,
     domain: str | None = None,
     gateway_uid: str | None = None,
+    all: bool = False,  # noqa: A002
 ) -> int:
     """Delete persistent `TopologyAnnotation` records by ID or filter."""
     if annotation_ids is not None:
         ids = [annotation_ids] if isinstance(annotation_ids, str) else list(annotation_ids)
         return await cache.delete_topology_annotations(ids)
+    if mgmt_name is None and domain is None and gateway_uid is None and not all:
+        raise ValidationError(
+            "Refusing unfiltered delete_topology_annotations() without annotation_ids, filter, or all=True."
+        )
     matching = await cache.get_topology_annotations(
         mgmt_name=mgmt_name,
         domain_name=domain,
@@ -602,11 +608,16 @@ async def delete_topology_network_exclusions(
     mgmt_name: str | None = None,
     domain: str | None = None,
     gateway_uid: str | None = None,
+    all: bool = False,  # noqa: A002
 ) -> int:
     """Delete persistent `TopologyNetworkExclusion` records by ID or filter."""
     if exclusion_ids is not None:
         ids = [exclusion_ids] if isinstance(exclusion_ids, str) else list(exclusion_ids)
         return await cache.delete_topology_network_exclusions(ids)
+    if scope is None and mgmt_name is None and domain is None and gateway_uid is None and not all:
+        raise ValidationError(
+            "Refusing unfiltered delete_topology_network_exclusions() without exclusion_ids, scope, filter, or all=True."
+        )
     effective_scope = scope
     if effective_scope is None and (mgmt_name is not None or domain is not None or gateway_uid is not None):
         effective_scope = "gateway"

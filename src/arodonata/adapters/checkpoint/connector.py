@@ -70,6 +70,30 @@ def verify_transport_peer_certificate(
         ) from exc
 
 
+async def verify_transport_peer_certificate_async(
+    transport: asyncio.BaseTransport | None,
+    *,
+    host: str,
+    port: int,
+    trust_policy: TrustPolicy,
+    identity_host: str | None = None,
+) -> str:
+    """Verify the peer certificate on `transport` off the event loop before any HTTP bytes are written."""
+    der_cert = extract_peer_der_cert(transport)
+    try:
+        return await trust_policy.verify_der_async(host, port, der_cert, identity_host=identity_host)
+    except ServerIdentityError:
+        if transport is not None:
+            transport.close()
+        raise
+    except Exception as exc:
+        if transport is not None:
+            transport.close()
+        raise TrustStoreError(
+            f"Unexpected error verifying TLS certificate for {host}:{port}: {exc}. No request was sent."
+        ) from exc
+
+
 @dataclass
 class _ProtoTrackEntry:
     """Tracks per-protocol TLS fingerprint, last command, session scope, request count, and fresh-socket flag."""
@@ -135,7 +159,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
         port = req.port or 443
         call_ctx = _transport_pool_ctx.get()
         identity_host = call_ctx.tls_identity_host if call_ctx is not None else None
-        fp = verify_transport_peer_certificate(
+        fp = await verify_transport_peer_certificate_async(
             transp,
             host=host,
             port=port,
@@ -174,7 +198,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
         if pooled is not None and isinstance(pooled.protocol, ResponseHandler):
             if identity_host is not None:
                 try:
-                    self._trust_policy.verify_fingerprint(
+                    await self._trust_policy.verify_fingerprint_async(
                         host,
                         port,
                         pooled.fingerprint,

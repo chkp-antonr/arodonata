@@ -6,6 +6,8 @@ request line, headers (`X-chkp-sid`), credentials, or JSON payloads are sent.
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -14,9 +16,11 @@ import ssl
 import stat
 import sys
 import tempfile
+import time
 import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 if sys.platform == "win32":  # pragma: no cover
     import msvcrt
@@ -37,6 +41,9 @@ from arodonata.core.errors import (
 from arodonata.core.models.common import utc_now
 from arodonata.core.primitives import canonicalize_host, format_host_attr_for_url
 from arodonata.core.telemetry import span_attrs, traced
+
+if TYPE_CHECKING:
+    from arodonata.core.config import ArodonataSettings
 
 logger = arlogi.get_logger("arodonata.adapters.checkpoint.tls")
 
@@ -194,12 +201,25 @@ class TrustStore:
         *,
         in_memory: bool = False,
         trust_mode: TlsTrustMode | None = None,
+        lock_timeout_seconds: float = 5.0,
     ) -> None:
         self._path = Path(path).expanduser()
         self._in_memory = in_memory
         self._trust_mode: TlsTrustMode | None = trust_mode
+        self._lock_timeout_seconds = max(0.01, float(lock_timeout_seconds))
         self._entries: dict[str, KnownHostEntry] = {}
         self._loaded = False
+        self._disk_stat: tuple[int, int, int] | None = None
+
+    def _stat_signature(self) -> tuple[int, int, int] | None:
+        """Return `(st_ino, st_mtime_ns, st_size)` for `self._path`, or `None` if absent/in-memory."""
+        if self._in_memory:
+            return None
+        try:
+            st = os.lstat(self._path)
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
 
     @property
     def path(self) -> Path:
@@ -347,18 +367,27 @@ class TrustStore:
             return self._entries
 
         self._entries = self._read_entries_from_disk()
+        self._disk_stat = self._stat_signature()
         self._loaded = True
         return self._entries
+
+    def _refresh_from_disk_if_changed(self) -> None:
+        """Re-read `self._path` only when its stat signature changed since last load/read."""
+        if self._in_memory:
+            return
+        current_stat = self._stat_signature()
+        if current_stat is not None and current_stat != self._disk_stat:
+            disk_entries = self._read_entries_from_disk()
+            self._entries.update(disk_entries)
+            self._disk_stat = self._stat_signature()
 
     def get(self, host: str, port: int = 443) -> KnownHostEntry | None:
         """Return the `KnownHostEntry` for `(host, port)`, if present."""
         self.load()
         key = format_host_port(host, port)
         entry = self._entries.get(key)
-        if entry is None and not self._in_memory and self._path.exists():
-            # Re-read disk in case a sibling process learned the entry after initial load
-            disk_entries = self._read_entries_from_disk()
-            self._entries.update(disk_entries)
+        if entry is None and not self._in_memory:
+            self._refresh_from_disk_if_changed()
             entry = self._entries.get(key)
         return entry
 
@@ -368,9 +397,8 @@ class TrustStore:
         normalized = normalize_fingerprint(fingerprint)
         if any(entry.fingerprint == normalized for entry in self._entries.values()):
             return True
-        if not self._in_memory and self._path.exists():
-            disk_entries = self._read_entries_from_disk()
-            self._entries.update(disk_entries)
+        if not self._in_memory:
+            self._refresh_from_disk_if_changed()
             return any(entry.fingerprint == normalized for entry in self._entries.values())
         return False
 
@@ -474,7 +502,20 @@ class TrustStore:
                     os.lseek(lock_fd, 0, os.SEEK_SET)
                     msvcrt.locking(lock_fd, msvcrt.LK_LOCK, 1)
                 else:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    deadline = time.monotonic() + self._lock_timeout_seconds
+                    while True:
+                        try:
+                            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except OSError as lock_exc:
+                            if lock_exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                                raise
+                            if time.monotonic() >= deadline:
+                                raise TrustStoreError(
+                                    f"Timed out waiting {self._lock_timeout_seconds:.2f}s for TLS trust store lock "
+                                    f"at {str(lock_path)!r}. No request was sent."
+                                ) from lock_exc
+                            time.sleep(0.01)
                 disk_entries = self._read_entries_from_disk()
                 merged = dict(disk_entries)
                 for k, v in self._entries.items():
@@ -519,6 +560,7 @@ class TrustStore:
                         tmp_path.unlink(missing_ok=True)
                     raise
                 self._entries = merged
+                self._disk_stat = self._stat_signature()
             finally:
                 try:
                     if sys.platform == "win32":  # pragma: no cover
@@ -572,6 +614,23 @@ class TrustPolicy:
         )
         self._pinned = parse_tls_fingerprints(raw_pins, default_port=default_port)
         self._ssl_context: PolicyBoundSSLContext | None = None
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: ArodonataSettings,
+        *,
+        environ: Mapping[str, str] | None = None,
+    ) -> TrustPolicy:
+        """Construct a `TrustPolicy` from `ArodonataSettings`."""
+        lab_env = environ.get("ARODONATA_LAB") if environ is not None else None
+        return cls(
+            mode=settings.tls_trust,
+            known_hosts_path=settings.tls_known_hosts_path,
+            pinned_fingerprints=settings.tls_fingerprints,
+            default_port=settings.mgmt_port,
+            lab_env=lab_env,
+        )
 
     @property
     def mode(self) -> TlsTrustMode:
@@ -631,6 +690,40 @@ class TrustPolicy:
             raise TrustStoreError(f"Server at {host}:{port} did not present a peer certificate. No request was sent.")
         fp = compute_der_fingerprint(der_cert)
         return self.verify_fingerprint(host, port, fp, identity_host=identity_host)
+
+    async def verify_der_async(
+        self,
+        host: str,
+        port: int,
+        der_cert: bytes | None,
+        *,
+        identity_host: str | None = None,
+    ) -> str:
+        """Verify raw DER certificate bytes off the asyncio event loop via `asyncio.to_thread`."""
+        return await asyncio.to_thread(
+            self.verify_der,
+            host,
+            port,
+            der_cert,
+            identity_host=identity_host,
+        )
+
+    async def verify_fingerprint_async(
+        self,
+        host: str,
+        port: int,
+        presented_fingerprint: str,
+        *,
+        identity_host: str | None = None,
+    ) -> str:
+        """Verify a presented SHA-256 fingerprint off the asyncio event loop via `asyncio.to_thread`."""
+        return await asyncio.to_thread(
+            self.verify_fingerprint,
+            host,
+            port,
+            presented_fingerprint,
+            identity_host=identity_host,
+        )
 
     def _check_store_entry_match(
         self,

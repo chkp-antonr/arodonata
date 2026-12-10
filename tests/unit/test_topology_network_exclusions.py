@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
@@ -407,3 +409,30 @@ async def test_exclusion_filtered_delete_scope_and_incompatible_recreate_reseed(
         assert exclusions[0].cidr_or_range == "192.0.2.0/24"
     finally:
         await db_recreate.close()
+
+
+@pytest.mark.spec("SCN-TOPO-029-3")
+async def test_unfiltered_delete_requires_all_true_or_scope_global(tmp_path: Path) -> None:
+    """SCN-TOPO-029-3: Unfiltered delete_topology_network_exclusions/annotations rejects without all=True or scope='global'."""
+    from arodonata.core.errors import ValidationError
+
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="secret",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'del_guard.db'}",
+    )
+    client = ArodonataClient(settings)
+    await client.initialize(run_startup_cleanup=False)
+    try:
+        with pytest.raises(ValidationError, match="all=True"):
+            await client.delete_topology_network_exclusions()
+        with pytest.raises(ValidationError, match="all=True"):
+            await client.delete_topology_annotations()
+
+        # scope="global" is accepted without all=True, and all=True is accepted
+        deleted_glob = await client.delete_topology_network_exclusions(scope="global")
+        assert deleted_glob >= 1
+        assert await client.delete_topology_annotations(all=True) == 0
+    finally:
+        await client.close()

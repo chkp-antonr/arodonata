@@ -1043,3 +1043,82 @@ async def test_partial_show_domains_pagination_records_failed_and_keeps_smart_re
     assert st2 is not None and st2.status == "ok"
     assert seen_offsets == [0, 1, 0, 1]
     await db.close()
+
+
+@pytest.mark.spec("SCN-SESS-022-2")
+async def test_complete_domain_discovery_replaces_and_prunes_while_partial_keeps(tmp_path: Path) -> None:
+    """SCN-SESS-022-2: Complete domain discovery atomically prunes deleted domains; partial keeps existing."""
+    db = DatabaseManager(f"sqlite+aiosqlite:///{tmp_path / 'replace_doms.db'}")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="secret",
+        domain_list_ttl=3600,
+    )
+
+    mode = "initial"
+
+    class _ReconcileApi:
+        async def api_call(
+            self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **_kw: Any
+        ) -> Any:
+            if command == "show-domains":
+                offset = int((payload or {}).get("offset") or 0)
+                if mode == "initial":
+                    return ApiCallResult(
+                        success=True,
+                        status_code=200,
+                        data={
+                            "total": 3,
+                            "objects": [
+                                {"uid": "d1", "name": "Corp", "domain-type": "domain"},
+                                {"uid": "d2", "name": "Branch", "domain-type": "domain"},
+                                {"uid": "d3", "name": "Legacy", "domain-type": "domain"},
+                            ],
+                        },
+                    )
+                if mode == "partial":
+                    if offset == 0:
+                        return ApiCallResult(
+                            success=True,
+                            status_code=200,
+                            data={
+                                "total": 2,
+                                "objects": [{"uid": "d1", "name": "Corp", "domain-type": "domain"}],
+                            },
+                        )
+                    return ApiCallResult(success=False, status_code=500, error_code="err_page2", error_message="boom")
+                # mode == "pruned"
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "total": 2,
+                        "objects": [
+                            {"uid": "d1", "name": "Corp", "domain-type": "domain"},
+                            {"uid": "d2", "name": "Branch", "domain-type": "domain"},
+                        ],
+                    },
+                )
+            if command == "show-global-domain":
+                return ApiCallResult(success=False, status_code=404, error_code="not_found", error_message="missing")
+            return ApiCallResult(success=True, status_code=200, data={})
+
+    svc = DomainService(api=_ReconcileApi(), cache=cache, settings=settings)  # type: ignore[arg-type]
+    initial = await svc.get_domains("mds1", cache_mode="force")
+    assert sorted(d.name for d in initial) == ["Branch", "Corp", "Legacy"]
+
+    mode = "partial"
+    partial_res = await svc.get_domains("mds1", cache_mode="force")
+    assert sorted(d.name for d in partial_res) == ["Branch", "Corp", "Legacy"]
+    cached_after_partial = await cache.get_domains("mds1")
+    assert sorted(d.name for d in cached_after_partial) == ["Branch", "Corp", "Legacy"]
+
+    mode = "pruned"
+    pruned_res = await svc.get_domains("mds1", cache_mode="force")
+    assert sorted(d.name for d in pruned_res) == ["Branch", "Corp"]
+    cached_after_prune = await cache.get_domains("mds1")
+    assert sorted(d.name for d in cached_after_prune) == ["Branch", "Corp"]
+    await db.close()

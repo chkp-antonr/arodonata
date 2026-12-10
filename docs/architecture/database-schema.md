@@ -314,17 +314,17 @@ Coordinates cross-process critical sections (per-domain cache refreshes, `LoginG
 
 #### 3. `arodonata_sid_cache` (`SIDCacheRecord`)
 
-Persistent shared read-only Check Point session store. Strictly omits `sid` from `__repr__` and `__str__`.
+Persistent shared read-only Check Point session store. Strictly omits `sid` from `__repr__` and `__str__`. When sharing a PostgreSQL database with host applications, isolate `arodonata_sid_cache` in a dedicated schema/role with least-privilege `SELECT`/`UPDATE`/`DELETE` grants, enable `ARODONATA_SID_CACHE_KEY` (`sid_cache_encryption_key` with `arodonata[crypto]`) to encrypt `sid` at rest via AES-256-GCM, or set `ARODONATA_PERSIST_SID_CACHE=false` for in-memory-only SID reuse.
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
 | `id` | `str` | `PK` | Composite key `"{mgmt_name}:{domain_name}:{auth_identity}"` (or `"{mgmt_name}:{domain_name}"` when `auth_identity` is `None`) |
 | `mgmt_name` | `str` | `INDEX` | Management server logical name |
 | `domain_name` | `str` | `INDEX` | Normalized domain name (`"System Data"` / `SYSTEM_DOMAIN_KEY` for SMS or MDS system domain) |
-| `sid` | `str` | `repr=False` | Check Point session token (redacted in all representations) |
+| `sid` | `str` | `repr=False` | Check Point session token (redacted in all representations; AES-256-GCM encrypted when `sid_cache_encryption_key` is configured) |
 | `server_ip` | `str` | `NOT NULL` | Active CMA or MDS IP where this session resides |
 | `session_uid` | `str \| None` | — | Check Point session UID from `login` response |
-| `auth_identity` | `str \| None` | — | Non-secret `AuthContext.identity_key` (`"{principal}:{24-char-hmac-sha256}"`) bound to the credential |
+| `auth_identity` | `str \| None` | — | Credential-bound `AuthContext.identity_key` (`"{principal}:{24-char-digest}"` derived via `PBKDF2-HMAC-SHA256` for passwords or `HMAC-SHA256` for API keys; treat password-derived digests as sensitive) |
 | `created_at` | `datetime` | `NOT NULL` | Naive UTC creation timestamp |
 | `last_used_at` | `datetime` | `NOT NULL` | Naive UTC last API call timestamp |
 | `expires_at` | `datetime \| None` | — | Naive UTC local expiry (`last_used_at + session_expire_seconds`) |

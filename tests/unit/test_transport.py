@@ -1451,3 +1451,40 @@ async def test_aiohttp_response_without_streaming_reader_raises_configuration_er
 
     with pytest.raises(ConfigurationError, match="streaming content reader"):
         await transport.execute("10.0.0.1", "show-hosts")
+
+
+@pytest.mark.spec("SCN-TRANS-014-3")
+async def test_custom_sender_shares_exception_and_redirect_mapping_with_aiohttp(tmp_path: Path) -> None:
+    """SCN-TRANS-014-3: Custom sender maps ClientOSError(ECONNRESET) and 3xx redirects identically to aiohttp."""
+    import errno
+
+    der, fp = _make_der("shared-mapper")
+    policy = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "known-map.json",
+        pinned_fingerprints=f"10.0.0.1:443={fp}",
+    )
+
+    async def _reset_sender(**_kw: Any) -> tuple[RawHttpResponse, None]:
+        err = aiohttp.ClientOSError(errno.ECONNRESET, "reset by peer")
+        raise err
+
+    transport = ApiTransport(
+        settings=ArodonataSettings(tls_trust="pinned"),
+        trust_policy=policy,
+        peer_cert_getter=lambda _h, _p: der,
+        request_sender=_reset_sender,
+    )
+    with pytest.raises(TransportError) as exc_reset:
+        await transport.execute("10.0.0.1", "show-hosts")
+    assert exc_reset.value.request_sent is True
+    assert exc_reset.value.retryable_readonly_read is True
+
+    async def _redirect_sender(**_kw: Any) -> tuple[RawHttpResponse, None]:
+        return RawHttpResponse(status=302, body=b""), None
+
+    transport._request_sender = _redirect_sender
+    with pytest.raises(TransportError, match="redirect") as exc_redir:
+        await transport.execute("10.0.0.1", "show-hosts")
+    assert exc_redir.value.request_sent is True
+    assert exc_redir.value.retryable_readonly_read is False

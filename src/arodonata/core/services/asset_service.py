@@ -168,6 +168,70 @@ class AssetRefreshService:
                 f"Skipped cross-domain VSX reconciliation for '{mgmt_name}' because lock '{lock_key}' was busy: {exc}",
                 mgmt_name=mgmt_name,
             )
+            await self._set_pending_vsx_reconcile(
+                mgmt_name,
+                pending=True,
+                reason=f"VSX reconciliation deferred ({lock_key}): {exc}",
+            )
+            return
+        await self._set_pending_vsx_reconcile(mgmt_name, pending=False)
+
+    def _sync_state_store(self) -> Any | None:
+        if callable(getattr(self._cache, "get_sync_state", None)) and callable(
+            getattr(self._cache, "upsert_sync_state", None)
+        ):
+            return self._cache
+        coord_cache = getattr(self._coordinator, "_cache", None)
+        if callable(getattr(coord_cache, "get_sync_state", None)) and callable(
+            getattr(coord_cache, "upsert_sync_state", None)
+        ):
+            return coord_cache
+        return None
+
+    async def _has_pending_vsx_reconcile(self, mgmt_name: str | None) -> bool:
+        store = self._sync_state_store()
+        if store is None:
+            return False
+        if mgmt_name is not None:
+            state = await store.get_sync_state(mgmt_name, "__global__", "assets", "vsx_reconcile_pending")
+            return bool(state is not None and (state.object_count > 0 or state.status != "ok"))
+        list_fn = getattr(store, "list_sync_states", None)
+        if callable(list_fn):
+            states = await list_fn(scope="assets")
+            return any(
+                st.item_type == "vsx_reconcile_pending" and (st.object_count > 0 or st.status != "ok") for st in states
+            )
+        return False
+
+    async def _set_pending_vsx_reconcile(
+        self,
+        mgmt_name: str,
+        *,
+        pending: bool,
+        reason: str | None = None,
+    ) -> None:
+        store = self._sync_state_store()
+        if store is None:
+            return
+        if not pending:
+            existing = await store.get_sync_state(mgmt_name, "__global__", "assets", "vsx_reconcile_pending")
+            if existing is None or (
+                existing.status == "ok" and existing.object_count == 0 and existing.last_error is None
+            ):
+                return
+        now = self._now()
+        await store.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name=mgmt_name,
+                domain_name="__global__",
+                scope="assets",
+                item_type="vsx_reconcile_pending",
+                synced_at=now,
+                status="failed" if pending else "ok",
+                object_count=1 if pending else 0,
+                last_error=reason if pending else None,
+            )
+        )
 
     async def _reconcile_cross_domain_vsx(self, mgmt_name: str | None) -> None:
         """Reconcile cross-domain VSX parent/child relationships across cached domains."""
@@ -175,7 +239,13 @@ class AssetRefreshService:
             await self._reconcile_cross_domain_vsx_for_mgmt(mgmt_name)
             return
         all_assets = await self._cache.get_assets(mgmt_name=None)
-        for m_name in sorted({a.mgmt_name for a in all_assets}):
+        pending_mgmts: set[str] = {a.mgmt_name for a in all_assets}
+        store = self._sync_state_store()
+        if store is not None and callable(getattr(store, "list_sync_states", None)):
+            for st in await store.list_sync_states(scope="assets"):
+                if st.item_type == "vsx_reconcile_pending" and (st.object_count > 0 or st.status != "ok"):
+                    pending_mgmts.add(st.mgmt_name)
+        for m_name in sorted(pending_mgmts):
             await self._reconcile_cross_domain_vsx_for_mgmt(m_name)
 
     async def stream_refresh_assets(
@@ -213,7 +283,7 @@ class AssetRefreshService:
             ):
                 if event.event_type == "sync_completed":
                     reconcile_attempted = True
-                    if mode != "cache" and wrote_any:
+                    if mode != "cache" and (wrote_any or await self._has_pending_vsx_reconcile(mgmt_name)):
                         await self._reconcile_cross_domain_vsx(mgmt_name)
                 yield event
         finally:
@@ -257,7 +327,7 @@ class AssetRefreshService:
                 cache_ttl=cache_ttl,
             )
             reconcile_attempted = True
-            if mode != "cache" and wrote_any:
+            if mode != "cache" and (wrote_any or await self._has_pending_vsx_reconcile(mgmt_name)):
                 await self._reconcile_cross_domain_vsx(mgmt_name)
             return outcome
         finally:

@@ -223,13 +223,6 @@ async def verify_session_clean(
         domain=domain_name,
     )
     if not res.success:
-        err_lower = (res.error_message or "").lower()
-        code_lower = (res.error_code or "").lower()
-        is_unsupported_mock = any(
-            tok in err_lower or tok in code_lower for tok in ("command_not_found", "unknown command", "not implemented")
-        )
-        if is_unsupported_mock:
-            return
         known_sids = await collect_known_sids(cache, mgmt_name)
         safe_err = redact_sid(
             res.error_message or f"show-session failed with HTTP {res.status_code}",

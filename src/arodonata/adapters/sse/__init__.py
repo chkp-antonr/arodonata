@@ -40,8 +40,12 @@ class SSEEvent(BaseModel):
         if self.retry is not None:
             lines.append(f"retry: {self.retry}")
         safe_payload = sanitize_mapping(self.data)
-        serialized = json.dumps(safe_payload, default=str, ensure_ascii=False)
-        for line in serialized.splitlines() or ["{}"]:
+        serialized = json.dumps(
+            safe_payload,
+            default=lambda obj: redact_sid(str(obj)),
+            ensure_ascii=True,
+        )
+        for line in serialized.split("\n") or ["{}"]:
             lines.append(f"data: {line}")
         return "\n".join(lines) + "\n\n"
 

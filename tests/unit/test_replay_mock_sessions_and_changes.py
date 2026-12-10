@@ -1225,3 +1225,63 @@ async def test_replay_mock_show_changes_diffs_against_ws_base_snapshot() -> None
     assert "Staged_By_A" in added_names
     assert "Published_By_B" not in added_names
     await api.logout_sid("mds", sid_a)
+
+
+@pytest.mark.spec("SCN-ITEST-027-2")
+@pytest.mark.asyncio
+async def test_replay_show_session_and_show_changes_enforce_domain_binding() -> None:
+    """SCN-ITEST-027-2: SID bound to one local domain cannot query show-session or show-changes for another domain's session."""
+    api = FileReplayApiMock()
+    other_dom = next(d for d in api._domain_data if d not in ("Branch", "Global"))
+    dom_login = await api.api_call("mds", "login", {"user": "admin", "password": "pw", "domain": other_dom})
+    branch_login = await api.api_call("mds", "login", {"user": "admin", "password": "pw", "domain": "Branch"})
+    sys_login = await api.api_call("mds", "login", {"user": "admin", "password": "pw", "domain": "System Data"})
+    assert dom_login.success and branch_login.success and sys_login.success
+    sid_other = dom_login.data["sid"]
+    other_sess_uid = dom_login.data["uid"]
+    sid_branch = branch_login.data["sid"]
+    sid_sys = sys_login.data["sid"]
+
+    # Stage a host in other_dom so show-changes has delta data
+    add_res = await api.api_call(
+        "mds",
+        "add-host",
+        {"name": "CrossDomainIsolated", "ipv4-address": "10.230.1.1"},
+        domain=other_dom,
+        sid=sid_other,
+    )
+    assert add_res.success
+
+    # Branch SID inspecting other_dom session UID -> rejected (404 generic_err_object_not_found)
+    cross_sess = await api.api_call("mds", "show-session", {"uid": other_sess_uid}, domain="Branch", sid=sid_branch)
+    assert not cross_sess.success
+    assert cross_sess.status_code == 404
+    assert cross_sess.error_code == "generic_err_object_not_found"
+
+    cross_changes = await api.api_call(
+        "mds",
+        "show-changes",
+        {"to-session": other_sess_uid, "details-level": "full"},
+        domain="Branch",
+        sid=sid_branch,
+        wait_for_task=True,
+    )
+    assert not cross_changes.success
+    assert cross_changes.status_code == 404
+    assert cross_changes.error_code == "generic_err_object_not_found"
+
+    # System Data SID and matching-domain SID are both allowed
+    assert (await api.api_call("mds", "show-session", {"uid": other_sess_uid}, domain=other_dom, sid=sid_other)).success
+    assert (
+        await api.api_call("mds", "show-session", {"uid": other_sess_uid}, domain="System Data", sid=sid_sys)
+    ).success
+    assert (
+        await api.api_call(
+            "mds",
+            "show-changes",
+            {"to-session": other_sess_uid, "details-level": "full"},
+            domain="System Data",
+            sid=sid_sys,
+            wait_for_task=True,
+        )
+    ).success

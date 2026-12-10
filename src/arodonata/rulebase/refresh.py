@@ -90,6 +90,9 @@ class RulebaseRefreshService:
             + len(snapshot.threat_rules)
         )
         synced_at = probe.probe_started_at or self._now()
+        rbac_notice = (
+            f"rbac_partial: {', '.join(snapshot.rbac_denied_commands)}" if snapshot.rbac_denied_commands else None
+        )
         sync_state = DomainSyncState(
             mgmt_name=mgmt_name,
             domain_name=dom_name,
@@ -100,7 +103,7 @@ class RulebaseRefreshService:
             synced_at=synced_at,
             status="ok",
             object_count=total_rules,
-            last_error=None,
+            last_error=rbac_notice,
         )
         await self._cache.replace_domain_rulebase(snapshot, sync_state=sync_state)
         return total_rules

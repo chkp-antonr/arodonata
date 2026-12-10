@@ -128,11 +128,24 @@ async def _execute_ssh_gateway_cli(
                 and not has_vs_err
                 and "===ARODONATA_VSID_RESOLVED=" not in raw_res
             )
-            ok = not has_vs_err and not missing_vsid_res
+            missing_non_vsx_marker = bool(
+                not target.vs_name
+                and not has_vs_err
+                and (not raw_res.strip() or "===ARODONATA_IP_ROUTE_START===" not in raw_res)
+            )
+            ok = not has_vs_err and not missing_vsid_res and not missing_non_vsx_marker
             err_msg = (
                 raw_res.strip()
                 if has_vs_err
-                else (f"Unable to resolve VSID for Virtual System {target.vs_name!r}" if missing_vsid_res else None)
+                else (
+                    f"Unable to resolve VSID for Virtual System {target.vs_name!r}"
+                    if missing_vsid_res
+                    else (
+                        "route_output_malformed: missing ===ARODONATA_IP_ROUTE_START=== marker"
+                        if missing_non_vsx_marker
+                        else None
+                    )
+                )
             )
             return (
                 GatewayCliResult(
@@ -141,6 +154,7 @@ async def _execute_ssh_gateway_cli(
                     stderr=err_msg or "",
                     exit_code=0 if ok else 1,
                     executor="ssh",
+                    error_code="route_output_malformed" if missing_non_vsx_marker else None,
                     error_message=err_msg,
                 ),
                 None,
@@ -175,6 +189,23 @@ async def _execute_ssh_gateway_cli(
                         executor=raw_res.executor,
                         error_code=raw_res.error_code,
                         error_message=f"Unable to resolve VSID for Virtual System {target.vs_name!r}",
+                    ),
+                    None,
+                )
+            if (
+                not target.vs_name
+                and raw_res.success
+                and (raw_res.stdout == "" or "===ARODONATA_IP_ROUTE_START===" not in raw_res.stdout)
+            ):
+                return (
+                    GatewayCliResult(
+                        success=False,
+                        stdout=raw_res.stdout,
+                        stderr=raw_res.stderr,
+                        exit_code=1,
+                        executor=raw_res.executor or "ssh",
+                        error_code="route_output_malformed",
+                        error_message="route_output_malformed: missing ===ARODONATA_IP_ROUTE_START=== marker",
                     ),
                     None,
                 )

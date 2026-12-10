@@ -6,6 +6,8 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 
+import arlogi
+
 from arodonata.core.context import (
     AuthContext,
     SessionOverlay,
@@ -58,6 +60,7 @@ from arodonata.cpcrud.models import (
 
 _HeadCheckFn = Callable[[str, str], Awaitable[tuple[bool, str | None, datetime | None, str | None]]]
 _InvalidateFn = Callable[[str, str | None], None]
+logger = arlogi.get_logger(__name__)
 
 
 async def _shielded_discard(
@@ -65,9 +68,9 @@ async def _shielded_discard(
     mgmt_name: str,
     dom_name: str,
     ws: WriteSession,
-) -> None:
-    """Discard an uncommitted `WriteSession` under `asyncio.shield` and mark it discarded."""
-    await shielded_best_effort(
+) -> bool:
+    """Discard an uncommitted `WriteSession` under `asyncio.shield` and mark `ws.discarded` only on success."""
+    res = await shielded_best_effort(
         api.api_call(
             mgmt_name,
             "discard",
@@ -75,9 +78,24 @@ async def _shielded_discard(
             domain=dom_name or None,
             sid=ws.sid,
             server_ip=ws.server_ip,
-        )
+        ),
+        known_sids=[ws.sid] if ws.sid else None,
+        label=f"Discard {mgmt_name}:{dom_name}",
     )
-    ws.discarded = True
+    ok = bool(res is not None and res.success)
+    ws.discarded = ok
+    if not ok:
+        err_msg = (
+            redact_sid(res.error_message or f"HTTP {res.status_code}", known_sids=[ws.sid] if ws.sid else None)
+            if res is not None
+            else "discard failed or timed out"
+        )
+        logger.warning(
+            f"Discard failed on '{mgmt_name}:{dom_name}': {err_msg}",
+            mgmt_name=mgmt_name,
+            domain=dom_name,
+        )
+    return ok
 
 
 async def _finalize_domain_session(

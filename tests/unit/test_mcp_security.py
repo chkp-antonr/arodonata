@@ -1312,3 +1312,59 @@ def test_mcp_quota_capacity_eviction_preserves_active_rate_limits() -> None:
     # Once window expires, idle slots are reclaimed cleanly so client-c succeeds
     clock[0] = 561.0
     assert qm.check_and_consume("client-c", is_live=False).allowed is True
+
+
+@pytest.mark.spec("SCN-MCP-023-2", "SCN-MCP-010-2")
+def test_asgi_host_mode_rejects_unbound_principal_with_401_and_docs_match_allowlist() -> None:
+    """SCN-MCP-023-2 / SCN-MCP-010-2: create_asgi_app(auth_mode='host') rejects unbound requests with 401; docs omit verify-policy."""
+    from pathlib import Path
+
+    from starlette.types import ASGIApp, Receive, Scope, Send
+
+    from arodonata.core.context import user_context
+
+    asgi_app = create_asgi_app(
+        auth_mode="host",
+        allowed_hosts=["127.0.0.1:*", "localhost:*", "testserver"],
+    )
+    with TestClient(asgi_app) as client:
+        unauth = client.post("/mcp", headers={"Host": "localhost:8000"})
+        assert unauth.status_code == 401
+        assert "UserContext" in unauth.json()["detail"]
+
+    # Enclosing host middleware binding UserContext passes the 401 principal guard
+    class _BindPrincipalMiddleware:
+        def __init__(self, app: ASGIApp) -> None:
+            self.app = app
+            self.router = app.router  # type: ignore[attr-defined]
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            with user_context(client_id="host-caller-1", user_id="host-caller-1"):
+                await self.app(scope, receive, send)
+
+    asgi_app_2 = create_asgi_app(
+        auth_mode="host",
+        allowed_hosts=["127.0.0.1:*", "localhost:*", "testserver"],
+    )
+    with TestClient(_BindPrincipalMiddleware(asgi_app_2)) as client:
+        res_bound = client.post(
+            "/mcp",
+            headers={
+                "Host": "localhost:8000",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"},
+                },
+            },
+        )
+        assert res_bound.status_code != 401
+
+    docs_text = Path("docs/mcp/index.md").read_text(encoding="utf-8")
+    assert "verify-policy" not in docs_text

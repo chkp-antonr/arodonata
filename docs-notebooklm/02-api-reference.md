@@ -10,7 +10,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 24 module(s)
 - **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 12 module(s)
-- **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 18 module(s)
+- **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
 - **client** — 7 module(s)
 - **testing** — 33 module(s)
@@ -67,7 +67,7 @@ Configuration and topology settings for Arodonata v2.
 
 ##### `def mask_database_url(url: str) -> str`
 
-Mask password embedded in a database connection URL (`postgresql+asyncpg://user:***@host/db`).
+Mask passwords and sensitive query parameters embedded in a database connection URL.
 
 ##### `def parse_host_port(raw_server: str, *, default_port: int = 443) -> tuple[str, int]`
 
@@ -233,6 +233,8 @@ tls_known_hosts_path: str = Field(default_factory=lambda: str(Path.home() / '.co
 tls_fingerprints: str = Field(default='', validation_alias=AliasChoices('ARODONATA_TLS_FINGERPRINTS'))
 database_url: str = Field(default='sqlite+aiosqlite:///:memory:', validation_alias=AliasChoices('ARODONATA_DATABASE_URL'))
 sqlite_busy_timeout_ms: int = Field(default=30000, ge=0, validation_alias=AliasChoices('ARODONATA_SQLITE_BUSY_TIMEOUT_MS'))
+sid_cache_encryption_key: SecretStr | None = Field(default=None, validation_alias=AliasChoices('ARODONATA_SID_CACHE_KEY'))
+persist_sid_cache: bool = Field(default=True, validation_alias=AliasChoices('ARODONATA_PERSIST_SID_CACHE'))
 cpcrud_schema_path: str | None = Field(default=None, validation_alias=AliasChoices('ARODONATA_CPCRUD_SCHEMA_PATH'))
 cpcrud_naming_prefixes: NamingPrefixes = Field(default_factory=NamingPrefixes, validation_alias=AliasChoices('ARODONATA_CPCRUD_NAMING_PREFIXES', 'CPCRUD_NAMING_PREFIXES'))
 trace_modules: str = Field(default='', validation_alias=AliasChoices('ARODONATA_TRACE_MODULES'))
@@ -311,9 +313,9 @@ Return the active `WriteSession` if one is bound and matches `(mgmt_name, domain
 ```
 Bind a `WriteSession` to the current `contextvars` scope.
 
-##### `async def shielded_best_effort(awaitable: Awaitable[Any]) -> None`
+##### `async def shielded_best_effort(awaitable: Awaitable[T], *, known_sids: Sequence[str] | None = None, label: str | None = None) -> T | None`
 
-Await a cleanup coroutine under `asyncio.shield`, propagating cancellation and TLS identity failures.
+Await a cleanup coroutine under `asyncio.shield`, logging non-identity failures visibly.
 
 ##### `async def run_write_session_lifecycle(ws: WriteSession, *, api_call_fn: Callable[..., Awaitable[ApiCallResult]], logout_fn: Callable[..., Awaitable[Any]], domain: str | None = None, publish_on_exit: bool = True, on_domain_invalidated: Callable[[str, str | None], None] | None = None) -> AsyncIterator[WriteSession]`
 
@@ -356,7 +358,7 @@ _No docstring._
 ```python
 @property
 ```
-Stable non-secret HMAC-SHA256 identifier bound to the resolved credentials (`C4`).
+Stable cryptographic identifier bound to the resolved credentials (`C4`).
 
 #### class `UserContext(BaseModel)`
 
@@ -1595,6 +1597,7 @@ access_rules: list[AccessRuleEntry] = Field(default_factory=list)
 nat_rules: list[NatRuleEntry] = Field(default_factory=list)
 https_rules: list[HttpsRuleEntry] = Field(default_factory=list)
 threat_rules: list[ThreatRuleEntry] = Field(default_factory=list)
+rbac_denied_commands: list[str] = Field(default_factory=list)
 ```
 #### class `PolicyPackageInfo(BaseModel)`
 
@@ -2276,6 +2279,10 @@ Return a single cached domain by `(mgmt_name, domain_name)`.
 
 Insert or update domain rows in `arodonata_domains`.
 
+###### `async def replace_domains(self, mgmt_name: str, domains: Sequence[DomainInfo]) -> None`
+
+Atomically replace cached domains for `mgmt_name`, pruning domains no longer present.
+
 #### class `SidCachePort(Protocol)`
 
 ```python
@@ -2528,7 +2535,7 @@ Protocol for Check Point Management Web API transport and session operations.
 
 ##### Methods
 
-###### `async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None) -> ApiCallResult`
+###### `async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None, task_timeout: float | None = None) -> ApiCallResult`
 
 Execute a single Check Point Management API command.
 
@@ -2688,6 +2695,11 @@ Link cluster members to their parent clusters and return updated `Asset` models.
 
 Resolves VSX gateway/cluster and virtual system relationships using encapsulated `generic-object` queries.
 
+##### Fields / Class Variables
+
+```python
+_UNSUPPORTED_GENERIC_CODES: frozenset[str] = frozenset({'generic_err_object_not_found', 'generic_err_command_not_found', 'err_validation_failed', 'command_not_found'})
+```
 ##### Methods
 
 ###### `def __init__(self, api: ApiPort) -> None`
@@ -3580,7 +3592,7 @@ Return persistent `TopologyAnnotation` records from `arodonata_topology_annotati
 
 Insert or update persistent `TopologyAnnotation` records and return the normalized models.
 
-##### `async def delete_topology_annotations(cache: _TopologyServiceCachePort, annotation_ids: Sequence[str] | str | None = None, *, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None) -> int`
+##### `async def delete_topology_annotations(cache: _TopologyServiceCachePort, annotation_ids: Sequence[str] | str | None = None, *, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None, all: bool = False) -> int`
 
 Delete persistent `TopologyAnnotation` records by ID or filter.
 
@@ -3592,7 +3604,7 @@ Return persistent `TopologyNetworkExclusion` records from `arodonata_topology_ne
 
 Insert or update persistent `TopologyNetworkExclusion` records and return normalized models.
 
-##### `async def delete_topology_network_exclusions(cache: _TopologyServiceCachePort, exclusion_ids: Sequence[str] | str | None = None, *, scope: str | None = None, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None) -> int`
+##### `async def delete_topology_network_exclusions(cache: _TopologyServiceCachePort, exclusion_ids: Sequence[str] | str | None = None, *, scope: str | None = None, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None, all: bool = False) -> int`
 
 Delete persistent `TopologyNetworkExclusion` records by ID or filter.
 
@@ -3706,7 +3718,7 @@ Parse Linux/Gaia `ip -4 route show` output into `ParsedCliRoute` items (includin
 
 Parse Gaia `clish -c "show route"` output into `ParsedCliRoute` items (including ECMP continuations).
 
-##### `def parse_combined_cli_routes_with_status(stdout: str, *, max_routes: int | None = None) -> tuple[list[ParsedCliRoute], bool]`
+##### `def parse_combined_cli_routes_with_status(stdout: str, *, max_routes: int | None = None, require_markers: bool = False) -> tuple[list[ParsedCliRoute], bool]`
 
 Parse combined `ip -4 route show` and `clish -c "show route"` stdout and report whether `max_routes` truncated any entry.
 
@@ -3911,7 +3923,7 @@ Aggregate flat `GatewayTopologyEntry` rows into per-interface `GatewayInterfaceS
 ```
 Inspect gateway and interface definitions and return `TopologyDiagnostic` items.
 
-###### `async def collect_gateway_routes(self, mgmt_name: str | None = None, domain: str | None = None, *, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, include_global: bool = True, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 30.0, concurrency: int | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, repository_script_args_fn: RepositoryScriptArgsCallable | None = None) -> RouteCollectionOutcome`
+###### `async def collect_gateway_routes(self, mgmt_name: str | None = None, domain: str | None = None, *, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, include_global: bool = False, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 45.0, concurrency: int | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, repository_script_args_fn: RepositoryScriptArgsCallable | None = None) -> RouteCollectionOutcome`
 
 ```python
 @traced
@@ -3932,7 +3944,7 @@ Return persistent `TopologyAnnotation` records from `arodonata_topology_annotati
 ```
 Insert or update persistent `TopologyAnnotation` records and return the normalized models.
 
-###### `async def delete_topology_annotations(self, annotation_ids: Sequence[str] | str | None = None, *, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None) -> int`
+###### `async def delete_topology_annotations(self, annotation_ids: Sequence[str] | str | None = None, *, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None, all: bool = False) -> int`
 
 ```python
 @traced
@@ -3953,7 +3965,7 @@ Return persistent `TopologyNetworkExclusion` records from `arodonata_topology_ne
 ```
 Insert or update persistent `TopologyNetworkExclusion` records and return the normalized models.
 
-###### `async def delete_topology_network_exclusions(self, exclusion_ids: Sequence[str] | str | None = None, *, scope: str | None = None, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None) -> int`
+###### `async def delete_topology_network_exclusions(self, exclusion_ids: Sequence[str] | str | None = None, *, scope: str | None = None, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None, all: bool = False) -> int`
 
 ```python
 @traced
@@ -4181,7 +4193,7 @@ Ensure the database schema is initialized and optionally schedule startup cleanu
 
 Mark `(mgmt_name, domain)` as invalidated after `publish` and notify any facade callback.
 
-###### `async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None) -> ApiCallResult`
+###### `async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None, task_timeout: float | None = None) -> ApiCallResult`
 
 ```python
 @traced
@@ -4372,6 +4384,10 @@ Verify the peer certificate on `transport` immediately after TLS handshake.
 
 If verification fails, closes `transport` immediately before any HTTP bytes are written
 and propagates `ServerIdentityError`.
+
+##### `async def verify_transport_peer_certificate_async(transport: asyncio.BaseTransport | None, *, host: str, port: int, trust_policy: TrustPolicy, identity_host: str | None = None) -> str`
+
+Verify the peer certificate on `transport` off the event loop before any HTTP bytes are written.
 
 #### class `FingerprintTCPConnector(aiohttp.TCPConnector)`
 
@@ -4634,6 +4650,22 @@ domain failover IP re-resolution.
 ###### `def __init__(self, *, settings: ArodonataSettings, transport: ApiTransport, cache: _LoginCachePort, login_gate: LoginGate, rate_limiter: RateLimiter, auth_provider: AuthProvider | None = None, session_cleaner: SessionCleaner | None = None, monotonic_fn: Callable[[], float] = time.monotonic, now_fn: Callable[[], datetime] = utc_now, sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None`
 
 _No docstring._
+
+###### `async def get_cached_sid(self, mgmt_name: str, domain_name: str, *, auth_identity: str | None = None) -> SIDCacheEntry | None`
+
+Fetch a cached shared read-only SID entry from DB or in-memory store (`persist_sid_cache=False`).
+
+###### `async def upsert_cached_sid(self, entry: SIDCacheEntry) -> None`
+
+Persist a cached shared read-only SID entry to DB or in-memory store (`persist_sid_cache=False`).
+
+###### `async def evict_cached_sid(self, mgmt_name: str, domain_name: str, *, auth_identity: str | None = None, row_id: str | None = None) -> bool`
+
+Evict a cached shared read-only SID entry from DB or in-memory store (`persist_sid_cache=False`).
+
+###### `async def list_cached_sids(self, mgmt_name: str | None = None) -> list[SIDCacheEntry]`
+
+List cached shared read-only SIDs from DB or in-memory store (`persist_sid_cache=False`).
 
 ###### `def active_dedicated_sids(self) -> dict[tuple[str, str], str]`
 
@@ -4920,7 +4952,7 @@ Manages persistent `tls_known_hosts.json` storage with atomic `0600` file writes
 
 ##### Methods
 
-###### `def __init__(self, path: str | Path = DEFAULT_TLS_KNOWN_HOSTS_PATH, *, in_memory: bool = False, trust_mode: TlsTrustMode | None = None) -> None`
+###### `def __init__(self, path: str | Path = DEFAULT_TLS_KNOWN_HOSTS_PATH, *, in_memory: bool = False, trust_mode: TlsTrustMode | None = None, lock_timeout_seconds: float = 5.0) -> None`
 
 _No docstring._
 
@@ -4979,6 +5011,13 @@ Enforces Check Point server TLS certificate fingerprint verification (`pinned`, 
 
 _No docstring._
 
+###### `def from_settings(cls, settings: ArodonataSettings, *, environ: Mapping[str, str] | None = None) -> TrustPolicy`
+
+```python
+@classmethod
+```
+Construct a `TrustPolicy` from `ArodonataSettings`.
+
 ###### `def mode(self) -> TlsTrustMode`
 
 ```python
@@ -5018,6 +5057,14 @@ Security Invariant:
 @traced
 ```
 Verify raw DER certificate bytes presented by `(host, port)` before sending any HTTP request.
+
+###### `async def verify_der_async(self, host: str, port: int, der_cert: bytes | None, *, identity_host: str | None = None) -> str`
+
+Verify raw DER certificate bytes off the asyncio event loop via `asyncio.to_thread`.
+
+###### `async def verify_fingerprint_async(self, host: str, port: int, presented_fingerprint: str, *, identity_host: str | None = None) -> str`
+
+Verify a presented SHA-256 fingerprint off the asyncio event loop via `asyncio.to_thread`.
 
 ###### `def verify_fingerprint(self, host: str, port: int, presented_fingerprint: str, *, identity_host: str | None = None) -> str`
 
@@ -5167,7 +5214,7 @@ Shared base class holding `DatabaseManager` and batched SQL Core helpers.
 
 ##### Methods
 
-###### `def __init__(self, db: DatabaseManager) -> None`
+###### `def __init__(self, db: DatabaseManager, *, sid_cache_encryption_key: str | SecretStr | None = None) -> None`
 
 _No docstring._
 
@@ -5208,6 +5255,13 @@ Return a single cached domain by `(mgmt_name, domain_name)`.
 @traced
 ```
 Insert or update domain rows in `arodonata_domains`.
+
+###### `async def replace_domains(self, mgmt_name: str, domains: Sequence[DomainInfo]) -> None`
+
+```python
+@traced
+```
+Atomically replace cached domains for `mgmt_name`, pruning domains absent from `domains`.
 
 ###### `async def get_sid(self, mgmt_name: str, domain_name: str, *, auth_identity: str | None = None) -> SIDCacheEntry | None`
 
@@ -6513,9 +6567,9 @@ Convert a raw Check Point Threat Prevention rule dict into `ThreatRuleEntry`.
 ```
 Page `show-*-rulebase` in chunks of up to 100 rules, stitching split sections and preserving empty trailing sections.
 
-##### `async def list_collection_with_fallback(api: ApiPort, mgmt_name: str, domain_name: str, command: str, *, data_keys: tuple[str, ...], sid: str | None = None, server_ip: str | None = None, strict: bool = True) -> list[dict[str, Any]]`
+##### `async def list_collection_with_fallback(api: ApiPort, mgmt_name: str, domain_name: str, command: str, *, data_keys: tuple[str, ...], sid: str | None = None, server_ip: str | None = None, strict: bool = True, rbac_denied_out: list[str] | None = None) -> list[dict[str, Any]]`
 
-Query a paginated list command via `api_query`, falling back to `api_call` only if unsupported.
+Query a paginated list command strictly via `api_query`, honoring RBAC softening when `strict=False`.
 
 #### class `PagedRulebaseResult(BaseModel)`
 
@@ -6769,7 +6823,7 @@ Constant tables and normalization helpers shared across CPCRUD state readers.
 
 Return canonical comparison key for an `application-site` URL entry (case-folded when `is_regex=False`).
 
-##### `def match_deleted_entity_overlay(*, uid: str | None, name: str | None, entity_type: str | None, virt_objects: Mapping[str, Any], virt_services: Mapping[str, Any], del_objects: set[str], del_services: set[str], rule_buckets: Sequence[tuple[set[str], Mapping[str, Any]]]) -> bool`
+##### `def match_deleted_entity_overlay(*, uid: str | None, name: str | None, entity_type: str | None, virt_objects: Mapping[str, Any], virt_services: Mapping[str, Any], del_objects: set[str], del_services: set[str], rule_buckets: Sequence[tuple[set[str], Mapping[str, Any]]], target_rule_bucket: tuple[set[str], Mapping[str, Any]] | None = None) -> bool`
 
 Return `True` when `(uid, name, entity_type)` resolves as virtually deleted in overlay state.
 
@@ -8329,6 +8383,16 @@ Enforces:
   `stateless_http=True` (rejecting explicit `stateless_http=False` unless
   `allow_stateful_host_auth=True`).
 
+#### class `MCPHostPrincipalGuardMiddleware`
+
+Fail-closed ASGI middleware for `auth_mode='host'` rejecting requests missing an enclosing `UserContext` principal.
+
+##### Methods
+
+###### `def __init__(self, app: ASGIApp) -> None`
+
+_No docstring._
+
 #### class `ArodonataASGIApp`
 
 ASGI wrapper combining `MCPOriginHostGuardMiddleware`, optional `MCPBearerAuthMiddleware`,
@@ -8376,6 +8440,54 @@ Shared serialization, cache freshness, pagination, filtering, and plan-signing h
 ##### `async def resolve_and_validate_scope(client: ArodonataClient, mgmt_name: str | None, *, domain: str | None = None, domains: Sequence[str] | None = None, cache_mode: CacheMode = 'smart') -> tuple[str | None, str | None, list[str] | None]`
 
 Resolve optional `mgmt_name`, normalize `domain`/`domains`, and pre-validate domains once.
+
+### `arodonata/mcp/tools/_cpcrud_registry.py`
+
+In-memory HMAC-signed CPCRUD plan store and cancellation-safe staged session registry.
+
+#### class `PlanStore`
+
+Process-local per-caller HMAC-signed plan and last-report LRU store.
+
+##### Methods
+
+###### `def __init__(self, *, max_entries: int | None = None) -> None`
+
+_No docstring._
+
+###### `def sign_plan(self, payload: dict[str, Any], *, owner_id: str, plan_id: str) -> str`
+
+Compute HMAC-SHA256 plan signature bound to `owner_id` and `plan_id`.
+
+###### `def record_last_report(self, owner_id: str, report_obj: ApplyReport) -> None`
+
+Record the latest `ApplyReport` for `owner_id`.
+
+###### `def store_plan(self, owner_id: str, plan_id: str, plan_obj: Plan, report_obj: ApplyReport | None = None) -> None`
+
+Store or update a caller-scoped plan entry, enforcing capacity and owner isolation.
+
+###### `def resolve_verified_plan(self, plan: dict[str, Any] | None, plan_id: str | None, *, caller_id: str) -> tuple[str | None, Plan, ApplyReport | None]`
+
+Resolve and HMAC-verify a stored or caller-supplied CPCRUD plan.
+
+#### class `StagedSessionRegistry`
+
+Thread-safe, cancellation-safe per-caller staged session registry.
+
+##### Methods
+
+###### `def __init__(self, *, max_entries: int | None = None) -> None`
+
+_No docstring._
+
+###### `async def discard_entry(self, client: ArodonataClient, ev_owner: str, ev_mgmt: str, ev_uid: str, ev_info: StagedSessionInfo) -> None`
+
+Discard and log out one staged server session with SID-redacted warning logging.
+
+###### `async def store_batch(self, client: ArodonataClient, owner_id: str, staged_items: Sequence[StagedSessionInfo]) -> None`
+
+Atomically reserve capacity and register every staged session from one `apply()` batch.
 
 ### `arodonata/mcp/tools/_show_object.py`
 
@@ -8990,7 +9102,7 @@ Initialize the database schema and optionally schedule startup session cleanup.
 ```
 Cancel running background warm-up tasks immediately, drain startup cleanup, close transport, and dispose owned engine.
 
-###### `async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None) -> ApiCallResult`
+###### `async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None, task_timeout: float | None = None) -> ApiCallResult`
 
 ```python
 @traced
@@ -9331,7 +9443,7 @@ Return persistent administrator `TopologyAnnotation` records.
 ```
 Persist one or more administrator `TopologyAnnotation` overrides and IPAM metadata records.
 
-###### `async def delete_topology_annotations(self, annotation_ids: Sequence[str] | str | None = None, *, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None) -> int`
+###### `async def delete_topology_annotations(self, annotation_ids: Sequence[str] | str | None = None, *, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None, all: bool = False) -> int`
 
 ```python
 @traced
@@ -9352,7 +9464,7 @@ Return persistent global and per-gateway `TopologyNetworkExclusion` records.
 ```
 Persist one or more global or per-gateway `TopologyNetworkExclusion` records.
 
-###### `async def delete_topology_network_exclusions(self, exclusion_ids: Sequence[str] | str | None = None, *, scope: str | None = None, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None) -> int`
+###### `async def delete_topology_network_exclusions(self, exclusion_ids: Sequence[str] | str | None = None, *, scope: str | None = None, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None, all: bool = False) -> int`
 
 ```python
 @traced
@@ -10303,7 +10415,7 @@ Switch the caller's SID binding to another open or disconnected session.
 
 Discard uncommitted changes for the target or active session and rotate if active.
 
-##### `def resolve_session_by_uid(mock: FileReplayApiMock, uid: str, dom_name: str) -> dict[str, Any] | None`
+##### `def resolve_session_by_uid(mock: FileReplayApiMock, uid: str, dom_name: str, *, binding: SidBinding | None = None) -> dict[str, Any] | None`
 
 Resolve a session dictionary from active work sessions or domain published history.
 
@@ -10628,7 +10740,7 @@ Update the raw CLI routing stdout for `(node_name, vsid)` in the associated `Fil
 
 Simulate a new `publish` in `domain` by updating `show-last-published-session` and `show-sessions`.
 
-###### `async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None) -> ApiCallResult`
+###### `async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None, task_timeout: float | None = None) -> ApiCallResult`
 
 ```python
 @traced

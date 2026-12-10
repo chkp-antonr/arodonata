@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from arodonata.adapters.checkpoint.rate_limiter import RateLimiter
@@ -20,11 +21,30 @@ from arodonata.core.errors import (
     ValidationError,
     redact_sid,
 )
+from arodonata.core.models.common import ApiCallResult
+from arodonata.core.models.domains import SIDCacheEntry
 from arodonata.core.ports import SidCachePort
 from arodonata.core.telemetry import span_attrs, traced
 
 if TYPE_CHECKING:
     from arodonata.adapters.checkpoint.sessions import LoginCoordinator
+
+
+def _safe_int(value: Any) -> int | None:
+    """Coerce an integer or integer string, returning `None` for booleans or malformed values."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return 0
+        try:
+            return int(cleaned)
+        except ValueError:
+            return None
+    return None
 
 
 class SessionCleaner:
@@ -109,6 +129,158 @@ class SessionCleaner:
             outcomes[mgmt_name] = await self.cleanup_server_sessions(mgmt_name)
         return outcomes
 
+    @staticmethod
+    def _is_discardable(
+        sess_obj: Mapping[str, Any],
+        *,
+        self_uid: str | None,
+        identity: str,
+        cached_by_uid: Mapping[str, SIDCacheEntry],
+        is_fresh_fn: Callable[[SIDCacheEntry], bool],
+    ) -> tuple[bool, SIDCacheEntry | None]:
+        """Return `(True, cached_entry)` when `sess_obj` is an Arodonata-owned clean stale session."""
+        target_uid = sess_obj.get("uid")
+        if not isinstance(target_uid, str) or not target_uid or target_uid == self_uid:
+            return False, None
+        app_name = str(sess_obj.get("application") or "").strip().lower()
+        sess_name = str(sess_obj.get("session-name") or "").strip().lower()
+        if not (app_name == "arodonata" or sess_name.startswith("arodonata")):
+            return False, None
+        changes = _safe_int(sess_obj.get("changes", 0))
+        locks = _safe_int(sess_obj.get("locks", 0))
+        if changes != 0 or locks != 0:
+            return False, None
+        cached_entry = cached_by_uid.get(target_uid)
+        if cached_entry is not None and (is_fresh_fn(cached_entry) or cached_entry.auth_identity != identity):
+            return False, None
+        return True, cached_entry
+
+    async def _fetch_sessions_page(
+        self,
+        *,
+        mgmt_name: str,
+        dom_key: str,
+        pinned_ip: str,
+        mds_ip: str,
+        port: int,
+        sid: str,
+        tls_identity_host: str | None,
+        page_limit: int,
+        offset: int,
+    ) -> ApiCallResult | None:
+        """Fetch one `show-sessions` page, logging redacted warnings and returning `None` on failure."""
+        try:
+            async with self._rate_limiter.slot(mds_ip):
+                res = await self._transport.execute(
+                    pinned_ip,
+                    "show-sessions",
+                    {
+                        "details-level": "standard",
+                        "limit": page_limit,
+                        "offset": offset,
+                        "view-published-sessions": False,
+                    },
+                    port=port,
+                    sid=sid,
+                    timeout=self._settings.api_timeout,
+                    tls_identity_host=tls_identity_host,
+                )
+        except ServerIdentityError:
+            raise
+        except (TransportError, ApiTimeoutError, ValidationError, RateLimitTimeoutError) as exc:
+            logger.warning(
+                f"Session cleanup aborted during show-sessions on '{mgmt_name}:{dom_key}': "
+                f"{redact_sid(str(exc), (sid,))}",
+                mgmt_name=mgmt_name,
+                domain=dom_key,
+            )
+            return None
+        if not res.success:
+            err_text = redact_sid(res.error_message or f"HTTP {res.status_code}", (sid,))
+            logger.warning(
+                f"Session cleanup aborted on '{mgmt_name}:{dom_key}': show-sessions failed ({err_text}).",
+                mgmt_name=mgmt_name,
+                domain=dom_key,
+                error_code=res.error_code,
+            )
+            return None
+        return res
+
+    async def _discard_and_evict(
+        self,
+        *,
+        mgmt_name: str,
+        dom_key: str,
+        pinned_ip: str,
+        mds_ip: str,
+        port: int,
+        sid: str,
+        tls_identity_host: str | None,
+        target_uid: str,
+        cached_entry: SIDCacheEntry | None,
+    ) -> None:
+        """Discard one stale session UID and evict its cache row only when discard succeeds."""
+        logger.debug(
+            f"Discarding stale session uid={target_uid} on '{mgmt_name}:{dom_key}'.",
+            mgmt_name=mgmt_name,
+            domain=dom_key,
+            session_uid=target_uid,
+        )
+        try:
+            async with self._rate_limiter.slot(mds_ip):
+                discard_res = await self._transport.execute(
+                    pinned_ip,
+                    "discard",
+                    {"uid": target_uid},
+                    port=port,
+                    sid=sid,
+                    timeout=self._settings.api_timeout,
+                    tls_identity_host=tls_identity_host,
+                )
+        except ServerIdentityError:
+            raise
+        except (TransportError, ApiTimeoutError, RateLimitTimeoutError) as exc:
+            logger.warning(
+                f"Failed to discard stale session uid={target_uid} on '{mgmt_name}:{dom_key}': "
+                f"{redact_sid(str(exc), (sid,))}",
+                mgmt_name=mgmt_name,
+                domain=dom_key,
+                session_uid=target_uid,
+            )
+            return
+
+        if not discard_res.success:
+            err_msg = redact_sid(discard_res.error_message or f"HTTP {discard_res.status_code}", (sid,))
+            logger.warning(
+                f"Failed to discard stale session uid={target_uid} on '{mgmt_name}:{dom_key}': {err_msg}",
+                mgmt_name=mgmt_name,
+                domain=dom_key,
+                session_uid=target_uid,
+                error_code=discard_res.error_code,
+            )
+            return
+
+        if cached_entry is not None:
+            logged_out = False
+            if cached_entry.sid:
+                try:
+                    logged_out = await self._login_coordinator.logout_sid(
+                        cached_entry.mgmt_name,
+                        cached_entry.sid,
+                        server_ip=cached_entry.server_ip,
+                    )
+                except ServerIdentityError:
+                    raise
+                except Exception:
+                    logged_out = False
+            if not logged_out:
+                await self._login_coordinator.evict_cached_sid(
+                    cached_entry.mgmt_name,
+                    cached_entry.domain_name,
+                    auth_identity=cached_entry.auth_identity,
+                    row_id=cached_entry.id or None,
+                )
+
     @traced
     async def cleanup_server_sessions(
         self,
@@ -187,45 +359,22 @@ class SessionCleaner:
                 pinned.port,
                 pinned.tls_identity_host,
             )
-            cached_sids = await self._cache.list_sids(mgmt_name=mgmt_name)
+            cached_sids = await self._login_coordinator.list_cached_sids(mgmt_name=mgmt_name)
             cached_by_uid = {entry.session_uid: entry for entry in cached_sids if entry.session_uid}
 
             for _page_idx in range(max_cleanup_pages):
-                try:
-                    async with self._rate_limiter.slot(mds_ip):
-                        res = await self._transport.execute(
-                            pinned_ip,
-                            "show-sessions",
-                            {
-                                "details-level": "standard",
-                                "limit": page_limit,
-                                "offset": offset,
-                                "view-published-sessions": False,
-                            },
-                            port=port,
-                            sid=sid,
-                            timeout=self._settings.api_timeout,
-                            tls_identity_host=tls_identity_host,
-                        )
-                except ServerIdentityError:
-                    raise
-                except (TransportError, ApiTimeoutError, ValidationError, RateLimitTimeoutError) as exc:
-                    logger.warning(
-                        f"Session cleanup aborted during show-sessions on '{mgmt_name}:{dom_key}': "
-                        f"{redact_sid(str(exc), (sid,))}",
-                        mgmt_name=mgmt_name,
-                        domain=dom_key,
-                    )
-                    return False
-
-                if not res.success:
-                    err_text = redact_sid(res.error_message or f"HTTP {res.status_code}", (sid,))
-                    logger.warning(
-                        f"Session cleanup aborted on '{mgmt_name}:{dom_key}': show-sessions failed ({err_text}).",
-                        mgmt_name=mgmt_name,
-                        domain=dom_key,
-                        error_code=res.error_code,
-                    )
+                res = await self._fetch_sessions_page(
+                    mgmt_name=mgmt_name,
+                    dom_key=dom_key,
+                    pinned_ip=pinned_ip,
+                    mds_ip=mds_ip,
+                    port=port,
+                    sid=sid,
+                    tls_identity_host=tls_identity_host,
+                    page_limit=page_limit,
+                    offset=offset,
+                )
+                if res is None:
                     return False
 
                 sessions_list = res.data.get("objects")
@@ -243,70 +392,25 @@ class SessionCleaner:
                             new_unique += 1
                     else:
                         new_unique += 1
-                    if not isinstance(target_uid, str) or not target_uid or target_uid == session_uid:
-                        continue
-                    app_name = str(sess_obj.get("application") or "").strip().lower()
-                    sess_name = str(sess_obj.get("session-name") or "").strip().lower()
-                    is_arodonata_owned = app_name == "arodonata" or sess_name.startswith("arodonata")
-                    has_no_changes_or_locks = (
-                        int(sess_obj.get("changes") or 0) == 0 and int(sess_obj.get("locks") or 0) == 0
+                    should_discard, cached_entry = self._is_discardable(
+                        sess_obj,
+                        self_uid=session_uid,
+                        identity=identity,
+                        cached_by_uid=cached_by_uid,
+                        is_fresh_fn=self._login_coordinator.is_sid_entry_fresh,
                     )
-                    if not (is_arodonata_owned and has_no_changes_or_locks):
-                        continue
-                    cached_entry = cached_by_uid.get(target_uid)
-                    if cached_entry is not None:
-                        if self._login_coordinator.is_sid_entry_fresh(cached_entry):
-                            continue
-                        if cached_entry.auth_identity != identity:
-                            continue
-                    logger.debug(
-                        f"Discarding stale session uid={target_uid} on '{mgmt_name}:{dom_key}'.",
-                        mgmt_name=mgmt_name,
-                        domain=dom_key,
-                        session_uid=target_uid,
-                    )
-                    try:
-                        async with self._rate_limiter.slot(mds_ip):
-                            await self._transport.execute(
-                                pinned_ip,
-                                "discard",
-                                {"uid": target_uid},
-                                port=port,
-                                sid=sid,
-                                timeout=self._settings.api_timeout,
-                                tls_identity_host=tls_identity_host,
-                            )
-                    except ServerIdentityError:
-                        raise
-                    except (TransportError, ApiTimeoutError, RateLimitTimeoutError) as exc:
-                        logger.warning(
-                            f"Failed to discard stale session uid={target_uid} on '{mgmt_name}:{dom_key}': "
-                            f"{redact_sid(str(exc), (sid,))}",
+                    if should_discard and isinstance(target_uid, str):
+                        await self._discard_and_evict(
                             mgmt_name=mgmt_name,
-                            domain=dom_key,
-                            session_uid=target_uid,
+                            dom_key=dom_key,
+                            pinned_ip=pinned_ip,
+                            mds_ip=mds_ip,
+                            port=port,
+                            sid=sid,
+                            tls_identity_host=tls_identity_host,
+                            target_uid=target_uid,
+                            cached_entry=cached_entry,
                         )
-                        continue
-                    if cached_entry is not None:
-                        logged_out = False
-                        if cached_entry.sid:
-                            try:
-                                logged_out = await self._login_coordinator.logout_sid(
-                                    cached_entry.mgmt_name,
-                                    cached_entry.sid,
-                                    server_ip=cached_entry.server_ip,
-                                )
-                            except ServerIdentityError:
-                                raise
-                            except Exception:
-                                logged_out = False
-                        if not logged_out:
-                            await self._cache.evict_sid(
-                                cached_entry.mgmt_name,
-                                cached_entry.domain_name,
-                                auth_identity=cached_entry.auth_identity,
-                                row_id=cached_entry.id or None,
-                            )
 
                 if new_unique == 0:
                     logger.warning(

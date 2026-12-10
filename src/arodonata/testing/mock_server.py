@@ -23,10 +23,12 @@ import secrets
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
+import arlogi
 from aiohttp import web
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
@@ -46,6 +48,19 @@ from arodonata.core.errors import ValidationError
 from arodonata.core.telemetry import span_attrs, traced
 from arodonata.testing.dataset_generator import DEFAULT_DATASET_DIR, ensure_enterprise_raw_dataset
 from arodonata.testing.replay_mock import FileReplayApiMock, ReplayStateSnapshot
+
+logger = arlogi.get_logger(__name__)
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return `True` when `host` resolves syntactically to a loopback interface address."""
+    clean = host.strip().strip("[]").lower()
+    if clean in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
 
 
 def _generate_self_signed_cert(cert_dir: Path, host: str = "127.0.0.1") -> tuple[Path, Path, str]:
@@ -202,9 +217,12 @@ class CheckPointReplayHttpServer:
         self._cert_path = Path(cert_path) if cert_path else None
         self._key_path = Path(key_path) if key_path else None
         self._enable_test_control = enable_test_control
+        self._explicit_test_control_token: bool = isinstance(test_control_token, str) and bool(
+            test_control_token.strip()
+        )
         self._test_control_token: str = (
             test_control_token.strip()
-            if isinstance(test_control_token, str) and test_control_token.strip()
+            if self._explicit_test_control_token and isinstance(test_control_token, str)
             else secrets.token_urlsafe(24)
         )
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -284,21 +302,27 @@ class CheckPointReplayHttpServer:
                 },
                 status=401,
             )
-        sid = request.headers.get("X-chkp-sid", "").strip()
-        if sid:
-            if self._api_mock.get_active_sid_binding(sid) is not None:
-                return None
-            return web.json_response(
-                {
-                    "code": "generic_err_invalid_session_id",
-                    "message": "Session ID is invalid or expired",
-                },
-                status=401,
-            )
+        if not self._explicit_test_control_token:
+            sid = request.headers.get("X-chkp-sid", "").strip()
+            if sid:
+                if self._api_mock.get_active_sid_binding(sid) is not None:
+                    return None
+                return web.json_response(
+                    {
+                        "code": "generic_err_invalid_session_id",
+                        "message": "Session ID is invalid or expired",
+                    },
+                    status=401,
+                )
+        missing_msg = (
+            "X-Arodonata-Test-Token header is required"
+            if self._explicit_test_control_token
+            else "X-Arodonata-Test-Token or active X-chkp-sid header is required"
+        )
         return web.json_response(
             {
                 "code": "generic_err_missing_required_header",
-                "message": "X-Arodonata-Test-Token or active X-chkp-sid header is required",
+                "message": missing_msg,
             },
             status=401,
         )
@@ -450,6 +474,11 @@ class CheckPointReplayHttpServer:
 
     async def start(self) -> None:
         """Start the HTTPS server on `(self.host, self.port)`."""
+        if self._enable_test_control and not _is_loopback_host(self._host):
+            logger.warning(
+                "Binding replay mock server with /__testing__/* endpoints enabled on non-loopback address",
+                host=self._host,
+            )
         if self._cert_path is None or self._key_path is None:
             self._temp_dir = tempfile.TemporaryDirectory(prefix="arodonata_mock_tls_")
             cert_p, key_p, fp = _generate_self_signed_cert(Path(self._temp_dir.name), host=self._host)
@@ -564,6 +593,12 @@ async def _run_cli_server(args: argparse.Namespace) -> None:
     await server.start()
     manifest = server.api_mock.manifest
     counts = manifest.get("counts", {})
+    if server._enable_test_control and not _is_loopback_host(server.host):
+        print(
+            f"WARNING: --enable-test-control exposes /__testing__/* on non-loopback host {server.host!r}; "
+            "pass --test-control-token to require a dedicated test-control secret.",
+            file=sys.stderr,
+        )
     print(f"Check Point Replay HTTPS Mock Server listening on {server.base_url}")
     print(f"TLS Certificate SHA-256 Fingerprint: {server.fingerprint}")
     print(

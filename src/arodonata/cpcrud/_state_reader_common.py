@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Protocol
 
 from arodonata.core.errors import ServerIdentityError, ValidationError
@@ -285,6 +285,7 @@ class _HybridStateReaderBase:
         uid: str | None = None,
         name: str | None = None,
         entity_type: str | None = None,
+        rulebase_key: tuple[str, str] | None = None,
     ) -> bool:
         """Return `True` if `(uid, name)` was already marked deleted in this run's virtual overlay."""
         dom_key = (mgmt_name, domain_name)
@@ -293,6 +294,13 @@ class _HybridStateReaderBase:
             for (m, d, _rt, _tk), r_del in self._deleted_rules.items()
             if (m, d) == dom_key
         ]
+        target_rule_bucket: tuple[set[str], Mapping[str, Any]] | None = None
+        if rulebase_key is not None:
+            rb_key = (mgmt_name, domain_name, rulebase_key[0], rulebase_key[1])
+            target_rule_bucket = (
+                self._deleted_rules.get(rb_key, set()),
+                self._virtual_rules.get(rb_key, {}),
+            )
         return match_deleted_entity_overlay(
             uid=uid,
             name=name,
@@ -302,6 +310,7 @@ class _HybridStateReaderBase:
             del_objects=self._deleted_objects.get(dom_key, set()),
             del_services=self._deleted_services.get(dom_key, set()),
             rule_buckets=rule_buckets,
+            target_rule_bucket=target_rule_bucket,
         )
 
     @staticmethod

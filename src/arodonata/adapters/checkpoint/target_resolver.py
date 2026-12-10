@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -66,19 +66,26 @@ def resolve_tls_identity_host(raw_host: str | None, pinned_ip: str) -> str | Non
     return cleaned
 
 
-async def _resolve_hostname_ips(host: str) -> set[str]:
-    """Resolve a non-IP hostname to canonical IP strings (returning empty set on failure)."""
+async def _resolve_hostname_ips(host: str) -> list[str]:
+    """Resolve a non-IP hostname to ordered canonical IP strings (returning empty list on failure)."""
     if not host or _is_ip_literal(host):
-        return set()
-    resolved: set[str] = set()
+        return []
+    resolved: dict[str, None] = {}
     with suppress(Exception):
         loop = asyncio.get_running_loop()
         infos = await loop.getaddrinfo(host.strip(), None, type=socket.SOCK_STREAM)
         for info in infos:
             sockaddr = info[4]
             if isinstance(sockaddr, tuple) and sockaddr and isinstance(sockaddr[0], str):
-                resolved.add(_canonicalize_host(sockaddr[0]))
-    return resolved
+                resolved[_canonicalize_host(sockaddr[0])] = None
+    return list(resolved)
+
+
+def _select_preferred_ip(candidates: Collection[str]) -> str:
+    """Return the first candidate in resolution order (sorted fallback only for unordered sets)."""
+    if isinstance(candidates, set):
+        return str(sorted(candidates)[0])
+    return str(next(iter(candidates)))
 
 
 def resolve_active_mds_ip_for_target(
@@ -256,7 +263,7 @@ async def _resolve_target_pair(
     endpoint_port: int,
     *,
     endpoint_host: str | None = None,
-    endpoint_resolved: set[str] | None = None,
+    endpoint_resolved: Collection[str] | None = None,
     pinned_target: str | None = None,
 ) -> tuple[str, str, int]:
     """Resolve and pin `(target_ip, mds_ip, port)` to canonical IP literals, failing closed on DNS miss."""
@@ -269,7 +276,7 @@ async def _resolve_target_pair(
         resolved_targets = await _resolve_hostname_ips(cleaned_target)
         if not resolved_targets:
             raise ValidationError(f"Unable to resolve management server hostname {raw_target!r} to an IP address.")
-        target_ip = sorted(resolved_targets)[0]
+        target_ip = _select_preferred_ip(resolved_targets)
 
     cleaned_mds = raw_mds.strip()
     canonical_mds = canonicalize_host(cleaned_mds)
@@ -278,12 +285,12 @@ async def _resolve_target_pair(
     elif canonical_mds == canonicalize_host(cleaned_target):
         mds_ip = target_ip
     elif endpoint_host is not None and canonical_mds == canonicalize_host(endpoint_host) and endpoint_resolved:
-        mds_ip = sorted(endpoint_resolved)[0]
+        mds_ip = _select_preferred_ip(endpoint_resolved)
     else:
         resolved_mds = await _resolve_hostname_ips(cleaned_mds)
         if not resolved_mds:
             raise ValidationError(f"Unable to resolve MDS hostname {raw_mds!r} to an IP address.")
-        mds_ip = sorted(resolved_mds)[0]
+        mds_ip = _select_preferred_ip(resolved_mds)
     return target_ip, mds_ip, endpoint_port
 
 
@@ -316,7 +323,7 @@ async def validate_explicit_server_ip(
             )
             trusted_ips, cached_domains = await collect_hosts_fn(mgmt_name, endpoint.host)
 
-    endpoint_resolved: set[str] = set()
+    endpoint_resolved: Collection[str] = ()
     if not _is_ip_literal(endpoint.host):
         endpoint_resolved = await _resolve_hostname_ips(endpoint.host)
         trusted_ips.update(endpoint_resolved)
@@ -328,8 +335,8 @@ async def validate_explicit_server_ip(
     else:
         # Resolve explicit hostname: accept if the hostname itself is trusted or all resolved IPs are trusted.
         explicit_resolved = await _resolve_hostname_ips(cleaned_ip)
-        if explicit_resolved and (canonical_ip in trusted_ips or explicit_resolved.issubset(trusted_ips)):
-            pinned_target = sorted(explicit_resolved)[0]
+        if explicit_resolved and (canonical_ip in trusted_ips or set(explicit_resolved).issubset(trusted_ips)):
+            pinned_target = _select_preferred_ip(explicit_resolved)
         # Unresolvable non-IP hostnames fail closed: forwarding a raw hostname would reintroduce connect-time DNS
         # resolution (TOCTOU), so `pinned_target` stays `None` and `ValidationError` is raised below.
 

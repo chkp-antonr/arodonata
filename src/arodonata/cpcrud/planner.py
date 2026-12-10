@@ -124,7 +124,15 @@ class Planner:
 
     def _expand_targets(self, template: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Normalize a flat or multi-target template into a list of target specifications."""
-        raw_targets = template.get("targets") or template.get("domains")
+        has_targets = "targets" in template and template["targets"] is not None
+        has_domains = "domains" in template and template["domains"] is not None
+        if has_targets and has_domains:
+            raise ValidationError("CPCRUD template cannot specify both 'targets' and 'domains'.")
+        root_buckets = ("objects", "services", "groups", "rules", "operations")
+        has_root_buckets = any(b in template and template[b] is not None for b in root_buckets)
+        if (has_targets or has_domains) and has_root_buckets:
+            raise ValidationError("CPCRUD template cannot combine 'targets'/'domains' with root item buckets.")
+        raw_targets = template.get("targets") if has_targets else template.get("domains")
         root_mgmt = str(template.get("mgmt_name") or self._default_mgmt_name).strip()
         root_domain = _resolve_domain_name(template)
         raw_root_conflict = template.get("conflict_policy")
@@ -182,6 +190,11 @@ class Planner:
         """Collect operations for a target in deterministic order (`object`, `service`, `group`, `rule`)."""
         steps: list[tuple[str, dict[str, Any]]] = []
         raw_operations = target.get("operations")
+        has_typed_buckets = any(bool(target.get(b)) for b in ("objects", "services", "groups", "rules"))
+        if isinstance(raw_operations, list) and raw_operations and has_typed_buckets:
+            raise ValidationError(
+                "CPCRUD target cannot combine 'operations' with typed buckets ('objects', 'services', 'groups', 'rules')."
+            )
         if isinstance(raw_operations, list) and raw_operations:
             for op in raw_operations:
                 if not isinstance(op, dict):

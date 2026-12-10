@@ -102,6 +102,39 @@
       "required": ["operations"]
     }
   ],
+  "allOf": [
+    {
+      "not": {
+        "required": ["targets", "domains"]
+      }
+    },
+    {
+      "not": {
+        "anyOf": [
+          {"required": ["targets", "objects"]},
+          {"required": ["targets", "services"]},
+          {"required": ["targets", "groups"]},
+          {"required": ["targets", "rules"]},
+          {"required": ["targets", "operations"]},
+          {"required": ["domains", "objects"]},
+          {"required": ["domains", "services"]},
+          {"required": ["domains", "groups"]},
+          {"required": ["domains", "rules"]},
+          {"required": ["domains", "operations"]}
+        ]
+      }
+    },
+    {
+      "not": {
+        "anyOf": [
+          {"required": ["operations", "objects"]},
+          {"required": ["operations", "services"]},
+          {"required": ["operations", "groups"]},
+          {"required": ["operations", "rules"]}
+        ]
+      }
+    }
+  ],
   "definitions": {
     "NameConflictPolicy": {
       "type": "string",
@@ -309,6 +342,14 @@
             "$ref": "#/definitions/GenericOperation"
           }
         }
+      },
+      "not": {
+        "anyOf": [
+          {"required": ["operations", "objects"]},
+          {"required": ["operations", "services"]},
+          {"required": ["operations", "groups"]},
+          {"required": ["operations", "rules"]}
+        ]
       }
     },
     "ObjectOperation": {

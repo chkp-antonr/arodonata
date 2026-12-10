@@ -328,6 +328,9 @@ async def test_session_cleaner_multi_identity_seeding_and_keyed_sid_eviction(tmp
         async def upsert_domains(self, domains: Any) -> None:
             return None
 
+        async def replace_domains(self, mgmt_name: str, domains: Any) -> None:
+            return None
+
         async def get_sid(
             self,
             mgmt_name: str,

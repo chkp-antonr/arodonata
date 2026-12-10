@@ -12,7 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from arodonata.core.errors import is_script_permission_error, is_unsupported_script_command_error, redact_sid
+from arodonata.core.errors import is_script_permission_error, redact_sid
 from arodonata.core.models.common import utc_now
 from arodonata.core.models.rulebase import (
     AccessRuleEntry,
@@ -975,14 +975,6 @@ def _is_permission_denial(
     return is_script_permission_error(error_code, error_message)
 
 
-def _is_unsupported_command_error(error_code: str | None, error_message: str | None) -> bool:
-    """Return `True` when the target Management API explicitly reports the command is unsupported."""
-    if is_unsupported_script_command_error(error_code, error_message):
-        return True
-    low_msg = (error_message or "").strip().lower()
-    return any(tok in low_msg for tok in ("unsupported", "not supported", "unknown command"))
-
-
 async def list_collection_with_fallback(
     api: ApiPort,
     mgmt_name: str,
@@ -993,8 +985,10 @@ async def list_collection_with_fallback(
     sid: str | None = None,
     server_ip: str | None = None,
     strict: bool = True,
+    rbac_denied_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Query a paginated list command via `api_query`, falling back to `api_call` only if unsupported."""
+    """Query a paginated list command strictly via `api_query`, honoring RBAC softening when `strict=False`."""
+    _ = data_keys
     q_res = await api.api_query(
         mgmt_name,
         command,
@@ -1013,31 +1007,9 @@ async def list_collection_with_fallback(
             sid=sid,
         )
 
-    if _is_unsupported_command_error(q_res.code, q_res.error_message):
-        c_res = await api.api_call(
-            mgmt_name,
-            command,
-            {"details-level": "full"},
-            domain=domain_name,
-            sid=sid,
-            server_ip=server_ip,
-        )
-        if c_res.success and isinstance(c_res.data, dict):
-            for key in (*data_keys, "objects"):
-                cand = c_res.data.get(key)
-                if isinstance(cand, list):
-                    return [item for item in cand if isinstance(item, dict)]
-            return []
-        if not strict and _is_permission_denial(
-            c_res.error_code,
-            c_res.error_message,
-            status_code=c_res.status_code,
-        ):
-            return []
-        err = c_res.error_message or c_res.error_code or f"{command} failed with status {c_res.status_code}"
-        raise _redacted_runtime_error(f"Failed to fetch {command} on {mgmt_name}:{domain_name}: {err}", sid=sid)
-
     if not strict and _is_permission_denial(q_res.code, q_res.error_message):
+        if rbac_denied_out is not None and command not in rbac_denied_out:
+            rbac_denied_out.append(command)
         return []
 
     err = q_res.error_message or q_res.code or f"{command} failed"

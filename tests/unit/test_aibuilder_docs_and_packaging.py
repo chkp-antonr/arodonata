@@ -719,3 +719,29 @@ def test_docs_table_counts_mcp_tools_governance_and_middleware_parity() -> None:
     for text in (security_text, api_ref_bundle):
         assert "MCPClientIdContextMiddleware" not in text
         assert "MCPBearerAuthMiddleware" in text
+
+
+@pytest.mark.spec("SCN-ITEST-027-3")
+def test_github_workflows_enforce_least_privilege_sha_pinning_and_locked_uv_sync() -> None:
+    """SCN-ITEST-027-3: CI workflows pin actions to 40-char commit SHAs, scope permissions, and use `uv sync --locked`."""
+    sha_ref_pattern = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
+    docs_wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "docs.yml").read_text(encoding="utf-8"))
+    specs_wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "specs.yml").read_text(encoding="utf-8"))
+
+    assert docs_wf["permissions"] == {"contents": "read"}
+    assert docs_wf["jobs"]["deploy"]["permissions"] == {"pages": "write", "id-token": "write"}
+    assert specs_wf["permissions"] == {"contents": "read"}
+
+    for wf_name, wf_data in (("docs.yml", docs_wf), ("specs.yml", specs_wf)):
+        uv_sync_seen = False
+        for job_name, job_data in wf_data.get("jobs", {}).items():
+            for step in job_data.get("steps", []):
+                uses = step.get("uses")
+                if uses is not None:
+                    assert sha_ref_pattern.match(uses), f"Unpinned action {uses!r} in {wf_name}:{job_name}"
+                run_cmd = step.get("run") or ""
+                for line in str(run_cmd).splitlines():
+                    if "uv sync" in line:
+                        uv_sync_seen = True
+                        assert "--locked" in line, f"Missing --locked in uv sync ({wf_name}:{job_name}): {line!r}"
+        assert uv_sync_seen, f"Expected uv sync step in {wf_name}"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
@@ -20,6 +21,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from arodonata import __version__
 from arodonata.client import ArodonataClient
 from arodonata.core.config import ArodonataSettings
+from arodonata.core.context import get_user_context
 from arodonata.core.errors import ConfigurationError
 from arodonata.core.primitives import format_host_attr_for_url
 from arodonata.mcp.config import ArodonataMCPSettings, MCPAuthMode
@@ -164,6 +166,34 @@ def _validate_injected_server_compatibility(
             "create_asgi_app received runtime overrides conflicting with pre-constructed 'mcp_server' "
             f"settings: {', '.join(conflicts)}. Pass consistent configuration to create_mcp_server() instead."
         )
+
+
+class MCPHostPrincipalGuardMiddleware:
+    """Fail-closed ASGI middleware for `auth_mode='host'` rejecting requests missing an enclosing `UserContext` principal."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") == "http":
+            ctx = get_user_context()
+            has_client = bool(ctx is not None and ctx.client_id and ctx.client_id.strip())
+            has_user = bool(ctx is not None and ctx.user_id and ctx.user_id.strip())
+            if not (has_client or has_user):
+                body = json.dumps({"detail": "Unauthorized: host middleware must bind UserContext"}).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
 
 
 class ArodonataASGIApp:
@@ -463,6 +493,8 @@ def create_asgi_app(
     inner_app: ASGIApp = starlette_app
     if eff_mcp.auth_mode in ("static", "jwt") and eff_verifier is not None:
         inner_app = MCPBearerAuthMiddleware(inner_app, verifier=eff_verifier)
+    elif eff_mcp.auth_mode == "host":
+        inner_app = MCPHostPrincipalGuardMiddleware(inner_app)
 
     guarded_app: ASGIApp = MCPOriginHostGuardMiddleware(
         inner_app,

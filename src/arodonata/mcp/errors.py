@@ -442,6 +442,25 @@ def _format_structured_tool_failure(
     return payload
 
 
+async def _collect_known_sids_safe(
+    client_getter: Callable[[], ArodonataClient],
+    mgmt_name: str | None = None,
+    *,
+    client_or_none: ArodonataClient | None = None,
+) -> list[str]:
+    """Collect known SIDs defensively without raising if client resolution or cache lookup fails."""
+    client = client_or_none
+    if client is None:
+        try:
+            client = client_getter()
+        except Exception:
+            client = None
+    try:
+        return await collect_known_sids(client, mgmt_name)
+    except Exception:
+        return await collect_known_sids(None, mgmt_name)
+
+
 def mcp_tool_guard(
     tool_name: str,
     client_getter: Callable[[], ArodonataClient],
@@ -495,10 +514,7 @@ def mcp_tool_guard(
                 except ToolFailure as tf:
                     eff_mgmt = tf.mgmt_name or mgmt_arg
                     eff_dom = tf.domain or domain_arg
-                    try:
-                        known_sids = await collect_known_sids(client_getter(), eff_mgmt)
-                    except Exception:
-                        known_sids = await collect_known_sids(None, eff_mgmt)
+                    known_sids = await _collect_known_sids_safe(client_getter, eff_mgmt)
                     sanitized_reason = redact_sid(tf.message, known_sids=known_sids)
                     if tf.error_code != "rate_limit_exceeded":
                         logger.warning(
@@ -539,10 +555,7 @@ def mcp_tool_guard(
                             known = await get_known_domain_names(client_or_none, eff_mgmt, refresh_if_empty=False)
                         except Exception:
                             known = []
-                    try:
-                        known_sids = await collect_known_sids(client_or_none, eff_mgmt)
-                    except Exception:
-                        known_sids = await collect_known_sids(None, eff_mgmt)
+                    known_sids = await _collect_known_sids_safe(client_getter, eff_mgmt, client_or_none=client_or_none)
                     cred_failure = format_invalid_credentials_failure(
                         mgmt_name=eff_mgmt,
                         domain=domain_arg,
@@ -583,10 +596,7 @@ def mcp_tool_guard(
                             known = await get_known_domain_names(client_or_none, eff_mgmt, refresh_if_empty=False)
                         except Exception:
                             known = []
-                    try:
-                        known_sids = await collect_known_sids(client_or_none, eff_mgmt)
-                    except Exception:
-                        known_sids = await collect_known_sids(None, eff_mgmt)
+                    known_sids = await _collect_known_sids_safe(client_getter, eff_mgmt, client_or_none=client_or_none)
                     extra_known = f" Known domains on {eff_mgmt!r}: {', '.join(known)}." if known else ""
                     msg = redact_sid(f"{dom_exc}{extra_known}", known_sids=known_sids)
                     logger.warning(
@@ -602,10 +612,7 @@ def mcp_tool_guard(
                     )
                 except Exception as exc:
                     exc_class = type(exc).__name__
-                    try:
-                        known_sids = await collect_known_sids(client_getter(), mgmt_arg)
-                    except Exception:
-                        known_sids = await collect_known_sids(None, mgmt_arg)
+                    known_sids = await _collect_known_sids_safe(client_getter, mgmt_arg)
                     logger.error(
                         "MCP tool internal error",
                         tool=tool_name,

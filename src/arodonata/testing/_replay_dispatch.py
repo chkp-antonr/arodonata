@@ -47,6 +47,130 @@ if TYPE_CHECKING:
     from .replay_mock import FileReplayApiMock
 
 
+def _system_data_session() -> dict[str, Any]:
+    """Return the synthetic published `System Data` session payload."""
+    return {
+        "uid": "sess-system-data-0001",
+        "name": "system-session",
+        "type": "session",
+        "state": "published",
+        "locks": 0,
+        "published-changes": 0,
+        "number-of-published-changes": 0,
+        "publish-time": {"posix": 1794139200000, "iso-8601": "2026-11-08T12:00:00Z"},
+    }
+
+
+def _check_write_guards(
+    clean_cmd: str,
+    *,
+    dom_name: str,
+    binding: SidBinding | None,
+    active_ws: WorkSession | None,
+) -> ApiCallResult | None:
+    """Enforce System Data, read-only, open-state, and domain-binding guards before write mutations."""
+    if dom_name == "System Data":
+        return cp_error(
+            "err_validation_failed",
+            f"Cannot execute domain object/rule mutation {clean_cmd!r} in System Data domain",
+            status_code=400,
+        )
+    if active_ws is not None:
+        if active_ws.state != "open":
+            return cp_error(
+                "err_validation_failed",
+                f"Cannot mutate in session [{active_ws.uid}] with state {active_ws.state!r}",
+                status_code=400,
+            )
+        if active_ws.read_only or (binding is not None and binding.read_only):
+            return cp_error("err_validation_failed", "Cannot modify database in read-only session", status_code=400)
+        if binding is not None and binding.domain != dom_name:
+            if dom_name == "Global" and binding.domain != "System Data":
+                return cp_error(
+                    "generic_err_object_read_only",
+                    f"Cannot mutate Global domain from local domain session [{binding.domain}]",
+                    status_code=400,
+                )
+            return cp_error(
+                "err_validation_failed",
+                f"Session bound to domain [{binding.domain}] cannot mutate domain [{dom_name}]",
+                status_code=400,
+            )
+    return None
+
+
+def _run_mutation_pipeline(
+    mock: FileReplayApiMock,
+    clean_cmd: str,
+    req: dict[str, Any],
+    *,
+    dom_name: str,
+    dom_files: dict[str, Any],
+    global_files: Mapping[str, Any],
+    binding: SidBinding | None,
+    active_ws: WorkSession | None,
+    is_write: bool,
+) -> ApiCallResult | None:
+    """Run lock preflight, overlay resolution, domain mutation, and session change bookkeeping."""
+    if is_write and active_ws is not None:
+        pre_all_eff = mock._effective_all_domains(binding)
+        candidate_uids = preflight_target_uids(
+            clean_cmd,
+            req,
+            dom_files,
+            global_files,
+            dom_name,
+            all_domains_effective=pre_all_eff,
+        )
+        lock_err = check_cross_session_locks(mock, active_ws, candidate_uids)
+        if lock_err is not None:
+            return lock_err
+        target_files = mock._ensure_overlay(active_ws)
+        user_name = active_ws.user_name
+    elif is_write:
+        mock._get_clean_domain_baseline(dom_name)
+        target_files = mock._domain_data[dom_name]
+        user_name = "admin"
+    else:
+        target_files = dom_files
+        user_name = active_ws.user_name if active_ws is not None else "admin"
+
+    locked_out: set[str] = set()
+    all_eff = mock._effective_all_domains(binding)
+    outcome = mock._apply_domain_mutation(
+        clean_cmd,
+        req,
+        dom_name=dom_name,
+        target_files=target_files,
+        global_files=global_files,
+        all_domains=all_eff,
+        user_name=user_name,
+        locked_uids_out=locked_out,
+    )
+    if outcome is None:
+        return None
+    res, assigned_uid = outcome
+    if res.success and is_write:
+        if active_ws is not None:
+            active_ws.locked_uids.update(locked_out)
+            replay_payload = copy.deepcopy(req)
+            if assigned_uid and "uid" not in replay_payload:
+                replay_payload["uid"] = assigned_uid
+            active_ws.mutation_records.append(
+                MutationRecord(
+                    command=clean_cmd,
+                    domain=dom_name,
+                    payload=replay_payload,
+                    assigned_uid=assigned_uid,
+                )
+            )
+            active_ws.last_modify_posix = mock._next_timestamp_ms()
+            active_ws.changes_count = len(active_ws.mutation_records)
+        else:
+            mock._mark_domain_mutated(dom_name)
+    return res
+
+
 def apply_domain_mutation(
     mock: FileReplayApiMock,
     clean_cmd: str,
@@ -203,25 +327,14 @@ def dispatch_api_call(
     if clean_cmd == "show-session":
         req_uid = str(req.get("uid") or "").strip()
         if req_uid:
-            resolved = resolve_session_by_uid(mock, req_uid, dom_name)
+            resolved = resolve_session_by_uid(mock, req_uid, dom_name, binding=binding)
             if resolved is None:
                 return cp_error("generic_err_object_not_found", f"Session [{req_uid}] not found", status_code=404)
             return cp_ok(resolved)
         if active_ws is not None:
             return cp_ok(active_ws.to_checkpoint_dict())
         if dom_name == "System Data":
-            return cp_ok(
-                {
-                    "uid": "sess-system-data-0001",
-                    "name": "system-session",
-                    "type": "session",
-                    "state": "published",
-                    "locks": 0,
-                    "published-changes": 0,
-                    "number-of-published-changes": 0,
-                    "publish-time": {"posix": 1794139200000, "iso-8601": "2026-11-08T12:00:00Z"},
-                }
-            )
+            return cp_ok(_system_data_session())
 
     if clean_cmd == "show-sessions":
         if req.get("view-published-sessions") is False:
@@ -241,18 +354,7 @@ def dispatch_api_call(
 
     if dom_name == "System Data":
         if clean_cmd == "show-last-published-session":
-            return cp_ok(
-                {
-                    "uid": "sess-system-data-0001",
-                    "name": "system-session",
-                    "type": "session",
-                    "state": "published",
-                    "locks": 0,
-                    "published-changes": 0,
-                    "number-of-published-changes": 0,
-                    "publish-time": {"posix": 1794139200000, "iso-8601": "2026-11-08T12:00:00Z"},
-                }
-            )
+            return cp_ok(_system_data_session())
         if clean_cmd == "where-used":
             lookup_ref = str(req.get("uid") or req.get("name") or "")
             sys_items = [*mock._show_mdss.get("objects", []), *mock._show_domains.get("objects", [])]
@@ -270,39 +372,15 @@ def dispatch_api_call(
             )
 
     mutating = is_mutating_command(clean_cmd)
-    if mutating and dom_name == "System Data":
-        return cp_error(
-            "err_validation_failed",
-            f"Cannot execute domain object/rule mutation {clean_cmd!r} in System Data domain",
-            status_code=400,
-        )
+    if mutating:
+        guard_err = _check_write_guards(clean_cmd, dom_name=dom_name, binding=binding, active_ws=active_ws)
+        if guard_err is not None:
+            return guard_err
 
     dom_files = mock._effective_domain_files(dom_name, binding)
     if dom_files is None:
         return cp_error("generic_err_object_not_found", f"Domain [{dom_name}] not found in dataset", status_code=404)
     global_files = mock._effective_domain_files("Global", binding) or {}
-
-    if mutating and active_ws is not None:
-        if active_ws.state != "open":
-            return cp_error(
-                "err_validation_failed",
-                f"Cannot mutate in session [{active_ws.uid}] with state {active_ws.state!r}",
-                status_code=400,
-            )
-        if active_ws.read_only or (binding is not None and binding.read_only):
-            return cp_error("err_validation_failed", "Cannot modify database in read-only session", status_code=400)
-        if binding is not None and binding.domain != dom_name:
-            if dom_name == "Global" and binding.domain != "System Data":
-                return cp_error(
-                    "generic_err_object_read_only",
-                    f"Cannot mutate Global domain from local domain session [{binding.domain}]",
-                    status_code=400,
-                )
-            return cp_error(
-                "err_validation_failed",
-                f"Session bound to domain [{binding.domain}] cannot mutate domain [{dom_name}]",
-                status_code=400,
-            )
 
     if (
         mutating
@@ -317,63 +395,19 @@ def dispatch_api_call(
             )
         )
     ):
-        is_write = mutating
-        if is_write and active_ws is not None:
-            pre_all_eff = mock._effective_all_domains(binding)
-            candidate_uids = preflight_target_uids(
-                clean_cmd,
-                req,
-                dom_files,
-                global_files,
-                dom_name,
-                all_domains_effective=pre_all_eff,
-            )
-            lock_err = check_cross_session_locks(mock, active_ws, candidate_uids)
-            if lock_err is not None:
-                return lock_err
-            target_files = mock._ensure_overlay(active_ws)
-            user_name = active_ws.user_name
-        elif is_write:
-            mock._get_clean_domain_baseline(dom_name)
-            target_files = mock._domain_data[dom_name]
-            user_name = "admin"
-        else:
-            target_files = dom_files
-            user_name = active_ws.user_name if active_ws is not None else "admin"
-
-        locked_out: set[str] = set()
-        all_eff = mock._effective_all_domains(binding)
-        outcome = mock._apply_domain_mutation(
+        pipeline_res = _run_mutation_pipeline(
+            mock,
             clean_cmd,
             req,
             dom_name=dom_name,
-            target_files=target_files,
+            dom_files=dom_files,
             global_files=global_files,
-            all_domains=all_eff,
-            user_name=user_name,
-            locked_uids_out=locked_out,
+            binding=binding,
+            active_ws=active_ws,
+            is_write=mutating,
         )
-        if outcome is not None:
-            res, assigned_uid = outcome
-            if res.success and is_write:
-                if active_ws is not None:
-                    active_ws.locked_uids.update(locked_out)
-                    replay_payload = copy.deepcopy(req)
-                    if assigned_uid and "uid" not in replay_payload:
-                        replay_payload["uid"] = assigned_uid
-                    active_ws.mutation_records.append(
-                        MutationRecord(
-                            command=clean_cmd,
-                            domain=dom_name,
-                            payload=replay_payload,
-                            assigned_uid=assigned_uid,
-                        )
-                    )
-                    active_ws.last_modify_posix = mock._next_timestamp_ms()
-                    active_ws.changes_count = len(active_ws.mutation_records)
-                else:
-                    mock._mark_domain_mutated(dom_name)
-            return res
+        if pipeline_res is not None:
+            return pipeline_res
 
     if clean_cmd in ("verify-policy", "install-policy"):
         return handle_verify_or_install_policy(

@@ -3224,3 +3224,162 @@ async def test_build_object_change_entry_collects_nat_settings_ipv6_uid_ref() ->
     )
     assert entry.object_type == "network"
     assert uid_ref in bare_uids
+
+
+@pytest.mark.spec("SCN-REPORT-012-1")
+@pytest.mark.asyncio
+async def test_placement_warmed_flag_and_redacted_refresh_fallback_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-REPORT-012-1: warmed_via_coordinator is set only after refresh succeeds, and failures emit redacted warnings."""
+    from arodonata.core.errors import REDACTED_PLACEHOLDER
+    from arodonata.reports.models import ReportWarning, RuleChangeEntry, SessionChangeReport
+    from arodonata.reports.placement import apply_session_rule_placement
+
+    class _ColdRulebaseCache:
+        async def get_domain_rulebase(self, mgmt: str, domain: str | None) -> DomainRulebaseSnapshot:
+            return DomainRulebaseSnapshot(mgmt_name=mgmt, domain_name=domain or "")
+
+        async def get_sync_state(
+            self, _mgmt: str, _domain: str | None, _entity_type: str, _scope: str
+        ) -> DomainSyncState | None:
+            return None
+
+    class _DummyApi:
+        pass
+
+    owned_sid = "secret-owned-sid-91"
+    live_calls: list[str | None] = []
+
+    async def _fake_collect_live(
+        _api: Any,
+        mgmt_name: str,
+        domain_name: str | None,
+        **_kwargs: Any,
+    ) -> DomainRulebaseSnapshot:
+        live_calls.append(domain_name)
+        if domain_name == "FailBoth":
+            raise RuntimeError(f"live snapshot boom for sid={owned_sid}")
+        return DomainRulebaseSnapshot(
+            mgmt_name=mgmt_name,
+            domain_name=domain_name or "",
+            layers=[
+                RulebaseLayerEntry(
+                    mgmt_name=mgmt_name,
+                    domain_name=domain_name or "",
+                    rulebase_type="access",
+                    uid="layer-1",
+                    name="Network",
+                )
+            ],
+            package_layers=[
+                RulebasePackageLayerEntry(
+                    mgmt_name=mgmt_name,
+                    domain_name=domain_name or "",
+                    package_uid="pkg-1",
+                    package_name="Standard",
+                    rulebase_type="access",
+                    layer_uid="layer-1",
+                    layer_name="Network",
+                    position=0,
+                )
+            ],
+            access_rules=[
+                AccessRuleEntry(
+                    mgmt_name=mgmt_name,
+                    domain_name=domain_name or "",
+                    uid="rule-1",
+                    name="Allow-Web",
+                    layer_uid="layer-1",
+                    layer_name="Network",
+                    position=1,
+                )
+            ],
+        )
+
+    monkeypatch.setattr("arodonata.reports.placement.collect_domain_rulebase_snapshot", _fake_collect_live)
+
+    # 1. Refresh raises -> live fallback STILL runs and SID is redacted in warning
+    async def _failing_refresh(_mgmt: str, _domain: str) -> None:
+        raise RuntimeError(f"refresh failed with sid={owned_sid}")
+
+    rep1 = SessionChangeReport(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        session_uid="sess-1",
+        rule_changes=[
+            RuleChangeEntry(
+                uid="rule-1",
+                name="Allow-Web",
+                operation="added",
+                rulebase_type="access",
+                package_name="Standard",
+                layer_uid="layer-1",
+                layer_name="Network",
+            )
+        ],
+    )
+    warnings1: list[ReportWarning] = []
+    await apply_session_rule_placement(
+        rep1,
+        api=_DummyApi(),  # type: ignore[arg-type]
+        cache=_ColdRulebaseCache(),
+        owned_session=OwnedSession(sid=owned_sid, mgmt_name="mds1", domain="Corp"),
+        warnings=warnings1,
+        refresh_rulebase_fn=_failing_refresh,
+    )
+    assert live_calls == ["Corp"]
+    assert rep1.numbering_source == "live_published"
+    assert rep1.rule_changes[0].rule_number == "1"
+    refresh_warns = [w for w in warnings1 if w.code == "rulebase_refresh_failed"]
+    assert len(refresh_warns) == 1
+    assert owned_sid not in refresh_warns[0].message
+    assert REDACTED_PLACEHOLDER in refresh_warns[0].message
+
+    # 2. Both refresh and live fallback raise -> both warnings emitted cleanly with SID redacted
+    live_calls.clear()
+    rep2 = SessionChangeReport(
+        mgmt_name="mds1",
+        domain_name="FailBoth",
+        session_uid="sess-2",
+        rule_changes=[
+            RuleChangeEntry(uid="rule-1", name="R1", operation="added", rulebase_type="access", layer_uid="layer-1")
+        ],
+    )
+    warnings2: list[ReportWarning] = []
+    await apply_session_rule_placement(
+        rep2,
+        api=_DummyApi(),  # type: ignore[arg-type]
+        cache=_ColdRulebaseCache(),
+        owned_session=OwnedSession(sid=owned_sid, mgmt_name="mds1", domain="FailBoth"),
+        warnings=warnings2,
+        refresh_rulebase_fn=_failing_refresh,
+    )
+    assert live_calls == ["FailBoth"]
+    assert rep2.numbering_source == "unnumbered"
+    codes2 = {w.code for w in warnings2}
+    assert {"rulebase_refresh_failed", "rulebase_fallback_failed"} <= codes2
+    assert all(owned_sid not in w.message for w in warnings2)
+
+    # 3. Refresh succeeds (even with empty cache) -> warmed_via_coordinator prevents redundant live fallback
+    live_calls.clear()
+
+    async def _succeeding_refresh(_mgmt: str, _domain: str) -> None:
+        return None
+
+    rep3 = SessionChangeReport(
+        mgmt_name="mds1",
+        domain_name="EmptyDom",
+        session_uid="sess-3",
+        rule_changes=[RuleChangeEntry(uid="rule-1", name="R1", operation="added", rulebase_type="access")],
+    )
+    warnings3: list[ReportWarning] = []
+    await apply_session_rule_placement(
+        rep3,
+        api=_DummyApi(),  # type: ignore[arg-type]
+        cache=_ColdRulebaseCache(),
+        warnings=warnings3,
+        refresh_rulebase_fn=_succeeding_refresh,
+    )
+    assert live_calls == []
+    assert rep3.numbering_source == "unnumbered"

@@ -571,8 +571,9 @@ async def test_unified_state_reader_exact_service_name_and_shared_staged_inverse
         ],
     )
     inv_tpl = build_inverse_template(inv_plan)
-    assert inv_tpl["objects"][0]["ipv4-address"] == "10.0.0.1"
-    assert inv_tpl["objects"][0]["color"] == "green"
+    assert "objects" not in inv_tpl
+    assert inv_tpl["operations"][0]["ipv4-address"] == "10.0.0.1"
+    assert inv_tpl["operations"][0]["color"] == "green"
 
 
 @pytest.mark.spec("SCN-CPCRUD-025-1")
@@ -1016,3 +1017,88 @@ async def test_mdsm_global_value_conflict_parity_and_cold_cache_global_virtual_o
         assert [h.name for h in v_by_ip] == ["V_Global_Host"]
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-030-1")
+def test_virtual_insert_index_sections_and_overlay_uid_isolation() -> None:
+    """SCN-CPCRUD-030-1: _resolve_virtual_insert_index places empty section anchors using sections metadata and isolates UIDs."""
+    from arodonata.core.models.rulebase import AccessRuleEntry, RulebaseSectionEntry
+    from arodonata.cpcrud._state_reader_constants import match_deleted_entity_overlay
+    from arodonata.cpcrud.state_reader import _resolve_virtual_insert_index
+
+    r_s1 = AccessRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layer_uid="l1",
+        layer_name="Network",
+        uid="r1",
+        rule_number="1",
+        position=1,
+        name="R1",
+        section_uid="sec-1",
+        section_name="Sec1",
+    )
+    r_s3 = AccessRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layer_uid="l1",
+        layer_name="Network",
+        uid="r3",
+        rule_number="2",
+        position=2,
+        name="R3",
+        section_uid="sec-3",
+        section_name="Sec3",
+    )
+    sections = [
+        RulebaseSectionEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            layer_uid="l1",
+            layer_name="Network",
+            rulebase_type="access",
+            uid="sec-1",
+            name="Sec1",
+            position=1,
+            rule_uids=["r1"],
+        ),
+        RulebaseSectionEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            layer_uid="l1",
+            layer_name="Network",
+            rulebase_type="access",
+            uid="sec-2",
+            name="Sec2_Empty",
+            position=2,
+            rule_uids=[],
+        ),
+        RulebaseSectionEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            layer_uid="l1",
+            layer_name="Network",
+            rulebase_type="access",
+            uid="sec-3",
+            name="Sec3",
+            position=3,
+            rule_uids=["r3"],
+        ),
+    ]
+    idx = _resolve_virtual_insert_index({"bottom": "Sec2_Empty"}, [r_s1, r_s3], sections=sections, obj_dict=None)
+    assert idx == 1
+
+    # Deleting a rule named SharedName must NOT mask an undeleted host UID with the same name
+    assert (
+        match_deleted_entity_overlay(
+            uid="host-live-uid",
+            name="SharedName",
+            entity_type="host",
+            virt_objects={},
+            virt_services={},
+            del_objects=set(),
+            del_services=set(),
+            rule_buckets=[({"name:SharedName"}, {})],
+        )
+        is False
+    )

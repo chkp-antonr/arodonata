@@ -1928,11 +1928,11 @@ async def test_live_route_collection_reconciliation_annotations_and_confidence_s
     api = TopologyFakeApi()
     # Configure `run-script` fallback on `api` for `branch-gw-01`
     branch_cli_out = (
-        "__ARODONATA_IP_ROUTE_START__\n"
+        "===ARODONATA_IP_ROUTE_START===\n"
         "default via 198.51.100.1 dev eth0 proto static\n"
         "192.168.50.0/24 dev eth1 proto kernel scope link src 192.168.50.1\n"
         "192.168.60.0/24 via 192.168.50.254 dev eth1 proto static\n"
-        "__ARODONATA_IP_ROUTE_END__\n"
+        "===ARODONATA_IP_ROUTE_END===\n"
     )
     orig_api_call = api.api_call
 
@@ -2013,13 +2013,13 @@ async def test_live_route_collection_reconciliation_annotations_and_confidence_s
             return GatewayCliResult(
                 success=True,
                 stdout=(
-                    "__ARODONATA_IP_ROUTE_START__\n"
+                    "===ARODONATA_IP_ROUTE_START===\n"
                     "default via 203.0.113.1 dev eth0 proto static\n"
                     "10.10.1.0/24 dev eth1 proto kernel scope link src 10.10.1.1\n"
                     "172.16.10.0/24 via 172.16.1.254 dev eth2 proto static\n"
                     "172.16.30.0/24 via 10.10.1.254 dev eth1 proto ospf\n"
                     "10.200.0.0/24 via 10.10.1.250 dev eth1 proto bgp\n"
-                    "__ARODONATA_IP_ROUTE_END__\n"
+                    "===ARODONATA_IP_ROUTE_END===\n"
                 ),
                 executor="ssh",
             )
@@ -2028,12 +2028,12 @@ async def test_live_route_collection_reconciliation_annotations_and_confidence_s
             return GatewayCliResult(
                 success=True,
                 stdout=(
-                    "__ARODONATA_IP_ROUTE_START__\n"
+                    "===ARODONATA_IP_ROUTE_START===\n"
                     "default via 203.0.113.1 dev eth0 proto static\n"
                     "10.10.1.0/24 dev eth1 proto kernel scope link src 10.10.1.1\n"
                     "172.16.10.0/24 via 172.16.1.254 dev eth2 proto static\n"
                     "172.16.30.0/24 via 10.10.1.254 dev eth1 proto ospf\n"
-                    "__ARODONATA_IP_ROUTE_END__\n"
+                    "===ARODONATA_IP_ROUTE_END===\n"
                 ),
                 executor="ssh",
             )
@@ -2041,12 +2041,12 @@ async def test_live_route_collection_reconciliation_annotations_and_confidence_s
             return GatewayCliResult(
                 success=True,
                 stdout=(
-                    "__ARODONATA_IP_ROUTE_START__\n"
+                    "===ARODONATA_IP_ROUTE_START===\n"
                     "10.10.1.0/24 dev bond0.10 proto kernel scope link src 10.10.1.254\n"
                     "10.20.1.5/32 via 10.20.0.254 dev bond0.20 proto static\n"
                     "10.20.2.0/24 via 10.20.0.254 dev bond0.20 proto static\n"
                     "10.99.50.0/24 via 10.99.0.2 dev bond0.99 proto bgp\n"
-                    "__ARODONATA_IP_ROUTE_END__\n"
+                    "===ARODONATA_IP_ROUTE_END===\n"
                 ),
                 executor="ssh",
             )
@@ -6661,3 +6661,170 @@ async def test_ssh_gateway_cli_and_route_collection_scrub_known_sids_and_failed_
     )
     assert vs_fail.success is False
     assert vs_fail.error_code == "vsx_bundle_run_failed"
+
+
+@pytest.mark.spec("SCN-TOPO-029-1", "SCN-TOPO-029-2", "SCN-TOPO-029-3")
+async def test_targeted_refresh_route_failure_malformed_cli_and_reconciler_global_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-TOPO-029-1/2/3: targeted route failures fail domain, malformed CLI never wipes routes, and defaults match."""
+    import inspect
+
+    from arodonata import ArodonataClient
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.events import DomainSyncFailedEvent
+    from arodonata.core.models.assets import Asset
+    from arodonata.core.models.domains import DomainInfo
+    from arodonata.core.models.topology import (
+        GatewayCliResult,
+        GatewayCliTarget,
+        GatewayRouteCollectionStatus,
+        GatewayTopologyEntry,
+        RouteCollectionOutcome,
+    )
+    from arodonata.core.services.topology import refresh as topo_refresh_mod
+    from arodonata.core.services.topology.route_parsers import decode_cprid_task_output
+    from arodonata.core.services.topology.service import TopologyService
+
+    # 1. decode_cprid_task_output returns fail-closed cprid_empty_payload on {}
+    assert decode_cprid_task_output({}) == (False, "", "cprid_empty_payload")
+
+    # 2. Client & TopologyService collect_gateway_routes defaults match (include_global=False, timeout=45.0)
+    sig_svc = inspect.signature(TopologyService.collect_gateway_routes)
+    sig_cli = inspect.signature(ArodonataClient.collect_gateway_routes)
+    assert sig_svc.parameters["include_global"].default is False
+    assert sig_cli.parameters["include_global"].default is False
+    assert sig_svc.parameters["timeout"].default == 45.0
+    assert sig_cli.parameters["timeout"].default == 45.0
+
+    # 3. Malformed non-VSX CLI output without marker fails with route_output_malformed & preserves cached routes
+    db = DatabaseManager(f"sqlite+aiosqlite:///{tmp_path / 'topo_w17.db'}")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d1", name="Corp", active_ip="10.1.0.1")])
+    gw = Asset(
+        id="mds1:Corp:gw1",
+        asset_id="mds1:Corp:gw1",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="gw-1",
+        name="GW1",
+        type="simple-gateway",
+        ipv4_address="10.1.0.5",
+        is_policy_target=True,
+    )
+    await cache.replace_domain_assets("mds1", "Corp", [gw])
+    existing_route = GatewayTopologyEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        gateway_id="mds1:Corp:gw1",
+        gateway_asset_id="mds1:Corp:gw1",
+        gateway_uid="gw-1",
+        gateway_name="GW1",
+        gateway_type="simple-gateway",
+        interface_name="eth0",
+        cidr_or_range="10.99.0.0/24",
+        ip_first_int=174260224,
+        ip_last_int=174260479,
+        source_type="gaia_static_route",
+    )
+    await cache.replace_domain_topology("mds1", "Corp", [existing_route], source_types=["gaia_static_route"])
+
+    class _FakeApi:
+        async def api_call(self, *_a: Any, **_kw: Any) -> ApiCallResult:
+            return ApiCallResult(success=True, data={"uid": "s1"})
+
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    from arodonata.core.services import DomainService, DomainSyncCoordinator
+    from arodonata.core.services.asset_service import AssetRefreshService
+    from arodonata.core.services.object_service import ObjectService
+
+    ds = DomainService(settings=settings, api=_FakeApi(), cache=cache)  # type: ignore[arg-type]
+    ds.tracker.mark_refreshed("mds1")
+    coord = DomainSyncCoordinator(
+        settings=settings, api=_FakeApi(), cache=cache, lock_port=SqlLockAdapter(db), domain_service=ds
+    )  # type: ignore[arg-type]
+    svc = TopologyService(
+        settings=settings,
+        api=_FakeApi(),  # type: ignore[arg-type]
+        cache=cache,
+        coordinator=coord,
+        asset_service=AssetRefreshService(settings=settings, api=_FakeApi(), cache=cache, coordinator=coord),  # type: ignore[arg-type]
+        object_service=ObjectService(settings=settings, api=_FakeApi(), cache=cache, coordinator=coord),  # type: ignore[arg-type]
+    )
+    try:
+
+        async def _malformed_ssh(_target: GatewayCliTarget, _script: str) -> GatewayCliResult:
+            return GatewayCliResult(success=True, stdout="10.0.0.0/24 dev eth0", executor="ssh")
+
+        mal_out = await svc.collect_gateway_routes(
+            mgmt_name="mds1",
+            domain="Corp",
+            gateway_cli=_malformed_ssh,
+            fallback_to_cprid=False,
+        )
+        assert mal_out.failed_gateways == 1
+        assert mal_out.gateways[0].error_code == "route_output_malformed"
+        preserved = await cache.get_gateway_topology(mgmt_name="mds1", domain_name="Corp")
+        assert len(preserved) == 1
+
+        # 4. _stream_targeted_gateway_refresh surfaces route_outcome.failed_gateways > 0 in failed_domains & event
+        warn_msgs: list[str] = []
+        monkeypatch.setattr(topo_refresh_mod.logger, "warning", lambda msg, **_kw: warn_msgs.append(str(msg)))
+
+        async def _fail_routes_fn(**_kw: Any) -> RouteCollectionOutcome:
+            return RouteCollectionOutcome(
+                total_gateways=1,
+                succeeded_gateways=0,
+                failed_gateways=1,
+                total_routes=0,
+                gateways=[
+                    GatewayRouteCollectionStatus(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        gateway_id="mds1:Corp:gw1",
+                        gateway_asset_id="mds1:Corp:gw1",
+                        gateway_uid="gw-1",
+                        gateway_name="GW1",
+                        gateway_type="simple-gateway",
+                        success=False,
+                        executor="ssh",
+                        error_code="route_output_malformed",
+                        error="missing marker sid=secret-topo-sid-999",
+                    )
+                ],
+            )
+
+        monkeypatch.setattr(svc, "collect_gateway_routes", _fail_routes_fn)
+        events = [
+            ev
+            async for ev in svc.stream_refresh_topology(
+                mgmt_name="mds1",
+                domains=["Corp"],
+                gateways=["gw-1"],
+                collect_routes=True,
+                mode="force",
+            )
+        ]
+        assert any(
+            isinstance(e, DomainSyncFailedEvent) and "GW1" in e.error or "Live route collection" in (e.message or "")
+            for e in events
+        )
+        assert any("secret-topo-sid-999" not in w for w in warn_msgs)
+
+        # 5. reconcile_gateway_topology forwards include_global=(domain == "Global")
+        seen_include_global: list[bool] = []
+
+        async def _spy_collect_routes(**kw: Any) -> RouteCollectionOutcome:
+            seen_include_global.append(bool(kw.get("include_global")))
+            return RouteCollectionOutcome()
+
+        monkeypatch.setattr(svc, "collect_gateway_routes", _spy_collect_routes)
+        await cache.upsert_domains(
+            [DomainInfo(mgmt_name="mds1", uid="d-glob", name="Global", is_global=True, active_ip="10.0.0.1")]
+        )
+        await svc.reconcile_gateway_topology(mgmt_name="mds1", domain="Global", collect_routes=True, cache_mode="cache")
+        await svc.reconcile_gateway_topology(mgmt_name="mds1", domain="Corp", collect_routes=True, cache_mode="cache")
+        assert seen_include_global == [True, False]
+    finally:
+        await db.close()

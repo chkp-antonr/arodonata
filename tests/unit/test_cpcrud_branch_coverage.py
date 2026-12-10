@@ -440,8 +440,9 @@ def test_inverse_and_executor_helpers_edge_branches() -> None:
         prior_state={"uid": "ur-1", "name": "AROld", "comments": "prev"},
     )
     inv_tmpl = build_inverse_template(Plan(mgmt_name="mds1", domain_name="Corp", actions=[act_rule_del, act_rule_upd]))
-    assert inv_tmpl["rules"][0]["new-name"] == "AROld"
-    assert inv_tmpl["rules"][1]["position"] == "bottom"
+    assert "rules" not in inv_tmpl
+    assert inv_tmpl["operations"][0]["new-name"] == "AROld"
+    assert inv_tmpl["operations"][1]["position"] == "bottom"
 
     # _executor_helpers: task-details published uid formats, retry fold, and eviction returns None when all single-owner
     assert (

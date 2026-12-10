@@ -85,7 +85,14 @@ class ClientBase:
             )
             self._owns_engine = self._db.owns_engine
 
-        self._cache: CachePort = cache if cache is not None else SqlCacheAdapter(self._db)
+        self._cache: CachePort = (
+            cache
+            if cache is not None
+            else SqlCacheAdapter(
+                self._db,
+                sid_cache_encryption_key=self._settings.sid_cache_encryption_key,
+            )
+        )
         self._lock_port: LockPort = lock_port if lock_port is not None else SqlLockAdapter(self._db)
 
         if api is not None:
@@ -377,14 +384,7 @@ def build_validated_trust_policy(
 ) -> TrustPolicy:
     """Build and validate a `TrustPolicy` from `ArodonataSettings`, loading and checking its trust store."""
     env = environ if environ is not None else dict(os.environ)
-    lab_env = env.get("ARODONATA_LAB")
-    trust_policy = TrustPolicy(
-        mode=core_settings.tls_trust,
-        known_hosts_path=core_settings.tls_known_hosts_path,
-        pinned_fingerprints=core_settings.tls_fingerprints,
-        default_port=core_settings.mgmt_port,
-        lab_env=lab_env,
-    )
+    trust_policy = TrustPolicy.from_settings(core_settings, environ=env)
     entries = trust_policy.trust_store.load()
     if trust_policy.mode == "pinned" and not trust_policy.pinned_fingerprints and not entries:
         raise TrustStoreError(

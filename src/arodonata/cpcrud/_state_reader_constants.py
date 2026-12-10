@@ -86,6 +86,9 @@ def _is_command_not_recognized(code: str | None, error_message: str | None) -> b
     return "command_not_recognized" in haystack
 
 
+_RULE_ENTITY_TYPES: frozenset[str] = frozenset({"rule", "access-rule", "nat-rule", "https-rule", "threat-rule"})
+
+
 def match_deleted_entity_overlay(
     *,
     uid: str | None,
@@ -96,24 +99,39 @@ def match_deleted_entity_overlay(
     del_objects: set[str],
     del_services: set[str],
     rule_buckets: Sequence[tuple[set[str], Mapping[str, Any]]],
+    target_rule_bucket: tuple[set[str], Mapping[str, Any]] | None = None,
 ) -> bool:
     """Return `True` when `(uid, name, entity_type)` resolves as virtually deleted in overlay state."""
+    is_rule_type = entity_type is not None and entity_type.strip().lower() in _RULE_ENTITY_TYPES
+    scoped_rule_buckets: Sequence[tuple[set[str], Mapping[str, Any]]] = (
+        [target_rule_bucket] if target_rule_bucket is not None else rule_buckets
+    )
     if uid:
         uid_key = f"uid:{uid}"
-        if uid_key in del_objects or uid_key in del_services or any(uid_key in r_del for r_del, _ in rule_buckets):
-            return True
-        if uid_key in virt_objects or uid_key in virt_services or any(uid_key in r_virt for _, r_virt in rule_buckets):
+        if is_rule_type:
+            return any(uid_key in r_del for r_del, _ in scoped_rule_buckets)
+        if entity_type:
+            if uid_key in del_objects or uid_key in del_services:
+                return True
+            if uid_key in virt_objects or uid_key in virt_services:
+                return False
             return False
+        return (
+            uid_key in del_objects
+            or uid_key in del_services
+            or any(uid_key in r_del for r_del, _ in scoped_rule_buckets)
+        )
     if not name:
         return False
-    if entity_type:
+    if entity_type and not is_rule_type:
         typed_key = f"name:{entity_type}:{name}"
-        if typed_key in del_objects or typed_key in del_services:
-            return True
-    elif any(k.startswith("name:") and k.rsplit(":", 1)[-1] == name for k in del_objects | del_services):
-        return True
+        return typed_key in del_objects or typed_key in del_services
     rule_name_key = f"name:{name}"
-    return any(rule_name_key in r_del for r_del, _ in rule_buckets)
+    if any(rule_name_key in r_del for r_del, _ in scoped_rule_buckets):
+        return True
+    if not entity_type:
+        return any(k.startswith("name:") and k.rsplit(":", 1)[-1] == name for k in del_objects | del_services)
+    return False
 
 
 def _sync_state_matches_stamp(

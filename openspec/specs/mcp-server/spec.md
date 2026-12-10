@@ -216,7 +216,7 @@ When `ARODONATA_MCP_CPCRUD=true`, the MCP server SHALL verify caller-bound HMAC 
 **Intent**: Give callers actionable domain-validation errors, block unauthorized `api_call` writes, and keep `sid`s out of all MCP failures.\
 **Non-goals**: Transport-level command-name validation (`REQ-TRANS-001`) or ASGI auth (`REQ-MCP-001`).
 
-MCP tools SHALL pre-validate explicit `domain` arguments against `arodonata_domains`, return actionable `ToolFailure` responses on unknown domains or `InvalidCredentialsError`, restrict `api_call` to a read-only allowlist unless `ARODONATA_MCP_ALLOW_WRITE_API=true` (running allowed writes in isolated dedicated sessions), and redact active `sid` values and secrets from all error messages.
+MCP tools SHALL pre-validate explicit `domain` arguments against `arodonata_domains`, return actionable `ToolFailure` responses on unknown domains or `InvalidCredentialsError`, restrict `api_call` to read-only `show-*` commands plus `where-used` and `keepalive` unless `ARODONATA_MCP_ALLOW_WRITE_API=true` (running allowed writes in isolated dedicated sessions), and redact active `sid` values and secrets from all error messages.
 
 #### Scenario: SCN-MCP-010-1 — Unknown domain or rejected login returns actionable ToolFailure
 
@@ -227,7 +227,7 @@ MCP tools SHALL pre-validate explicit `domain` arguments against `arodonata_doma
 #### Scenario: SCN-MCP-010-2 — Write API protection and SID masking on error
 
 - **WHEN** `api_call` is invoked with `ARODONATA_MCP_ALLOW_WRITE_API=false`, or with a write command while `ARODONATA_MCP_ALLOW_WRITE_API=true`, or when an error contains an active or just-closed dedicated session SID (including `LoginCoordinator.active_dedicated_sids`)
-- **THEN** with `ALLOW_WRITE_API=false`, `api_call` SHALL permit ONLY explicit read-only allowlisted commands (rejecting traversal, writes, `publish`, `discard`, `logout`, and unlisted commands)
+- **THEN** with `ALLOW_WRITE_API=false`, `api_call` SHALL permit ONLY `show-*` commands plus `where-used` and `keepalive` (rejecting traversal, writes, `publish`, `discard`, `logout`, `verify-policy`, and unlisted commands)
 - **AND** with `ALLOW_WRITE_API=true`, mutating `api_call` calls SHALL run in an isolated dedicated session (never shared `arodonata_sid_cache`) with bounded `timeout`
 - **AND** any active or dedicated `sid` collected via `ArodonataClient.get_active_dedicated_sids()` or tracked by `api_call` SHALL be redacted before logging or returning to the MCP client
 
@@ -436,7 +436,7 @@ MCP `list_objects` and `list_services` MUST enforce type caps (`<= 20`) and live
 **Intent**: Prevent cross-tenant principal misattribution in `auth_mode="host"` ASGI apps, eliminate silent live-flag drops and uncharged/overcharged quota edges, stop dedicated session leaks on failed `logout` calls, and formalize single-process state boundaries.\
 **Non-goals**: Base MCP bearer authentication (`REQ-MCP-001`) or per-client quota bucket limits (`REQ-MCP-012`).
 
-In `auth_mode="host"`, `create_asgi_app()` SHALL default to `stateless_http=True` and reject explicit `stateless_http=False` unless `allow_stateful_host_auth=True`. `show_rulebase` catalog mode SHALL report ignored live-only flags and roll back unused live quota on warm hits; `get_known_domain_names(refresh_if_empty=True)` SHALL charge live quota internally; failed `api_call("logout")` SHALL still run shielded `logout_sid()`; process-local state boundaries SHALL be explicit.
+In `auth_mode="host"`, `create_asgi_app()` SHALL default to `stateless_http=True`, reject `stateless_http=False` unless `allow_stateful_host_auth=True`, and reject unbound HTTP `UserContext` requests with `401`. `show_rulebase` catalog mode SHALL report ignored live-only flags and roll back unused live quota; `get_known_domain_names(refresh_if_empty=True)` SHALL charge live quota internally; failed `api_call("logout")` SHALL still run `logout_sid()`.
 
 #### Scenario: SCN-MCP-021-1 — Host-mode ASGI defaults to stateless_http=True and preserves per-request principal attribution
 
@@ -486,3 +486,24 @@ Force-mode MCP collection and search tools SHALL enforce proportional multi-serv
 - **WHEN** cleanup runs, `show_object` resolves the live lookup, or the quota tracker reaches capacity
 - **THEN** `in_flight_staged_keys` SHALL be cleared even if cancellation occurs before lock re-acquisition
 - **AND** `show_object` SHALL route name lookups through name-capable commands or fail closed before charging live quota, while quota capacity eviction SHALL evict only idle buckets and reject unknown clients with `rate_limit_exceeded` once all tracked buckets hold active consumption
+
+### Requirement: Staged-Session Registration Cancellation Safety, Host-Mode Unbound Rejection, and Registry Modularity
+
+**ID**: REQ-MCP-023\
+**Intent**: Prevent orphaned server sessions when `cpcrud_apply` cancels during staged registration or eviction, enforce fail-closed ASGI principal binding in `auth_mode="host"`, and centralize CPCRUD registry and SID-redaction helpers.\
+**Non-goals**: Changing direct in-process `create_mcp_server` `"anonymous"` fallback (`REQ-MCP-012`) or cross-process distributed state (`REQ-MCP-021`).
+
+`cpcrud_apply(no_publish=True, keep_session=True)` SHALL shield new-batch rollback and every popped eviction/capacity discard against `CancelledError` and `ServerIdentityError`, `create_asgi_app(auth_mode="host")` SHALL return HTTP `401` when `UserContext` has neither `client_id` nor `user_id`, and docs SHALL omit `verify-policy` from read-only examples.
+
+#### Scenario: SCN-MCP-023-1 — Cancellation or ServerIdentityError during staged registration or eviction discards all affected server sessions
+
+- **GIVEN** `staged_session_store` at `MAX_STORED_PLANS` or contended `staged_store_lock` when `cpcrud_apply(no_publish=True, keep_session=True)` completes `apply()`
+- **WHEN** the caller is cancelled or hits `ServerIdentityError` while waiting on the lock or mid-way through popped eviction/cap-error discards
+- **THEN** every newly created or popped staged session SHALL be discarded via shielded cleanup rather than remaining open and unregistered on the management server
+
+#### Scenario: SCN-MCP-023-2 — Host-mode ASGI app fails closed with 401 when UserContext is unbound while direct in-process calls retain fallback
+
+- **GIVEN** `create_asgi_app(auth_mode="host")` receiving an HTTP request where enclosing middleware failed to bind `UserContext` (`client_id=None, user_id=None`)
+- **WHEN** the ASGI app processes the MCP endpoint request
+- **THEN** it SHALL return HTTP `401` before executing any MCP tool rather than merging callers under `"anonymous"`
+- **AND** direct in-process `create_mcp_server` / `mcp_tool_guard` callers without HTTP transport SHALL continue defaulting to `"anonymous"`, while `docs/mcp/index.md` omits `verify-policy` from read-only `api_call` examples

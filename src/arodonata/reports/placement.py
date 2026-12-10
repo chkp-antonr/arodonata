@@ -16,7 +16,7 @@ Numbers added, modified, moved, and deleted rules according to SmartConsole hier
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -370,6 +370,8 @@ async def _apply_cached_or_live_fallback_placement(
     cache: _PlacementCachePort,
     now_fn: Callable[[], datetime],
     refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None,
+    warnings: list[ReportWarning] | None = None,
+    known_sids: Sequence[str] | None = None,
 ) -> None:
     """Populate rule numbering from cached rulebase snapshot or read-only live fallback."""
     mgmt_name = session_report.mgmt_name
@@ -387,15 +389,26 @@ async def _apply_cached_or_live_fallback_placement(
         and refresh_rulebase_fn is not None
         and not is_system_or_empty_domain
     ):
-        warmed_via_coordinator = True
         try:
             await refresh_rulebase_fn(mgmt_name, clean_domain)
+            warmed_via_coordinator = True
             cached_snapshot = await cache.get_domain_rulebase(mgmt_name, domain_name)
             sync_state = await cache.get_sync_state(mgmt_name, domain_name, "rulebase", "*")
             has_cached_rules = _snapshot_has_rules_or_layers(cached_snapshot)
         except ServerIdentityError:
             raise
-        except Exception:
+        except Exception as exc:
+            if warnings is not None:
+                safe_err = redact_sid(str(exc), known_sids=known_sids)
+                warnings.append(
+                    ReportWarning(
+                        code="rulebase_refresh_failed",
+                        mgmt_name=mgmt_name,
+                        domain=domain_name,
+                        session_uid=session_report.session_uid,
+                        message=f"Rulebase refresh failed for domain {clean_domain!r}: {safe_err}",
+                    )
+                )
             has_cached_rules = _snapshot_has_rules_or_layers(cached_snapshot)
 
     if has_cached_rules:
@@ -414,7 +427,7 @@ async def _apply_cached_or_live_fallback_placement(
         session_report.numbering_source = "cache"
         return
 
-    # Cold-cache fallback when no coordinator refresh callback ran: attempt read-only in-memory
+    # Cold-cache fallback when no coordinator refresh succeeded: attempt read-only in-memory
     # live published rulebase fetch without mutating CachePort (C2).
     fallback_snapshot: DomainRulebaseSnapshot | None = None
     if not warmed_via_coordinator and clean_domain.lower() != "system data":
@@ -422,7 +435,18 @@ async def _apply_cached_or_live_fallback_placement(
             fallback_snapshot = await collect_domain_rulebase_snapshot(api, mgmt_name, domain_name)
         except ServerIdentityError:
             raise
-        except Exception:
+        except Exception as exc:
+            if warnings is not None:
+                safe_err = redact_sid(str(exc), known_sids=known_sids)
+                warnings.append(
+                    ReportWarning(
+                        code="rulebase_fallback_failed",
+                        mgmt_name=mgmt_name,
+                        domain=domain_name,
+                        session_uid=session_report.session_uid,
+                        message=f"Live published rulebase fallback failed for domain {clean_domain!r}: {safe_err}",
+                    )
+                )
             fallback_snapshot = None
 
     if fallback_snapshot is not None and _snapshot_has_rules_or_layers(fallback_snapshot):
@@ -471,12 +495,15 @@ async def apply_session_rule_placement(
     ):
         return
 
+    known_sids = [owned_session.sid] if (owned_session is not None and owned_session.sid) else None
     await _apply_cached_or_live_fallback_placement(
         session_report,
         api=api,
         cache=cache,
         now_fn=now_fn,
         refresh_rulebase_fn=refresh_rulebase_fn,
+        warnings=warnings,
+        known_sids=known_sids,
     )
 
 

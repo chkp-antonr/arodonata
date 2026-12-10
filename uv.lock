@@ -239,9 +239,13 @@ dependencies = [
 all = [
     { name = "arlogi", extra = ["otel"] },
     { name = "asyncpg" },
+    { name = "cryptography" },
     { name = "mcp" },
     { name = "starlette" },
     { name = "uvicorn" },
+]
+crypto = [
+    { name = "cryptography" },
 ]
 mcp = [
     { name = "mcp" },
@@ -292,6 +296,8 @@ requires-dist = [
     { name = "arlogi", extras = ["otel"], marker = "extra == 'otel'", specifier = ">=0.1.0" },
     { name = "asyncpg", marker = "extra == 'all'", specifier = ">=0.30.0" },
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.30.0" },
+    { name = "cryptography", marker = "extra == 'all'", specifier = ">=44.0.0" },
+    { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=44.0.0" },
     { name = "jsonschema", specifier = ">=4.23.0" },
     { name = "mcp", marker = "extra == 'all'", specifier = ">=1.2.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.2.0" },
@@ -306,7 +312,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'all'", specifier = ">=0.34.0" },
     { name = "uvicorn", marker = "extra == 'mcp'", specifier = ">=0.34.0" },
 ]
-provides-extras = ["otel", "postgres", "mcp", "all"]
+provides-extras = ["otel", "postgres", "mcp", "crypto", "all"]
 
 [package.metadata.requires-dev]
 dev = [

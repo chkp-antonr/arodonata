@@ -28,7 +28,7 @@ from arodonata.core.context import (
     normalize_domain_key,
     shielded_best_effort,
 )
-from arodonata.core.errors import ServerIdentityError, redact_sid
+from arodonata.core.errors import ServerIdentityError, ValidationError, redact_sid
 from arodonata.core.events import (
     CPCRUDActionEvent,
     CPCRUDCompletedEvent,
@@ -148,6 +148,8 @@ class Executor:
         session_description: str | None = None,
     ) -> AsyncIterator[CPCRUDEvent]:
         """Execute `plan` in a dedicated `WriteSession` per domain and yield `CPCRUDEvent` updates."""
+        if retry_remaining > 0 and no_publish:
+            raise ValidationError("retry_remaining > 0 cannot be combined with no_publish=True.")
         pass_events: list[CPCRUDEvent] = []
         try:
             events, cumulative_report = await self._stream_single_pass(

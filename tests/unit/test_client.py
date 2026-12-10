@@ -1209,3 +1209,131 @@ async def test_failover_and_expired_sid_preserve_readonly_retry_protection(
         assert ("10.0.0.12", True) in failover_calls
     finally:
         await client.close()
+
+
+@pytest.mark.spec("SCN-TRANS-014-1")
+async def test_api_call_http_timeout_does_not_truncate_task_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-TRANS-014-1: api_call() per-call HTTP timeout does not override settings.task_timeout for show-task polling."""
+    from arodonata.adapters.checkpoint.client import AMgmtClient
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.errors import TaskTimeoutError
+    from arodonata.core.models.common import ApiCallResult
+
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="secret",
+        tls_trust="lab-memory",
+        task_timeout=60.0,
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'task_budget.db'}",
+    )
+    monkeypatch.setenv("ARODONATA_LAB", "1")
+    client = AMgmtClient(settings)
+    await client._db.initialize()
+    try:
+        recorded_task_budgets: list[float] = []
+
+        async def _fake_exec(host: str, command: str, payload: Any = None, **kw: Any) -> ApiCallResult:
+            if command == "login":
+                return ApiCallResult(success=True, status_code=200, data={"sid": "ro-sid-task", "uid": "u1"})
+            if command == "install-policy":
+                assert kw.get("timeout") == 1.0
+                return ApiCallResult(success=True, status_code=200, data={"task-id": "t-1"})
+            return ApiCallResult(success=True, status_code=200, data={"tasks": [{"status": "succeeded"}]})
+
+        async def _fake_wait_for_tasks(
+            task_ids: Any,
+            poll_fn: Any,
+            *,
+            timeout: float,
+            initial_result: Any = None,
+            known_sids: Any = None,
+        ) -> ApiCallResult:
+            recorded_task_budgets.append(timeout)
+            if timeout < 10.0:
+                raise TaskTimeoutError("poll timed out")
+            return await poll_fn({"task-id": task_ids[0]})
+
+        monkeypatch.setattr(client.transport, "execute", _fake_exec)
+        monkeypatch.setattr(client._task_waiter, "wait_for_tasks", _fake_wait_for_tasks)
+
+        res = await client.api_call("mds1", "install-policy", {"policy-package": "Standard"}, sid="w1", timeout=1.0)
+        assert res.success is True
+        assert recorded_task_budgets == [60.0]
+
+        with pytest.raises(TaskTimeoutError):
+            await client.api_call(
+                "mds1",
+                "install-policy",
+                {"policy-package": "Standard"},
+                sid="w1",
+                timeout=1.0,
+                task_timeout=2.5,
+            )
+        assert recorded_task_budgets == [60.0, 2.5]
+    finally:
+        await client.close()
+
+
+@pytest.mark.spec("SCN-CLIENT-023-2")
+async def test_client_close_nested_cleanup_and_prestep_cancelled_warmup_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-CLIENT-023-2: ArodonataClient.close nests cleanup; pre-step cancelled warm-up marks 'cancelled'."""
+    from arodonata import ArodonataClient
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.models.domains import RefreshOutcome
+
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="secret",
+        tls_trust="lab-memory",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'close_cleanup.db'}",
+    )
+    monkeypatch.setenv("ARODONATA_LAB", "1")
+    client = ArodonataClient(settings)
+    await client.initialize(run_startup_cleanup=False)
+
+    # 1. Pre-step cancelled warm-up transitions status from 'running' to 'cancelled' inside done callback
+    async def _slow_refresh(**_kw: Any) -> RefreshOutcome:
+        await asyncio.sleep(10)
+        return RefreshOutcome(scope="objects")
+
+    task2 = client._warmup.start_object_cache_warmup(
+        mgmt_name="mds2",
+        refresh_objects_fn=_slow_refresh,
+        refresh_services_fn=_slow_refresh,
+    )
+    task2.cancel()
+    await asyncio.gather(task2, return_exceptions=True)
+    statuses = client.get_warmup_status("mds2")
+    assert len(statuses) == 1
+    assert statuses[0].status == "cancelled"
+    assert statuses[0].completed_at is not None
+
+    # 2. Nested finally guarantees _api.close() runs even when _warmup.cancel_all() raises, and _db.close() always runs
+    calls: list[str] = []
+    orig_db_close = client._db.close
+
+    async def _fail_warmup_cancel() -> None:
+        calls.append("warmup")
+        raise RuntimeError("warmup cancel boom")
+
+    async def _tracked_api_close(*, logout: bool | None = None) -> None:
+        calls.append(f"api:{logout}")
+        raise RuntimeError("api close boom")
+
+    async def _tracked_db_close() -> None:
+        calls.append("db")
+        await orig_db_close()
+
+    monkeypatch.setattr(client._warmup, "cancel_all", _fail_warmup_cancel)
+    monkeypatch.setattr(client._api, "close", _tracked_api_close)
+    monkeypatch.setattr(client._db, "close", _tracked_db_close)
+
+    with pytest.raises(RuntimeError, match="api close boom"):
+        await client.close(logout=False)
+    assert calls == ["warmup", "api:False", "db"]

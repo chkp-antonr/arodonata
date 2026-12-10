@@ -186,24 +186,28 @@ def handle_set_session(
     return cp_ok(active_ws.to_checkpoint_dict())
 
 
-def _rotate_other_active_bindings(
+def _rotate_bindings_for_session(
     mock: FileReplayApiMock,
+    ws: WorkSession,
     *,
-    binding: SidBinding,
-    target_ws: WorkSession,
+    exclude_sid: str | None = None,
 ) -> None:
-    """Move any other active `SidBinding`s currently pointing at `target_ws.uid` onto fresh open sessions."""
-    for other_b in mock._sid_bindings.values():
-        if other_b.sid != binding.sid and other_b.session_uid == target_ws.uid and other_b.active:
-            fresh_other_ws = mock._create_work_session(
-                other_b.domain,
-                user_name=other_b.user_name,
+    """Rebind active SIDs attached to `ws.uid` onto fresh open sessions (`OwnedSession` invariant)."""
+    for act_binding in mock._sid_bindings.values():
+        if (
+            act_binding.active
+            and act_binding.session_uid == ws.uid
+            and (exclude_sid is None or act_binding.sid != exclude_sid)
+        ):
+            fresh_ws = mock._create_work_session(
+                act_binding.domain if exclude_sid is not None else ws.domain,
+                user_name=act_binding.user_name,
                 name="",
                 description="",
-                application="WEB_API",
-                read_only=other_b.read_only,
+                application=ws.application,
+                read_only=act_binding.read_only,
             )
-            other_b.session_uid = fresh_other_ws.uid
+            act_binding.session_uid = fresh_ws.uid
 
 
 def handle_take_over_session(
@@ -253,7 +257,7 @@ def handle_take_over_session(
                 status_code=400,
             )
         else:
-            _rotate_other_active_bindings(mock, binding=binding, target_ws=target_ws)
+            _rotate_bindings_for_session(mock, target_ws, exclude_sid=binding.sid)
     if active_ws.uid != target_ws.uid:
         active_ws.state = "disconnected"
     target_ws.state = "open"
@@ -293,7 +297,7 @@ def handle_switch_session(
             f"Cannot switch to session [{target_uid}] in state {target_ws.state!r}",
             status_code=400,
         )
-    _rotate_other_active_bindings(mock, binding=binding, target_ws=target_ws)
+    _rotate_bindings_for_session(mock, target_ws, exclude_sid=binding.sid)
     if active_ws.uid != target_ws.uid:
         active_ws.state = "disconnected"
     target_ws.state = "open"
@@ -351,12 +355,23 @@ def handle_discard(
     return cp_ok({"message": "OK", "number-of-discarded-changes": discarded_changes})
 
 
-def resolve_session_by_uid(mock: FileReplayApiMock, uid: str, dom_name: str) -> dict[str, Any] | None:
+def resolve_session_by_uid(
+    mock: FileReplayApiMock,
+    uid: str,
+    dom_name: str,
+    *,
+    binding: SidBinding | None = None,
+) -> dict[str, Any] | None:
     """Resolve a session dictionary from active work sessions or domain published history."""
     ws = mock._work_sessions.get(uid)
     if ws is not None:
+        if binding is not None and binding.domain not in ("System Data", ws.domain):
+            return None
         return ws.to_checkpoint_dict()
-    search_domains = [dom_name] if dom_name in mock._domain_data else list(mock._domain_data.keys())
+    if binding is not None and binding.domain != "System Data":
+        search_domains = [binding.domain] if binding.domain in mock._domain_data else []
+    else:
+        search_domains = [dom_name] if dom_name in mock._domain_data else list(mock._domain_data.keys())
     for d_name in search_domains:
         d_files = mock._domain_data[d_name]
         for s in d_files.get("show-sessions", {}).get("objects", []):
@@ -386,6 +401,12 @@ def handle_show_changes(
     change_entries: list[dict[str, Any]] = []
     if to_uid and to_uid in mock._work_sessions and mock._work_sessions[to_uid].state in ("open", "disconnected"):
         ws = mock._work_sessions[to_uid]
+        if binding is not None and binding.domain not in ("System Data", ws.domain):
+            return cp_error(
+                "generic_err_object_not_found",
+                f"Session [{to_uid}] not found in {dom_name}",
+                status_code=404,
+            )
         before_dom = ws.base_snapshot if ws.base_snapshot is not None else mock._domain_data.get(ws.domain, {})
         after_dom = ws.overlay_data if ws.overlay_data is not None else before_dom
         delta = compute_session_delta(
@@ -398,11 +419,17 @@ def handle_show_changes(
         if count_delta_items(delta) > 0:
             change_entries.append(delta)
     elif to_uid:
+        if binding is not None and binding.domain not in ("System Data", dom_name):
+            return cp_error(
+                "generic_err_object_not_found",
+                f"Session [{to_uid}] not found in {dom_name}",
+                status_code=404,
+            )
         matched_deltas = [d for d in mock._published_deltas.get(dom_name, []) if d.session_uid == to_uid]
         if matched_deltas:
             change_entries.extend(copy.deepcopy(d.changes) for d in matched_deltas)
         else:
-            sess_meta = resolve_session_by_uid(mock, to_uid, dom_name)
+            sess_meta = resolve_session_by_uid(mock, to_uid, dom_name, binding=binding)
             if sess_meta is None:
                 return cp_error(
                     "generic_err_object_not_found",
@@ -434,17 +461,7 @@ def handle_show_changes(
 
 def rotate_sid_bindings_for_session(mock: FileReplayApiMock, ws: WorkSession) -> None:
     """Rebind active SIDs attached to `ws.uid` onto fresh open sessions (`OwnedSession` invariant)."""
-    for act_binding in mock._sid_bindings.values():
-        if act_binding.active and act_binding.session_uid == ws.uid:
-            fresh_ws = mock._create_work_session(
-                ws.domain,
-                user_name=act_binding.user_name,
-                name="",
-                description="",
-                application=ws.application,
-                read_only=act_binding.read_only,
-            )
-            act_binding.session_uid = fresh_ws.uid
+    _rotate_bindings_for_session(mock, ws)
 
 
 def record_publish_task(

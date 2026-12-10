@@ -342,3 +342,32 @@ def test_transport_error_lock_diagnostics_and_retryable_readonly_command_guard()
         "",
     ):
         assert is_retryable_readonly_command(non_retryable) is False
+
+
+@pytest.mark.spec("SCN-CLIENT-023-1")
+def test_expanded_secret_redaction_patterns() -> None:
+    """SCN-CLIENT-023-1: redact_sid covers suffix keys, Basic/bare Bearer, X-API-Key, empty-user URLs."""
+    from arodonata.core.errors import REDACTED_PLACEHOLDER, redact_sid
+
+    samples = [
+        "client_sid=sec123abc",
+        'access_token: "tok-999"',
+        "my_token: unquoted_tok_1",
+        "Authorization: Basic dXNlcjpwYXNz",
+        "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "X-API-Key: apik_live_987654321",
+        "postgresql+asyncpg://:emptypw@db.internal:5432/app",
+    ]
+    raw_secrets = [
+        "sec123abc",
+        "tok-999",
+        "unquoted_tok_1",
+        "dXNlcjpwYXNz",
+        "eyJhbGci",
+        "apik_live_987654321",
+        "emptypw",
+    ]
+    for sample, secret in zip(samples, raw_secrets, strict=True):
+        redacted = redact_sid(sample)
+        assert secret not in redacted, sample
+        assert REDACTED_PLACEHOLDER in redacted, sample

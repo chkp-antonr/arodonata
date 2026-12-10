@@ -1838,3 +1838,58 @@ async def test_staged_show_session_guard_shielded_discard_and_domain_stamp_redac
             "Corp",
             ws,
         )
+
+
+@pytest.mark.spec("SCN-CPCRUD-030-3")
+async def test_no_publish_retry_rejected_and_discard_failure_keeps_ws_not_discarded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-CPCRUD-030-3: Executor rejects retry_remaining>0 with no_publish=True; failed discard keeps ws.discarded=False."""
+    import asyncio
+
+    from arodonata.core.context import WriteSession
+    from arodonata.core.errors import ValidationError
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.cpcrud import _executor_helpers as eh_mod
+    from arodonata.cpcrud import _executor_pass as ep_mod
+    from arodonata.cpcrud._executor_helpers import _discard_and_logout_staged_info
+    from arodonata.cpcrud._executor_pass import _shielded_discard
+    from arodonata.cpcrud.executor import Executor
+    from arodonata.cpcrud.models import Plan, StagedSessionInfo
+
+    class _FailDiscardApi:
+        async def api_call(self, _m: str, cmd: str, _p: Any = None, **_kw: Any) -> ApiCallResult:
+            if cmd == "discard":
+                return ApiCallResult(success=False, status_code=500, error_message="discard error sid=sec-disc-1")
+            return ApiCallResult(success=True, data={})
+
+        async def logout_sid(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+    ex = Executor(api=_FailDiscardApi())  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="no_publish"):
+        async for _ in ex.stream_apply(Plan(actions=[]), no_publish=True, retry_remaining=1):
+            pass
+
+    ep_warns: list[str] = []
+    eh_warns: list[str] = []
+    monkeypatch.setattr(ep_mod.logger, "warning", lambda msg, **_kw: ep_warns.append(str(msg)))
+    monkeypatch.setattr(eh_mod.logger, "warning", lambda msg, **_kw: eh_warns.append(str(msg)))
+
+    ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="sec-disc-1", server_ip="10.0.0.1")
+    ok = await _shielded_discard(_FailDiscardApi(), "mds1", "Corp", ws)  # type: ignore[arg-type]
+    assert ok is False
+    assert ws.discarded is False
+    assert any("discard failed" in w.lower() and "sec-disc-1" not in w for w in ep_warns)
+
+    info = StagedSessionInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        sid="sec-disc-1",
+        server_ip="10.0.0.1",
+        session_uid="suid-1",
+        owner_key="owner-1",
+    )
+    await _discard_and_logout_staged_info(_FailDiscardApi(), info)  # type: ignore[arg-type]
+    assert any("discard failed" in w.lower() and "sec-disc-1" not in w for w in eh_warns)
+    await asyncio.sleep(0)

@@ -126,17 +126,39 @@ async def _find_active_where_used_refs(
                 ref_name = str(item.get("name") or "").strip()
                 ref_type = str(item.get("type") or "").strip().lower() or None
                 rule_obj = item.get("rule")
-                if not ref_uid and not ref_name and isinstance(rule_obj, Mapping):
-                    ref_uid = str(rule_obj.get("uid") or "").strip()
-                    ref_name = str(rule_obj.get("name") or "").strip()
+                rulebase_key: tuple[str, str] | None = None
+                if isinstance(rule_obj, Mapping):
+                    if not ref_uid:
+                        ref_uid = str(rule_obj.get("uid") or "").strip()
+                    if not ref_name:
+                        ref_name = str(rule_obj.get("name") or "").strip()
                     if ref_type is None:
                         ref_type = "rule"
+                    layer_val = item.get("layer") or rule_obj.get("layer")
+                    layer_name = (
+                        str(layer_val.get("name") or layer_val.get("uid") or "").strip()
+                        if isinstance(layer_val, Mapping)
+                        else str(layer_val or "").strip()
+                    )
+                    pkg_val = item.get("package") or rule_obj.get("package")
+                    pkg_name = (
+                        str(pkg_val.get("name") or pkg_val.get("uid") or "").strip()
+                        if isinstance(pkg_val, Mapping)
+                        else str(pkg_val or "").strip()
+                    )
+                    rb_type_raw = str(item.get("rulebase-type") or item.get("rulebase_type") or "").strip().lower()
+                    if not rb_type_raw:
+                        rb_type_raw = "nat" if pkg_name and not layer_name else "access"
+                    target_key = layer_name or pkg_name
+                    if target_key:
+                        rulebase_key = (rb_type_raw, target_key)
                 if (ref_uid or ref_name) and reader.is_entity_virtually_deleted(
                     mgmt_name,
                     domain_name,
                     uid=ref_uid or None,
                     name=ref_name or None,
                     entity_type=ref_type,
+                    rulebase_key=rulebase_key,
                 ):
                     continue
                 label = ref_name or ref_uid or f"{category}-entry"

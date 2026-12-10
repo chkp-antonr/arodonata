@@ -1106,7 +1106,7 @@ def test_ci_workflow_gates_and_pytest_sh_bucket_dispatch(tmp_path: Path) -> None
         "openspec schema validate arodonata",
         "openspec validate --all --strict --no-interactive",
         "check_spec_traceability.py",
-        "uv sync --all-extras --dev",
+        "uv sync --locked --all-extras --dev",
         "uv run ruff check .",
         "uv run ruff format --check .",
         "uv run mypy src",

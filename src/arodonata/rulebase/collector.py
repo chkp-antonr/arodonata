@@ -78,6 +78,7 @@ async def _fetch_domain_packages_raw(
     sid: str | None = None,
     server_ip: str | None = None,
     strict: bool = True,
+    rbac_denied_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch policy packages (`show-packages`, `details-level='full'`) for `(mgmt_name, domain_name)`."""
     return await list_collection_with_fallback(
@@ -89,6 +90,7 @@ async def _fetch_domain_packages_raw(
         sid=sid,
         server_ip=server_ip,
         strict=strict,
+        rbac_denied_out=rbac_denied_out,
     )
 
 
@@ -607,7 +609,16 @@ async def collect_domain_rulebase_snapshot(
 ) -> DomainRulebaseSnapshot:
     """Traverse all packages, NAT policies, ordered/standalone/inline layers, and Global placeholders for a domain."""
     now = utc_now()
-    packages = await _fetch_domain_packages_raw(api, mgmt_name, domain_name, sid=sid, server_ip=server_ip, strict=False)
+    rbac_denied: list[str] = []
+    packages = await _fetch_domain_packages_raw(
+        api,
+        mgmt_name,
+        domain_name,
+        sid=sid,
+        server_ip=server_ip,
+        strict=False,
+        rbac_denied_out=rbac_denied,
+    )
     package_layers, nat_packages, initial_layers, pkg_domain_layers = _extract_package_layers_and_seeds(
         mgmt_name,
         domain_name,
@@ -650,6 +661,7 @@ async def collect_domain_rulebase_snapshot(
             sid=sid,
             server_ip=server_ip,
             strict=False,
+            rbac_denied_out=rbac_denied,
         )
         for l_dict in raw_list:
             if l_uid := str(l_dict.get("uid") or l_dict.get("name") or ""):
@@ -682,4 +694,5 @@ async def collect_domain_rulebase_snapshot(
         nat_rules=list(nat_rules_by_key.values()),
         https_rules=traversed.https_rules,
         threat_rules=traversed.threat_rules,
+        rbac_denied_commands=rbac_denied,
     )

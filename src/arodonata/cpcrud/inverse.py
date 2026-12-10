@@ -356,10 +356,6 @@ def build_inverse_template(
     for mgmt_name, dom_name in domain_order:
         acts = domain_actions[(mgmt_name, dom_name)]
         ops: list[dict[str, Any]] = []
-        objects_bucket: list[dict[str, Any]] = []
-        services_bucket: list[dict[str, Any]] = []
-        groups_bucket: list[dict[str, Any]] = []
-        rules_bucket: list[dict[str, Any]] = []
 
         # Process in reverse order so rules/groups created last are deleted first
         for act in reversed(acts):
@@ -369,44 +365,25 @@ def build_inverse_template(
             inverted = _invert_single_action(act, res_item, report_supplied=(report is not None))
             if inverted is None:
                 continue
-            bucket_name, op_dict = inverted
+            _bucket_name, op_dict = inverted
             ops.append(op_dict)
-            if bucket_name == "objects":
-                objects_bucket.append(op_dict)
-            elif bucket_name == "services":
-                services_bucket.append(op_dict)
-            elif bucket_name == "groups":
-                groups_bucket.append(op_dict)
-            elif bucket_name == "rules":
-                rules_bucket.append(op_dict)
 
-        target_entry: dict[str, Any] = {
-            "mgmt_name": mgmt_name or "default",
-            "domain": dom_name or None,
-            "operations": ops,
-        }
-        if objects_bucket:
-            target_entry["objects"] = objects_bucket
-        if services_bucket:
-            target_entry["services"] = services_bucket
-        if groups_bucket:
-            target_entry["groups"] = groups_bucket
-        if rules_bucket:
-            target_entry["rules"] = rules_bucket
-        targets.append(target_entry)
+        targets.append(
+            {
+                "mgmt_name": mgmt_name or "default",
+                "domain": dom_name or None,
+                "operations": ops,
+            }
+        )
 
     if len(targets) == 1:
         single = targets[0]
-        flat: dict[str, Any] = {
+        return {
             "version": 1,
             "mgmt_name": single["mgmt_name"],
             "domain": single["domain"],
             "operations": single["operations"],
         }
-        for bucket_key in ("objects", "services", "groups", "rules"):
-            if bucket_key in single:
-                flat[bucket_key] = single[bucket_key]
-        return flat
 
     if not targets:
         root_mgmt = str(plan.template.get("mgmt_name") or "default")

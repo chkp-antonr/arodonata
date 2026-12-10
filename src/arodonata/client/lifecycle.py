@@ -56,9 +56,11 @@ class ClientLifecycleMixin(ClientBase):
         # 2. Cancel warm-up tasks & close AMgmtClient / ApiPort, ensuring owned DB engine is always disposed
         try:
             await self._warmup.cancel_all()
-            await self._api.close(logout=should_logout)
         finally:
-            await self._db.close()
+            try:
+                await self._api.close(logout=should_logout)
+            finally:
+                await self._db.close()
 
     # ------------------------------------------------------------------
     # Raw API Transport Delegation (`ApiPort`)
@@ -76,6 +78,7 @@ class ClientLifecycleMixin(ClientBase):
         server_ip: str | None = None,
         wait_for_task: bool = True,
         timeout: float | None = None,
+        task_timeout: float | None = None,
     ) -> ApiCallResult:
         """Execute a Check Point Management API command, updating active `WriteSession` overlay and invalidating domain on `publish`."""
         clean_cmd = validate_command_name(command)
@@ -90,15 +93,20 @@ class ClientLifecycleMixin(ClientBase):
             eff_sid = active_ws.sid
             eff_ip = eff_ip or active_ws.server_ip
 
+        call_kwargs: dict[str, Any] = {
+            "domain": domain,
+            "sid": eff_sid,
+            "server_ip": eff_ip,
+            "wait_for_task": wait_for_task,
+            "timeout": timeout,
+        }
+        if task_timeout is not None:
+            call_kwargs["task_timeout"] = task_timeout
         res = await self._api.api_call(
             mgmt_name,
             clean_cmd,
             payload,
-            domain=domain,
-            sid=eff_sid,
-            server_ip=eff_ip,
-            wait_for_task=wait_for_task,
-            timeout=timeout,
+            **call_kwargs,
         )
 
         # If using a custom ApiPort implementation (not AMgmtClient), or an injected AMgmtClient

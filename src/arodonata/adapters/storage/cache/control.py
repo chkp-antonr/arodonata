@@ -75,6 +75,30 @@ class ControlCacheMixin(SqlCacheBase):
             await session.commit()
 
     @traced
+    async def replace_domains(self, mgmt_name: str, domains: Sequence[DomainInfo]) -> None:
+        """Atomically replace cached domains for `mgmt_name`, pruning domains absent from `domains`."""
+        span_attrs(mgmt_name=mgmt_name, count=len(domains))
+        keep_ids = [dom.id for dom in domains if dom.mgmt_name == mgmt_name]
+        async with self._db.session() as session:
+            if keep_ids:
+                await session.execute(
+                    delete(DomainRecord).where(
+                        DomainRecord.mgmt_name == mgmt_name,  # type: ignore[arg-type]
+                        col(DomainRecord.id).notin_(keep_ids),
+                    )
+                )
+            else:
+                await session.execute(
+                    delete(DomainRecord).where(
+                        DomainRecord.mgmt_name == mgmt_name,  # type: ignore[arg-type]
+                    )
+                )
+            if domains:
+                rows = [_domain_to_row(dom) for dom in domains]
+                await self._dialect_upsert(session, DomainRecord, rows)
+            await session.commit()
+
+    @traced
     async def get_sid(
         self,
         mgmt_name: str,
@@ -89,12 +113,32 @@ class ControlCacheMixin(SqlCacheBase):
                 key = f"{mgmt_name}:{domain_name}:{auth_identity}"
                 rec = await session.get(SIDCacheRecord, key)
                 if rec is not None and rec.auth_identity == auth_identity:
-                    return _record_to_sid_entry(rec)
+                    entry = _record_to_sid_entry(rec)
+                    return entry.model_copy(
+                        update={
+                            "sid": self._decrypt_sid(
+                                entry.sid,
+                                mgmt_name=entry.mgmt_name,
+                                domain_name=entry.domain_name,
+                                auth_identity=entry.auth_identity,
+                            )
+                        }
+                    )
                 return None
             key = f"{mgmt_name}:{domain_name}"
             rec = await session.get(SIDCacheRecord, key)
             if rec is not None:
-                return _record_to_sid_entry(rec)
+                entry = _record_to_sid_entry(rec)
+                return entry.model_copy(
+                    update={
+                        "sid": self._decrypt_sid(
+                            entry.sid,
+                            mgmt_name=entry.mgmt_name,
+                            domain_name=entry.domain_name,
+                            auth_identity=entry.auth_identity,
+                        )
+                    }
+                )
             stmt = (
                 select(SIDCacheRecord)
                 .where(
@@ -104,13 +148,35 @@ class ControlCacheMixin(SqlCacheBase):
                 .order_by(col(SIDCacheRecord.last_used_at).desc())
             )
             row = (await session.execute(stmt)).scalars().first()
-            return _record_to_sid_entry(row) if row is not None else None
+            if row is None:
+                return None
+            entry = _record_to_sid_entry(row)
+            return entry.model_copy(
+                update={
+                    "sid": self._decrypt_sid(
+                        entry.sid,
+                        mgmt_name=entry.mgmt_name,
+                        domain_name=entry.domain_name,
+                        auth_identity=entry.auth_identity,
+                    )
+                }
+            )
 
     @traced
     async def upsert_sid(self, entry: SIDCacheEntry) -> None:
         """Insert or update a shared read-only session entry in `arodonata_sid_cache`."""
         span_attrs(mgmt_name=entry.mgmt_name, domain=entry.domain_name, server_ip=entry.server_ip)
-        row = _sid_entry_to_row(entry)
+        encrypted_entry = entry.model_copy(
+            update={
+                "sid": self._encrypt_sid(
+                    entry.sid,
+                    mgmt_name=entry.mgmt_name,
+                    domain_name=entry.domain_name,
+                    auth_identity=entry.auth_identity,
+                )
+            }
+        )
+        row = _sid_entry_to_row(encrypted_entry)
         async with self._db.session() as session:
             await self._dialect_upsert(session, SIDCacheRecord, [row])
             await session.commit()
@@ -156,7 +222,20 @@ class ControlCacheMixin(SqlCacheBase):
             if mgmt_name is not None:
                 stmt = stmt.where(SIDCacheRecord.mgmt_name == mgmt_name)  # type: ignore[arg-type]
             rows = (await session.execute(stmt)).scalars().all()
-            return [_record_to_sid_entry(r) for r in rows]
+            entries = [_record_to_sid_entry(r) for r in rows]
+            return [
+                entry.model_copy(
+                    update={
+                        "sid": self._decrypt_sid(
+                            entry.sid,
+                            mgmt_name=entry.mgmt_name,
+                            domain_name=entry.domain_name,
+                            auth_identity=entry.auth_identity,
+                        )
+                    }
+                )
+                for entry in entries
+            ]
 
     @traced
     async def get_sync_state(

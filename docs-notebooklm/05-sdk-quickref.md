@@ -16,7 +16,7 @@ def invalidate_domain(self, mgmt_name: str, domain: str | None = None) -> None
 def get_active_dedicated_sids(self, mgmt_name: str | None = None) -> list[str]
 async def initialize(self, *, run_startup_cleanup: bool = True) -> None
 async def close(self, *, logout: bool | None = None) -> None
-async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None) -> ApiCallResult
+async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None, task_timeout: float | None = None) -> ApiCallResult
 async def api_query(self, mgmt_name: str, command: str, *, domain: str | None = None, details_level: str = 'standard', payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, limit: int = DEFAULT_PAGE_LIMIT) -> ApiQueryResult
 async def create_dedicated_session(self, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, session_name: str | None = None, session_description: str | None = None) -> tuple[str, str]
 def logout_sid(self, mgmt_name: str, sid: str, *, server_ip: str | None = None) -> Awaitable[bool]
@@ -102,10 +102,10 @@ async def get_topology_diagnostics(self, mgmt_name: str | None = None, domain: s
 async def reconcile_gateway_topology(self, *, mgmt_name: str | None = None, domain: str | None = None, gateways: Sequence[str] | str | None = None, collect_routes: bool = False, collect_live_routes: bool = False, check_policy: bool = False, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, repository_script_args_fn: RepositoryScriptArgsCallable | None = None) -> TopologyReconciliationReport
 async def get_topology_annotations(self, mgmt_name: str | None = None, domain: str | None = None, *, gateway: str | None = None, interface_name: str | None = None) -> list[TopologyAnnotation]
 async def upsert_topology_annotations(self, annotations: Sequence[TopologyAnnotation | dict[str, Any]] | TopologyAnnotation | dict[str, Any]) -> list[TopologyAnnotation]
-async def delete_topology_annotations(self, annotation_ids: Sequence[str] | str | None = None, *, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None) -> int
+async def delete_topology_annotations(self, annotation_ids: Sequence[str] | str | None = None, *, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None, all: bool = False) -> int
 async def get_topology_network_exclusions(self, mgmt_name: str | None = None, domain: str | None = None, *, scope: str | None = None, gateway: str | None = None, enabled_only: bool = False, include_global: bool = True) -> list[TopologyNetworkExclusion]
 async def upsert_topology_network_exclusions(self, exclusions: Sequence[TopologyNetworkExclusion | dict[str, Any]] | TopologyNetworkExclusion | dict[str, Any]) -> list[TopologyNetworkExclusion]
-async def delete_topology_network_exclusions(self, exclusion_ids: Sequence[str] | str | None = None, *, scope: str | None = None, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None) -> int
+async def delete_topology_network_exclusions(self, exclusion_ids: Sequence[str] | str | None = None, *, scope: str | None = None, mgmt_name: str | None = None, domain: str | None = None, gateway_uid: str | None = None, all: bool = False) -> int
 async def export_topology_prefixes(self, *, mgmt_name: str | None = None, domain: str | None = None, gateways: Sequence[str] | str | None = None, gateway: str | None = None, include_external: bool = False, include_ignored: bool = False, include_excluded: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[ExportedTopologyPrefix]
 ```
 
@@ -153,6 +153,8 @@ tls_known_hosts_path: str = str(Path.home() / '.config' / 'arodonata' / 'tls_kno
 tls_fingerprints: str = ''
 database_url: str = 'sqlite+aiosqlite:///:memory:'
 sqlite_busy_timeout_ms: int = 30000
+sid_cache_encryption_key: SecretStr | None = None
+persist_sid_cache: bool = True
 cpcrud_schema_path: str | None = None
 cpcrud_naming_prefixes: NamingPrefixes = NamingPrefixes()
 trace_modules: str = ''
@@ -430,7 +432,7 @@ def assert_command_not_called(self, command: str, *, domain: str | None = None) 
 def update_gateway_interfaces(self, domain: str, gateway_name_or_uid: str, interfaces: list[dict[str, Any]]) -> None
 def update_gateway_cli_stdout(self, node_name: str, stdout: str, *, vsid: int = 0) -> None
 def bump_published_session(self, domain: str, *, new_session_uid: str, new_iso_time: str = '2026-11-09T12:00:00Z', new_posix_time: int = 1794225600000) -> None
-async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None) -> ApiCallResult
+async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None, task_timeout: float | None = None) -> ApiCallResult
 async def api_query(self, mgmt_name: str, command: str, *, domain: str | None = None, details_level: str = 'standard', payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, limit: int = DEFAULT_PAGE_LIMIT) -> ApiQueryResult
 async def create_dedicated_session(self, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, session_name: str | None = None, session_description: str | None = None) -> tuple[str, str]
 def logout_sid(self, mgmt_name: str, sid: str, *, server_ip: str | None = None) -> Awaitable[bool]

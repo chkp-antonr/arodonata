@@ -150,6 +150,10 @@ class DomainCachePort(Protocol):
         """Insert or update domain rows in `arodonata_domains`."""
         ...
 
+    async def replace_domains(self, mgmt_name: str, domains: Sequence[DomainInfo]) -> None:
+        """Atomically replace cached domains for `mgmt_name`, pruning domains no longer present."""
+        ...
+
 
 @runtime_checkable
 class SidCachePort(Protocol):
@@ -636,6 +640,7 @@ class ApiPort(Protocol):
         server_ip: str | None = None,
         wait_for_task: bool = True,
         timeout: float | None = None,
+        task_timeout: float | None = None,
     ) -> ApiCallResult:
         """Execute a single Check Point Management API command."""
         ...

@@ -191,7 +191,17 @@ def _validate_semantic_rules(parsed: dict[str, Any]) -> list[str]:
                         f"{path_prefix}[{idx}]: {item_type!r} with action 'add' cannot specify 'remove' in 'members'."
                     )
 
-    for bucket in ("objects", "services", "groups", "rules", "operations"):
+    if "targets" in parsed and "domains" in parsed:
+        errors.append("<root>: template cannot specify both 'targets' and 'domains'.")
+    root_item_buckets = ("objects", "services", "groups", "rules", "operations")
+    if ("targets" in parsed or "domains" in parsed) and any(b in parsed for b in root_item_buckets):
+        errors.append("<root>: template cannot combine 'targets'/'domains' with root item buckets.")
+    if "operations" in parsed and any(b in parsed for b in ("objects", "services", "groups", "rules")):
+        errors.append(
+            "<root>: template cannot combine 'operations' with typed buckets ('objects', 'services', 'groups', 'rules')."
+        )
+
+    for bucket in root_item_buckets:
         _check_bucket(parsed.get(bucket), bucket)
 
     for target_key in ("targets", "domains"):
@@ -199,7 +209,9 @@ def _validate_semantic_rules(parsed: dict[str, Any]) -> list[str]:
         if isinstance(targets, list):
             for t_idx, target in enumerate(targets):
                 if isinstance(target, dict):
-                    for bucket in ("objects", "services", "groups", "rules", "operations"):
+                    if "operations" in target and any(b in target for b in ("objects", "services", "groups", "rules")):
+                        errors.append(f"{target_key}[{t_idx}]: target cannot combine 'operations' with typed buckets.")
+                    for bucket in root_item_buckets:
                         _check_bucket(target.get(bucket), f"{target_key}[{t_idx}].{bucket}")
 
     return errors

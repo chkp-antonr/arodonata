@@ -636,3 +636,37 @@ async def test_rulebase_pager_runtime_errors_scrub_explicit_and_pattern_sids() -
         )
     assert "bare_list_sid_888" not in str(exc_list.value)
     assert REDACTED_PLACEHOLDER in str(exc_list.value)
+
+
+@pytest.mark.spec("SCN-RULE-016-1")
+@pytest.mark.asyncio
+async def test_list_collection_never_falls_back_to_unpaginated_api_call() -> None:
+    """SCN-RULE-016-1: list_collection_with_fallback raises instead of issuing unpaginated api_call fallback."""
+    from arodonata.core.models.common import ApiCallResult, ApiQueryResult
+    from arodonata.rulebase.pager import list_collection_with_fallback
+
+    class _NoFallbackApi:
+        def __init__(self) -> None:
+            self.api_calls: list[str] = []
+
+        async def api_query(self, *_a: Any, **_kw: Any) -> ApiQueryResult:
+            return ApiQueryResult(
+                success=False,
+                code="generic_err_command_not_found",
+                error_message="Unknown command",
+            )
+
+        async def api_call(self, _m: str, cmd: str, *_a: Any, **_kw: Any) -> ApiCallResult:
+            self.api_calls.append(cmd)
+            return ApiCallResult(success=True, data={"packages": [{"uid": "p1"}]})
+
+    api = _NoFallbackApi()
+    with pytest.raises(RuntimeError, match="Unknown command"):
+        await list_collection_with_fallback(
+            api,  # type: ignore[arg-type]
+            "mds1",
+            "Corp",
+            "show-packages",
+            data_keys=("packages",),
+        )
+    assert api.api_calls == []

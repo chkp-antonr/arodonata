@@ -1430,17 +1430,19 @@ Demonstrates embedding Arodonata's Streamable-HTTP MCP server (`create_mcp_serve
 """Example 12 — Embedding Arodonata's MCP server inside a FastAPI application (`create_asgi_app`).
 
 Run:
-    uv run examples/12_mcp_embedded.py
+    ACME_HOST_API_KEY="replace-with-strong-secret" uv run examples/12_mcp_embedded.py
 
 Then connect an MCP client to `http://127.0.0.1:8000/mcp`.
 Demonstrates:
-1. Creating an `ArodonataClient` and wiring it into `create_mcp_server(client, auth_mode="host")`.
-2. Registering custom application-specific tools alongside Arodonata's built-in Check Point tools.
-3. Wrapping the MCP server in `create_asgi_app` and mounting it inside a FastAPI lifespan.
+1. Requiring explicit host credentials (`ACME_HOST_API_KEY`) without hardcoded fallback secrets.
+2. Deriving caller principals from the validated credential with constant-time comparison (`hmac.compare_digest`).
+3. Wrapping `create_mcp_server(..., auth_mode="host")` in `create_asgi_app` with `cpcrud=False` by default.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -1457,72 +1459,103 @@ from fastapi.responses import JSONResponse  # noqa: E402
 from arodonata import ArodonataClient, ArodonataSettings, user_context  # noqa: E402
 from arodonata.mcp import ArodonataMCPSettings, create_asgi_app, create_mcp_server  # noqa: E402
 
-settings = ArodonataSettings()
-client = ArodonataClient(settings=settings)
-mcp_settings = ArodonataMCPSettings(
-    server_name="acme-firewall-assistant",
-    auth_mode="host",
-    port=8000,
-    path="/mcp",
-    cpcrud=True,
-)
 
-mcp_server = create_mcp_server(client, mcp_settings=mcp_settings)
-
-
-@mcp_server.tool(
-    name="acme_change_ticket",
-    description="Look up the ACME change ticket that introduced a firewall rule (demo stub).",
-)
-async def acme_change_ticket(rule_uid: str) -> dict[str, str]:
-    """Return a demo change ticket reference for `rule_uid`."""
-    return {"rule_uid": rule_uid, "ticket": "CHG-2026-0001"}
+def load_host_api_key() -> str:
+    """Return the required host bearer token from `ACME_HOST_API_KEY`, failing closed when unset."""
+    api_key = os.environ.get("ACME_HOST_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "ACME_HOST_API_KEY environment variable is required to start the embedded MCP server; "
+            "refusing to start with a default token."
+        )
+    return api_key
 
 
-mcp_app = create_asgi_app(client, mcp_server=mcp_server, mcp_settings=mcp_settings)
+def derive_principal_from_key(api_key: str) -> str:
+    """Derive a stable, non-spoofable caller principal identifier from a validated bearer credential."""
+    digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
+    return f"acme-key-{digest}"
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize ArodonataClient and the Streamable-HTTP MCP router lifespan."""
-    async with client, mcp_app.router.lifespan_context(mcp_app.starlette_app):
-        yield
+def build_app(
+    *,
+    host_api_key: str | None = None,
+    client: ArodonataClient | None = None,
+    cpcrud: bool | None = None,
+) -> FastAPI:
+    """Construct the hardened FastAPI application wrapping Arodonata's host-mode MCP ASGI app."""
+    expected_key = load_host_api_key() if host_api_key is None else host_api_key.strip()
+    if not expected_key:
+        raise RuntimeError("host_api_key must not be empty.")
 
+    eff_client = client if client is not None else ArodonataClient(settings=ArodonataSettings())
+    eff_cpcrud = (
+        os.environ.get("ACME_ENABLE_CPCRUD", "").strip().lower() in ("1", "true", "yes")
+        if cpcrud is None
+        else bool(cpcrud)
+    )
+    mcp_settings = ArodonataMCPSettings(
+        server_name="acme-firewall-assistant",
+        auth_mode="host",
+        port=8000,
+        path="/mcp",
+        cpcrud=eff_cpcrud,
+    )
+    mcp_server = create_mcp_server(eff_client, mcp_settings=mcp_settings)
 
-app = FastAPI(title="ACME Firewall Assistant (Arodonata v2 MCP)", lifespan=lifespan)
+    @mcp_server.tool(
+        name="acme_change_ticket",
+        description="Look up the ACME change ticket that introduced a firewall rule (demo stub).",
+    )
+    async def acme_change_ticket(rule_uid: str) -> dict[str, str]:
+        """Return a demo change ticket reference for `rule_uid`."""
+        return {"rule_uid": rule_uid, "ticket": "CHG-2026-0001"}
 
-EXPECTED_HOST_API_KEY = os.environ.get("ACME_HOST_API_KEY", "acme-host-demo-token-0123456789abcdef")
+    mcp_app = create_asgi_app(eff_client, mcp_server=mcp_server, mcp_settings=mcp_settings)
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        """Initialize ArodonataClient and the Streamable-HTTP MCP router lifespan."""
+        async with eff_client, mcp_app.router.lifespan_context(mcp_app.starlette_app):
+            yield
 
-@app.middleware("http")
-async def host_authentication_middleware(
-    request: Request,
-    call_next: Callable[[Request], Awaitable[Response]],
-) -> Response:
-    """Enclosing ASGI host authentication middleware required when `auth_mode='host'` (`I18`)."""
-    if request.url.path == "/healthz":
-        return await call_next(request)
+    app = FastAPI(title="ACME Firewall Assistant (Arodonata v2 MCP)", lifespan=lifespan)
 
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header != f"Bearer {EXPECTED_HOST_API_KEY}":
-        return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+    @app.middleware("http")
+    async def host_authentication_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        """Enclosing ASGI host authentication middleware required when `auth_mode='host'` (`I18`)."""
+        if request.url.path == "/healthz":
+            return await call_next(request)
 
-    caller_id = request.headers.get("X-Client-ID", "acme-portal-user")
-    with user_context(user_id=caller_id, client_id=caller_id):
-        return await call_next(request)
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+        provided_token = auth_header[len("Bearer ") :].strip()
+        if not provided_token or not hmac.compare_digest(
+            provided_token.encode("utf-8"),
+            expected_key.encode("utf-8"),
+        ):
+            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
 
+        # Principal is bound strictly from the verified credential; untrusted headers such as X-Client-ID are ignored.
+        principal = derive_principal_from_key(expected_key)
+        with user_context(user_id=principal, client_id=principal):
+            return await call_next(request)
 
-@app.get("/healthz")
-async def healthz() -> dict[str, str]:
-    """Health check endpoint."""
-    return {"status": "ok"}
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        """Health check endpoint."""
+        return {"status": "ok"}
 
-
-app.mount("/", mcp_app)
+    app.mount("/", mcp_app)
+    return app
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(build_app(), host="127.0.0.1", port=8000)
 ```
 
 
@@ -1998,12 +2031,14 @@ Manual CLI usage (ad-hoc live testing):
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import logging
 import os
+import secrets
 import sys
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -2015,28 +2050,108 @@ STATE_FILE = Path(__file__).parent / "_tmp" / "session_guard_state.json"
 STATE_VERSION = 1
 
 
+def _ensure_state_dir(state_file: Path) -> Path:
+    """Create and tighten `state_file.parent` (`0700`) while refusing symlinks."""
+    state_dir = state_file.parent
+    if state_dir.is_symlink():
+        raise RuntimeError(f"Refusing to use symlinked session guard directory: {state_dir}")
+    state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    if state_file.is_symlink():
+        raise RuntimeError(f"Refusing to use symlinked session guard state file: {state_file}")
+    return state_dir
+
+
+@contextmanager
+def _acquire_guard_lock(state_file: Path) -> Iterator[None]:
+    """Acquire an exclusive non-blocking advisory lock alongside `state_file`."""
+    state_dir = _ensure_state_dir(state_file)
+    lock_path = state_dir / f"{state_file.stem}.lock"
+    if lock_path.is_symlink():
+        raise RuntimeError(f"Refusing to use symlinked session guard lock file: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    os.chmod(lock_path, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.lseek(fd, 0, os.SEEK_SET)
+            holder = os.read(fd, 64).decode("utf-8", errors="replace").strip() or "unknown"
+            raise RuntimeError(
+                f"Another session guard run is already active on {state_file} (holder_pid={holder})."
+            ) from exc
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        os.fsync(fd)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _write_state_file(
     mgmt_name: str,
     domains: list[str],
     baseline: dict[str, dict[str, Any]],
 ) -> None:
-    """Persist scope-tagged baseline state for crash recovery."""
+    """Persist scope-tagged baseline state atomically (`0600` temp file + `os.replace`) for crash recovery."""
     payload = {
         "version": STATE_VERSION,
         "mgmt_name": mgmt_name,
         "domains": sorted(domains),
+        "pid": os.getpid(),
         "baseline": baseline,
     }
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    state_dir = _ensure_state_dir(STATE_FILE)
+    encoded = json.dumps(payload, indent=2).encode("utf-8")
+    tmp_path = state_dir / f".{STATE_FILE.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        try:
+            view = memoryview(encoded)
+            written = 0
+            while written < len(encoded):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, STATE_FILE)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _load_and_validate_state(
     mgmt_name: str,
     domains: list[str],
 ) -> dict[str, dict[str, Any]]:
-    """Read and validate the persisted recovery scope before restoring."""
-    raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    """Read and validate the persisted recovery scope before restoring, failing closed on corruption."""
+    if STATE_FILE.is_symlink():
+        raise RuntimeError(f"Refusing to read symlinked session guard state file: {STATE_FILE}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(STATE_FILE, flags)
+    try:
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+        raw_text = b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
+
+    try:
+        raw = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Corrupt session guard state file {STATE_FILE}: {exc}. "
+            "Inspect or remove the file manually before continuing."
+        ) from exc
     if (
         not isinstance(raw, dict)
         or raw.get("version") != STATE_VERSION
@@ -2179,26 +2294,26 @@ async def guarded_session(
     domains: list[str],
 ) -> AsyncIterator[dict[str, dict[str, Any]]]:
     """Snapshot ``domains`` before running work and revert back to baseline on exit."""
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if STATE_FILE.exists():
-        recovered_baseline = _load_and_validate_state(mgmt_name, domains)
-        log.warning(
-            "Recovered baseline from previous unclean run (%s) -- restoring before continuing.",
-            STATE_FILE,
-        )
-        await _restore_to_baseline(client, mgmt_name, recovered_baseline)
-        baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
-        _write_state_file(mgmt_name, domains, baseline)
-    else:
-        baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
-        _write_state_file(mgmt_name, domains, baseline)
+    with _acquire_guard_lock(STATE_FILE):
+        if STATE_FILE.exists() or STATE_FILE.is_symlink():
+            recovered_baseline = _load_and_validate_state(mgmt_name, domains)
+            log.warning(
+                "Recovered baseline from previous unclean run (%s) -- restoring before continuing.",
+                STATE_FILE,
+            )
+            await _restore_to_baseline(client, mgmt_name, recovered_baseline)
+            baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
+            _write_state_file(mgmt_name, domains, baseline)
+        else:
+            baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
+            _write_state_file(mgmt_name, domains, baseline)
 
-    try:
-        yield baseline
-    finally:
-        reverted = await _restore_to_baseline(client, mgmt_name, baseline)
-        log.warning("Reverted domains to baseline: %s", reverted or "none (no drift)")
-        STATE_FILE.unlink(missing_ok=True)
+        try:
+            yield baseline
+        finally:
+            reverted = await _restore_to_baseline(client, mgmt_name, baseline)
+            log.warning("Reverted domains to baseline: %s", reverted or "none (no drift)")
+            STATE_FILE.unlink(missing_ok=True)
 
 
 async def _main() -> None:
@@ -2215,19 +2330,20 @@ async def _main() -> None:
     mgmt_name = sys.argv[1] if len(sys.argv) > 1 else settings.mgmt_names[0]
     domains = sys.argv[2:] or [os.environ.get("EXAMPLE_DOMAIN") or os.environ.get("TEST_DOMAIN_A", "Domain4")]
 
-    async with ArodonataClient(settings=settings) as client:
-        if STATE_FILE.exists():
-            baseline = _load_and_validate_state(mgmt_name, domains)
-            print(f"Found saved baseline in {STATE_FILE} -- reverting {list(baseline)} to it now.")
-            reverted = await _restore_to_baseline(client, mgmt_name, baseline)
-            print(f"Reverted domains: {reverted or 'none (no drift)'}")
-            STATE_FILE.unlink(missing_ok=True)
-            print("Baseline file removed. Guard cycle complete.")
-        else:
-            baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
-            _write_state_file(mgmt_name, domains, baseline)
-            print(f"Saved baseline for {list(baseline)} to {STATE_FILE}.")
-            print("Do your manual work now, then re-run this script (same args) to revert.")
+    with _acquire_guard_lock(STATE_FILE):
+        async with ArodonataClient(settings=settings) as client:
+            if STATE_FILE.exists() or STATE_FILE.is_symlink():
+                baseline = _load_and_validate_state(mgmt_name, domains)
+                print(f"Found saved baseline in {STATE_FILE} -- reverting {list(baseline)} to it now.")
+                reverted = await _restore_to_baseline(client, mgmt_name, baseline)
+                print(f"Reverted domains: {reverted or 'none (no drift)'}")
+                STATE_FILE.unlink(missing_ok=True)
+                print("Baseline file removed. Guard cycle complete.")
+            else:
+                baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
+                _write_state_file(mgmt_name, domains, baseline)
+                print(f"Saved baseline for {list(baseline)} to {STATE_FILE}.")
+                print("Do your manual work now, then re-run this script (same args) to revert.")
 
 
 if __name__ == "__main__":

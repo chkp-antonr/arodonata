@@ -320,6 +320,7 @@ class ClientTopologyMixin(ClientBase):
         mgmt_name: str | None = None,
         domain: str | None = None,
         gateway_uid: str | None = None,
+        all: bool = False,  # noqa: A002
     ) -> int:
         """Delete persistent administrator `TopologyAnnotation` rows matching the supplied filters."""
         await self._ensure_initialized()
@@ -328,6 +329,7 @@ class ClientTopologyMixin(ClientBase):
             mgmt_name=mgmt_name,
             domain=domain,
             gateway_uid=gateway_uid,
+            all=all,
         )
 
     @traced
@@ -370,6 +372,7 @@ class ClientTopologyMixin(ClientBase):
         mgmt_name: str | None = None,
         domain: str | None = None,
         gateway_uid: str | None = None,
+        all: bool = False,  # noqa: A002
     ) -> int:
         """Delete persistent `TopologyNetworkExclusion` rows matching the supplied filters."""
         await self._ensure_initialized()
@@ -379,6 +382,7 @@ class ClientTopologyMixin(ClientBase):
             mgmt_name=mgmt_name,
             domain=domain,
             gateway_uid=gateway_uid,
+            all=all,
         )
 
     @traced

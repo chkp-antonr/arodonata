@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from arodonata.core.errors import ServerIdentityError
+from arodonata.core.errors import CacheError
 from arodonata.core.models.assets import Asset, classify_asset
 from arodonata.core.ports import ApiPort
 
@@ -905,28 +905,47 @@ class VSXRelationshipManager:
         )
         return [by_id[mid] for mid in modified_ids]
 
+    _UNSUPPORTED_GENERIC_CODES: frozenset[str] = frozenset(
+        {
+            "generic_err_object_not_found",
+            "generic_err_command_not_found",
+            "err_validation_failed",
+            "command_not_found",
+        }
+    )
+
     async def _fetch_vsx_generic_objects(
         self,
         mgmt_name: str,
         domain_name: str,
     ) -> list[dict[str, Any]]:
-        """Query encapsulated `show-generic-objects` for VSX classes, ignoring unsupported errors gracefully."""
+        """Query encapsulated `show-generic-objects` for VSX classes, ignoring unsupported errors only."""
         collected: list[dict[str, Any]] = []
         for class_name in VSX_GENERIC_OBJECT_CLASSES:
-            try:
-                q_res = await self._api.api_query(
-                    mgmt_name,
-                    "show-generic-objects",
-                    domain=domain_name,
-                    details_level="full",
-                    payload={"class-name": class_name},
+            q_res = await self._api.api_query(
+                mgmt_name,
+                "show-generic-objects",
+                domain=domain_name,
+                details_level="full",
+                payload={"class-name": class_name},
+            )
+            if not q_res.success:
+                code_low = (q_res.code or "").strip().lower()
+                msg_low = (q_res.error_message or "").strip().lower()
+                is_unsupported = (
+                    code_low in self._UNSUPPORTED_GENERIC_CODES
+                    or ("class" in msg_low and "not found" in msg_low)
+                    or "unknown command" in msg_low
+                    or "not implemented" in msg_low
                 )
-                if q_res.success and q_res.objects:
-                    for obj in q_res.objects:
-                        if isinstance(obj, dict):
-                            collected.append(obj)
-            except ServerIdentityError:
-                raise
-            except Exception:
-                continue
+                if is_unsupported:
+                    continue
+                raise CacheError(
+                    f"Failed to query VSX generic objects ({class_name}) on {mgmt_name}:{domain_name}: "
+                    f"{q_res.error_message or q_res.code or 'query failed'}"
+                )
+            if q_res.objects:
+                for obj in q_res.objects:
+                    if isinstance(obj, dict):
+                        collected.append(obj)
         return collected
