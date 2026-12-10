@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## v2.8.1 (2026-12-10)
 
 ### Breaking Changes
 
@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **wave-17**: remediate 48 deep-audit findings and archive OpenSpec delta (#139)
 - **transport,tls** (`DA-010`, `DA-022`, `DA-029`, `DA-040`, `DA-047`): Decoupled `task_timeout` across `ApiPort` and `ClientTransport` signatures, preserved `getaddrinfo()` DNS resolution order while rejecting literal IP bypasses (`_select_preferred_ip`), and consolidated TOFU/TLS pin & connector wiring (`REQ-TRANS-014`).
 - **sessions,domains** (`DA-006`, `DA-018`, `DA-024`, `DA-041`): Restricted `replace_domains()` pruning to confirmed full `show-domains` / single-domain responses, shielded `logout_sid` best-effort cleanup, checked `keepalive_sid()` `ApiCallResult.success`, and hardened `SessionCleaner` pagination (`REQ-SESS-022`).
 - **cache,sync,rulebase,topology** (`DA-001`, `DA-009`, `DA-014`, `DA-015`, `DA-025`, `DA-031`, `DA-032`, `DA-033`, `DA-034`, `DA-039`, `DA-044`, `DA-046`): Raised `CacheError` on non-unsupported VSX object fetch failures, removed unsafe `is_unsupported_mock` fast-path, added `REPEATABLE READ READ ONLY` / SQLite `BEGIN` snapshot isolation for cached rulebase reads (`REQ-CACHE-028`), removed unpaginated rulebase pager fallback, propagated `rbac_denied_commands`, rejected empty NAT package and `place-holder` rulebase filters (`REQ-RULE-016`), surfaced partial gateway route failures and `cprid` empty/missing-marker outputs without wiping cached routes, added `all=True` delete guard, and unified `collect_gateway_routes()` defaults (`REQ-TOPO-029`).
