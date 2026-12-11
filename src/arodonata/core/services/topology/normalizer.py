@@ -182,6 +182,25 @@ def _normalize_interface(raw_if: dict[str, Any], *, is_vs_asset: bool = False) -
         )
     )
 
+    ipv6_raw = raw_if.get("ipv6-address") or raw_if.get("ipv6_address") or raw_if.get("ipaddr6")
+    ipv6_address: str | None = None
+    if ipv6_raw and str(ipv6_raw).strip():
+        candidate_ip6 = str(ipv6_raw).strip()
+        try:
+            ipv6_address = ipaddress.IPv6Address(candidate_ip6).compressed
+        except ValueError:
+            ipv6_address = None
+
+    ipv6_mask_len = mask_to_prefix_len(
+        _first_present(
+            raw_if.get("ipv6-mask-length"),
+            raw_if.get("ipv6_mask_length"),
+            raw_if.get("mask-length6"),
+            raw_if.get("mask_length6"),
+        ),
+        max_prefix_len=128,
+    )
+
     is_external = False
     leads_to_dmz = False
     behind_mode = ""
@@ -211,6 +230,23 @@ def _normalize_interface(raw_if: dict[str, Any], *, is_vs_asset: bool = False) -
         if ip4 and str(ip4).strip():
             try:
                 return f"{ipaddress.IPv4Address(str(ip4).strip())}/32"
+            except ValueError:
+                pass
+        sub6 = spec_dict.get("subnet6")
+        if sub6 and str(sub6).strip():
+            plen6 = mask_to_prefix_len(
+                _first_present(spec_dict.get("mask-length6"), spec_dict.get("mask_length6")),
+                max_prefix_len=128,
+            )
+            if plen6 is not None:
+                try:
+                    return str(ipaddress.IPv6Network(f"{str(sub6).strip()}/{plen6}", strict=False))
+                except ValueError:
+                    pass
+        ip6 = spec_dict.get("ipv6-address") or spec_dict.get("ipv6_address")
+        if ip6 and str(ip6).strip():
+            try:
+                return f"{ipaddress.IPv6Address(str(ip6).strip()).compressed}/128"
             except ValueError:
                 pass
         return None
@@ -268,8 +304,10 @@ def _normalize_interface(raw_if: dict[str, Any], *, is_vs_asset: bool = False) -
     if (
         not is_external
         and not behind_mode
-        and ipv4_address is not None
-        and mask_len is not None
+        and (
+            (ipv4_address is not None and mask_len is not None)
+            or (ipv6_address is not None and ipv6_mask_len is not None)
+        )
         and (is_vs_asset or not has_explicit_topology)
     ):
         behind_mode = "network defined by the interface ip and net mask"
@@ -292,6 +330,8 @@ def _normalize_interface(raw_if: dict[str, Any], *, is_vs_asset: bool = False) -
         specific_inline_cidr=specific_inline_cidr,
         has_explicit_topology=has_explicit_topology,
         anti_spoofing_mode=anti_spoof,
+        ipv6_address=ipv6_address,
+        ipv6_mask_length=ipv6_mask_len,
     )
 
 
@@ -411,19 +451,43 @@ def _extract_vpn_domain_refs(raw_data: dict[str, Any]) -> tuple[str | None, str 
     return None, None
 
 
-def _parse_route_destination(route: dict[str, Any]) -> ipaddress.IPv4Network | None:
-    """Parse a static route destination into an `IPv4Network` (including `0.0.0.0/0` default routes)."""
+def _is_ipv6_route_hint(route: dict[str, Any]) -> bool:
+    """Return `True` when a static route dictionary carries IPv6 destination, version, or next-hop metadata."""
+    for key in (
+        "ipv6-destination",
+        "ipv6_destination",
+        "subnet6",
+        "mask-length6",
+        "mask_length6",
+        "ipv6-nexthop",
+        "ipv6_nexthop",
+    ):
+        if route.get(key) is not None and route.get(key) != "":
+            return True
+    if route.get("ip-version") == 6 or route.get("ip_version") == 6:
+        return True
+    nh_ip, _ = _parse_route_nexthop_and_interface(route)
+    return isinstance(nh_ip, ipaddress.IPv6Address)
+
+
+def _parse_route_destination(
+    route: dict[str, Any],
+) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """Parse a static route destination into an `IPv4Network` or `IPv6Network` (including default routes)."""
     dest_raw = (
         route.get("dest")
         or route.get("destination")
+        or route.get("ipv6-destination")
+        or route.get("ipv6_destination")
         or route.get("subnet")
         or route.get("subnet4")
+        or route.get("subnet6")
         or route.get("address")
         or route.get("network")
     )
     if dest_raw is None:
         if route.get("type") == "default" or route.get("default") is True:
-            return ipaddress.IPv4Network("0.0.0.0/0")
+            return ipaddress.IPv6Network("::/0") if _is_ipv6_route_hint(route) else ipaddress.IPv4Network("0.0.0.0/0")
         return None
 
     mask_from_dest: Any = None
@@ -436,14 +500,18 @@ def _parse_route_destination(route: dict[str, Any]) -> ipaddress.IPv4Network | N
             dest_raw.get("mask_length"),
             dest_raw.get("mask-length4"),
             dest_raw.get("mask_length4"),
+            dest_raw.get("mask-length6"),
+            dest_raw.get("mask_length6"),
             dest_raw.get("prefix-length"),
         )
         dest_raw = (
             dest_raw.get("ipaddr")
             or dest_raw.get("ipv4-address")
+            or dest_raw.get("ipv6-address")
             or dest_raw.get("address")
             or dest_raw.get("subnet")
             or dest_raw.get("subnet4")
+            or dest_raw.get("subnet6")
             or dest_raw.get("network")
             or ""
         )
@@ -451,17 +519,22 @@ def _parse_route_destination(route: dict[str, Any]) -> ipaddress.IPv4Network | N
     dest_str = str(dest_raw).strip()
     if not dest_str:
         if route.get("type") == "default" or route.get("default") is True:
-            return ipaddress.IPv4Network("0.0.0.0/0")
+            return ipaddress.IPv6Network("::/0") if _is_ipv6_route_hint(route) else ipaddress.IPv4Network("0.0.0.0/0")
         return None
-    if dest_str.lower() == "default" or dest_str == "0.0.0.0/0":
+    if dest_str.lower() == "default":
+        return ipaddress.IPv6Network("::/0") if _is_ipv6_route_hint(route) else ipaddress.IPv4Network("0.0.0.0/0")
+    if dest_str == "0.0.0.0/0":
         return ipaddress.IPv4Network("0.0.0.0/0")
+    if dest_str == "::/0":
+        return ipaddress.IPv6Network("::/0")
 
     if "/" in dest_str:
         try:
-            return ipaddress.IPv4Network(dest_str, strict=False)
+            return ipaddress.ip_network(dest_str, strict=False)
         except ValueError:
             return None
 
+    is_v6 = ":" in dest_str
     mask_val = _first_present(
         mask_from_dest,
         route.get("mask"),
@@ -469,24 +542,28 @@ def _parse_route_destination(route: dict[str, Any]) -> ipaddress.IPv4Network | N
         route.get("subnet-mask"),
         route.get("mask-length"),
         route.get("mask_length"),
-        route.get("mask-length4"),
-        route.get("mask_length4"),
+        route.get("mask-length6") if is_v6 else route.get("mask-length4"),
+        route.get("mask_length6") if is_v6 else route.get("mask_length4"),
         route.get("prefix-length"),
     )
     if mask_val is None and dest_str == "0.0.0.0":
         return ipaddress.IPv4Network("0.0.0.0/0")
+    if mask_val is None and dest_str == "::":
+        return ipaddress.IPv6Network("::/0")
 
-    plen = mask_to_prefix_len(mask_val)
+    plen = mask_to_prefix_len(mask_val, max_prefix_len=128 if is_v6 else 32)
     if plen is None:
-        plen = 0 if dest_str == "0.0.0.0" else 32
+        plen = (0 if dest_str == "::" else 128) if is_v6 else (0 if dest_str == "0.0.0.0" else 32)
     try:
-        return ipaddress.IPv4Network(f"{dest_str}/{plen}", strict=False)
+        return ipaddress.ip_network(f"{dest_str}/{plen}", strict=False)
     except ValueError:
         return None
 
 
-def _parse_route_nexthop_and_interface(route: dict[str, Any]) -> tuple[ipaddress.IPv4Address | None, str | None]:
-    """Return `(nexthop_ipv4_or_None, explicit_interface_name_or_None)` from a static route dictionary."""
+def _parse_route_nexthop_and_interface(
+    route: dict[str, Any],
+) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address | None, str | None]:
+    """Return `(nexthop_ip_or_None, explicit_interface_name_or_None)` from a static route dictionary."""
     if_raw = (
         route.get("interface")
         or route.get("ifname")
@@ -517,6 +594,7 @@ def _parse_route_nexthop_and_interface(route: dict[str, Any]) -> tuple[ipaddress
     if isinstance(nh_raw, dict):
         nh_str = str(
             nh_raw.get("ipv4-address")
+            or nh_raw.get("ipv6-address")
             or nh_raw.get("ipaddr")
             or nh_raw.get("address")
             or nh_raw.get("gateway")
@@ -530,10 +608,10 @@ def _parse_route_nexthop_and_interface(route: dict[str, Any]) -> tuple[ipaddress
     elif isinstance(nh_raw, str):
         nh_str = nh_raw.strip()
 
-    nh_ip: ipaddress.IPv4Address | None = None
+    nh_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
     if nh_str:
         try:
-            nh_ip = ipaddress.IPv4Address(nh_str)
+            nh_ip = ipaddress.ip_address(nh_str)
         except ValueError:
             nh_ip = None
 

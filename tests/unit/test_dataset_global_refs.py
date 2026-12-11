@@ -24,15 +24,15 @@ def test_dataset_v120_global_refs_and_assignments() -> None:
     assert root == Path(DEFAULT_DATASET_DIR)
 
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == DATASET_VERSION == "1.2.0"
+    assert manifest["version"] == DATASET_VERSION == "1.3.0"
     assert manifest["counts"]["total_domains"] == 10
-    assert manifest["counts"]["total_assets"] == 341
-    assert manifest["counts"]["policy_enforcing_gateways"] == 315
+    assert manifest["counts"]["total_assets"] == 346
+    assert manifest["counts"]["policy_enforcing_gateways"] == 317
     assert manifest["counts"]["total_network_objects"] == 2951
     assert manifest["counts"]["total_service_objects"] == 210
     assert manifest["counts"]["total_access_rules"] == 1050
     assert manifest["counts"]["total_nat_rules"] == 120
-    assert manifest["counts"]["total_cli_targets"] == 325
+    assert manifest["counts"]["total_cli_targets"] == 327
 
     ga_payload = json.loads((root / "mds" / "show-global-assignments.json").read_text(encoding="utf-8"))
     assert ga_payload["total"] == len(USER_DOMAINS) == 9
@@ -126,12 +126,15 @@ def test_dataset_v120_global_refs_and_assignments() -> None:
                 assert (root / "tasks" / f"{obj['name']}__vs_none.json").is_file()
             elif obj_type == "CpmiVsNetobj":
                 p_uid = str(obj.get("parent-uid") or (obj.get("vsx-gateway") or {}).get("uid") or "")
-                vs_parent_pairs.append((dom, p_uid))
                 host_name = host_name_by_uid[p_uid]
                 vsid = 12 if obj["name"] == "dc-vs-tier2-app" else int(obj["vsid"])
                 vs_entries_by_host.setdefault(host_name, []).append((vsid, str(obj["name"])))
-                assert (root / "cli" / f"{host_name}__vs_{vsid}.txt").is_file()
-                assert (root / "tasks" / f"{host_name}__vs_{vsid}.json").is_file()
+                if vsid == 500 and not obj.get("ipv4-address") and not obj.get("ipv6-address"):
+                    assert not (root / "cli" / f"{host_name}__vs_{vsid}.txt").is_file()
+                else:
+                    vs_parent_pairs.append((dom, p_uid))
+                    assert (root / "cli" / f"{host_name}__vs_{vsid}.txt").is_file()
+                    assert (root / "tasks" / f"{host_name}__vs_{vsid}.json").is_file()
 
         if dom in USER_DOMAINS:
             gw_types = {str(obj.get("type") or "") for obj in gws_payload["objects"]}

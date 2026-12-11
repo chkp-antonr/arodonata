@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 
 from arodonata.core.context import shielded_best_effort
@@ -121,6 +122,18 @@ async def _execute_ssh_gateway_cli(
             raw_res = await gateway_cli(target, script)
 
         if isinstance(raw_res, str):
+            if VSX_BUNDLE_START_MARKER in raw_res:
+                return (
+                    GatewayCliResult(
+                        success=True,
+                        stdout=raw_res,
+                        stderr="",
+                        exit_code=0,
+                        executor="ssh",
+                        bundle_stdout=raw_res,
+                    ),
+                    None,
+                )
             has_vs_err = "_vs_error=" in raw_res
             missing_vsid_res = bool(
                 target.vs_name
@@ -161,6 +174,20 @@ async def _execute_ssh_gateway_cli(
             )
 
         if isinstance(raw_res, GatewayCliResult):
+            if raw_res.success and VSX_BUNDLE_START_MARKER in raw_res.stdout:
+                return (
+                    GatewayCliResult(
+                        success=True,
+                        stdout=raw_res.stdout,
+                        stderr=raw_res.stderr,
+                        exit_code=raw_res.exit_code,
+                        executor=raw_res.executor or "ssh",
+                        error_code=raw_res.error_code,
+                        error_message=raw_res.error_message,
+                        bundle_stdout=raw_res.bundle_stdout or raw_res.stdout,
+                    ),
+                    None,
+                )
             if "_vs_error=" in raw_res.stdout and raw_res.success:
                 return (
                     GatewayCliResult(
@@ -592,22 +619,45 @@ async def execute_gateway_cli(
     auto_mode_resolver: AutoScriptModeResolver | None = None,
     preclaimed_auto_probe: bool = False,
     known_sids: Sequence[str] | None = None,
+    ssh_semaphore: asyncio.Semaphore | None = None,
+    cprid_semaphore: asyncio.Semaphore | None = None,
 ) -> GatewayCliResult:
     """Execute `script` on `target` via injected `gateway_cli` (SSH) with optional `cprid` `run-script` fallback."""
     ssh_error: str | None = None
     merged_sids = _merge_known_sids(target.mgmt_name, known_sids)
     if gateway_cli is not None:
-        ssh_result, ssh_error = await _execute_ssh_gateway_cli(
-            target,
-            script,
-            gateway_cli=gateway_cli,
-            fallback_to_cprid=fallback_to_cprid,
-            timeout=timeout,
-        )
+        if ssh_semaphore is not None:
+            async with ssh_semaphore:
+                ssh_result, ssh_error = await _execute_ssh_gateway_cli(
+                    target,
+                    script,
+                    gateway_cli=gateway_cli,
+                    fallback_to_cprid=fallback_to_cprid,
+                    timeout=timeout,
+                )
+        else:
+            ssh_result, ssh_error = await _execute_ssh_gateway_cli(
+                target,
+                script,
+                gateway_cli=gateway_cli,
+                fallback_to_cprid=fallback_to_cprid,
+                timeout=timeout,
+            )
         if ssh_result is not None:
             return _finalize_cli_result(ssh_result, known_sids=merged_sids)
 
     async def _run_inline() -> GatewayCliResult:
+        if cprid_semaphore is not None:
+            async with cprid_semaphore:
+                return await _run_inline_cprid(
+                    target,
+                    script,
+                    api=api,
+                    timeout=timeout,
+                    cprid_session_getter=cprid_session_getter,
+                    ssh_error=ssh_error,
+                    known_sids=merged_sids,
+                )
         return await _run_inline_cprid(
             target,
             script,
@@ -619,6 +669,20 @@ async def execute_gateway_cli(
         )
 
     async def _run_repo() -> GatewayCliResult:
+        if cprid_semaphore is not None:
+            async with cprid_semaphore:
+                return await _run_repository_cprid(
+                    target,
+                    api=api,
+                    timeout=timeout,
+                    cprid_session_getter=cprid_session_getter,
+                    repository_script_name=repository_script_name,
+                    repository_script_args_fn=repository_script_args_fn,
+                    max_routes=max_routes,
+                    script_service=script_service,
+                    ssh_error=ssh_error,
+                    known_sids=merged_sids,
+                )
         return await _run_repository_cprid(
             target,
             api=api,

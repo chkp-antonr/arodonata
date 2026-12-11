@@ -101,6 +101,16 @@
           "uid": "uid-dc-spine-core-cluster",
           "name": "dc-spine-core-cluster",
           "type": "CpmiGatewayCluster"
+        },
+        {
+          "uid": "uid-dc-spine-dls",
+          "name": "dc-spine-dls",
+          "type": "checkpoint-host"
+        },
+        {
+          "uid": "uid-gw-slot-db-seg-vs-vault-01",
+          "name": "dc-vsx-chassis-01_db-seg-vs-vault-01",
+          "type": "vs_slot_obj"
         }
       ],
       "access-layers": [
@@ -215,6 +225,16 @@
           "uid": "uid-dc-spine-core-cluster",
           "name": "dc-spine-core-cluster",
           "type": "CpmiGatewayCluster"
+        },
+        {
+          "uid": "uid-dc-spine-dls",
+          "name": "dc-spine-dls",
+          "type": "checkpoint-host"
+        },
+        {
+          "uid": "uid-gw-slot-db-seg-vs-vault-01",
+          "name": "dc-vsx-chassis-01_db-seg-vs-vault-01",
+          "type": "vs_slot_obj"
         }
       ],
       "access-layers": [

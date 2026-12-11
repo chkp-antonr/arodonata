@@ -1,6 +1,6 @@
 # Arodonata v2 — Capabilities, DB Schema, MCP Surface & Canonical OpenSpec Specifications
 
-This bundle combines the Downstream Integration Guide (`docs/CAPABILITIES.md`), the complete 18-table SQLModel database schema (`docs/architecture/database-schema.md` + `src/arodonata/adapters/storage/tables.py`), the consolidated MCP Server specification (`docs/mcp/index.md`), and all 13 canonical OpenSpec capability specifications (`openspec/specs/*/spec.md`).
+This bundle combines the Downstream Integration Guide (`docs/CAPABILITIES.md`), the complete 18-table SQLModel database schema (`docs/architecture/database-schema.md` + `src/arodonata/adapters/storage/tables.py`), the consolidated MCP Server specification (`docs/mcp/index.md`), and all 14 canonical OpenSpec capability specifications (`openspec/specs/*/spec.md`).
 
 
 ---
@@ -46,6 +46,7 @@ In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, 
 | **Declarative CPCRUD** | `arodonata.cpcrud` | `CPCRUDService`, `Plan`, `ApplyReport`, `NamingPrefixes`, `StagedSessionInfo` | `checkpoint_ops_schema.json` |
 | **Evidence & Reports** | `arodonata.reports` | `collect_change_report`, `render_change_report`, `build_change_report` | `SessionScope`, `RangeScope`, `RenderOptions` |
 | **MCP Integration** | `arodonata.mcp` | `create_mcp_server`, `create_asgi_app`, `ArodonataMCPSettings` | `ARODONATA_MCP_*` env vars |
+| **Unified Gateway Exec & SSH** | `arodonata.core.services.gateway_exec`, `arodonata.adapters.ssh` | `GatewayExecutionService`, `GatewayCommandBundle`, `GatewayExecutionOutcome`, `AsyncSshGatewayCliAdapter` | `ARODONATA_GATEWAY_SSH_*`, `ARODONATA_GATEWAY_GEXEC_TIMEOUT` |
 
 ---
 
@@ -126,6 +127,10 @@ await client.publish_staged_session(mgmt, "Domain4", session_uid=staged_uid)
 - **Idempotent provisioning (`WriteSession`)**: `ensure_repository_script` normalizes line endings (`\r\n` -> `\n`), short-circuits with `action="unchanged"` and zero publishes when the script body (and any explicitly supplied `comments`/`color`/`tags`) already matches, and otherwise creates/updates inside an isolated `WriteSession` (or reuses an active matching `WriteSession`) without polluting `SessionOverlay`.
 - **Execution (`script-type="repository"`)**: `run_repository_script(mgmt_name, script_name_or_uid, targets, *, domain=None, args=None, ...)` forwards caller `args` verbatim (`str`) or space-joined (`Sequence[str]`) over a dedicated non-read-only session (without `publish` or `discard`) and Base64-decodes per-target `show-task` results into `RepositoryScriptExecutionOutcome`, mapping missing scripts or insufficient permissions to `RepositoryScriptNotFoundError` / `RepositoryScriptPermissionError`.
 - **Route collection consumer**: `TopologyService.collect_gateway_routes()` consumes this layer when `cprid_script_mode` is `"repository"` or `"auto"`, defaulting to `"inline"` for backward compatibility and providing `check_route_collection_script` / `ensure_route_collection_script`.
+
+### 3.6 Unified Gateway Command Execution & Async SSH
+
+`GatewayExecutionService` (`client.collect_gateway_commands`, `client.run_gateway_script`, `client.compile_gateway_command_bundle`) compiles multi-command `GatewayCommandBundle` specs into zero-argument self-detecting bash scripts (`vsenv.sh` + `gexec -x <timeout>` + Base64 inner payloads) and cascades transports cleanly (`ssh` via optional `arodonata[ssh]` `AsyncSshGatewayCliAdapter`, custom `GatewayTransportPort` via `client.set_gateway_transport()`, or Management API `cprid`), with independent SSH/CPRID concurrency semaphores, cross-domain VSX/SMO coalescing, SGM deduplication (`dedupe_sgms=True`), non-SIC/raw SSH target support, and offline `mgmt_cli` bootstrap generation (`build_mgmt_cli_bootstrap_script`, `build_mgmt_cli_cleanup_script`).
 
 
 ---
@@ -1246,7 +1251,7 @@ class ThreatRuleRecord(SQLModel, table=True):
 
 
 class GatewayTopologyRecord(SQLModel, table=True):
-    """Cached pre-expanded IPv4 topology interval behind a gateway interface in `arodonata_gateway_topology`."""
+    """Cached pre-expanded IPv4/IPv6 topology interval behind a gateway interface in `arodonata_gateway_topology`."""
 
     __tablename__ = "arodonata_gateway_topology"
 
@@ -1259,19 +1264,26 @@ class GatewayTopologyRecord(SQLModel, table=True):
     gateway_name: str = Field(index=True)
     gateway_type: str = Field(default="simple-gateway")
     interface_name: str = Field(index=True)
+    ip_version: int = Field(default=4, index=True)
     interface_ipv4: str | None = Field(default=None)
     interface_mask_length: int | None = Field(default=None)
+    interface_ipv6: str | None = Field(default=None)
+    interface_ipv6_mask_length: int | None = Field(default=None)
     topology_zone: str = Field(default="internal", index=True)
     leads_to_dmz: bool = Field(default=False)
     anti_spoofing_mode: str = Field(default="unknown")
     source_type: str = Field(default="interface_connected", index=True)
     source_ref: str = Field(default="")
     cidr_or_range: str = Field(default="")
-    ip_first_int: int = Field(
-        sa_column=Column(BigInteger, nullable=False, index=True),
+    ip_first_hex: str = Field(default="", index=True)
+    ip_last_hex: str = Field(default="", index=True)
+    ip_first_int: int | None = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True, index=True),
     )
-    ip_last_int: int = Field(
-        sa_column=Column(BigInteger, nullable=False, index=True),
+    ip_last_int: int | None = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True, index=True),
     )
     prefix_len: int = Field(default=32)
     updated_at: datetime = Field(
@@ -1309,7 +1321,7 @@ class TopologyAnnotationRecord(SQLModel, table=True):
 
 
 class TopologyNetworkExclusionRecord(SQLModel, table=True):
-    """Persistent global or per-gateway IPv4 network exclusion in `arodonata_topology_network_exclusions`."""
+    """Persistent global or per-gateway IPv4/IPv6 network exclusion in `arodonata_topology_network_exclusions`."""
 
     __tablename__ = "arodonata_topology_network_exclusions"
 
@@ -1319,9 +1331,12 @@ class TopologyNetworkExclusionRecord(SQLModel, table=True):
     domain_name: str = Field(default="*", index=True)
     gateway_uid: str = Field(default="*", index=True)
     gateway_name: str = Field(default="", index=True)
+    ip_version: int = Field(default=4, index=True)
     cidr_or_range: str = Field(index=True)
-    ip_first_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
-    ip_last_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
+    ip_first_hex: str = Field(default="", index=True)
+    ip_last_hex: str = Field(default="", index=True)
+    ip_first_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
+    ip_last_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
     enabled: bool = Field(default=True, index=True)
     comment: str = Field(default="")
     updated_at: datetime = Field(
@@ -2477,6 +2492,34 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 - **WHEN** the reader loads package layers, layers, sections, and rules
 - **THEN** all `SELECT` statements SHALL run within one consistent snapshot transaction (`REPEATABLE READ` read-only on PostgreSQL / explicit `BEGIN` on SQLite) so mixed old/new rulebase snapshots cannot be returned
 
+### Requirement: ElasticXL Platform, Virtual Switch and Log Server Roles, CPVersion Normalization, and `vs_slot_obj` Linking
+
+**ID**: REQ-CACHE-029\
+**Intent**: Align asset role/platform classification, nested MDS version parsing, and cross-domain VSX slot linking with observed R81.20–R82.20 Check Point API payloads.\
+**Non-goals**: Live gateway SSH/CPRID route collection target selection (`REQ-TOPO-033`).
+
+`Asset` normalization and classification SHALL map `hardware="ElasticXL"` to `platform_family="elasticxl"`, classify Domain Log Servers (`logging-and-status=True`, `network-policy-management=False`, even if `secondary=True`) as `asset_role="log_server"`, mark L2-only VSX Virtual Switches as `asset_role="virtual_switch"` (`is_policy_target=False`), unwrap nested `CPVersion` dicts, and correlate standalone `vs_slot_obj` assets across domains in `VSXRelationshipManager`.
+
+#### Scenario: SCN-CACHE-029-1 — ElasticXL Platform, Domain Log Server Role, and CPVersion Dict Extraction
+
+- **GIVEN** raw Check Point responses containing an ElasticXL gateway (`hardware="ElasticXL"`), a Domain Log Server (`logging-and-status=True`, `secondary=True`, `network-policy-management=False`), and an MDS object whose `version` field is a nested `CPVersion` dict (`{"name": "R82.20", "display-name": "R82.20", "type": "CPVersion"}`)
+- **WHEN** `Asset.from_cp_dict()` normalizes and classifies those objects
+- **THEN** the ElasticXL asset SHALL receive `platform_family="elasticxl"`
+- **AND** the Domain Log Server SHALL receive `asset_role="log_server"` (not `"management_server"`), and the MDS `version` SHALL normalize to `"R82.20"`
+
+#### Scenario: SCN-CACHE-029-2 — Virtual Switch Non-Policy-Target Classification
+
+- **GIVEN** a Legacy VSX Virtual Switch (`CpmiVsClusterNetobj` or `CpmiVsNetobj`) with `ipv4-address=None`, `ipv6-address=None`, and empty `network-security-blades={}`
+- **WHEN** `Asset` classification runs
+- **THEN** the asset SHALL receive `asset_role="virtual_switch"`, `is_policy_target=False`, and `is_execution_target=False`
+
+#### Scenario: SCN-CACHE-029-3 — Cross-Domain `vs_slot_obj` Asset Correlation
+
+- **GIVEN** a cross-domain Virtual System (`CpmiVsClusterNetobj` with `parent_asset_id=None` in `Dom-App`) and a corresponding standalone `vs_slot_obj` asset linked to the parent VSX chassis in `Dom-Core`
+- **WHEN** `VSXRelationshipManager.reconcile_cross_domain()` reconciles cached assets across domains for that management server
+- **THEN** the cross-domain Virtual System SHALL receive the parent VSX chassis's `parent_uid`, `parent_name`, `parent_id`, and `parent_asset_id`
+- **AND** the `vs_slot_obj` stub SHALL remain excluded from `is_policy_target=True`
+
 
 ---
 
@@ -3264,6 +3307,27 @@ Top-level `import arodonata` MUST succeed in base installations lacking the opti
 - **THEN** `encode()` SHALL emit a single valid JSON `data:` line without splitting on `U+2028`/`U+2029`/`U+0085`
 - **AND** non-JSON fallback values SHALL pass through `redact_sid()` before appearing in the SSE frame
 
+### Requirement: Additive Gateway Execution Facade and Lazy Optional SSH Package Exports
+
+**ID**: REQ-CLIENT-024\
+**Intent**: Expose unified gateway execution and bundle lifecycle methods on `ArodonataClient` while keeping base SDK imports lightweight when `arodonata[ssh]` is not installed.\
+**Non-goals**: Replacing existing `collect_gateway_routes()` or `ScriptRepositoryService` facade signatures (`REQ-CLIENT-001`..`REQ-CLIENT-023`).
+
+`ArodonataClient` SHALL expose additive gateway-execution facade methods (`collect_gateway_commands`, `run_gateway_script`, `compile_gateway_command_bundle`, `check/ensure/delete_command_bundle_script`, `build_mgmt_cli_bootstrap/cleanup_script`, `set_gateway_transport`) without altering legacy signatures; `import arodonata` MUST succeed without `arodonata[ssh]` and raise `ImportError` mentioning `arodonata[ssh]` when constructing `AsyncSshGatewayCliAdapter` without `asyncssh`.
+
+#### Scenario: SCN-CLIENT-024-1 — ArodonataClient delegates gateway execution and bundle lifecycle without breaking legacy facades
+
+- **GIVEN** an initialized `ArodonataClient` with configured or mock transports
+- **WHEN** a caller invokes `collect_gateway_commands()`, `run_gateway_script()`, `compile_gateway_command_bundle()`, `check_command_bundle_script()`, `ensure_command_bundle_script()`, `delete_command_bundle_script()`, or `build_mgmt_cli_bootstrap_script()`
+- **THEN** each method SHALL delegate cleanly to the unified execution service and return typed outcomes without altering existing `collect_gateway_routes()` or repository-script facade behavior
+
+#### Scenario: SCN-CLIENT-024-2 — Base package import succeeds without asyncssh and fails clearly when SSH adapter is requested
+
+- **GIVEN** a base `arodonata` environment where `asyncssh` is absent
+- **WHEN** caller code runs `import arodonata` and uses non-SSH client operations vs. instantiating `AsyncSshGatewayCliAdapter`
+- **THEN** `import arodonata` SHALL succeed without `ModuleNotFoundError`
+- **AND** instantiating `AsyncSshGatewayCliAdapter` without `asyncssh` SHALL raise `ImportError` instructing installation of `arodonata[ssh]`
+
 
 ---
 
@@ -3569,6 +3633,27 @@ The system SHALL support hierarchical dotted-prefix span gating via `ARODONATA_T
 - **WHEN** read-only sessions are cached and reused across calls on the client instance
 - **THEN** `arodonata_sid_cache` database rows SHALL NOT be written when `persist_sid_cache=False` while in-process read-only SID reuse and logout remain operational
 - **AND** `AuthContext.identity_key` SHALL incorporate the configured installation key when present
+
+### Requirement: Gateway Execution Concurrency, gexec Timeout, and Optional SSH Pool Configuration
+
+**ID**: REQ-CONFIG-015\
+**Intent**: Provide validated configuration knobs for independent SSH/CPRID concurrency, pooled SSH connections, host-key policy, and `gexec` timeouts with strict secret masking.\
+**Non-goals**: Implicitly loading `.env` files (`REQ-CONFIG-001`) or altering `route_collect_concurrency` defaults (`REQ-CONFIG-001`).
+
+`ArodonataSettings` SHALL expose and validate `gateway_ssh_concurrency` (default `10`, `1..64`), `gateway_cprid_concurrency` (default `0`, `0..16`), `gateway_ssh_connect_timeout` (default `10.0`), `gateway_ssh_pool_idle_ttl` (default `300.0`), `gateway_gexec_timeout` (default `30`, `5..600`), and optional SSH credential/host-key settings with `ARODONATA_*` aliases and `SecretStr` masking.
+
+#### Scenario: SCN-CONFIG-015-1 — Gateway execution and SSH settings resolve defaults, env overrides, and bounds validation
+
+- **GIVEN** default environment vs. `ARODONATA_GATEWAY_SSH_CONCURRENCY="16"`, `ARODONATA_GATEWAY_CPRID_CONCURRENCY="3"`, `ARODONATA_GATEWAY_GEXEC_TIMEOUT="45"`, and `ARODONATA_GATEWAY_SSH_HOST_KEY_POLICY="strict"`
+- **WHEN** `ArodonataSettings()` is instantiated
+- **THEN** defaults SHALL resolve to `gateway_ssh_concurrency == 10`, `gateway_cprid_concurrency == 0` (deferring to `route_collect_concurrency`), `gateway_gexec_timeout == 30`, `gateway_ssh_connect_timeout == 10.0`, `gateway_ssh_pool_idle_ttl == 300.0`, and `gateway_ssh_port == 22`
+- **AND** out-of-range concurrency or timeout values SHALL fail immediately with `pydantic.ValidationError`
+
+#### Scenario: SCN-CONFIG-015-2 — SSH password and passphrase SecretStr fields remain masked in all serialization outputs
+
+- **GIVEN** `ArodonataSettings` configured with `gateway_ssh_password` and `gateway_ssh_passphrase`
+- **WHEN** `repr(settings)`, `settings.model_dump()`, or `settings.model_dump_json()` is invoked (directly or inside a nesting model)
+- **THEN** neither plaintext SSH secret SHALL appear in Python dicts, JSON strings, or `repr()` output
 
 
 ---
@@ -4431,6 +4516,189 @@ CPCRUD `check_where_used` SHALL isolate rule-deletion overlays by UID and `(rule
 
 ---
 
+### OpenSpec Capability: `gateway-execution` (`openspec/specs/gateway-execution/spec.md`)
+
+# gateway-execution Specification
+
+## Purpose
+
+Provide a unified, transport-pluggable gateway CLI and script execution engine supporting zero-argument declarative bundles, Scalable Platform multi-SGM execution, pooled SSH, and Read-Only CPRID fallback.
+
+## Requirements
+
+### Requirement: Declarative Command Bundle Specification and Zero-Argument Script Compilation
+
+**ID**: REQ-GWEXEC-001\
+**Intent**: Allow downstream applications to declare gateway CLI commands once and compile them into safe, deterministic, zero-argument scripts.\
+**Non-goals**: Parsing vendor-specific output semantics such as routing tables or PQC certificates (`REQ-TOPO-031`).
+
+`compile_gateway_command_bundle()` SHALL compile `GatewayCommandBundle` definitions into deterministic, zero-argument bash scripts that source `CP.sh` and `vsenv.sh`, switch L3 VS contexts outside pipeline subshells (restoring `vsenv 0` on `EXIT` and skipping `VSID 500`), pass `</dev/null` to `clish`/`gclish`, emit delimited section markers, and raise `ValidationError` on blank or unsafe names/keys.
+
+#### Scenario: SCN-GWEXEC-001-1 — Zero-argument deterministic bundle compilation across VSX and VSNext
+
+- **GIVEN** a `GatewayCommandBundle` containing `bash`, `clish`, `gclish`, and `gexec` commands with `vs_scope="all"`
+- **WHEN** `compile_gateway_command_bundle()` compiles the bundle twice
+- **THEN** both outputs SHALL be byte-identical zero-argument bash scripts (`$# == 0`, no `eval "$1"`), sourcing `/etc/profile.d/CP.sh` and `/etc/profile.d/vsenv.sh`
+- **AND** the script SHALL iterate L3 VSs outside pipeline subshells, skip `VSID 500` / Virtual Switches, verify `CTX%05d` in `$FWDIR`, restore `vsenv 0` via `EXIT` trap, and pass `</dev/null` to `clish`/`gclish`
+
+#### Scenario: SCN-GWEXEC-001-2 — Invalid bundle names, command keys, or empty command sets fail validation
+
+- **GIVEN** a `GatewayCommandBundle` with an empty `commands` mapping, a blank or shell-unsafe `name`, or a command key containing whitespace or control characters
+- **WHEN** `GatewayCommandBundle` or `compile_gateway_command_bundle()` validates the definition
+- **THEN** validation SHALL fail immediately with `ValidationError`
+
+### Requirement: Scalable Platform Multi-SGM Fan-Out and Default Down-Member Inclusion
+
+**ID**: REQ-GWEXEC-002\
+**Intent**: Collect consistent per-SGM and global Security Group views on Maestro and ElasticXL without quoting or lock races, while reaching PNOTE-down SGMs with live OS/Sync.\
+**Non-goals**: Modifying `arodonata-collect-routes-v1` repository script markers (`REQ-TOPO-030`).
+
+When executing commands with `sgm_scope="all_sgms"` or `shell="gexec"` on Scalable Platforms, the compiled script SHALL execute via `gexec [-a] -x <timeout> -c "echo <b64> | base64 -d | bash" </dev/null` with remote `vsenv` switching and `[<sgm_id>]` line-prefix parsing, defaulting `include_down_sgms=True` (`-a`) and falling back to `"local"` on non-scalable hosts, while `sgm_scope="global"` SHALL run via `gclish` under `sgm_id="global"`.
+
+#### Scenario: SCN-GWEXEC-002-1 — Multi-SGM Base64 gexec fan-out includes PNOTE-down SGMs by default
+
+- **GIVEN** an ElasticXL or Maestro cluster with `include_down_sgms=True` (default) where member `1_01` is `Inactive` (`DOWN`) with reachable OS/Sync and `1_02` and `2_01` are `Active`
+- **WHEN** a bundle with `sgm_scope="all_sgms"` compiles and executes across VS contexts
+- **THEN** the script SHALL invoke `gexec -a -x <timeout>` with a Base64-encoded inner script switching `vsenv` remotely inside each SGM
+- **AND** the parser SHALL demultiplex `[1_01]`, `[1_02]`, and `[2_01]` line prefixes cleanly into separate SGM entries
+
+#### Scenario: SCN-GWEXEC-002-2 — Opting out of down SGMs omits -a and non-scalable hosts fall back to local
+
+- **GIVEN** `include_down_sgms=False` on a Scalable Platform OR a standalone Gaia gateway lacking `gexec`
+- **WHEN** a command with `sgm_scope="all_sgms"` compiles and executes
+- **THEN** `include_down_sgms=False` SHALL omit `-a` (`gexec -x <timeout>`) so only UP SGMs run
+- **AND** non-scalable hosts lacking `gexec` SHALL execute locally and record output under `sgm_id="local"`
+
+#### Scenario: SCN-GWEXEC-002-3 — Mixed global and per-SGM scopes in one bundle
+
+- **GIVEN** a bundle containing one command with `sgm_scope="global"` (`shell="clish"`) and another with `sgm_scope="all_sgms"` (`shell="clish"`)
+- **WHEN** the bundle runs on a Scalable Platform
+- **THEN** the `global` command SHALL execute via `gclish -c ... </dev/null` under `sgm_id="global"` while the `all_sgms` command records per-blade results under each `<sgm_id>`
+
+### Requirement: Hierarchical Execution Outcome, Optional SGM Deduplication, and Secret Redaction
+
+**ID**: REQ-GWEXEC-003\
+**Intent**: Return raw, structured, secret-free command outputs so downstream applications can parse and store inventory independently without losing per-SGM drift visibility.\
+**Non-goals**: Persisting raw command outputs in Arodonata SQL cache tables.
+
+Gateway command execution SHALL return a hierarchical `GatewayExecutionOutcome` organized by `node -> sgm_id -> vs -> command_key`, preserve all per-SGM records by default (`dedupe_sgms=False`), optionally collapse identical SGM outputs with `matching_sgm_ids` when `dedupe_sgms=True`, and scrub all active, cached, and SSH credentials across every text field via `redact_sid()`.
+
+#### Scenario: SCN-GWEXEC-003-1 — Per-SGM drift preserved verbatim by default
+
+- **GIVEN** a 3-SGM ElasticXL cluster where `1_01` and `1_02` have identical output and `2_01` has drifted parameters
+- **WHEN** `collect_gateway_commands()` completes with default `dedupe_sgms=False`
+- **THEN** the node result SHALL retain three distinct SGM entries (`1_01`, `1_02`, `2_01`) with per-VS and per-command `stdout`, `stderr`, `exit_code`, and `success`
+
+#### Scenario: SCN-GWEXEC-003-2 — Optional dedupe_sgms=True collapses identical SGM slices while keeping drift distinct
+
+- **GIVEN** per-SGM results where `1_01` and `1_02` have identical command outputs (ignoring host/export header lines when configured) and `2_01` differs
+- **WHEN** `dedupe_sgms=True` is requested
+- **THEN** `1_01` and `1_02` SHALL collapse into one entry listing `matching_sgm_ids=["1_01", "1_02"]` while `2_01` remains separate
+
+#### Scenario: SCN-GWEXEC-003-3 — Active SIDs, cached SIDs, and SSH secrets are scrubbed across all outcome fields
+
+- **GIVEN** active `WriteSession` SIDs, cached read-only SIDs, or SSH password/passphrase secrets present in command stdout, stderr, or transport error messages
+- **WHEN** `GatewayExecutionOutcome` or `GatewayCliResult` is assembled
+- **THEN** all text fields (`stdout`, `stderr`, `error_message`, `raw_stdout`) SHALL redact every sensitive token before returning or logging
+
+### Requirement: Unified Target Resolution, VSX/SMO Coalescing, and Non-SIC Host Guard
+
+**ID**: REQ-GWEXEC-004\
+**Intent**: Resolve Check Point policy, cluster, VSX, VSNext SMO, and non-SIC management/MHO hosts uniformly while preventing wasted connections or invalid CPRID calls.\
+**Non-goals**: Discovering unmanaged third-party network devices outside Check Point inventory or explicit targets.
+
+Unified target resolution SHALL map gateways, cluster members, cross-domain VSX parents, VSNext SMO chassis, and non-SIC hosts (excluding `virtual_switch`) into execution targets, coalesce multiple VS/VGW targets on one VSX/SMO chassis into a single execution across both SSH and CPRID repository transports, and disable CPRID fallback on non-SIC targets with `non_sic_requires_ssh` diagnostics.
+
+#### Scenario: SCN-GWEXEC-004-1 — VSX and VSNext targets coalesce into one execution per SMO chassis over both SSH and CPRID
+
+- **GIVEN** multiple Virtual Systems or VSNext Virtual Gateways (`vgw-app-exl`, `vgw-core-exl`) resolving to the same parent SMO chassis (`sgsin-vsn8220-78`)
+- **WHEN** `collect_gateway_commands()` executes over SSH or CPRID repository mode
+- **THEN** the orchestrator SHALL execute a single leader flight against the SMO chassis and slice per-VS results for all targeted Virtual Systems
+
+#### Scenario: SCN-GWEXEC-004-2 — Non-SIC hosts skip CPRID fallback and virtual switches are excluded
+
+- **GIVEN** a target set containing a `management_server`, `mds`, `log_server`, `maestro_orchestrator` (`mho`), an explicit raw SSH host, and a `virtual_switch` (`VSID 500`)
+- **WHEN** targets are resolved and executed without SSH connectivity
+- **THEN** `virtual_switch` SHALL be excluded, non-SIC targets SHALL NOT invoke `run-script` over CPRID, and failed non-SIC targets SHALL report `error_code="non_sic_requires_ssh"`
+
+### Requirement: Pluggable Transport Chain, Split Concurrency, and One-Time Script Execution
+
+**ID**: REQ-GWEXEC-005\
+**Intent**: Maximize SSH throughput without saturating MDS CPRID queues, keep transport ordering extensible for future Gaia API adapters, and support ad-hoc scripts cleanly.\
+**Non-goals**: Implementing a built-in HTTP Gaia API adapter in this change.
+
+Gateway execution SHALL support an ordered pluggable transport chain (default `["ssh", "cprid"]`, extensible via `GatewayTransportPort`) with independent SSH (`gateway_ssh_concurrency`) and CPRID (`gateway_cprid_concurrency`) semaphores, zero-arg CPRID `repository`/`inline`/`auto` fallback, and `run_gateway_script()` one-time execution with optional `wrap_vs_context=True`.
+
+#### Scenario: SCN-GWEXEC-005-1 — Independent SSH and CPRID semaphores avoid MDS API starvation
+
+- **GIVEN** `gateway_ssh_concurrency=10` and `gateway_cprid_concurrency=2` with targets falling back partially from SSH to CPRID
+- **WHEN** `collect_gateway_commands()` runs concurrently across all targets
+- **THEN** up to 10 SSH flights SHALL run concurrently without blocking on CPRID slots, while concurrent CPRID tasks per MDS stay capped at `2`
+
+#### Scenario: SCN-GWEXEC-005-2 — Pluggable GatewayTransportPort chain falls back cleanly across registered transports
+
+- **GIVEN** a custom `GatewayTransportPort` adapter registered in the transport chain alongside `"ssh"` and `"cprid"`
+- **WHEN** the primary transport fails or is unavailable and `fallback=True`
+- **THEN** the orchestrator SHALL fall back sequentially along the configured transport order and record `executor` on each target outcome
+
+#### Scenario: SCN-GWEXEC-005-3 — One-time run_gateway_script executes ad-hoc bash with optional VS wrapping
+
+- **GIVEN** an ad-hoc shell script passed to `run_gateway_script(..., wrap_vs_context=True)`
+- **WHEN** executed over SSH or `cprid` inline mode
+- **THEN** the script SHALL execute wrapped in `CP.sh`/`vsenv.sh` VS context switching without writing any entry to Check Point Script Repository
+
+### Requirement: Fixed Bundle Repository Script Lifecycle and Offline `mgmt_cli` Bootstrap
+
+**ID**: REQ-GWEXEC-006\
+**Intent**: Let RW administrators or offline tooling provision fixed zero-arg bundle scripts once so RO API key jobs can invoke CPRID fallback safely with zero arguments.\
+**Non-goals**: Prompting interactive UI sessions or persisting credentials to disk.
+
+`check_command_bundle_script()`, `ensure_command_bundle_script()`, and `delete_command_bundle_script()` SHALL inspect read-only, idempotently publish under RW credentials, and delete fixed `GatewayCommandBundle` repository scripts without implicit writes during collection, while `build_mgmt_cli_bootstrap_script()` and `build_mgmt_cli_cleanup_script()` SHALL generate safe Base64 `mgmt_cli -r true` shell scripts.
+
+#### Scenario: SCN-GWEXEC-006-1 — Strict read-only check/execution vs. idempotent RW ensure
+
+- **GIVEN** a `GatewayCommandBundle` named `"pqc-audit-v1"` that is missing or outdated in domain `"DomA"`
+- **WHEN** `check_command_bundle_script()` or `collect_gateway_commands(..., cprid_script_mode="repository")` runs with a Read-Only API key
+- **THEN** no WriteSession, `add-repository-script`, `set-repository-script`, or `publish` call SHALL occur
+- **AND** calling `ensure_command_bundle_script()` with RW credentials SHALL idempotently create/update and publish `"pqc-audit-v1"` (skipping writes when already matching)
+
+#### Scenario: SCN-GWEXEC-006-2 — Offline mgmt_cli bootstrap and cleanup scripts escape identifiers safely
+
+- **GIVEN** domain statuses for a `GatewayCommandBundle` (`missing`, `outdated`, `ok`)
+- **WHEN** `build_mgmt_cli_bootstrap_script()` and `build_mgmt_cli_cleanup_script()` generate `mgmt_cli -r true` shell scripts
+- **THEN** bootstrap scripts SHALL encode the compiled zero-arg body via `script-body-base64` only for `missing`/`outdated` domains with `shlex.quote` escaping
+- **AND** domain or management names containing control characters or newlines SHALL raise `ValidationError`
+
+### Requirement: Optional Pooled Async SSH Gateway CLI Adapter
+
+**ID**: REQ-GWEXEC-007\
+**Intent**: Provide fast, zero-MDS-load multiplexed SSH execution out of the box behind `arodonata[ssh]` with strict host-key verification and SMO failover resilience.\
+**Non-goals**: Supporting interactive `/etc/cli.sh` PTY login shells lacking `/bin/bash`.
+
+`AsyncSshGatewayCliAdapter` (`arodonata[ssh]`) SHALL maintain a pooled, multiplexed `asyncssh` connection pool per `(host, port, username)` executing over `/bin/bash` with idle TTL cleanup and deterministic `close()`, enforce pluggable `SshHostKeyVerifier` verification (`known_hosts`/`tofu`/`strict`) failing closed on mismatches, and evict broken pooled connections for one fresh retry on SMO VIP failover.
+
+#### Scenario: SCN-GWEXEC-007-1 — Connection pool reuses multiplexed SSH connections and disposes cleanly on close
+
+- **GIVEN** `AsyncSshGatewayCliAdapter` executing multiple commands against the same `(host, port, username)`
+- **WHEN** commands run sequentially or concurrently and `await adapter.close()` is later called
+- **THEN** the adapter SHALL establish a single underlying SSH connection reused across channels until idle TTL expiry
+- **AND** `close()` SHALL close all pooled connections deterministically
+
+#### Scenario: SCN-GWEXEC-007-2 — Host-key verification fails closed on mismatch or untrusted strict host
+
+- **GIVEN** a target presenting an altered host key under `tofu`/`known_hosts` or an unknown key under `strict`
+- **WHEN** `AsyncSshGatewayCliAdapter` probes or connects to the host
+- **THEN** connection SHALL fail closed with `ServerIdentityError` without executing remote commands or proceeding to CPRID fallback
+
+#### Scenario: SCN-GWEXEC-007-3 — Broken pooled connection triggers eviction and single fresh reconnect on SMO failover
+
+- **GIVEN** an active pooled SSH connection to an ElasticXL SMO VIP whose underlying peer failed over (`BrokenPipeError` / channel disconnect on reuse)
+- **WHEN** `AsyncSshGatewayCliAdapter` attempts to execute a command on that pooled connection
+- **THEN** the adapter SHALL evict the dead connection from the pool and retry once on a fresh SSH connection before reporting failure
+
+
+---
+
 ### OpenSpec Capability: `gateway-topology` (`openspec/specs/gateway-topology/spec.md`)
 
 # Gateway Topology and Candidate Matching Specification
@@ -5070,6 +5338,142 @@ Targeted `refresh_topology(collect_routes=True)` SHALL record domains with `fail
 - **THEN** unfiltered all-`None` deletion SHALL raise `ValidationError` unless `all=True` or `scope="global"` is explicitly passed, preserving the non-reseeded global default
 - **AND** `reconcile_gateway_topology()` SHALL forward `include_global=(domain == "Global")` to `collect_gateway_routes()` and align client/service defaults
 
+### Requirement: VSX Netns-Safe Bundle Execution, Environment Sourcing, and L3 VS CLISH Collection
+
+**ID**: REQ-TOPO-030\
+**Intent**: Ensure VSX and VSNext route collection switches network namespaces reliably in non-login shells and captures dynamic routing protocols per Virtual System.\
+**Non-goals**: Parsing Gaia route text formats (`REQ-TOPO-031`) or resolving VSX parent targets (`REQ-TOPO-033`).
+
+Generated gateway route-collection scripts SHALL source `/etc/profile.d/CP.sh` and `/etc/profile.d/vsenv.sh` when readable, switch Virtual Systems outside pipeline subshells around `vsenv`, restore `vsenv 0` on exit, capture IPv4 and IPv6 kernel routes, run `clish` IPv4/IPv6 route commands inside L3 VS contexts (`vsid > 0`, skipping Virtual Switches), and prefer `clish` over `gclish` on ElasticXL SMO.
+
+#### Scenario: SCN-TOPO-030-1 — Netns-Safe VS Iteration and Namespace Restoration
+
+- **GIVEN** a multi-VS Legacy VSX or VSNext gateway where `vsenv` invokes `vsset $$ $VSID` against the parent shell PID
+- **WHEN** the repository bundle script iterates Virtual System slices
+- **THEN** the loop SHALL execute `vsenv` in the main shell rather than a pipeline subshell so each VS slice captures its own network namespace routes
+- **AND** the script SHALL restore `vsenv 0` before exiting
+
+#### Scenario: SCN-TOPO-030-2 — Environment Sourcing in Non-Login SSH Shells
+
+- **GIVEN** a non-login SSH session (`bash -s`) where `/etc/profile.d/vsenv.sh` is not pre-loaded
+- **WHEN** any route-collection script checks `vsenv` availability or switches VS context
+- **THEN** the script SHALL source `/etc/profile.d/CP.sh` and `/etc/profile.d/vsenv.sh` when readable before invoking `command -v vsenv`
+- **AND** VSX detection SHALL succeed without falling back to non-VSX single-context collection
+
+#### Scenario: SCN-TOPO-030-3 — L3 Virtual System CLISH Collection and Virtual Switch Skipping
+
+- **GIVEN** a VSX or VSNext chassis with L3 Virtual Systems (`vsid > 0`) and a `Virtual Switch` context (such as `VSID 500`)
+- **WHEN** `TopologyService.collect_gateway_routes()` runs route collection on the chassis or ElasticXL SMO
+- **THEN** the script SHALL run `clish -c "show route"` and `clish -c "show ipv6 route"` inside each L3 VS context and prefer `clish` over `gclish` on ElasticXL SMO
+- **AND** `Virtual Switch` contexts SHALL remain skipped during CLI route collection
+
+### Requirement: Gaia `proto 7`, Multi-Version CLISH, and Non-Data Route Filtering
+
+**ID**: REQ-TOPO-031\
+**Intent**: Classify Gaia R81.20–R82.20 dynamic and static routes accurately while stripping non-data control-plane, sync, loopback, and VSX internal kernel subnets.\
+**Non-goals**: IPv6 database schema changes and LPM matching (`REQ-TOPO-032`).
+
+Live route parsing SHALL map Gaia Linux `proto 7` without misclassifying logical static routes as connected, prefer `clish` protocol tags (`S`, `O`, `O E`, `B`, `C`) over `ip route`, parse R81.20 (`via 0.0.0.0` as `nexthop=None`), R82+ (`cost None`, `active age`), wrapped comments/IPv6 BGP rows, and `gclish` SGM headers, and exclude loopbacks (`loop*`), sync/IPC/mgmt-switch interfaces, and VSX kernel-only internal subnets.
+
+#### Scenario: SCN-TOPO-031-1 — Gaia `proto 7` Mapping and CLISH Protocol Precedence
+
+- **GIVEN** combined `ip route` output containing `proto 7` routes (including logical static routes without `via`) alongside `clish` output (`S`, `O`, `O E`, `B`, `C`)
+- **WHEN** `TopologyService.collect_gateway_routes()` parses the route tables
+- **THEN** logical static `proto 7` routes without `via` SHALL normalize as `gaia_static_route` rather than `connected_route`
+- **AND** matching `clish` protocol classifications (`ospf_route`, `bgp_route`, `gaia_static_route`, `connected_route`) SHALL take precedence over generic `proto 7` fallback entries
+
+#### Scenario: SCN-TOPO-031-2 — Multi-Version CLISH, Wrapped BGP, and `gclish` Edge Cases
+
+- **GIVEN** live output across R81.20 (`age`, `via 0.0.0.0`), R82+ (`cost None`, `active age`), wrapped interface comment tokens (`Lic`), wrapped two-line IPv6 BGP peer rows, and `gclish` `1_01:`/`1_02:` SGM headers
+- **WHEN** the CLI route parsers process those outputs
+- **THEN** `via 0.0.0.0` logical static routes SHALL store `nexthop=None`, `cost None` BGP routes SHALL parse cleanly without failing, and wrapped comment lines SHALL NOT create spurious routes
+- **AND** `gclish` SGM headers (`1_01:`, `1_02:`) and two-line IPv6 BGP peer entries SHALL parse without parse failures or leaked errors
+
+#### Scenario: SCN-TOPO-031-3 — Non-Data Interface and Legacy VSX Internal Subnet Filtering
+
+- **GIVEN** route tables containing `loop00`, ElasticXL/VSNext/ClusterXL/VSX sync or IPC interfaces (`Sync`, `eth*-Sync`, `cpfifo_*`, `br500`, `wrpj*`, `(S)` sync flags), and Legacy VSX kernel-only subnets (`192.168.196.0/28`..`48/28`, `fd9a::1ffe::/112`) absent from `clish`
+- **WHEN** live routes are parsed into topology entries
+- **THEN** routes referencing loopback, sync, IPC, or `mgmt-switch` interfaces SHALL be excluded from L3 topology entries
+- **AND** Legacy VSX kernel-only internal cluster subnets absent from `clish` SHALL be excluded so they do not pollute L3 topology
+
+### Requirement: Dual-Stack IPv4/IPv6 Topology Persistence, Extraction, Exclusions, and Flow Matching
+
+**ID**: REQ-TOPO-032\
+**Intent**: Provide first-class IPv6 and dual-stack topology extraction, storage, exclusions, reconciliation, and candidate gateway prediction alongside IPv4.\
+**Non-goals**: Packet-level NAT64/NAT46 header rewriting simulation beyond IPv6 prefix visibility.
+
+`GatewayTopologyEntry`, `TopologyNetworkExclusion`, and SQL topology persistence SHALL support `ip_version` (`4` or `6`), IPv6 interface metadata, and portable 128-bit sortable hex bounds alongside nullable IPv4 integer bounds without 64-bit overflow, extract static and live IPv6 routes, isolate LPM, exclusions, and reconciliation by `ip_version`, and match IPv6, dual-stack IPv6, and NAT64 endpoints in `TopologyService.find_affected_gateways()`.
+
+#### Scenario: SCN-TOPO-032-1 — Portable 128-Bit IPv6 Persistence on SQLite and PostgreSQL
+
+- **GIVEN** IPv6 `GatewayTopologyEntry` and `TopologyNetworkExclusion` records whose 128-bit bounds exceed signed 64-bit `BIGINT` limits
+- **WHEN** entries are persisted and queried through SQL cache storage
+- **THEN** SQL records SHALL store `ip_version`, fixed-width sortable 128-bit hex bounds (`ip_first_hex`, `ip_last_hex`), and nullable IPv4 integer bounds without integer overflow
+- **AND** IPv6 intervals SHALL round-trip identically between Python models and SQL storage
+
+#### Scenario: SCN-TOPO-032-2 — Static and Live IPv6 Topology Extraction and Scoped Exclusions
+
+- **GIVEN** gateways with IPv6 interface subnets, IPv6 `specific` objects/groups, VSX IPv6 static routes, external `::/0` interfaces, live IPv6 routes, and `ip_version=6` exclusions
+- **WHEN** `TopologyService.refresh_gateway_topology()`, `collect_gateway_routes()`, and `reconcile_gateway_topology()` run
+- **THEN** static and live IPv6 prefixes SHALL be extracted, filtered by `ip_version=6` exclusions, and reconciled strictly within `ip_version=6`
+- **AND** `::/0` and `0.0.0.0/0` intervals SHALL remain isolated so IPv4 and IPv6 ranges never collide
+
+#### Scenario: SCN-TOPO-032-3 — IPv6, Dual-Stack IPv6, and NAT64 Flow Matching
+
+- **GIVEN** cached static and live IPv6 topology covering multi-hop paths, dual-stack IPv6 segments, and NAT64 IPv6 destination prefixes (such as `2001:db8:192:64::/96`)
+- **WHEN** `TopologyService.find_affected_gateways()` evaluates IPv6 source and destination flows
+- **THEN** the service SHALL return matching gateway candidates with accurate `src_interface`, `dst_interface`, and LPM confidence metadata
+- **AND** IPv4 topology intervals SHALL NOT satisfy or conflict with IPv6 queries
+
+### Requirement: Cross-Domain VSX Target Resolution, VSNext VGW Resilience, and Virtual Switch Exclusion
+
+**ID**: REQ-TOPO-033\
+**Intent**: Ensure CLI route collection reaches cross-domain VSX systems and VSNext Virtual Gateways cleanly while ignoring L2-only Virtual Switches.\
+**Non-goals**: Reclassifying `Asset` models in cache storage (`REQ-CACHE-029`).
+
+`TopologyService` route target resolution and collection SHALL resolve cross-domain Legacy VSX Virtual Systems to their parent VSX chassis members across domains, support VSNext Virtual Gateways whose SSH port 22 refuses connections via configured or discovered SMO chassis execution and `cprid` `run-script` fallback with clear diagnostics, and exclude `virtual_switch` assets from topology indexing and route collection.
+
+#### Scenario: SCN-TOPO-033-1 — Cross-Domain Legacy VSX CLI Target Resolution
+
+- **GIVEN** a Legacy VSX Virtual System managed in one domain (such as `Dom-App`) whose parent VSX chassis and members reside in another domain (such as `Dom-Core`)
+- **WHEN** `resolve_gateway_cli_targets()` or `TopologyService.collect_gateway_routes()` targets the cross-domain Virtual System
+- **THEN** CLI targets SHALL resolve to the physical VSX cluster members across domains rather than falling back to the unroutable Virtual System object
+
+#### Scenario: SCN-TOPO-033-2 — VSNext Virtual Gateway SSH Refusal Handling and Fallback
+
+- **GIVEN** a VSNext Virtual Gateway whose management IP refuses direct SSH port 22 connections because `sshd` runs only on its parent SMO chassis (`VS 0`)
+- **WHEN** `TopologyService.collect_gateway_routes()` collects routes for the Virtual Gateway
+- **THEN** collection SHALL execute via a configured or discovered parent SMO chassis context when available, or attempt `cprid` `run-script` fallback when `fallback_to_cprid=True`
+- **AND** when neither SMO mapping nor `cprid` succeeds, failure diagnostics SHALL surface an actionable VSNext SMO requirement error without leaking secrets
+
+#### Scenario: SCN-TOPO-033-3 — Virtual Switch Exclusion from Topology and Route Collection
+
+- **GIVEN** a Legacy VSX or VSNext `virtual_switch` asset (such as `vsw207`) in a domain inventory
+- **WHEN** `TopologyService.refresh_gateway_topology()` or `collect_gateway_routes()` runs for that domain
+- **THEN** the `virtual_switch` asset SHALL be excluded from policy-gateway topology extraction and live route collection targets
+
+### Requirement: Split SSH/CPRID Concurrency and SSH VSX/SMO Bundle Coalescing for Route Collection
+
+**ID**: REQ-TOPO-034\
+**Intent**: Ensure route collection achieves full SSH parallelism and single-session VSX/SMO coalescing without altering existing `arodonata-collect-routes-v1` markers or DI contracts.\
+**Non-goals**: Changing route text parsers (`REQ-TOPO-031`), `arodonata-collect-routes-v1` marker format (`REQ-TOPO-030`), or `GatewayCliPort` method signatures.
+
+`TopologyService.collect_gateway_routes()` SHALL enforce independent SSH vs. CPRID concurrency limits and coalesce multiple VS/VGW targets sharing a physical VSX or SMO chassis into a single SSH execution flight while preserving the `arodonata-collect-routes-v1` script contract and existing `GatewayCliPort`/`GatewayCliCallable` dependency injection.
+
+#### Scenario: SCN-TOPO-034-1 — Route collection enforces separate SSH and CPRID concurrency limits
+
+- **GIVEN** `gateway_ssh_concurrency=10` and `route_collect_concurrency=2` with mixed SSH-reachable gateways and CPRID-fallback gateways
+- **WHEN** `TopologyService.collect_gateway_routes()` executes across the fleet
+- **THEN** SSH targets SHALL execute up to `10` concurrent flights without blocking on CPRID's `2`-slot per-MDS limit
+- **AND** CPRID fallback targets SHALL remain bounded by `gateway_cprid_concurrency` / `route_collect_concurrency`
+
+#### Scenario: SCN-TOPO-034-2 — Multiple VS or VGW targets coalesce into a single SSH execution per SMO/VSX chassis
+
+- **GIVEN** multiple Virtual Systems or VSNext Virtual Gateways (`vgw-app-exl`, `vgw-core-exl`) hosted on one VSX or SMO chassis (`sgsin-vsn8220-78`) with an SSH `GatewayCliPort` active
+- **WHEN** `TopologyService.collect_gateway_routes()` runs against those targets
+- **THEN** only one SSH CLI execution SHALL be issued against the physical chassis and each VS target SHALL receive its sliced route table cleanly
+- **AND** legacy `arodonata-collect-routes-v1` repository scripts SHALL continue parsing without format changes
+
 
 ---
 
@@ -5645,6 +6049,33 @@ Continuous integration on `master_v2` pushes and pull requests SHALL run ruff li
 - **WHEN** CI workflow permissions, action references, and dependency installation commands are inspected
 - **THEN** `docs.yml` SHALL restrict workflow-level permissions to `contents: read` and grant `pages: write` / `id-token: write` only on `deploy`
 - **AND** both workflows SHALL pin `uses:` references to full 40-char commit SHAs and pass `--locked` to `uv sync`
+
+### Requirement: Live-Lab API and CLI Replay Fidelity and Example Domain Normalization
+
+**ID**: REQ-ITEST-028\
+**Intent**: Keep offline replay fixtures and SDK examples faithful to real R81.20–R82.20 Check Point platforms and environment variable conventions.\
+**Non-goals**: Requiring live Check Point lab connectivity for unit test suites (`REQ-ITEST-006`).
+
+The `arodonata.testing` dataset and `FileReplayApiMock` SHALL emulate live R81.20–R82.20 shapes (ElasticXL `simple-gateway`, unlinked VSNext VGWs, `vs_slot_obj`, Virtual Switch, `*_dls`, `CPVersion` dicts, member-only Sync, `show-global-domain` selector validation, and `proto 7`/R81.20/R82+/IPv6/`VSID 500`/kernel-noise CLI fixtures), and `examples/03_gateway_relationships.py` SHALL normalize `EXAMPLE_DOMAIN=""` to `None`.
+
+#### Scenario: SCN-ITEST-028-1 — Live-Lab Platform API Shapes in Replay Dataset
+
+- **GIVEN** the deterministic dataset generated by `arodonata.testing`
+- **WHEN** dataset fixtures are loaded or served via `FileReplayApiMock`
+- **THEN** the dataset SHALL include ElasticXL (`hardware="ElasticXL"`), unlinked VSNext VGWs, cross-domain `vs_slot_obj` records, a `Virtual Switch`, Domain Log Server (`*_dls`), `show-mdss` `CPVersion` dicts, and ClusterXL member-only Sync interfaces
+
+#### Scenario: SCN-ITEST-028-2 — Realistic CLI Outputs and `show-global-domain` Selector Validation
+
+- **GIVEN** `FileReplayApiMock` handling Management API and gateway CLI replay requests
+- **WHEN** `show-global-domain` is invoked with `{}` OR CLI route collection queries R81.20, R82+, VSX, ElasticXL, and VSNext targets
+- **THEN** `FileReplayApiMock` SHALL reject empty `show-global-domain` payloads matching Check Point MDS behavior
+- **AND** CLI fixtures SHALL emit realistic `proto 7`, R81.20 `via 0.0.0.0`, R82+ `cost None`, IPv6 routes, wrapped IPv6 BGP peers, `VSID 500`, and VSX kernel-only internal subnet lines
+
+#### Scenario: SCN-ITEST-028-3 — Empty `EXAMPLE_DOMAIN` Normalization in Example 03
+
+- **GIVEN** `EXAMPLE_DOMAIN=""` set in the environment or `.env.lib`
+- **WHEN** `examples/03_gateway_relationships.py` resolves `target_domain`
+- **THEN** an empty string SHALL normalize to `None` so `get_gateways(domain=None)` queries all cached domains instead of filtering by `domain=""`
 
 
 ---
@@ -6987,6 +7418,33 @@ Post-send login failures SHALL fail closed without CMA failover or credential re
 - **WHEN** keepalive or cleanup executes
 - **THEN** `keepalive_sid()` SHALL return `False` without evicting the cached SID row on local slot timeout or unsent transport errors
 - **AND** failed `shielded_best_effort`, `logout_sid`, or `SessionCleaner` `discard` calls SHALL log SID-redacted `WARNING` messages (skipping cleaner eviction on failed discard), while non-numeric `changes`/`locks` rows SHALL be treated safely as non-discardable rather than aborting cleanup
+
+### Requirement: HA Multi-MDS Peer Deduplication and Explicit `show-global-domain` Payload Contract
+
+**ID**: REQ-SESS-023\
+**Intent**: Prevent duplicate cached domain trees and 70-second Check Point login rate-limit bursts when both HA MDS peers are configured, while upholding the R82.20 `show-global-domain` parameter requirement.\
+**Non-goals**: Disabling explicit single-server queries (`mgmt_name=<peer>`) or modifying failover peer probing (`REQ-SESS-001`).
+
+When multiple configured management servers belong to the same MDS HA cluster (sharing `show-mdss` member IPs or identical domain UIDs and `active_ip`), unscoped multi-server operations (`mgmt_name=None`) SHALL deduplicate active domain ownership to each domain's active MDS owner when `ArodonataSettings.deduplicate_ha_mds_domains=True`, log a `WARNING`, and every `show-global-domain` request SHALL include an explicit `name` or `uid` selector rather than `{}`.
+
+#### Scenario: SCN-SESS-023-1 — HA MDS Peer Domain Deduplication Under Unscoped Multi-Server Sync
+
+- **GIVEN** two configured management servers (`mds6a`, `mds6b`) forming one MDS HA cluster whose domains share identical domain UIDs and `active_ip` values
+- **WHEN** domain discovery or unscoped multi-server sync (`mgmt_name=None`) runs with `deduplicate_ha_mds_domains=True`
+- **THEN** each domain SHALL be assigned once to the server matching its `active_mds_ip` (or deterministic primary fallback) without triggering redundant peer logins for the same domain
+- **AND** a `WARNING` message SHALL inform the operator about the deduplicated HA MDS configuration
+
+#### Scenario: SCN-SESS-023-2 — Independent MDS Isolation and Explicit `mgmt_name` Preservation
+
+- **GIVEN** two independent non-HA MDS servers OR an explicit call specifying `mgmt_name="mds6b"`
+- **WHEN** discovery or domain-scoped operations execute
+- **THEN** independent MDS servers SHALL remain isolated and explicit `mgmt_name` calls SHALL query the requested server directly
+
+#### Scenario: SCN-SESS-023-3 — Non-Empty Selector on `show-global-domain`
+
+- **GIVEN** global domain discovery executing against an MDS or R82.20 server that rejects empty `{}` `show-global-domain` payloads
+- **WHEN** `show-global-domain` is dispatched
+- **THEN** the payload SHALL always contain an explicit `name` or `uid` selector (such as `{"name": "Global", "details-level": "full"}`)
 
 
 ---

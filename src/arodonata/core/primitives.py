@@ -268,6 +268,11 @@ def prefix_len_to_mask(prefix_len: int | str | None) -> str | None:
     return ".".join(str((mask_int >> shift) & 0xFF) for shift in (24, 16, 8, 0))
 
 
+def ip_int_to_hex(val: int) -> str:
+    """Encode an IPv4 or IPv6 integer (`0..MAX_IPV6_INT`) as a 32-char zero-padded lowercase hex string."""
+    return f"{int(val):032x}"
+
+
 def effective_range_prefix_len(ip_first_int: int, ip_last_int: int, *, bits: int = 32) -> int:
     """Compute an effective specificity (`0..bits`) from an IPv4 or IPv6 integer interval span."""
     span = max(0, ip_last_int - ip_first_int)
@@ -480,6 +485,7 @@ __all__ = [
     "escape_markdown_code",
     "format_composite_id",
     "format_host_attr_for_url",
+    "ip_int_to_hex",
     "is_ip_literal",
     "is_readonly_command",
     "is_retryable_readonly_command",

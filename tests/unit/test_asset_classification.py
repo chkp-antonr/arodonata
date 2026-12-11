@@ -1237,3 +1237,165 @@ async def test_partial_vsx_reconciliation_race_safety_and_cluster_vs_exclusions(
     vsx_rows = {a.uid: a for a in await cache.get_assets("mds1", "VSX-Dom")}
     assert "vs-t1" in vsx_rows["vsx-gw-1"].virtual_system_uids  # Uncontested VSX-Dom row updated
     await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-029-1")
+def test_cache_029_elasticxl_dls_and_cpversion_normalization() -> None:
+    """SCN-CACHE-029-1: ElasticXL platform, *_dls log_server role with secondary=True, and CPVersion dict."""
+    exl_gw = Asset.from_cp_dict(
+        "mds1",
+        "Dom-Core",
+        {
+            "uid": "exl-1",
+            "name": "exl-smo-1",
+            "type": "simple-gateway",
+            "hardware": "ElasticXL",
+            "os-name": "Gaia",
+            "version": "R82.10",
+            "ipv4-address": "10.10.10.1",
+        },
+    )
+    assert exl_gw.platform_family == "elasticxl"
+    assert exl_gw.asset_role == "gateway"
+
+    dls_host = Asset.from_cp_dict(
+        "mds1",
+        "Dom-App",
+        {
+            "uid": "dls-1",
+            "name": "app_dls",
+            "type": "CpmiHostCkp",
+            "management-blades": {
+                "logging-and-status": True,
+                "secondary": True,
+                "network-policy-management": False,
+            },
+        },
+    )
+    assert dls_host.asset_role == "log_server"
+    assert dls_host.is_policy_target is False
+    assert dls_host.is_execution_target is True
+
+    # Secondary management server with network-policy-management=True still classifies as management_server
+    sec_mgmt = Asset.from_cp_dict(
+        "mds1",
+        "Dom-App",
+        {
+            "uid": "sec-mgmt-1",
+            "name": "sec_sms",
+            "type": "checkpoint-host",
+            "management-blades": {
+                "logging-and-status": True,
+                "secondary": True,
+                "network-policy-management": True,
+            },
+        },
+    )
+    assert sec_mgmt.asset_role == "management_server"
+
+    mds_obj = Asset.from_cp_dict(
+        "mds1",
+        "System Data",
+        {
+            "uid": "mds-6a",
+            "name": "mds6a",
+            "type": "mds",
+            "version": {"name": "R82.20", "display-name": "R82.20", "type": "CPVersion"},
+            "ipv4-address": "10.0.0.6",
+        },
+    )
+    assert mds_obj.version == "R82.20"
+    assert mds_obj.asset_role == "mds"
+
+
+@pytest.mark.spec("SCN-CACHE-029-2")
+def test_cache_029_virtual_switch_non_policy_target() -> None:
+    """SCN-CACHE-029-2: L2-only Legacy VSX Virtual Switch classifies as virtual_switch and is non-policy/exec target."""
+    vsw = Asset.from_cp_dict(
+        "mds1",
+        "Dom-Core",
+        {
+            "uid": "vsw-207",
+            "name": "vsw207",
+            "type": "CpmiVsClusterNetobj",
+            "ipv4-address": None,
+            "ipv6-address": None,
+            "network-security-blades": {},
+        },
+    )
+    assert vsw.asset_role == "virtual_switch"
+    assert vsw.is_policy_target is False
+    assert vsw.is_execution_target is False
+    assert is_policy_enforcing_gateway(vsw) is False
+
+    vsw_netobj = Asset.from_cp_dict(
+        "mds1",
+        "Dom-Core",
+        {
+            "uid": "vsw-208",
+            "name": "vsw208",
+            "type": "CpmiVsNetobj",
+            "ipv4-address": None,
+            "ipv6-address": None,
+            "network-security-blades": {},
+        },
+    )
+    assert vsw_netobj.asset_role == "virtual_switch"
+    assert vsw_netobj.is_policy_target is False
+    assert vsw_netobj.is_execution_target is False
+
+
+@pytest.mark.spec("SCN-CACHE-029-3")
+def test_cache_029_cross_domain_vs_slot_obj_correlation() -> None:
+    """SCN-CACHE-029-3: Standalone vs_slot_obj correlates cross-domain Virtual System to VSX chassis."""
+    vsx_chassis = Asset.from_cp_dict(
+        "mds1",
+        "Dom-Core",
+        {
+            "uid": "chassis-1",
+            "name": "vsx-core-cl",
+            "type": "vsx-cluster",
+            "ipv4-address": "10.1.0.10",
+        },
+    )
+    slot_stub = Asset.from_cp_dict(
+        "mds1",
+        "Dom-Core",
+        {
+            "uid": "slot-app-1",
+            "name": "vsx-core-cl_vs-app-1",
+            "type": "vs_slot_obj",
+            "parent_uid": "chassis-1",
+            "parent_name": "vsx-core-cl",
+            "vsid": 3,
+            "targetCustomer": {"name": "Dom-App"},
+        },
+    )
+    cross_vs = Asset.from_cp_dict(
+        "mds1",
+        "Dom-App",
+        {
+            "uid": "vs-app-1-uid",
+            "name": "vs-app-1",
+            "type": "CpmiVsClusterNetobj",
+            "ipv4-address": "10.20.0.1",
+            "network-security-blades": {"firewall": True},
+        },
+    )
+    assert cross_vs.parent_asset_id is None
+    assert slot_stub.is_policy_target is False
+
+    mgr = VSXRelationshipManager(api=None)  # type: ignore[arg-type]
+    modified = {a.uid: a for a in mgr.reconcile_cross_domain([vsx_chassis, slot_stub, cross_vs])}
+
+    assert "vs-app-1-uid" in modified
+    linked_vs = modified["vs-app-1-uid"]
+    assert linked_vs.parent_uid == "chassis-1"
+    assert linked_vs.parent_name == "vsx-core-cl"
+    assert linked_vs.parent_id == vsx_chassis.id
+    assert linked_vs.parent_asset_id == vsx_chassis.asset_id
+
+    assert "chassis-1" in modified
+    assert "vs-app-1-uid" in modified["chassis-1"].virtual_system_uids
+    assert "slot-app-1" not in modified["chassis-1"].virtual_system_uids
+    assert slot_stub.is_policy_target is False

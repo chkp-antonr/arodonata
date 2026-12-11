@@ -94,20 +94,25 @@ def populate_heterogeneous_mix(ctx: DatasetBuildContext) -> None:
                 f"default via 172.29.{d_i}.254 dev eth0 proto static",
                 f"10.{180 + d_i}.{cl_spec.base}.0/24 dev eth1 proto kernel scope link src {int_ip}",
             ]
-        m1 = {
+        m1: dict[str, Any] = {
             "uid": m1_uid,
             "name": cl_spec.m1_name,
             "type": "cluster-member",
             "ipv4-address": m1_ip,
             "cluster-uid": cl_uid,
         }
-        m2 = {
+        m2: dict[str, Any] = {
             "uid": m2_uid,
             "name": cl_spec.m2_name,
             "type": "cluster-member",
             "ipv4-address": m2_ip,
             "cluster-uid": cl_uid,
         }
+        member_routes = list(routes)
+        if cl_spec.name == "dc-spine-core-cluster":
+            m1["interfaces"] = [make_internal_if("eth3-Sync", "169.254.10.1")]
+            m2["interfaces"] = [make_internal_if("eth3-Sync", "169.254.10.2")]
+            member_routes.append("169.254.10.0/24 dev eth3-Sync proto kernel scope link")
         cl_obj = {
             "uid": cl_uid,
             "name": cl_spec.name,
@@ -120,8 +125,8 @@ def populate_heterogeneous_mix(ctx: DatasetBuildContext) -> None:
         ctx.add_gw(cl_spec.domain, cl_obj)
         ctx.add_gw(cl_spec.domain, m1)
         ctx.add_gw(cl_spec.domain, m2)
-        ctx.cli_outputs[(cl_spec.m1_name, None)] = make_cli_output(routes)
-        ctx.cli_outputs[(cl_spec.m2_name, None)] = make_cli_output(routes)
+        ctx.cli_outputs[(cl_spec.m1_name, None)] = make_cli_output(member_routes)
+        ctx.cli_outputs[(cl_spec.m2_name, None)] = make_cli_output(member_routes)
 
     extra_vsx_hosts: tuple[ExtraVsxHostSpec, ...] = (
         ExtraVsxHostSpec("Regional", "reg-vsx-hub-01", "172.29.2.50", 3),
@@ -258,8 +263,146 @@ def populate_heterogeneous_mix(ctx: DatasetBuildContext) -> None:
                 "targetCustomer": {"name": vs_spec.domain, "uid": f"uid-dom-{vs_spec.domain.lower()}"},
             },
         )
-        ctx.cli_outputs[(vs_spec.host_name, vs_spec.vsid)] = make_cli_output(vs_routes)
+        if vs_spec.host_name == "dc-pod-vsx-local-01" and vs_spec.vsid == 1:
+            vs_routes_with_noise = [
+                *vs_routes,
+                "192.168.196.0/28 dev wrpj0 proto kernel scope link src 192.168.196.1",
+                "10.199.0.0/24 dev br500 proto kernel scope link",
+                "192.0.2.0/30 dev cpfifo_0 proto kernel scope link",
+            ]
+            ctx.cli_outputs[(vs_spec.host_name, vs_spec.vsid)] = make_cli_output(
+                vs_routes_with_noise,
+                ipv6_ip_routes=["fd9a:1234:5678:1ffe::/112 dev eth1.1 proto kernel metric 256"],
+            )
+        else:
+            ctx.cli_outputs[(vs_spec.host_name, vs_spec.vsid)] = make_cli_output(vs_routes)
         ctx.append_vsx_stat(vs_spec.host_name, vs_spec.vsid, vs_spec.name)
+
+    # ElasticXL SMO gateway with R82+ clish cost None, proto 7, IPv6, and wrapped IPv6 BGP peer output
+    ctx.add_gw(
+        "DC_Pod",
+        {
+            "uid": "uid-dc-pod-exl-smo-01",
+            "name": "dc-pod-exl-smo-01",
+            "type": "simple-gateway",
+            "hardware": "ElasticXL",
+            "version": "R82.20",
+            "ipv4-address": "172.29.7.60",
+            "ipv6-address": "2001:db8:240::1",
+            "policy": {"access-policy-installed": True, "access-policy-name": DOMAIN_PKG_NAMES["DC_Pod"]},
+            "interfaces": [
+                {
+                    "name": "eth0",
+                    "ipv4-address": "172.29.7.60",
+                    "ipv4-mask-length": 24,
+                    "ipv6-address": "2001:db8:240::1",
+                    "ipv6-mask-length": 64,
+                    "topology": "external",
+                },
+                {
+                    **make_internal_if("eth1", "10.187.60.1"),
+                    "ipv6-address": "2001:db8:241::1",
+                    "ipv6-mask-length": 64,
+                },
+            ],
+        },
+    )
+    ctx.cli_outputs[("dc-pod-exl-smo-01", None)] = make_cli_output(
+        [
+            "default via 172.29.7.254 dev eth0 proto 7",
+            "10.187.60.0/24 dev eth1 proto kernel scope link src 10.187.60.1",
+        ],
+        [
+            "S* 0.0.0.0/0 via 172.29.7.254, eth0, cost None, age 120",
+            "C 10.187.60.0/24 is directly connected, eth1",
+        ],
+        ipv6_ip_routes=[
+            "default via 2001:db8:240::fe dev eth0 proto 7",
+            "2001:db8:241::/64 dev eth1 proto kernel metric 256",
+        ],
+        clish_ipv6_routes=[
+            "S ::/0 via 2001:db8:240::fe, eth0, cost None, age 120",
+            "C 2001:db8:241::/64 is directly connected, eth1",
+            "B 2001:db8:242::/48",
+            "    via 2001:db8:241::254, eth1, cost None, age 45",
+        ],
+    )
+
+    # Unlinked VSNext Virtual Gateway (`hardware="Open server"`) with R81.20 `via 0.0.0.0` + `proto 7` + IPv6
+    ctx.add_gw(
+        "DC_Pod",
+        {
+            "uid": "uid-dc-pod-vgw-exl-01",
+            "name": "dc-pod-vgw-exl-01",
+            "type": "simple-gateway",
+            "hardware": "Open server",
+            "version": "R82.20",
+            "ipv4-address": "172.29.7.61",
+            "policy": {"access-policy-installed": True, "access-policy-name": DOMAIN_PKG_NAMES["DC_Pod"]},
+            "interfaces": [
+                {"name": "eth0", "ipv4-address": "172.29.7.61", "ipv4-mask-length": 24, "topology": "external"},
+                {
+                    **make_internal_if("eth1", "10.187.61.1"),
+                    "ipv6-address": "2001:db8:243::1",
+                    "ipv6-mask-length": 64,
+                },
+            ],
+        },
+    )
+    ctx.cli_outputs[("dc-pod-vgw-exl-01", None)] = make_cli_output(
+        [
+            "default via 172.29.7.254 dev eth0 proto 7",
+            "10.187.61.0/24 dev eth1 proto kernel scope link src 10.187.61.1",
+        ],
+        [
+            "S 0.0.0.0/0 via 0.0.0.0, eth0, cost 0, age 90",
+            "C 10.187.61.0/24 is directly connected, eth1",
+        ],
+        ipv6_ip_routes=["2001:db8:243::/64 dev eth1 proto kernel metric 256"],
+        clish_ipv6_routes=["C 2001:db8:243::/64 is directly connected, eth1"],
+    )
+
+    # L2-only Virtual Switch (VSID 500) excluded from policy targets and VSX CLI iteration
+    ctx.add_gw(
+        "DC_Pod",
+        {
+            "uid": "uid-dc-pod-vsw207",
+            "name": "dc-pod-vsw207",
+            "type": "CpmiVsNetobj",
+            "vsid": 500,
+            "parent-uid": vsx_host_meta["dc-pod-vsx-local-01"]["uid"],
+            "network-security-blades": {},
+        },
+    )
+    ctx.append_vsx_stat("dc-pod-vsx-local-01", 500, "dc-pod-vsw207", vs_type="Virtual Switch")
+
+    # Domain Log Server (*_dls) with secondary=True and network-policy-management=False
+    ctx.add_gw(
+        "DC_Spine",
+        {
+            "uid": "uid-dc-spine-dls",
+            "name": "dc-spine-dls",
+            "type": "checkpoint-host",
+            "ipv4-address": "10.250.3.15",
+            "management-blades": {
+                "logging-and-status": True,
+                "secondary": True,
+                "network-policy-management": False,
+            },
+        },
+    )
+
+    # Standalone cross-domain vs_slot_obj inventory stub in DC_Spine linking chassis-01 to DB_Seg VS
+    ctx.gateways_by_domain["DC_Spine"].append(
+        {
+            "uid": "uid-gw-slot-db-seg-vs-vault-01",
+            "name": "dc-vsx-chassis-01_db-seg-vs-vault-01",
+            "type": "vs_slot_obj",
+            "parent-uid": "uid-dc-vsx-chassis-01",
+            "vsid": 51,
+            "target-domain": "DB_Seg",
+        }
+    )
 
     for host_name, lines in ctx.vsx_stat_lines_by_host.items():
         ctx.vsx_stat_outputs[host_name] = "\n".join(lines) + "\n"

@@ -53,14 +53,17 @@ class ClientLifecycleMixin(ClientBase):
         is_ephemeral_db = self._owns_engine and self._db.is_in_memory
         should_logout = is_ephemeral_db if logout is None else bool(logout)
 
-        # 2. Cancel warm-up tasks & close AMgmtClient / ApiPort, ensuring owned DB engine is always disposed
+        # 2. Cancel warm-up tasks, close gateway exec pools & AMgmtClient / ApiPort, and dispose owned engine
         try:
             await self._warmup.cancel_all()
         finally:
             try:
-                await self._api.close(logout=should_logout)
+                await self._gateway_exec_service.close()
             finally:
-                await self._db.close()
+                try:
+                    await self._api.close(logout=should_logout)
+                finally:
+                    await self._db.close()
 
     # ------------------------------------------------------------------
     # Raw API Transport Delegation (`ApiPort`)

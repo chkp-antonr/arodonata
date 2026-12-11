@@ -26,6 +26,7 @@ from arodonata.core.models.topology import (
     TopologyAnnotation,
     TopologyNetworkExclusion,
 )
+from arodonata.core.primitives import ip_int_to_hex
 
 
 def _record_to_domain(rec: DomainRecord) -> DomainInfo:
@@ -365,6 +366,9 @@ def _asset_to_row(asset: Asset) -> dict[str, Any]:
 
 
 def _record_to_topology_entry(rec: GatewayTopologyRecord) -> GatewayTopologyEntry:
+    ip_ver = 6 if int(getattr(rec, "ip_version", 4) or 4) == 6 else 4
+    first_int = int(rec.ip_first_hex, 16) if getattr(rec, "ip_first_hex", "") else int(rec.ip_first_int or 0)
+    last_int = int(rec.ip_last_hex, 16) if getattr(rec, "ip_last_hex", "") else int(rec.ip_last_int or 0)
     return GatewayTopologyEntry(
         id=rec.id,
         mgmt_name=rec.mgmt_name,
@@ -375,16 +379,19 @@ def _record_to_topology_entry(rec: GatewayTopologyRecord) -> GatewayTopologyEntr
         gateway_name=rec.gateway_name,
         gateway_type=rec.gateway_type,
         interface_name=rec.interface_name,
+        ip_version=ip_ver,  # type: ignore[arg-type]
         interface_ipv4=rec.interface_ipv4,
         interface_mask_length=rec.interface_mask_length,
+        interface_ipv6=rec.interface_ipv6,
+        interface_ipv6_mask_length=rec.interface_ipv6_mask_length,
         topology_zone=rec.topology_zone,  # type: ignore[arg-type]
         leads_to_dmz=bool(rec.leads_to_dmz),
         anti_spoofing_mode=(rec.anti_spoofing_mode or "unknown"),  # type: ignore[arg-type]
         source_type=rec.source_type,  # type: ignore[arg-type]
         source_ref=rec.source_ref,
         cidr_or_range=rec.cidr_or_range,
-        ip_first_int=int(rec.ip_first_int),
-        ip_last_int=int(rec.ip_last_int),
+        ip_first_int=first_int,
+        ip_last_int=last_int,
         prefix_len=int(rec.prefix_len),
         updated_at=_ensure_utc(rec.updated_at) or utc_now(),
     )
@@ -401,16 +408,21 @@ def _topology_entry_to_row(entry: GatewayTopologyEntry) -> dict[str, Any]:
         "gateway_name": entry.gateway_name,
         "gateway_type": entry.gateway_type,
         "interface_name": entry.interface_name,
+        "ip_version": int(entry.ip_version),
         "interface_ipv4": entry.interface_ipv4,
         "interface_mask_length": entry.interface_mask_length,
+        "interface_ipv6": entry.interface_ipv6,
+        "interface_ipv6_mask_length": entry.interface_ipv6_mask_length,
         "topology_zone": entry.topology_zone,
         "leads_to_dmz": entry.leads_to_dmz,
         "anti_spoofing_mode": entry.anti_spoofing_mode,
         "source_type": entry.source_type,
         "source_ref": entry.source_ref,
         "cidr_or_range": entry.cidr_or_range,
-        "ip_first_int": int(entry.ip_first_int),
-        "ip_last_int": int(entry.ip_last_int),
+        "ip_first_hex": ip_int_to_hex(entry.ip_first_int),
+        "ip_last_hex": ip_int_to_hex(entry.ip_last_int),
+        "ip_first_int": int(entry.ip_first_int) if entry.ip_version == 4 else None,
+        "ip_last_int": int(entry.ip_last_int) if entry.ip_version == 4 else None,
         "prefix_len": int(entry.prefix_len),
         "updated_at": _ensure_utc(entry.updated_at) or utc_now(),
     }
@@ -457,6 +469,9 @@ def _topology_annotation_to_row(ann: TopologyAnnotation) -> dict[str, Any]:
 
 
 def _record_to_topology_network_exclusion(rec: TopologyNetworkExclusionRecord) -> TopologyNetworkExclusion:
+    ip_ver = 6 if int(getattr(rec, "ip_version", 4) or 4) == 6 else 4
+    first_int = int(rec.ip_first_hex, 16) if getattr(rec, "ip_first_hex", "") else int(rec.ip_first_int or 0)
+    last_int = int(rec.ip_last_hex, 16) if getattr(rec, "ip_last_hex", "") else int(rec.ip_last_int or 0)
     return TopologyNetworkExclusion(
         id=rec.id,
         scope=rec.scope,  # type: ignore[arg-type]
@@ -464,9 +479,10 @@ def _record_to_topology_network_exclusion(rec: TopologyNetworkExclusionRecord) -
         domain_name=rec.domain_name,
         gateway_uid=rec.gateway_uid,
         gateway_name=rec.gateway_name,
+        ip_version=ip_ver,  # type: ignore[arg-type]
         cidr_or_range=rec.cidr_or_range,
-        ip_first_int=int(rec.ip_first_int),
-        ip_last_int=int(rec.ip_last_int),
+        ip_first_int=first_int,
+        ip_last_int=last_int,
         enabled=bool(rec.enabled),
         comment=rec.comment,
         updated_at=_ensure_utc(rec.updated_at) or utc_now(),
@@ -481,9 +497,12 @@ def _topology_network_exclusion_to_row(exc: TopologyNetworkExclusion) -> dict[st
         "domain_name": exc.domain_name,
         "gateway_uid": exc.gateway_uid,
         "gateway_name": exc.gateway_name,
+        "ip_version": int(exc.ip_version),
         "cidr_or_range": exc.cidr_or_range,
-        "ip_first_int": int(exc.ip_first_int),
-        "ip_last_int": int(exc.ip_last_int),
+        "ip_first_hex": ip_int_to_hex(exc.ip_first_int),
+        "ip_last_hex": ip_int_to_hex(exc.ip_last_int),
+        "ip_first_int": int(exc.ip_first_int) if exc.ip_version == 4 else None,
+        "ip_last_int": int(exc.ip_last_int) if exc.ip_version == 4 else None,
         "enabled": bool(exc.enabled),
         "comment": exc.comment,
         "updated_at": _ensure_utc(exc.updated_at) or utc_now(),

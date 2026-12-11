@@ -874,14 +874,44 @@
         "name": "dc-spine-core-1a",
         "type": "cluster-member",
         "ipv4-address": "172.29.6.11",
-        "cluster-uid": "uid-dc-spine-core-cluster"
+        "cluster-uid": "uid-dc-spine-core-cluster",
+        "interfaces": [
+          {
+            "name": "eth3-Sync",
+            "ipv4-address": "169.254.10.1",
+            "ipv4-mask-length": 24,
+            "topology": "internal",
+            "topology-settings": {
+              "ip-address-behind-this-interface": "network defined by the interface ip and net mask"
+            },
+            "anti-spoofing": true,
+            "anti-spoofing-settings": {
+              "action": "prevent"
+            }
+          }
+        ]
       },
       {
         "uid": "uid-dc-spine-core-1b",
         "name": "dc-spine-core-1b",
         "type": "cluster-member",
         "ipv4-address": "172.29.6.12",
-        "cluster-uid": "uid-dc-spine-core-cluster"
+        "cluster-uid": "uid-dc-spine-core-cluster",
+        "interfaces": [
+          {
+            "name": "eth3-Sync",
+            "ipv4-address": "169.254.10.2",
+            "ipv4-mask-length": 24,
+            "topology": "internal",
+            "topology-settings": {
+              "ip-address-behind-this-interface": "network defined by the interface ip and net mask"
+            },
+            "anti-spoofing": true,
+            "anti-spoofing-settings": {
+              "action": "prevent"
+            }
+          }
+        ]
       }
     ],
     "policy": {
@@ -915,14 +945,44 @@
     "name": "dc-spine-core-1a",
     "type": "cluster-member",
     "ipv4-address": "172.29.6.11",
-    "cluster-uid": "uid-dc-spine-core-cluster"
+    "cluster-uid": "uid-dc-spine-core-cluster",
+    "interfaces": [
+      {
+        "name": "eth3-Sync",
+        "ipv4-address": "169.254.10.1",
+        "ipv4-mask-length": 24,
+        "topology": "internal",
+        "topology-settings": {
+          "ip-address-behind-this-interface": "network defined by the interface ip and net mask"
+        },
+        "anti-spoofing": true,
+        "anti-spoofing-settings": {
+          "action": "prevent"
+        }
+      }
+    ]
   },
   "uid-dc-spine-core-1b": {
     "uid": "uid-dc-spine-core-1b",
     "name": "dc-spine-core-1b",
     "type": "cluster-member",
     "ipv4-address": "172.29.6.12",
-    "cluster-uid": "uid-dc-spine-core-cluster"
+    "cluster-uid": "uid-dc-spine-core-cluster",
+    "interfaces": [
+      {
+        "name": "eth3-Sync",
+        "ipv4-address": "169.254.10.2",
+        "ipv4-mask-length": 24,
+        "topology": "internal",
+        "topology-settings": {
+          "ip-address-behind-this-interface": "network defined by the interface ip and net mask"
+        },
+        "anti-spoofing": true,
+        "anti-spoofing-settings": {
+          "action": "prevent"
+        }
+      }
+    ]
   },
   "uid-slot-db-seg-vs-vault-01": {
     "uid": "uid-slot-db-seg-vs-vault-01",
@@ -1010,6 +1070,17 @@
     "targetCustomer": {
       "name": "Perimeter",
       "uid": "uid-dom-perimeter"
+    }
+  },
+  "uid-dc-spine-dls": {
+    "uid": "uid-dc-spine-dls",
+    "name": "dc-spine-dls",
+    "type": "checkpoint-host",
+    "ipv4-address": "10.250.3.15",
+    "management-blades": {
+      "logging-and-status": true,
+      "secondary": true,
+      "network-policy-management": false
     }
   }
 }

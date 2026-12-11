@@ -6,6 +6,7 @@ import ipaddress
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from typing import Literal
 
 from arodonata.core.config import TopologyConfidenceWeights
 from arodonata.core.models.assets import Asset
@@ -21,7 +22,7 @@ from arodonata.core.models.topology import (
     TopologyZone,
 )
 from arodonata.core.ports import TopologyCachePort
-from arodonata.core.primitives import parse_cidr_or_range_bounds
+from arodonata.core.primitives import MAX_IPV4_INT, parse_ip_interval
 from arodonata.core.services.search_service import classify_search_term
 from arodonata.core.services.topology._exclusions import (
     filter_excluded_topology_entries,
@@ -104,12 +105,15 @@ def _is_cidr_covered_by_entries(
     lo: int,
     hi: int,
     entries: Sequence[GatewayTopologyEntry],
+    *,
+    ip_version: Literal[4, 6],
 ) -> bool:
-    """Return `True` if `[lo, hi]` is covered by any single entry or the union of `entries`."""
-    for e in entries:
+    """Return `True` if `[lo, hi]` is covered by any single entry or the union of `entries` (isolated by `ip_version`)."""
+    pool = [e for e in entries if e.ip_version == ip_version]
+    for e in pool:
         if e.ip_first_int <= lo and hi <= e.ip_last_int:
             return True
-    return _is_range_covered_by_intervals(lo, hi, [(e.ip_first_int, e.ip_last_int) for e in entries])
+    return _is_range_covered_by_intervals(lo, hi, [(e.ip_first_int, e.ip_last_int) for e in pool])
 
 
 def _build_effective_gateway_entries(
@@ -193,11 +197,10 @@ def _build_effective_gateway_entries(
                 continue
             if (if_name, cidr_str) in existing_if_cidrs:
                 continue
-            bounds = parse_cidr_or_range_bounds(cidr_str)
-            if bounds is None:
+            iv = parse_ip_interval(cidr_str)
+            if iv is None:
                 continue
-            lo_int, hi_int, plen = bounds
-            zone: TopologyZone = ann.topology_zone or ("external" if plen == 0 and lo_int == 0 else "internal")
+            zone: TopologyZone = ann.topology_zone or ("external" if iv.prefix_len == 0 and iv.lo == 0 else "internal")
             filtered.append(
                 GatewayTopologyEntry(
                     mgmt_name=mgmt_val,
@@ -208,14 +211,15 @@ def _build_effective_gateway_entries(
                     gateway_name=gw_name_val,
                     gateway_type=gw_type_val,
                     interface_name=if_name,
+                    ip_version=iv.ip_version,
                     topology_zone=zone,
                     anti_spoofing_mode="unknown",
                     source_type="manual",
                     source_ref=ann.comment or "manual_annotation",
                     cidr_or_range=cidr_str,
-                    ip_first_int=lo_int,
-                    ip_last_int=hi_int,
-                    prefix_len=plen,
+                    ip_first_int=iv.lo,
+                    ip_last_int=iv.hi,
+                    prefix_len=iv.prefix_len,
                     installed_access_policy=inst_pol_val,
                     policy_packages=pkgs_val,
                     updated_at=ann.updated_at,
@@ -358,11 +362,18 @@ def _append_conflict_and_drift_deltas(
     if has_live_routes and not is_standby and (matched_ann is None or matched_ann.disposition != "confirmed"):
         q_lo = best_entry.ip_first_int
         q_hi = best_entry.ip_last_int
-        live_pool = (
-            internal_live_entries
-            if internal_live_entries is not None
-            else [e for e in all_gw_entries if e.source_type in LIVE_ROUTE_SOURCES and e.topology_zone == "internal"]
-        )
+        q_ver = best_entry.ip_version
+        live_pool = [
+            e
+            for e in (
+                internal_live_entries
+                if internal_live_entries is not None
+                else [
+                    e for e in all_gw_entries if e.source_type in LIVE_ROUTE_SOURCES and e.topology_zone == "internal"
+                ]
+            )
+            if e.ip_version == q_ver
+        ]
         other_live_routes = [
             e for e in live_pool if e.interface_name != if_name and e.ip_first_int <= q_lo and q_hi <= e.ip_last_int
         ]
@@ -371,7 +382,7 @@ def _append_conflict_and_drift_deltas(
             if (
                 if_name == "vpn-domain"
                 and other_live_routes
-                or _is_cidr_covered_by_entries(q_lo, q_hi, same_if_live_routes)
+                or _is_cidr_covered_by_entries(q_lo, q_hi, same_if_live_routes, ip_version=q_ver)
             ):
                 pass
             elif other_live_routes:
@@ -398,16 +409,20 @@ def _append_conflict_and_drift_deltas(
                     f"Prefix {best_entry.cidr_or_range} on {if_name!r} is in static topology but missing from live routing table."
                 )
         elif has_live_on_this_if:
-            static_pool = (
-                internal_static_entries
-                if internal_static_entries is not None
-                else [
-                    e
-                    for e in all_gw_entries
-                    if e.source_type in ("interface_connected", "interface_specific", "vpn_domain")
-                    and e.topology_zone == "internal"
-                ]
-            )
+            static_pool = [
+                e
+                for e in (
+                    internal_static_entries
+                    if internal_static_entries is not None
+                    else [
+                        e
+                        for e in all_gw_entries
+                        if e.source_type in ("interface_connected", "interface_specific", "vpn_domain")
+                        and e.topology_zone == "internal"
+                    ]
+                )
+                if e.ip_version == q_ver
+            ]
             other_static_entries = [
                 e
                 for e in static_pool
@@ -521,7 +536,7 @@ def _resolve_endpoint_intervals(
     obj_by_uid: dict[str, CPObject],
     obj_by_name: dict[str, CPObject],
 ) -> list[_ResolvedEndpointInterval]:
-    """Resolve caller-supplied IP/CIDR/range/object/group terms into `_ResolvedEndpointInterval` items."""
+    """Resolve caller-supplied IPv4/IPv6 IP/CIDR/range/object/group terms into `_ResolvedEndpointInterval` items."""
     resolved: list[_ResolvedEndpointInterval] = []
     for raw in raw_terms:
         term = classify_search_term(raw)
@@ -533,6 +548,18 @@ def _resolve_endpoint_intervals(
                     cidr_or_range=f"{term.ip}/32",
                     ip_first_int=ip_int,
                     ip_last_int=ip_int,
+                    ip_version=4,
+                )
+            )
+        elif term.kind == "ipv6" and term.ip is not None:
+            ip_int = int(term.ip)
+            resolved.append(
+                _ResolvedEndpointInterval(
+                    query_raw=term.raw,
+                    cidr_or_range=f"{term.ip.compressed}/128",
+                    ip_first_int=ip_int,
+                    ip_last_int=ip_int,
+                    ip_version=6,
                 )
             )
         elif term.kind == "cidr" and term.network is not None:
@@ -542,16 +569,20 @@ def _resolve_endpoint_intervals(
                     cidr_or_range=str(term.network),
                     ip_first_int=int(term.network.network_address),
                     ip_last_int=int(term.network.broadcast_address),
+                    ip_version=term.ip_version or (6 if term.network.version == 6 else 4),
                 )
             )
         elif term.kind == "range" and term.range_bounds is not None:
             lo, hi = term.range_bounds
+            t_ver: Literal[4, 6] = term.ip_version or (6 if hi > MAX_IPV4_INT else 4)
+            addr_cls = ipaddress.IPv6Address if t_ver == 6 else ipaddress.IPv4Address
             resolved.append(
                 _ResolvedEndpointInterval(
                     query_raw=term.raw,
-                    cidr_or_range=f"{ipaddress.IPv4Address(lo)}-{ipaddress.IPv4Address(hi)}",
+                    cidr_or_range=f"{addr_cls(lo)}-{addr_cls(hi)}",
                     ip_first_int=lo,
                     ip_last_int=hi,
+                    ip_version=t_ver,
                 )
             )
         else:
@@ -575,12 +606,14 @@ def _resolve_endpoint_intervals(
                     obj_by_name=obj_by_name,
                 )
                 for cidr_str, lo_int, hi_int, _, _ in expanded:
+                    ep_ver: Literal[4, 6] = 6 if (":" in cidr_str or hi_int > MAX_IPV4_INT) else 4
                     resolved.append(
                         _ResolvedEndpointInterval(
                             query_raw=term.raw,
                             cidr_or_range=cidr_str,
                             ip_first_int=lo_int,
                             ip_last_int=hi_int,
+                            ip_version=ep_ver,
                         )
                     )
     return resolved
@@ -600,17 +633,26 @@ def _locate_intervals_on_gateway(
     internal_static_entries: Sequence[GatewayTopologyEntry] | None = None,
     ann_by_if_wildcard: dict[str, TopologyAnnotation] | None = None,
 ) -> list[_InterfaceMatch]:
-    """Resolve `endpoint` to matching gateway interfaces with Evidence Delta Confidence Scoring."""
+    """Resolve `endpoint` to matching gateway interfaces with Evidence Delta Confidence Scoring (isolated by `ip_version`)."""
     q_lo = endpoint.ip_first_int
     q_hi = endpoint.ip_last_int
+    q_ver = endpoint.ip_version
     eff_anns = ann_by_if_cidr or {}
     eff_ann_wild = ann_by_if_wildcard or {}
     eff_weights = weights or TopologyConfidenceWeights()
     eff_if_trust_map = if_trust_static or {}
 
+    af_entries = [entry for entry in gw_entries if entry.ip_version == q_ver]
+    af_internal_live = (
+        [e for e in internal_live_entries if e.ip_version == q_ver] if internal_live_entries is not None else None
+    )
+    af_internal_static = (
+        [e for e in internal_static_entries if e.ip_version == q_ver] if internal_static_entries is not None else None
+    )
+
     overlapping_internal: list[GatewayTopologyEntry] = []
     containing_internal: list[GatewayTopologyEntry] = []
-    for entry in gw_entries:
+    for entry in af_entries:
         if entry.topology_zone != "internal":
             continue
         if not (entry.ip_last_int < q_lo or entry.ip_first_int > q_hi):
@@ -629,21 +671,21 @@ def _locate_intervals_on_gateway(
             best_e, conf, is_standby, deltas, warns = _score_interface_group(
                 if_name=if_name,
                 matching_entries=if_entries,
-                all_gw_entries=gw_entries,
+                all_gw_entries=af_entries,
                 has_live_routes=has_live_routes,
                 ann_by_if_cidr=eff_anns,
                 ann_by_if_wildcard=eff_ann_wild,
                 weights=eff_weights,
                 gw_trust_static=gw_trust_static,
                 if_trust_static=eff_if_trust_map,
-                internal_live_entries=internal_live_entries,
-                internal_static_entries=internal_static_entries,
+                internal_live_entries=af_internal_live,
+                internal_static_entries=af_internal_static,
             )
             best_span = best_e.ip_last_int - best_e.ip_first_int
             best_plen = best_e.prefix_len
             has_live_or_manual = best_e.source_type in (*LIVE_ROUTE_SOURCES, "manual")
             # Longest-Prefix Match (best_span, -best_plen) takes precedence over confidence (-conf)
-            # within the same source tier so a wider /8 summary never overrides a more specific /16 or /24 route.
+            # within the same source tier so a wider summary never overrides a more specific route.
             sort_key = (
                 0 if has_live_or_manual else 1,
                 1 if if_name in external_if_names else 0,
@@ -676,7 +718,7 @@ def _locate_intervals_on_gateway(
             return [cand for key, cand in scored_candidates if key[:5] == best_rank]
         return [scored_candidates[0][1]]
 
-    # Case 2: The query interval is broader than any single internal entry (e.g. `10.0.0.0/8` or `0.0.0.0/0`).
+    # Case 2: The query interval is broader than any single internal entry (e.g. `10.0.0.0/8`, `0.0.0.0/0`, `::/0`).
     matches: list[_InterfaceMatch] = []
     if overlapping_internal:
         by_if: dict[str, list[GatewayTopologyEntry]] = defaultdict(list)
@@ -686,15 +728,15 @@ def _locate_intervals_on_gateway(
             best_if_entry, conf, is_standby, deltas, warns = _score_interface_group(
                 if_name=if_name,
                 matching_entries=by_if[if_name],
-                all_gw_entries=gw_entries,
+                all_gw_entries=af_entries,
                 has_live_routes=has_live_routes,
                 ann_by_if_cidr=eff_anns,
                 ann_by_if_wildcard=eff_ann_wild,
                 weights=eff_weights,
                 gw_trust_static=gw_trust_static,
                 if_trust_static=eff_if_trust_map,
-                internal_live_entries=internal_live_entries,
-                internal_static_entries=internal_static_entries,
+                internal_live_entries=af_internal_live,
+                internal_static_entries=af_internal_static,
             )
             matches.append(
                 _InterfaceMatch(
@@ -716,9 +758,10 @@ def _locate_intervals_on_gateway(
         [(e.ip_first_int, e.ip_last_int) for e in overlapping_internal],
     )
     if not fully_covered_internally:
-        external_entries = [e for e in gw_entries if e.topology_zone == "external"]
+        external_entries = [e for e in af_entries if e.topology_zone == "external"]
         if external_entries:
-            # Prefer live default route (`0.0.0.0/0`) over static external interface if both exist
+            default_cidr = "::/0" if q_ver == 6 else "0.0.0.0/0"
+            # Prefer live default route over static external interface if both exist in this IP version
             default_live_ext = [
                 e
                 for e in external_entries
@@ -734,7 +777,7 @@ def _locate_intervals_on_gateway(
                         ConfidenceDelta(
                             code="route_static",
                             delta=eff_weights.route_static,
-                            detail=f"Live default route 0.0.0.0/0 on {ext.interface_name}",
+                            detail=f"Live default route {default_cidr} on {ext.interface_name}",
                         )
                     )
                 if any(e.interface_name == ext.interface_name for e in static_ext):
@@ -758,7 +801,7 @@ def _locate_intervals_on_gateway(
                     _InterfaceMatch(
                         interface_name=ext.interface_name,
                         topology_zone="external",
-                        matched_cidr="0.0.0.0/0",
+                        matched_cidr=default_cidr,
                         source_type="external_fallback",
                         source_ref=ext.source_ref or ext.source_type,
                         confidence=ext_conf,
@@ -912,8 +955,11 @@ async def export_topology_prefixes(
                     gateway_name=best_e.gateway_name,
                     gateway_type=best_e.gateway_type,
                     interface_name=if_name,
+                    ip_version=best_e.ip_version,
                     interface_ipv4=best_e.interface_ipv4,
                     interface_mask_length=best_e.interface_mask_length,
+                    interface_ipv6=best_e.interface_ipv6,
+                    interface_ipv6_mask_length=best_e.interface_ipv6_mask_length,
                     cidr_or_range=cidr_str,
                     prefix_len=best_e.prefix_len,
                     topology_zone=best_e.topology_zone,

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,8 @@ from .dataset_generator import DEFAULT_DATASET_DIR, ensure_enterprise_raw_datase
 
 VSID_SCRIPT_RE = re.compile(r"(?:^|\n)vsid=(\d+)\b")
 VS_NAME_SCRIPT_RE = re.compile(r"(?:^|\n)vs_name=([^\n]+)")
+_EXEC_CMD_START_RE = re.compile(r"===ARODONATA_CMD_START\s+([A-Za-z0-9._-]+)===")
+_GEXEC_B64_RE = re.compile(r"echo\s+([A-Za-z0-9+/=]+)\s+\|\s+base64\s+-d\s+\|\s+bash")
 
 
 class FileReplayCliMock(GatewayCliPort):
@@ -33,6 +36,8 @@ class FileReplayCliMock(GatewayCliPort):
         )
         self._initial_fail_ssh_nodes: frozenset[str] = frozenset(self.fail_ssh_nodes)
         self._cli_overrides: dict[tuple[str, int], str] = {}
+        self._bundle_overrides: dict[str, str] = {}
+        self._sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = {}
         self.cli_call_counts: Counter[tuple[str, int]] = Counter()
         self.node_call_counts: Counter[str] = Counter()
         self.cli_call_log: list[dict[str, Any]] = []
@@ -46,6 +51,106 @@ class FileReplayCliMock(GatewayCliPort):
     def set_cli_stdout(self, node_name: str, vsid: int, stdout: str) -> None:
         """Override the raw CLI stdout returned for `(node_name, vsid)` in memory."""
         self._cli_overrides[(node_name, int(vsid))] = stdout
+
+    def set_bundle_stdout(self, node_name: str, stdout: str) -> None:
+        """Override the full multi-SGM/bundle stdout returned for `node_name`."""
+        self._bundle_overrides[node_name] = stdout
+
+    def set_sgm_command_output(
+        self,
+        node_name: str,
+        sgm_id: str,
+        command_key: str,
+        stdout: str,
+        *,
+        vsid: int = 0,
+        vs_name: str = "",
+        exit_code: int = 0,
+    ) -> None:
+        """Register synthetic per-SGM/per-VS command output for `GatewayCommandBundle` replay tests."""
+        by_sgm = self._sgm_command_overrides.setdefault(node_name, {})
+        entries = by_sgm.setdefault(sgm_id, [])
+        entries.append((int(vsid), vs_name, command_key, stdout, int(exit_code)))
+
+    def render_exec_bundle_stdout(self, node_name: str, command: str) -> str:
+        """Render a synthetic `GatewayCommandBundle` execution output for `node_name`."""
+        if node_name in self._bundle_overrides:
+            return self._bundle_overrides[node_name]
+
+        by_sgm = self._sgm_command_overrides.get(node_name)
+        if by_sgm:
+            lines: list[str] = ["===ARODONATA_EXEC_BUNDLE_START==="]
+            gexec_sgms: list[tuple[str, list[tuple[int, str, str, str, int]]]] = []
+            for sgm_id, entries in by_sgm.items():
+                if sgm_id in ("local", "global"):
+                    lines.append(f"===ARODONATA_SGM_START id={sgm_id}===")
+                    lines.extend(self._format_sgm_entries(entries))
+                    lines.append("===ARODONATA_SGM_END===")
+                else:
+                    gexec_sgms.append((sgm_id, entries))
+            if gexec_sgms:
+                lines.append("===ARODONATA_GEXEC_START===")
+                for sgm_id, entries in gexec_sgms:
+                    for inner_line in self._format_sgm_entries(entries):
+                        lines.append(f"[{sgm_id}] {inner_line}")
+                lines.append("===ARODONATA_GEXEC_END===")
+            lines.append("===ARODONATA_EXEC_BUNDLE_END===")
+            return "\n".join(lines) + "\n"
+
+        cmd_keys = self._extract_exec_command_keys(command)
+        fallback_text = (self.get_raw_cli_stdout(node_name, 0) or f"replay-ok:{node_name}").rstrip()
+        lines = [
+            "===ARODONATA_EXEC_BUNDLE_START===",
+            "===ARODONATA_SGM_START id=local===",
+            "===ARODONATA_VS_START vsid=0 name=VS0===",
+        ]
+        for key in cmd_keys or ["default"]:
+            lines.append(f"===ARODONATA_CMD_START {key}===")
+            lines.append(fallback_text)
+            lines.append(f"===ARODONATA_CMD_END {key} rc=0===")
+        lines.extend(
+            [
+                "===ARODONATA_VS_END===",
+                "===ARODONATA_SGM_END===",
+                "===ARODONATA_EXEC_BUNDLE_END===",
+            ]
+        )
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _format_sgm_entries(entries: list[tuple[int, str, str, str, int]]) -> list[str]:
+        by_vs: dict[tuple[int, str], list[tuple[str, str, int]]] = defaultdict(list)
+        for vsid, vs_name, key, stdout, rc in entries:
+            eff_name = vs_name or (f"VS_{vsid}" if vsid > 0 else "VS0")
+            by_vs[(vsid, eff_name)].append((key, stdout, rc))
+
+        lines: list[str] = []
+        for (vsid, vs_name), cmds in by_vs.items():
+            if vsid >= 0:
+                lines.append(f"===ARODONATA_VS_START vsid={vsid} name={vs_name}===")
+            for key, stdout, rc in cmds:
+                lines.append(f"===ARODONATA_CMD_START {key}===")
+                if stdout:
+                    lines.extend(stdout.rstrip("\n").splitlines())
+                lines.append(f"===ARODONATA_CMD_END {key} rc={rc}===")
+            if vsid >= 0:
+                lines.append("===ARODONATA_VS_END===")
+        return lines
+
+    @staticmethod
+    def _extract_exec_command_keys(command: str) -> list[str]:
+        keys = _EXEC_CMD_START_RE.findall(command)
+        for b64_tok in _GEXEC_B64_RE.findall(command):
+            try:
+                decoded = base64.b64decode(b64_tok).decode("utf-8", errors="replace")
+                keys.extend(_EXEC_CMD_START_RE.findall(decoded))
+            except Exception:
+                pass
+        deduped: list[str] = []
+        for key in keys:
+            if key not in deduped:
+                deduped.append(key)
+        return deduped
 
     def get_raw_cli_stdout(self, node_name: str, vsid: int | None = 0) -> str | None:
         """Return the raw CLI stdout for `(node_name, vsid)` from memory override or disk fixture."""
@@ -99,6 +204,7 @@ class FileReplayCliMock(GatewayCliPort):
                 if (
                     current_id is not None
                     and current_id > 0
+                    and current_id != 500
                     and current_id not in seen_vsids
                     and (not current_type or "switch" not in current_type.lower())
                 ):
@@ -165,6 +271,65 @@ class FileReplayCliMock(GatewayCliPort):
                 executor="ssh",
                 error_message=f"SSH connection timed out to {node_name}",
             )
+
+        if "===ARODONATA_EXEC_BUNDLE_START===" in command:
+            bundle_out = self.render_exec_bundle_stdout(node_name, command)
+            eff_vsid = int(target.vsid) if target.vsid is not None else 0
+            self.cli_call_counts[(node_name, eff_vsid)] += 1
+            self.cli_call_log.append(
+                {
+                    "node_name": node_name,
+                    "gateway_name": target.gateway_name,
+                    "vsid": eff_vsid,
+                    "vs_name": target.vs_name,
+                    "status": "ok",
+                    "exec_bundle": True,
+                }
+            )
+            return GatewayCliResult(
+                success=True,
+                stdout=bundle_out,
+                stderr="",
+                exit_code=0,
+                executor="ssh",
+                bundle_stdout=bundle_out,
+            )
+
+        if "===ARODONATA_VSX_BUNDLE_START===" in command:
+            vs_list = self.list_virtual_systems(node_name)
+            if vs_list:
+                bundle_parts = ["===ARODONATA_VSX_BUNDLE_START===\n"]
+                for vid, vname in vs_list:
+                    self.cli_call_counts[(node_name, vid)] += 1
+                    v_out = self.get_raw_cli_stdout(node_name, vid)
+                    bundle_parts.append(f"===ARODONATA_VS_START vsid={vid} name={vname}===\n")
+                    if v_out is not None:
+                        bundle_parts.append(v_out.rstrip() + "\n")
+                    else:
+                        bundle_parts.append(
+                            f"===ARODONATA_VS_ERROR vsid={vid} name={vname} error=vsenv {vid} failed===\n"
+                        )
+                    bundle_parts.append("===ARODONATA_VS_END===\n")
+                bundle_parts.append("===ARODONATA_VSX_BUNDLE_END===\n")
+                bundle_out = "".join(bundle_parts)
+                self.cli_call_log.append(
+                    {
+                        "node_name": node_name,
+                        "gateway_name": target.gateway_name,
+                        "vsid": None,
+                        "vs_name": target.vs_name,
+                        "status": "ok",
+                        "vsx_bundle": True,
+                    }
+                )
+                return GatewayCliResult(
+                    success=True,
+                    stdout=bundle_out,
+                    stderr="",
+                    exit_code=0,
+                    executor="ssh",
+                    bundle_stdout=bundle_out,
+                )
 
         resolved_vsid = 0
         prepend_resolved_marker = False

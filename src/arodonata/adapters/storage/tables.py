@@ -574,7 +574,7 @@ class ThreatRuleRecord(SQLModel, table=True):
 
 
 class GatewayTopologyRecord(SQLModel, table=True):
-    """Cached pre-expanded IPv4 topology interval behind a gateway interface in `arodonata_gateway_topology`."""
+    """Cached pre-expanded IPv4/IPv6 topology interval behind a gateway interface in `arodonata_gateway_topology`."""
 
     __tablename__ = "arodonata_gateway_topology"
 
@@ -587,19 +587,26 @@ class GatewayTopologyRecord(SQLModel, table=True):
     gateway_name: str = Field(index=True)
     gateway_type: str = Field(default="simple-gateway")
     interface_name: str = Field(index=True)
+    ip_version: int = Field(default=4, index=True)
     interface_ipv4: str | None = Field(default=None)
     interface_mask_length: int | None = Field(default=None)
+    interface_ipv6: str | None = Field(default=None)
+    interface_ipv6_mask_length: int | None = Field(default=None)
     topology_zone: str = Field(default="internal", index=True)
     leads_to_dmz: bool = Field(default=False)
     anti_spoofing_mode: str = Field(default="unknown")
     source_type: str = Field(default="interface_connected", index=True)
     source_ref: str = Field(default="")
     cidr_or_range: str = Field(default="")
-    ip_first_int: int = Field(
-        sa_column=Column(BigInteger, nullable=False, index=True),
+    ip_first_hex: str = Field(default="", index=True)
+    ip_last_hex: str = Field(default="", index=True)
+    ip_first_int: int | None = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True, index=True),
     )
-    ip_last_int: int = Field(
-        sa_column=Column(BigInteger, nullable=False, index=True),
+    ip_last_int: int | None = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True, index=True),
     )
     prefix_len: int = Field(default=32)
     updated_at: datetime = Field(
@@ -637,7 +644,7 @@ class TopologyAnnotationRecord(SQLModel, table=True):
 
 
 class TopologyNetworkExclusionRecord(SQLModel, table=True):
-    """Persistent global or per-gateway IPv4 network exclusion in `arodonata_topology_network_exclusions`."""
+    """Persistent global or per-gateway IPv4/IPv6 network exclusion in `arodonata_topology_network_exclusions`."""
 
     __tablename__ = "arodonata_topology_network_exclusions"
 
@@ -647,9 +654,12 @@ class TopologyNetworkExclusionRecord(SQLModel, table=True):
     domain_name: str = Field(default="*", index=True)
     gateway_uid: str = Field(default="*", index=True)
     gateway_name: str = Field(default="", index=True)
+    ip_version: int = Field(default=4, index=True)
     cidr_or_range: str = Field(index=True)
-    ip_first_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
-    ip_last_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
+    ip_first_hex: str = Field(default="", index=True)
+    ip_last_hex: str = Field(default="", index=True)
+    ip_first_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
+    ip_last_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
     enabled: bool = Field(default=True, index=True)
     comment: str = Field(default="")
     updated_at: datetime = Field(

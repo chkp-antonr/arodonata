@@ -15,3 +15,7 @@ Type:            Virtual System
 VSID:            11
 Name:            db-seg-vs-pod-03
 Type:            Virtual System
+
+VSID:            500
+Name:            dc-pod-vsw207
+Type:            Virtual Switch

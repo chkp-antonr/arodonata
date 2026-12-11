@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -33,9 +33,12 @@ from arodonata.core.models.domains import (
     parse_domain_dict,
 )
 from arodonata.core.ports import ApiPort, DomainCachePort, LockPort, SyncStatePort
+from arodonata.core.primitives import canonicalize_host
 from arodonata.core.services._domain_discovery import (
     _raw_domains_need_mds_lookup,
+    deduplicate_ha_mds_domains,
     discover_mds_domains,
+    extract_mds_cluster_ips,
     fetch_global_domain_entry,
     fetch_mds_ip_map,
 )
@@ -202,6 +205,8 @@ class DomainService:
             now_fn=self._now,
         )
         self._refresh_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._mds_cluster_ips: dict[str, set[str]] = {}
+        self._warned_ha_clusters: set[tuple[str, ...]] = set()
 
     @property
     def tracker(self) -> DomainListRefreshTracker:
@@ -218,6 +223,72 @@ class DomainService:
                 )
             return [mgmt_name]
         return list(servers.keys())
+
+    def _warn_ha_cluster_once(self, cluster: tuple[str, ...]) -> None:
+        if cluster in self._warned_ha_clusters:
+            return
+        self._warned_ha_clusters.add(cluster)
+        logger.warning(
+            f"Detected MDS HA cluster peers {', '.join(cluster)}; deduplicating shared domains to active MDS owners "
+            "(set deduplicate_ha_mds_domains=False to query every peer independently).",
+            ha_cluster_peers=list(cluster),
+        )
+
+    def _is_covered_ha_peer(self, m_name: str, discovered_cluster_ips: set[str]) -> bool:
+        if not self._settings.deduplicate_ha_mds_domains or not discovered_cluster_ips:
+            return False
+        ep = self._settings.servers.get(m_name)
+        host_ip = canonicalize_host(ep.host) if ep is not None else ""
+        if host_ip and host_ip in discovered_cluster_ips:
+            return True
+        peer_ips = self._mds_cluster_ips.get(m_name)
+        return bool(peer_ips and (peer_ips & discovered_cluster_ips))
+
+    def _deduplicate_unscoped_domains(
+        self,
+        domains: list[DomainInfo],
+        target_mgmts: Sequence[str],
+    ) -> list[DomainInfo]:
+        if not self._settings.deduplicate_ha_mds_domains or len(target_mgmts) <= 1 or not domains:
+            return domains
+        deduped, clusters = deduplicate_ha_mds_domains(
+            domains,
+            self._settings.servers,
+            mds_cluster_ips_by_mgmt=self._mds_cluster_ips,
+        )
+        for cluster in clusters:
+            self._warn_ha_cluster_once(cluster)
+        return deduped
+
+    async def _refresh_target_mgmts(
+        self,
+        target_mgmts: Sequence[str],
+        *,
+        mgmt_name: str | None,
+        mode: CacheMode,
+        ttl_override: float | None = None,
+    ) -> None:
+        dedup_enabled = mgmt_name is None and self._settings.deduplicate_ha_mds_domains and len(target_mgmts) > 1
+        covered_cluster_ips: set[str] = set()
+        peer_owners: dict[str, str] = {}
+        for m_name in target_mgmts:
+            if dedup_enabled and self._is_covered_ha_peer(m_name, covered_cluster_ips):
+                ep = self._settings.servers.get(m_name)
+                host_ip = canonicalize_host(ep.host) if ep is not None else ""
+                primary = peer_owners.get(host_ip)
+                if primary:
+                    self._warn_ha_cluster_once((primary, m_name))
+                continue
+            await self._ensure_server_domains_fresh(
+                m_name,
+                mode=mode,
+                ttl_override=ttl_override,
+            )
+            if dedup_enabled:
+                m_ips = self._mds_cluster_ips.get(m_name, set())
+                covered_cluster_ips.update(m_ips)
+                for ip in m_ips:
+                    peer_owners.setdefault(ip, m_name)
 
     @traced
     async def get_domains(
@@ -236,12 +307,12 @@ class DomainService:
         target_mgmts = self.resolve_mgmt_names(mgmt_name)
 
         if cache_mode != "cache":
-            for m_name in target_mgmts:
-                await self._ensure_server_domains_fresh(
-                    m_name,
-                    mode=cache_mode,
-                    ttl_override=cache_ttl,
-                )
+            await self._refresh_target_mgmts(
+                target_mgmts,
+                mgmt_name=mgmt_name,
+                mode=cache_mode,
+                ttl_override=cache_ttl,
+            )
 
         if mgmt_name is not None:
             return await self._cache.get_domains(mgmt_name, include_global=include_global)
@@ -249,8 +320,10 @@ class DomainService:
         all_domains = await self._cache.get_domains(None, include_global=include_global)
         if target_mgmts:
             allowed = set(target_mgmts)
-            return [d for d in all_domains if d.mgmt_name in allowed]
-        return all_domains
+            filtered = [d for d in all_domains if d.mgmt_name in allowed]
+        else:
+            filtered = all_domains
+        return self._deduplicate_unscoped_domains(filtered, target_mgmts)
 
     @traced
     async def get_domain(
@@ -288,9 +361,14 @@ class DomainService:
         """Explicitly refresh the domain list for `mgmt_name` (or all configured servers)."""
         span_attrs(mgmt_name=mgmt_name, mode=mode, include_global=include_global)
         target_mgmts = self.resolve_mgmt_names(mgmt_name)
-        for m_name in target_mgmts:
-            await self._ensure_server_domains_fresh(m_name, mode=mode)
-        return await self._cache.get_domains(mgmt_name, include_global=include_global)
+        await self._refresh_target_mgmts(target_mgmts, mgmt_name=mgmt_name, mode=mode)
+        if mgmt_name is not None:
+            return await self._cache.get_domains(mgmt_name, include_global=include_global)
+        all_domains = await self._cache.get_domains(None, include_global=include_global)
+        if target_mgmts:
+            allowed = set(target_mgmts)
+            all_domains = [d for d in all_domains if d.mgmt_name in allowed]
+        return self._deduplicate_unscoped_domains(all_domains, target_mgmts)
 
     @traced
     async def refresh_domain_failover(
@@ -387,6 +465,9 @@ class DomainService:
         discovered = list(discovery.domains)
         mds_ip_by_name = discovery.mds_ip_by_name
         mds_ip_by_domain = discovery.mds_ip_by_domain
+        cluster_ips = extract_mds_cluster_ips(discovered, mds_ip_by_name)
+        if cluster_ips:
+            self._mds_cluster_ips[mgmt_name] = cluster_ips
 
         # If show-domains succeeded with no objects, or failed because server is single-domain SmartCenter,
         # synthesize the default single-domain entry if no user domains were returned.

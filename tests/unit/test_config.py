@@ -518,3 +518,92 @@ def test_mask_database_url_redacts_query_secrets() -> None:
     assert "userpw" not in masked_both
     assert "k999" not in masked_both
     assert masked_both.count(REDACTED_PLACEHOLDER) == 2
+
+
+@pytest.mark.spec("SCN-CONFIG-015-1")
+def test_gateway_execution_and_ssh_settings_defaults_env_and_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SCN-CONFIG-015-1: Gateway execution & SSH settings resolve defaults, env overrides, and bounds."""
+    from pydantic import ValidationError as PydanticValidationError
+
+    for var in (
+        "ARODONATA_GATEWAY_SSH_CONCURRENCY",
+        "ARODONATA_GATEWAY_CPRID_CONCURRENCY",
+        "ARODONATA_GATEWAY_SSH_CONNECT_TIMEOUT",
+        "ARODONATA_GATEWAY_SSH_POOL_IDLE_TTL",
+        "ARODONATA_GATEWAY_GEXEC_TIMEOUT",
+        "ARODONATA_GATEWAY_SSH_PORT",
+        "ARODONATA_GATEWAY_SSH_HOST_KEY_POLICY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    defaults = ArodonataSettings()
+    assert defaults.gateway_ssh_concurrency == 10
+    assert defaults.gateway_cprid_concurrency == 0
+    assert defaults.effective_gateway_cprid_concurrency == defaults.route_collect_concurrency
+    assert defaults.gateway_gexec_timeout == 30
+    assert defaults.gateway_ssh_connect_timeout == 10.0
+    assert defaults.gateway_ssh_pool_idle_ttl == 300.0
+    assert defaults.gateway_ssh_port == 22
+    assert defaults.gateway_ssh_host_key_policy == "known_hosts"
+
+    monkeypatch.setenv("ARODONATA_GATEWAY_SSH_CONCURRENCY", "16")
+    monkeypatch.setenv("ARODONATA_GATEWAY_CPRID_CONCURRENCY", "3")
+    monkeypatch.setenv("ARODONATA_GATEWAY_GEXEC_TIMEOUT", "45")
+    monkeypatch.setenv("ARODONATA_GATEWAY_SSH_HOST_KEY_POLICY", "strict")
+    monkeypatch.setenv("ARODONATA_GATEWAY_SSH_KEY_PATH", "~/.ssh/id_ed25519")
+    monkeypatch.setenv("ARODONATA_GATEWAY_SSH_KNOWN_HOSTS_PATH", "~/.config/arodonata/custom_hosts")
+
+    overridden = ArodonataSettings()
+    assert overridden.gateway_ssh_concurrency == 16
+    assert overridden.gateway_cprid_concurrency == 3
+    assert overridden.effective_gateway_cprid_concurrency == 3
+    assert overridden.gateway_gexec_timeout == 45
+    assert overridden.gateway_ssh_host_key_policy == "strict"
+    assert overridden.gateway_ssh_key_path == str(Path("~/.ssh/id_ed25519").expanduser())
+    assert overridden.gateway_ssh_known_hosts_path == str(Path("~/.config/arodonata/custom_hosts").expanduser())
+
+    for bad_kwargs in (
+        {"gateway_ssh_concurrency": 0},
+        {"gateway_ssh_concurrency": 65},
+        {"gateway_cprid_concurrency": -1},
+        {"gateway_cprid_concurrency": 17},
+        {"gateway_gexec_timeout": 4},
+        {"gateway_gexec_timeout": 601},
+        {"gateway_ssh_connect_timeout": 0},
+        {"gateway_ssh_pool_idle_ttl": -1},
+        {"gateway_ssh_port": 70000},
+        {"gateway_ssh_host_key_policy": "insecure"},
+    ):
+        with pytest.raises(PydanticValidationError):
+            ArodonataSettings(**bad_kwargs)
+
+
+@pytest.mark.spec("SCN-CONFIG-015-2")
+def test_gateway_ssh_password_and_passphrase_secret_str_masking() -> None:
+    """SCN-CONFIG-015-2: SSH password and passphrase SecretStr fields remain masked in all serializations."""
+    from pydantic import BaseModel
+
+    class _Wrapper(BaseModel):
+        cfg: ArodonataSettings
+
+    settings = ArodonataSettings(
+        gateway_ssh_password="ssh-secret-password-99",  # type: ignore[arg-type]
+        gateway_ssh_passphrase="ssh-key-passphrase-77",  # type: ignore[arg-type]
+    )
+    wrapper = _Wrapper(cfg=settings)
+
+    for rendered in (
+        repr(settings),
+        str(settings),
+        settings.model_dump_json(),
+        repr(wrapper),
+        wrapper.model_dump_json(),
+    ):
+        assert "ssh-secret-password-99" not in rendered
+        assert "ssh-key-passphrase-77" not in rendered
+
+    dumped = settings.model_dump()
+    assert dumped["gateway_ssh_password"] == REDACTED_PLACEHOLDER
+    assert dumped["gateway_ssh_passphrase"] == REDACTED_PLACEHOLDER
+    assert wrapper.model_dump()["cfg"]["gateway_ssh_password"] == REDACTED_PLACEHOLDER
+    assert wrapper.model_dump()["cfg"]["gateway_ssh_passphrase"] == REDACTED_PLACEHOLDER

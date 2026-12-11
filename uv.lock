@@ -239,6 +239,7 @@ dependencies = [
 all = [
     { name = "arlogi", extra = ["otel"] },
     { name = "asyncpg" },
+    { name = "asyncssh" },
     { name = "cryptography" },
     { name = "mcp" },
     { name = "starlette" },
@@ -258,11 +259,15 @@ otel = [
 postgres = [
     { name = "asyncpg" },
 ]
+ssh = [
+    { name = "asyncssh" },
+]
 
 [package.dev-dependencies]
 dev = [
     { name = "arlogi", extra = ["otel"] },
     { name = "asyncpg" },
+    { name = "asyncssh" },
     { name = "commitizen" },
     { name = "cryptography" },
     { name = "fastapi" },
@@ -296,6 +301,8 @@ requires-dist = [
     { name = "arlogi", extras = ["otel"], marker = "extra == 'otel'", specifier = ">=0.1.0" },
     { name = "asyncpg", marker = "extra == 'all'", specifier = ">=0.30.0" },
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.30.0" },
+    { name = "asyncssh", marker = "extra == 'all'", specifier = ">=2.17.0" },
+    { name = "asyncssh", marker = "extra == 'ssh'", specifier = ">=2.17.0" },
     { name = "cryptography", marker = "extra == 'all'", specifier = ">=44.0.0" },
     { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=44.0.0" },
     { name = "jsonschema", specifier = ">=4.23.0" },
@@ -312,12 +319,13 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'all'", specifier = ">=0.34.0" },
     { name = "uvicorn", marker = "extra == 'mcp'", specifier = ">=0.34.0" },
 ]
-provides-extras = ["otel", "postgres", "mcp", "crypto", "all"]
+provides-extras = ["otel", "postgres", "mcp", "crypto", "ssh", "all"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "arlogi", extras = ["otel"], specifier = ">=0.1.0" },
     { name = "asyncpg", specifier = ">=0.30.0" },
+    { name = "asyncssh", specifier = ">=2.17.0" },
     { name = "commitizen", specifier = ">=4.1.0" },
     { name = "cryptography", specifier = ">=44.0.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
@@ -457,6 +465,19 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/3a/3c/38104e60cda6131977f95b634d45536ddc1cde53ef8bc765f9056e3e17ee/asyncpg-0.32.0-cp315-cp315t-win32.whl", hash = "sha256:d148cb6a9081ed999ca3cd0d95fb9eaf79bf17d885bba93c83de52273d2fe0af", size = 592437, upload-time = "2026-10-06T20:32:21.668Z" },
     { url = "https://files.pythonhosted.org/packages/95/09/85cba249db0910708826ea428b32a4a05630df993621c369bdb8d42c73c5/asyncpg-0.32.0-cp315-cp315t-win_amd64.whl", hash = "sha256:e101801b4124e905da0732cf2b0d838f682a9ea5273d7cced3d54bdbe744e6f7", size = 672417, upload-time = "2026-10-06T20:32:23.147Z" },
     { url = "https://files.pythonhosted.org/packages/38/11/ec5f7f306dd361aa9558f002cbb6acfa1e9ba32fa59b8f53135fbdfa14f1/asyncpg-0.32.0-cp315-cp315t-win_arm64.whl", hash = "sha256:3bbf08c08e31f43be858255614518e78cdfb343571e557e818e9fe736334f4c8", size = 622767, upload-time = "2026-10-06T20:32:24.64Z" },
+]
+
+[[package]]
+name = "asyncssh"
+version = "2.24.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cryptography" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/53/e6/34d6b8007ed5a39d234ca39494ef54facaa63ac9f4a613fe2add9e6c83d0/asyncssh-2.24.2.tar.gz", hash = "sha256:d55e313d66717a697d940f55adf5eeef7d740b4b7d177fe004212ee98e337bef", size = 608185, upload-time = "2026-11-27T23:17:52.773Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1f/1c/473a5767de1dcab80e5fd92e4247efd783b8a87e8e8094175ec97f9b129a/asyncssh-2.24.2-py3-none-any.whl", hash = "sha256:2e580c8a03a39f1d0e02b29b9cfd0a26ef8f0fd1c262dc5305ecd0e9a80d7db8", size = 395915, upload-time = "2026-11-27T23:17:51.295Z" },
 ]
 
 [[package]]

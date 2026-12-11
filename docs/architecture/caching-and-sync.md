@@ -90,7 +90,7 @@ During `refresh_assets` / `stream_refresh_assets`, `AssetRefreshService` runs `C
 
 - **Targeted On-Demand Extraction**: Expands interface specific-network groups on demand via targeted `show-object` / `show-group` lookups rather than downloading every host/network object in a domain.
 - **Live Route Collection**: Executes route collection scripts bounded by `route_collect_concurrency` (default `min(4, max(1, concurrent_limit // 2))`) and serialized per VSX physical chassis node, trying `GatewayCliPort` (SSH) first and falling back to Check Point `cprid` `run-script` (via `ScriptRepositoryService` in `"auto"` or `"repository"` mode, or inline bash).
-- **Reconciliation, Confidence & Matching**: Persists 64-bit IPv4 intervals into `arodonata_gateway_topology`, honors persistent `arodonata_topology_annotations` (`ignore`, `standby_dynamic`, `trust_static_topology`), computes `ConfidenceDelta` scores using `TopologyConfidenceWeights` and policy rule evidence, and exposes `reconcile_gateway_topology()`, `get_topology_diagnostics()`, `find_affected_gateways()`, and `export_topology_prefixes()`.
+- **Reconciliation, Confidence & Matching**: Persists dual-stack IPv4/IPv6 intervals (`GatewayTopologyEntry.ip_version`, sortable 128-bit `ip_first_hex`/`ip_last_hex` bounds, nullable 64-bit `ip_first_int`/`ip_last_int`) into `arodonata_gateway_topology`, honors persistent `arodonata_topology_annotations` (`ignore`, `standby_dynamic`, `trust_static_topology`), computes `ConfidenceDelta` scores using `TopologyConfidenceWeights` and policy rule evidence, and exposes `reconcile_gateway_topology()`, `get_topology_diagnostics()`, `find_affected_gateways()`, and `export_topology_prefixes()`.
 
 ## 7. Rulebase Snapshots & Selective Package Refresh
 

@@ -112,6 +112,7 @@ nav:
       - Capabilities & Integration: CAPABILITIES.md
       - CPCRUD Operations: user-guide/cpcrud.md
       - Change Reports: user-guide/change-report.md
+      - Unified Gateway Execution: user-guide/gateway-execution.md
       - Configuration Overview: configuration/index.md
       - Multi-Server Topology: configuration/multi-server.md
       - TLS Verification: configuration/tls-verification.md

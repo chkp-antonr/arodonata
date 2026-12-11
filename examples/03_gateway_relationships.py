@@ -26,7 +26,7 @@ from arodonata import ArodonataClient, ArodonataSettings, Asset  # noqa: E402
 async def main() -> None:
     """Inspect standalone gateways, clusters, cluster members, and VSX systems."""
     settings = ArodonataSettings()
-    target_domain = os.getenv("EXAMPLE_DOMAIN")
+    target_domain = (os.getenv("EXAMPLE_DOMAIN") or "").strip() or None
     t0 = time.perf_counter()
 
     async with ArodonataClient(settings=settings) as client:

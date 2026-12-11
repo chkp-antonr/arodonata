@@ -759,21 +759,25 @@ def _expand_clause_refs_to_intervals(
     obj_by_uid: dict[str, CPObject],
     obj_by_name: dict[str, CPObject],
     ancestor_uids: frozenset[str],
-) -> list[tuple[int, int]]:
-    """Resolve `include` or `except` clause references into `(lo, hi)` integer bounds."""
-    bounds: list[tuple[int, int]] = []
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Resolve `include` or `except` clause references into `(v4_bounds, v6_bounds)` integer intervals."""
+    v4_bounds: list[tuple[int, int]] = []
+    v6_bounds: list[tuple[int, int]] = []
     for c_uid, c_name in clause_refs:
         target = _lookup_indexed_object(c_uid, c_name, obj_by_uid, obj_by_name)
         if target is None or target.uid in ancestor_uids:
             continue
-        for _, lo, hi, _, _ in _expand_cp_object(
+        for cidr_str, lo, hi, _, _ in _expand_cp_object(
             target,
             obj_by_uid=obj_by_uid,
             obj_by_name=obj_by_name,
             _visited_uids=ancestor_uids,
         ):
-            bounds.append((lo, hi))
-    return bounds
+            if ":" in cidr_str:
+                v6_bounds.append((lo, hi))
+            else:
+                v4_bounds.append((lo, hi))
+    return v4_bounds, v6_bounds
 
 
 def _expand_cp_object(
@@ -790,6 +794,11 @@ def _expand_cp_object(
     queue: deque[CPObject] = deque([root_obj])
     root_ref = root_obj.name
 
+    def _add_interval(cidr_str: str, lo: int, hi: int, plen: int) -> None:
+        if cidr_str not in seen_intervals:
+            seen_intervals.add(cidr_str)
+            results.append((cidr_str, lo, hi, plen, root_ref))
+
     while queue:
         curr = queue.popleft()
         if curr.uid in visited_uids:
@@ -802,45 +811,37 @@ def _expand_cp_object(
             if not inc_refs and curr.members:
                 inc_refs = [(m_ref, None) for m_ref in curr.members]
             exc_refs = _extract_clause_refs(curr.raw_data.get("except"))
-            inc_bounds = _expand_clause_refs_to_intervals(
+            inc_v4, inc_v6 = _expand_clause_refs_to_intervals(
                 inc_refs,
                 obj_by_uid=obj_by_uid,
                 obj_by_name=obj_by_name,
                 ancestor_uids=ancestor_uids,
             )
-            exc_bounds = _expand_clause_refs_to_intervals(
+            exc_v4, exc_v6 = _expand_clause_refs_to_intervals(
                 exc_refs,
                 obj_by_uid=obj_by_uid,
                 obj_by_name=obj_by_name,
                 ancestor_uids=ancestor_uids,
             )
-            for r_lo, r_hi in _subtract_int_intervals(inc_bounds, exc_bounds):
+            for r_lo, r_hi in _subtract_int_intervals(inc_v4, exc_v4):
                 for net in ipaddress.summarize_address_range(
                     ipaddress.IPv4Address(r_lo),
                     ipaddress.IPv4Address(r_hi),
                 ):
-                    cidr_str = str(net)
-                    if cidr_str not in seen_intervals:
-                        seen_intervals.add(cidr_str)
-                        results.append(
-                            (
-                                cidr_str,
-                                int(net.network_address),
-                                int(net.broadcast_address),
-                                net.prefixlen,
-                                root_ref,
-                            )
-                        )
+                    _add_interval(str(net), int(net.network_address), int(net.broadcast_address), net.prefixlen)
+            for r_lo, r_hi in _subtract_int_intervals(inc_v6, exc_v6):
+                for net6 in ipaddress.summarize_address_range(
+                    ipaddress.IPv6Address(r_lo),
+                    ipaddress.IPv6Address(r_hi),
+                ):
+                    _add_interval(str(net6), int(net6.network_address), int(net6.broadcast_address), net6.prefixlen)
             continue
 
         if curr.ipv4_address:
             try:
                 ip_obj = ipaddress.IPv4Address(curr.ipv4_address.strip())
                 ip_int = int(ip_obj)
-                cidr_str = f"{ip_obj}/32"
-                if cidr_str not in seen_intervals:
-                    seen_intervals.add(cidr_str)
-                    results.append((cidr_str, ip_int, ip_int, 32, root_ref))
+                _add_interval(f"{ip_obj}/32", ip_int, ip_int, 32)
             except ValueError:
                 pass
         elif curr.subnet4:
@@ -848,18 +849,7 @@ def _expand_cp_object(
             if plen is not None:
                 try:
                     net = ipaddress.IPv4Network(f"{curr.subnet4.strip()}/{plen}", strict=False)
-                    cidr_str = str(net)
-                    if cidr_str not in seen_intervals:
-                        seen_intervals.add(cidr_str)
-                        results.append(
-                            (
-                                cidr_str,
-                                int(net.network_address),
-                                int(net.broadcast_address),
-                                net.prefixlen,
-                                root_ref,
-                            )
-                        )
+                    _add_interval(str(net), int(net.network_address), int(net.broadcast_address), net.prefixlen)
                 except ValueError:
                     pass
         elif curr.ipv4_address_first and curr.ipv4_address_last:
@@ -868,10 +858,42 @@ def _expand_cp_object(
                 ip2 = ipaddress.IPv4Address(curr.ipv4_address_last.strip())
                 lo = min(int(ip1), int(ip2))
                 hi = max(int(ip1), int(ip2))
-                range_str = f"{ipaddress.IPv4Address(lo)}-{ipaddress.IPv4Address(hi)}"
-                if range_str not in seen_intervals:
-                    seen_intervals.add(range_str)
-                    results.append((range_str, lo, hi, effective_range_prefix_len(lo, hi), root_ref))
+                _add_interval(
+                    f"{ipaddress.IPv4Address(lo)}-{ipaddress.IPv4Address(hi)}",
+                    lo,
+                    hi,
+                    effective_range_prefix_len(lo, hi, bits=32),
+                )
+            except ValueError:
+                pass
+
+        if curr.ipv6_address:
+            try:
+                ip6_obj = ipaddress.IPv6Address(curr.ipv6_address.strip())
+                ip6_int = int(ip6_obj)
+                _add_interval(f"{ip6_obj.compressed}/128", ip6_int, ip6_int, 128)
+            except ValueError:
+                pass
+        elif curr.subnet6:
+            plen6 = mask_to_prefix_len(curr.mask_length6, max_prefix_len=128)
+            if plen6 is not None:
+                try:
+                    net6 = ipaddress.IPv6Network(f"{curr.subnet6.strip()}/{plen6}", strict=False)
+                    _add_interval(str(net6), int(net6.network_address), int(net6.broadcast_address), net6.prefixlen)
+                except ValueError:
+                    pass
+        elif curr.ipv6_address_first and curr.ipv6_address_last:
+            try:
+                ip6_1 = ipaddress.IPv6Address(curr.ipv6_address_first.strip())
+                ip6_2 = ipaddress.IPv6Address(curr.ipv6_address_last.strip())
+                lo6 = min(int(ip6_1), int(ip6_2))
+                hi6 = max(int(ip6_1), int(ip6_2))
+                _add_interval(
+                    f"{ipaddress.IPv6Address(lo6).compressed}-{ipaddress.IPv6Address(hi6).compressed}",
+                    lo6,
+                    hi6,
+                    effective_range_prefix_len(lo6, hi6, bits=128),
+                )
             except ValueError:
                 pass
 

@@ -396,9 +396,9 @@ async def find_affected_gateways(
     src_list = normalize_str_sequence(sources)
     dst_list = normalize_str_sequence(destinations)
     if not src_list:
-        raise ValidationError("sources must contain at least one IPv4 address, subnet, range, or object name")
+        raise ValidationError("sources must contain at least one IPv4/IPv6 address, subnet, range, or object name")
     if not dst_list:
-        raise ValidationError("destinations must contain at least one IPv4 address, subnet, range, or object name")
+        raise ValidationError("destinations must contain at least one IPv4/IPv6 address, subnet, range, or object name")
 
     allowed_source_types: set[str] | None = (
         {str(st).strip() for st in source_types if str(st).strip()} if source_types is not None else None
@@ -468,7 +468,7 @@ async def find_affected_gateways(
     endpoint_object_terms = [
         raw_term
         for raw_term in (*src_list, *dst_list)
-        if classify_search_term(raw_term).kind not in ("ipv4", "cidr", "range")
+        if classify_search_term(raw_term).kind not in ("ipv4", "ipv6", "cidr", "range")
     ]
     static_endpoints: tuple[list[_ResolvedEndpointInterval], list[_ResolvedEndpointInterval]] | None = None
     if not endpoint_object_terms:

@@ -14,7 +14,7 @@ Treat `arodonata` as the single authoritative engine for Check Point operations:
 - **Transport, Auth, & Sessions**: Always use `ArodonataClient` (`async with ArodonataClient(...) as client:`) — never roll custom `aiohttp`/`requests` clients, manual login cooldowns, or raw `show-task` polling loops.
 - **Inventory & Asset Classification**: Use `client.get_gateways(roles=..., platforms=...)`, `client.query_objects(...)`, and native `Asset` fields (`asset_role`, `platform_family`, `is_policy_target`, `is_execution_target`) — never write ad-hoc regexes on `Asset.name`, `comments`, or `tags`.
 - **Policy Mutations & Reporting**: Use `client.cpcrud` (`validate`/`plan`/`apply`/`inverse`) or `client.write_session(...)` with `client.collect_change_report(...)` / `build_change_report_from_plan(...)`.
-- **On-Box Execution**: Use `ScriptRepositoryService` (`client.ensure_repository_script` + `client.run_repository_script`) instead of inline one-time scripts when RBAC restricts them.
+- **On-Box Execution**: Use `client.collect_gateway_commands(GatewayCommandBundle(...))` and `client.run_gateway_script(...)` (powered by optional built-in `arodonata[ssh]` / `AsyncSshGatewayCliAdapter` with `SshHostKeyPolicy`, custom `GatewayTransportPort` via `client.set_gateway_transport()`, or automatic Management API `cprid` fallback), plus `ScriptRepositoryService` (`client.ensure_command_bundle_script`, `client.ensure_repository_script`, and `client.run_repository_script`) when RBAC restricts inline scripts.
 
 ## 3-Tier Check Point API Lookup Ladder
 
@@ -33,7 +33,7 @@ Always verify Check Point Management API commands and payloads before writing co
    - **Caching strategy (never silently assume)**: `ArodonataSettings` defaults to in-memory SQLite (`sqlite+aiosqlite:///:memory:`, cleared on exit). If the prompt does not specify caching, explicitly ask or recommend before coding:
      - **In-memory (`:memory:`, default)** — good for occasional one-off audits or daily cron jobs (no DB file left on disk; can still be enabled later via `ARODONATA_DATABASE_URL` in `.env`).
      - **Persistent disk SQLite (`./state/arodonata_cache.db`) + `--cache-mode smart|cache|live`** — recommended for large MDSMs, repeated queries/filters, rulebase inspection, or `plan` -> `apply` workflows (`smart` checks `show-last-published-session` and reuses disk cache when unchanged, `cache` reads offline, `live` forces refresh).
-   - Separate policy installation targets (`asset.is_policy_target`) from OS/CLI execution hosts (`asset.is_execution_target`) and inspect `asset.platform_family` (`gaia`, `gaia_embedded`, `maestro`, `cloudguard`, `open_server`).
+   - Separate policy installation targets (`asset.is_policy_target`) from OS/CLI execution hosts (`asset.is_execution_target`) and inspect `asset.platform_family` (`gaia`, `gaia_embedded`, `maestro`, `elasticxl`, `cloudguard`, `open_server`).
 2. **Verify Exact SDK & API Signatures**:
    - Check [sdk-quickref.md](references/sdk-quickref.md) before emitting any `ArodonataClient`, `ArodonataSettings`, `CPCRUDService`, `ScriptRepositoryService`, or `arodonata.testing` call.
 3. **Scaffold with `arlogi` & Lifecycle Guards**:
@@ -42,7 +42,7 @@ Always verify Check Point Management API commands and payloads before writing co
    - **Never** log, `repr()`, or export `sid`, `api_key`, `password`, private keys, or raw auth headers.
    - Always `discard` or `publish` dirty sessions before `logout`; never sweep-discard foreign sessions on a shared MDSM (`show-session(uid=...)` -> targeted `take-over-session(uid=...)`).
    - On MDSM, never target `"Network"` ambiguously by bare name if Global Policy collides with a local layer; post-filter `show-networks` by exact `subnet4` + `mask_length4`; check `RefreshOutcome.failed_domains` before treating empty inventory as zero assets.
-   - On Gaia boxes, run `cpinfo -y all` in a single pass; run `clish -c "<cmd>" < /dev/null` with `lock database override` (aborting on `CLINFR0771`); use stdlib `python3` on Gaia (`gaia` / `maestro`) and pure POSIX `sh` on Quantum Spark (`gaia_embedded`).
+   - On Gaia boxes, run `cpinfo -y all` in a single pass; run `clish -c "<cmd>" < /dev/null` with `lock database override` (aborting on `CLINFR0771`); use stdlib `python3` on Gaia (`gaia` / `maestro` / `elasticxl`) and pure POSIX `sh` on Quantum Spark (`gaia_embedded`); on ElasticXL/VSNext, connect via SMO `VS 0` with `vsenv.sh` / `gexec` + Base64 instead of direct VGW SSH or `eval "$1"` repository wrappers.
 5. **Write & Run Offline Replay Tests First**:
    - Follow [replay-testing-guide.md](references/replay-testing-guide.md) and start from [test_script_replay.py](templates/test_script_replay.py) using `FileReplayApiMock` and `FileReplayCliMock` with zero network access.
 

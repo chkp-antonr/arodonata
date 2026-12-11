@@ -104,6 +104,11 @@ _EXPECTED_CLIENT_TRACED_METHODS: frozenset[str] = frozenset(
         "ensure_repository_script",
         "delete_repository_script",
         "run_repository_script",
+        "collect_gateway_commands",
+        "run_gateway_script",
+        "check_command_bundle_script",
+        "ensure_command_bundle_script",
+        "delete_command_bundle_script",
     }
 )
 

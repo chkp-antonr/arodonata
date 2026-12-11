@@ -291,6 +291,12 @@ def dispatch_api_call(
         items = mock._show_domains.get("objects", [])
         return cp_ok(mock._paginate_list(items, req, collection_key="objects"))
     if clean_cmd == "show-global-domain":
+        if not (str(req.get("name") or "").strip() or str(req.get("uid") or "").strip()):
+            return cp_error(
+                "err_validation_failed",
+                "Missing parameter: [name] or [uid] is required for show-global-domain",
+                status_code=400,
+            )
         return cp_ok(copy.deepcopy(mock._show_global_domain))
     if clean_cmd in (
         "show-global-assignments",

@@ -44,7 +44,7 @@ def _match_l3_cross_interface_flows(
 ) -> list[TrafficFlowMatch]:
     """Match source and destination intervals onto distinct gateway interfaces via LPM."""
     matched_flows: list[TrafficFlowMatch] = []
-    dst_match_cache: dict[tuple[int, int], list[_InterfaceMatch]] = {}
+    dst_match_cache: dict[tuple[int, int, int], list[_InterfaceMatch]] = {}
     for src_ep in src_intervals:
         src_matches = _locate_intervals_on_gateway(
             src_ep,
@@ -63,7 +63,9 @@ def _match_l3_cross_interface_flows(
             continue
         src_if_set = {m.interface_name for m in src_matches}
         for dst_ep in dst_intervals:
-            dst_key = (dst_ep.ip_first_int, dst_ep.ip_last_int)
+            if dst_ep.ip_version != src_ep.ip_version:
+                continue
+            dst_key = (dst_ep.ip_version, dst_ep.ip_first_int, dst_ep.ip_last_int)
             dst_matches = dst_match_cache.get(dst_key)
             if dst_matches is None:
                 dst_matches = _locate_intervals_on_gateway(
@@ -344,6 +346,7 @@ def _build_affected_gateway_candidate(
         gateway_name=gw_name,
         gateway_type=gw_type,
         ipv4_address=gw_asset.ipv4_address if gw_asset else None,
+        ipv6_address=gw_asset.ipv6_address if gw_asset else None,
         parent_id=gw_asset.parent_id if gw_asset else None,
         parent_asset_id=gw_asset.parent_asset_id if gw_asset else None,
         installed_access_policy=installed_pol,

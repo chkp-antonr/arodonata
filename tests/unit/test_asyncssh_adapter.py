@@ -1,0 +1,524 @@
+"""Unit tests for optional AsyncSshGatewayCliAdapter (`arodonata[ssh]`) and host-key verifiers."""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import asyncssh
+import pytest
+
+from arodonata import AsyncSshGatewayCliAdapter, GatewayCommandBundle, GatewayExecutionService
+from arodonata.adapters.ssh.asyncssh_adapter import (
+    KnownHostsSshVerifier,
+    StrictSshHostKeyVerifier,
+    TofuSshHostKeyVerifier,
+    compute_ssh_host_key_fingerprint,
+)
+from arodonata.adapters.storage import DatabaseManager, SqlCacheAdapter, SqlLockAdapter
+from arodonata.core.config import ArodonataSettings
+from arodonata.core.errors import CertificateMismatchError, ServerIdentityError, UnknownServerCertificateError
+from arodonata.core.models.assets import Asset
+from arodonata.core.models.common import ApiCallResult, ApiQueryResult
+from arodonata.core.models.topology import GatewayCliTarget
+from arodonata.core.services.asset_service import AssetRefreshService
+from arodonata.core.services.domain_service import DomainService
+from arodonata.core.services.sync_coordinator import DomainSyncCoordinator
+
+
+@pytest.mark.spec("SCN-CLIENT-024-2")
+def test_base_import_without_asyncssh_and_clear_importerror(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SCN-CLIENT-024-2: Base `import arodonata` succeeds without asyncssh; constructing adapter instructs `arodonata[ssh]`."""
+    # 1. Fresh Python process with asyncssh import blocked can import arodonata & construct settings
+    probe_code = (
+        "import sys\n"
+        "sys.modules['asyncssh'] = None\n"
+        "import arodonata\n"
+        "assert arodonata.ArodonataSettings is not None\n"
+        "from arodonata import AsyncSshGatewayCliAdapter\n"
+        "try:\n"
+        "    AsyncSshGatewayCliAdapter()\n"
+        "except ImportError as exc:\n"
+        "    assert 'arodonata[ssh]' in str(exc), str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('Expected ImportError')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+
+    # 2. Also verify in-process monkeypatch raises ImportError mentioning arodonata[ssh]
+    monkeypatch.setitem(sys.modules, "asyncssh", None)
+    with pytest.raises(ImportError, match=r"arodonata\[ssh\]"):
+        AsyncSshGatewayCliAdapter()
+
+
+@pytest.mark.spec("SCN-GWEXEC-007-1")
+@pytest.mark.asyncio
+async def test_ssh_pool_reuses_multiplexed_connection_evicts_idle_and_closes() -> None:
+    """SCN-GWEXEC-007-1: Pool reuses single connection sequentially/concurrently, expires idle TTL, and closes cleanly."""
+    now_clock = [100.0]
+    created_conns: list[Any] = []
+
+    class _FakeConn:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.closed = False
+            self.run_calls: list[tuple[str, str]] = []
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        async def run(self, cmd: str, *, input: str = "") -> SimpleNamespace:  # noqa: A002
+            self.run_calls.append((cmd, input))
+            await asyncio.sleep(0.01)
+            return SimpleNamespace(exit_status=0, stdout=f"conn-{self.idx}-ok\n", stderr="")
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def _connect_fn(host: str, **kwargs: Any) -> _FakeConn:
+        _ = (host, kwargs)
+        conn = _FakeConn(len(created_conns) + 1)
+        created_conns.append(conn)
+        return conn
+
+    adapter = AsyncSshGatewayCliAdapter(
+        username="admin",
+        idle_ttl=60.0,
+        monotonic_fn=lambda: now_clock[0],
+        connect_fn=_connect_fn,
+    )
+    target = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="DomA",
+        gateway_uid="u-gw1",
+        gateway_name="gw1",
+        gateway_type="simple-gateway",
+        node_uid="u-gw1",
+        node_name="gw1",
+        node_ipv4="192.0.2.10",
+    )
+
+    # Concurrent + sequential commands share connection #1
+    r1, r2, r3 = await asyncio.gather(
+        adapter.execute_command(target, "echo 1"),
+        adapter.execute_command(target, "echo 2"),
+        adapter.execute(target, "echo 3"),
+    )
+    assert r1.success and r2.success and r3.success
+    assert len(created_conns) == 1
+    assert len(created_conns[0].run_calls) == 3
+    assert created_conns[0].run_calls[0][0] == "/bin/bash -s"
+
+    # Idle TTL expiry creates connection #2 and closes connection #1
+    now_clock[0] += 61.0
+    r4 = await adapter.execute_command(target, "echo 4")
+    assert r4.success and "conn-2-ok" in r4.stdout
+    assert created_conns[0].closed is True
+    assert len(created_conns) == 2
+
+    await adapter.close()
+    assert created_conns[1].closed is True
+
+
+@pytest.mark.spec("SCN-GWEXEC-007-2")
+@pytest.mark.asyncio
+async def test_ssh_host_key_verification_fails_closed_without_cprid_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-GWEXEC-007-2: Host-key mismatch or unknown strict host raises ServerIdentityError without CPRID fallback."""
+    key1 = asyncssh.generate_private_key("ssh-ed25519")
+    key2 = asyncssh.generate_private_key("ssh-ed25519")
+    raw1 = bytes(key1.export_public_key("openssh"))
+    raw2 = bytes(key2.export_public_key("openssh"))
+    fp1 = compute_ssh_host_key_fingerprint(raw1)
+    fp2 = compute_ssh_host_key_fingerprint(raw2)
+    assert fp1 != fp2
+
+    kh_file = tmp_path / "ssh_known_hosts"
+
+    # 1. TOFU records key1 on first contact, accepts key1, rejects altered key2
+    tofu = TofuSshHostKeyVerifier(kh_file)
+    tofu.verify("192.0.2.78", 22, "ssh-ed25519", fp1, raw1)
+    tofu.verify("192.0.2.78", 22, "ssh-ed25519", fp1, raw1)
+    with pytest.raises(CertificateMismatchError):
+        tofu.verify("192.0.2.78", 22, "ssh-ed25519", fp2, raw2)
+
+    # 2. KnownHosts accepts key1, rejects key2 and unknown host
+    kh = KnownHostsSshVerifier(kh_file)
+    kh.verify("192.0.2.78", 22, "ssh-ed25519", fp1, raw1)
+    with pytest.raises(CertificateMismatchError):
+        kh.verify("192.0.2.78", 22, "ssh-ed25519", fp2, raw2)
+    with pytest.raises(UnknownServerCertificateError):
+        kh.verify("192.0.2.99", 22, "ssh-ed25519", fp1, raw1)
+
+    # 3. Strict rejects unknown host and accepts pinned fingerprint
+    strict = StrictSshHostKeyVerifier(kh_file, pinned_fingerprints={"192.0.2.55:2222": fp1})
+    strict.verify("192.0.2.55", 2222, "ssh-ed25519", fp1, raw1)
+    with pytest.raises(CertificateMismatchError):
+        strict.verify("192.0.2.55", 2222, "ssh-ed25519", fp2, raw2)
+    with pytest.raises(UnknownServerCertificateError):
+        strict.verify("192.0.2.88", 22, "ssh-ed25519", fp1, raw1)
+
+    # 4. End-to-end with asyncssh.connect mocked to trigger validate_host_public_key and GatewayExecutionService
+    async def _fake_asyncssh_connect(**kwargs: Any) -> Any:
+        factory = kwargs["client_factory"]
+        client = factory()
+        allowed = client.validate_host_public_key("192.0.2.78", "192.0.2.78", 22, key2)
+        if not allowed:
+            raise asyncssh.HostKeyNotVerifiable("host key verification failed")
+        raise AssertionError("Should not succeed on mismatched host key")  # pragma: no cover
+
+    monkeypatch.setattr(asyncssh, "connect", _fake_asyncssh_connect)
+
+    cprid_calls: list[str] = []
+
+    class _SpyApi:
+        async def api_call(self, _m: str, cmd: str, *a: Any, **kw: Any) -> ApiCallResult:
+            _ = (a, kw)
+            cprid_calls.append(cmd)
+            return ApiCallResult(success=True, data={})
+
+        async def api_query(self, *a: Any, **kw: Any) -> ApiQueryResult:
+            _ = (a, kw)
+            return ApiQueryResult(success=True, objects=[])
+
+        async def create_dedicated_session(self, *a: Any, **kw: Any) -> tuple[str, str]:
+            _ = (a, kw)
+            return "sid", "10.0.0.1"
+
+        async def logout_sid(self, *a: Any, **kw: Any) -> bool:
+            _ = (a, kw)
+            return True
+
+        async def close(self, *, logout: bool | None = None) -> None:
+            _ = logout
+
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        gateway_ssh_host_key_policy="strict",
+        gateway_ssh_known_hosts_path=str(kh_file),
+    )
+    adapter = AsyncSshGatewayCliAdapter(settings=settings)
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        api = _SpyApi()
+        dom_svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+        coord = DomainSyncCoordinator(
+            settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=dom_svc
+        )
+        asset_svc = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+        exec_svc = GatewayExecutionService(
+            settings=settings,
+            api=api,
+            cache=cache,
+            asset_service=asset_svc,
+            gateway_cli=adapter,
+        )
+        await cache.replace_domain_assets(
+            "mds1",
+            "DomA",
+            [
+                Asset.from_cp_dict(
+                    "mds1",
+                    "DomA",
+                    {"uid": "u1", "name": "exl-78", "type": "simple-gateway", "ipv4-address": "192.0.2.78"},
+                )
+            ],
+        )
+        with pytest.raises(ServerIdentityError):
+            await exec_svc.collect_gateway_commands(
+                GatewayCommandBundle(name="chk", commands={"v": "fw ver"}),
+                mgmt_name="mds1",
+                domains=["DomA"],
+                fallback=True,
+            )
+        assert cprid_calls == []
+    finally:
+        await adapter.close()
+        await db.close()
+
+
+@pytest.mark.spec("SCN-GWEXEC-007-3")
+@pytest.mark.asyncio
+async def test_broken_pooled_connection_evicts_and_retries_once_on_smo_failover() -> None:
+    """SCN-GWEXEC-007-3: Stale pooled connection failing with BrokenPipeError is evicted and retried once."""
+    conns: list[Any] = []
+    secret_pw = "SshSecretPass!42"
+
+    class _FailoverConn:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.closed = False
+            self.calls = 0
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        async def run(self, cmd: str, *, input: str = "") -> SimpleNamespace:  # noqa: A002
+            _ = (cmd, input)
+            self.calls += 1
+            if self.idx == 1 and self.calls == 2:
+                raise BrokenPipeError("SMO VIP failed over; broken pipe")
+            return SimpleNamespace(exit_status=0, stdout=f"member-ok-{self.idx}\n", stderr="")
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def _connect_fn(host: str, **kwargs: Any) -> _FailoverConn:
+        _ = (host, kwargs)
+        c = _FailoverConn(len(conns) + 1)
+        conns.append(c)
+        return c
+
+    adapter = AsyncSshGatewayCliAdapter(username="admin", password=secret_pw, connect_fn=_connect_fn)
+    target = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="DomA",
+        gateway_uid="u-smo",
+        gateway_name="sgsin-vsn8220-78",
+        gateway_type="simple-gateway",
+        node_uid="u-smo",
+        node_name="sgsin-vsn8220-78",
+        node_ipv4="192.0.2.78",
+    )
+
+    first = await adapter.execute(target, "echo warm")
+    assert first.success and "member-ok-1" in first.stdout
+
+    # Second call reuses conn #1, hits BrokenPipeError, evicts conn #1, opens conn #2 and succeeds!
+    second = await adapter.execute(target, "echo after-failover")
+    assert second.success and "member-ok-2" in second.stdout
+    assert conns[0].closed is True
+    assert len(conns) == 2
+
+    # Scrubbing check when even fresh retry fails
+    fail_all = [False]
+    orig_connect = _connect_fn
+
+    async def _maybe_fail_connect(host: str, **kwargs: Any) -> _FailoverConn:
+        c = await orig_connect(host, **kwargs)
+        if fail_all[0]:
+
+            async def _broken(cmd: str, *, input: str = "") -> SimpleNamespace:  # noqa: A002
+                _ = (cmd, input)
+                raise BrokenPipeError(f"rejected password={secret_pw}")
+
+            c.run = _broken  # type: ignore[method-assign]
+        return c
+
+    adapter._connect_fn = _maybe_fail_connect
+    fail_all[0] = True
+    conns[1].run = (await _maybe_fail_connect("192.0.2.78")).run  # type: ignore[method-assign]
+    third = await adapter.execute(target, "echo fail")
+    assert third.success is False
+    assert secret_pw not in (third.error_message or "")
+    assert secret_pw not in third.stderr
+    await adapter.close()
+
+
+def test_ssh_known_hosts_parsing_fingerprints_and_settings_edge_cases(tmp_path: Path) -> None:
+    """Cover non-22 ports, malformed known_hosts lines, empty/bad keys, Strict verifier, and settings secrets."""
+    from arodonata.adapters.ssh.asyncssh_adapter import (
+        StrictSshHostKeyVerifier,
+        _host_tokens,
+        _is_stale_connection_error,
+        _parse_known_hosts_entries,
+        _primary_host_token,
+        compute_ssh_host_key_fingerprint,
+    )
+    from arodonata.core.errors import TrustStoreError, UnknownServerCertificateError
+
+    with pytest.raises(TrustStoreError):
+        compute_ssh_host_key_fingerprint(b"")
+    with pytest.raises(TrustStoreError):
+        compute_ssh_host_key_fingerprint(b"ssh-ed25519 !!!invalid-base64!!!")
+
+    assert _primary_host_token("10.0.0.1", 2222) == "[10.0.0.1]:2222"
+    assert _host_tokens("10.0.0.1", 2222) == ("[10.0.0.1]:2222",)
+
+    kh_file = tmp_path / "known_hosts"
+    valid_b64 = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    kh_file.write_text(
+        "\n".join(
+            [
+                "",
+                "# comment",
+                "@cert-authority * ssh-ed25519 " + valid_b64,
+                "short line",
+                "|1|hashed|host ssh-ed25519 " + valid_b64,
+                "badhost ssh-ed25519 !!!invalid!!!",
+                "[10.0.0.9]:2222 ssh-ed25519 " + valid_b64,
+            ]
+        ),  # intentionally no trailing newline
+        encoding="utf-8",
+    )
+    entries = _parse_known_hosts_entries(kh_file)
+    assert "[10.0.0.9]:2222" in entries
+    assert _parse_known_hosts_entries(tmp_path / "nonexistent") == {}
+
+    strict = StrictSshHostKeyVerifier(known_hosts_path=kh_file)
+    with pytest.raises(UnknownServerCertificateError):
+        strict.verify("10.0.0.99", 2222, "ssh-ed25519", "SHA256:unknown", b"raw")
+
+    assert _is_stale_connection_error(OSError("reset"), None) is True
+    assert _is_stale_connection_error(TimeoutError("tmo"), None) is False
+
+    # Construct adapter from settings secrets and client_keys without calling connect()
+    key_file = tmp_path / "id_ed25519"
+    key_file.write_text("dummy", encoding="utf-8")
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="127.0.0.1",
+        api_key="k",
+        gateway_ssh_username="admin",
+        gateway_ssh_password="pw",
+        gateway_ssh_passphrase="pp",
+        gateway_ssh_key_path=str(key_file),
+    )
+
+    async def _noop_connect(*_a: Any, **_kw: Any) -> Any:
+        return None
+
+    adapter = AsyncSshGatewayCliAdapter(settings, connect_fn=_noop_connect)
+    assert adapter._password == "pw"
+    assert adapter._passphrase == "pp"
+    assert adapter._client_keys == [str(key_file)]
+
+
+@pytest.mark.asyncio
+async def test_real_asyncssh_server_enforces_host_key_verification_and_tofu_lock_timeout(tmp_path: Path) -> None:
+    """Verify real asyncssh handshake invokes validate_host_public_key and non-blocking TOFU lock times out."""
+    import fcntl
+
+    import asyncssh
+
+    from arodonata.adapters.ssh.asyncssh_adapter import TofuSshHostKeyVerifier
+    from arodonata.core.errors import CertificateMismatchError, TrustStoreError, UnknownServerCertificateError
+
+    # 1. Verify TofuSshHostKeyVerifier uses non-blocking flock with timeout
+    kh_lock_test = tmp_path / "tofu_lock_kh"
+    lock_file = tmp_path / ".tofu_lock_kh.lock"
+    fh = lock_file.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        verifier_tmo = TofuSshHostKeyVerifier(kh_lock_test, lock_timeout=0.05)
+        with pytest.raises(TrustStoreError, match="Timed out waiting for SSH known_hosts lock"):
+            verifier_tmo.verify("10.0.0.5", 22, "ssh-ed25519", "SHA256:abc", b"raw-key")
+    finally:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fh.close()
+
+    # 2. Spin up real loopback asyncssh servers and connect via AsyncSshGatewayCliAdapter (no connect_fn mock!)
+    key1 = asyncssh.generate_private_key("ssh-ed25519")
+    key2 = asyncssh.generate_private_key("ssh-ed25519")
+
+    class _TestSshServer(asyncssh.SSHServer):
+        def begin_auth(self, username: str) -> bool:
+            _ = username
+            return True
+
+        def password_auth_supported(self) -> bool:
+            return True
+
+        def validate_password(self, username: str, password: str) -> bool:
+            return username == "admin" and password == "secret"
+
+    async def _process_factory(process: asyncssh.SSHServerProcess[str]) -> None:
+        await process.stdin.read()
+        process.stdout.write("real-ssh-ok\n")
+        process.exit(0)
+
+    server1 = await asyncssh.create_server(
+        _TestSshServer,
+        "127.0.0.1",
+        0,
+        server_host_keys=[key1],
+        process_factory=_process_factory,
+    )
+    port = int(server1.sockets[0].getsockname()[1])
+    kh_path = tmp_path / "real_known_hosts"
+    target = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="DomA",
+        gateway_uid="u-real",
+        gateway_name="real-gw",
+        gateway_type="simple-gateway",
+        node_uid="u-real",
+        node_name="127.0.0.1",
+        node_ipv4="127.0.0.1",
+        ssh_port=port,
+    )
+
+    try:
+        # Strict/pinned policy MUST reject unknown host (proves known_hosts=([], [], []) triggers hook!)
+        pinned_adapter = AsyncSshGatewayCliAdapter(
+            username="admin",
+            password="secret",
+            host_key_policy="pinned",
+            known_hosts_path=kh_path,
+        )
+        try:
+            with pytest.raises(UnknownServerCertificateError):
+                await pinned_adapter.execute_command(target, "echo hi")
+        finally:
+            await pinned_adapter.close()
+
+        # TOFU persists server1 key on first connect and succeeds on subsequent lock-free connect
+        tofu_adapter = AsyncSshGatewayCliAdapter(
+            username="admin",
+            password="secret",
+            host_key_policy="tofu",
+            known_hosts_path=kh_path,
+        )
+        try:
+            res1 = await tofu_adapter.execute_command(target, "echo hi")
+            assert res1.success and "real-ssh-ok" in res1.stdout
+            assert kh_path.is_file()
+            res2 = await tofu_adapter.execute_command(target, "echo again")
+            assert res2.success and "real-ssh-ok" in res2.stdout
+        finally:
+            await tofu_adapter.close()
+    finally:
+        server1.close()
+        await server1.wait_closed()
+
+    # Replace server with key2 on the same host/port -> MUST fail closed with CertificateMismatchError!
+    server2 = await asyncssh.create_server(
+        _TestSshServer,
+        "127.0.0.1",
+        port,
+        server_host_keys=[key2],
+        process_factory=_process_factory,
+    )
+    try:
+        tofu_mismatch = AsyncSshGatewayCliAdapter(
+            username="admin",
+            password="secret",
+            host_key_policy="tofu",
+            known_hosts_path=kh_path,
+        )
+        try:
+            with pytest.raises(CertificateMismatchError):
+                await tofu_mismatch.execute_command(target, "echo mitm")
+        finally:
+            await tofu_mismatch.close()
+    finally:
+        server2.close()
+        await server2.wait_closed()

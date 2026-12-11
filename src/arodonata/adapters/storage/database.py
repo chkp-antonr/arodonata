@@ -34,6 +34,7 @@ from arodonata.adapters.storage.tables import (
 from arodonata.core.errors import CacheError
 from arodonata.core.models.common import utc_now
 from arodonata.core.models.topology import build_default_topology_network_exclusions
+from arodonata.core.primitives import ip_int_to_hex
 from arodonata.core.telemetry import span_attrs, traced
 
 DEFAULT_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
@@ -606,9 +607,12 @@ class DatabaseManager:
                 "domain_name": item.domain_name,
                 "gateway_uid": item.gateway_uid,
                 "gateway_name": item.gateway_name,
+                "ip_version": int(item.ip_version),
                 "cidr_or_range": item.cidr_or_range,
-                "ip_first_int": int(item.ip_first_int),
-                "ip_last_int": int(item.ip_last_int),
+                "ip_first_hex": ip_int_to_hex(item.ip_first_int),
+                "ip_last_hex": ip_int_to_hex(item.ip_last_int),
+                "ip_first_int": int(item.ip_first_int) if item.ip_version == 4 else None,
+                "ip_last_int": int(item.ip_last_int) if item.ip_version == 4 else None,
                 "enabled": bool(item.enabled),
                 "comment": item.comment,
                 "updated_at": item.updated_at,

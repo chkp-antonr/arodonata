@@ -1,4 +1,10 @@
 ===ARODONATA_IP_ROUTE_START===
 default via 192.168.246.1 dev wrp0 proto static
 10.187.63.0/24 dev eth1.1 proto kernel scope link src 10.187.63.1
+192.168.196.0/28 dev wrpj0 proto kernel scope link src 192.168.196.1
+10.199.0.0/24 dev br500 proto kernel scope link
+192.0.2.0/30 dev cpfifo_0 proto kernel scope link
 ===ARODONATA_IP_ROUTE_END===
+===ARODONATA_IP6_ROUTE_START===
+fd9a:1234:5678:1ffe::/112 dev eth1.1 proto kernel metric 256
+===ARODONATA_IP6_ROUTE_END===

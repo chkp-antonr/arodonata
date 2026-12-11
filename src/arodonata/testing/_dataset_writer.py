@@ -6,10 +6,11 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from arodonata.core.models.assets import POLICY_TARGET_ROLES, Asset, classify_asset_role
+
 from ._dataset_common import (
     ALL_DOMAINS,
     DATASET_VERSION,
-    POLICY_GW_TYPES,
     USER_DOMAINS,
     DatasetBuildContext,
     encode_task_payload,
@@ -52,12 +53,26 @@ def write_dataset_and_manifest(
                     "name": "mds-ent-primary",
                     "type": "mds",
                     "ipv4-address": "10.250.0.10",
+                    "version": {
+                        "major": 82,
+                        "minor": 20,
+                        "display-name": "R82.20",
+                        "name": "R82.20",
+                        "type": "CPVersion",
+                    },
                 },
                 {
                     "uid": "uid-mds-standby",
                     "name": "mds-ent-standby",
                     "type": "mds",
                     "ipv4-address": "10.250.0.11",
+                    "version": {
+                        "major": 82,
+                        "minor": 20,
+                        "display-name": "R82.20",
+                        "name": "R82.20",
+                        "type": "CPVersion",
+                    },
                 },
             ],
             "from": 1,
@@ -123,7 +138,9 @@ def write_dataset_and_manifest(
 
         gws = ctx.gateways_by_domain[dom]
         total_assets_count += len(gws)
-        policy_enforcing_count += sum(1 for g in gws if str(g.get("type", "")) in POLICY_GW_TYPES)
+        policy_enforcing_count += sum(
+            1 for g in gws if classify_asset_role(Asset.from_cp_dict("mds", dom, g)) in POLICY_TARGET_ROLES
+        )
         write_json(
             dom_dir / "show-gateways-and-servers.json",
             {

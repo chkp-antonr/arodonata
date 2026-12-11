@@ -14,6 +14,7 @@ from arodonata.core.context import AuthContext, UserContext
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import ApiCallResult, ApiQueryResult, CacheMode, SyncScope
 from arodonata.core.models.domains import DomainInfo, DomainSyncState, RefreshOutcome, SIDCacheEntry
+from arodonata.core.models.gateway_exec import GatewayCommandBundle
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.rulebase import (
     AccessRuleEntry,
@@ -75,6 +76,52 @@ class GatewayCliPort(Protocol):
 
 
 GatewayCliCallable = Callable[[GatewayCliTarget, str], Awaitable[GatewayCliResult | str]]
+
+
+@runtime_checkable
+class SshHostKeyVerifier(Protocol):
+    """Protocol for verifying SSH server host public keys (fails closed on mismatch)."""
+
+    def verify(
+        self,
+        host: str,
+        port: int,
+        key_type: str,
+        fingerprint: str,
+        raw_key: bytes,
+    ) -> None:
+        """Verify an SSH server host key or raise `ServerIdentityError`."""
+        ...
+
+
+@runtime_checkable
+class GatewayTransportPort(Protocol):
+    """Pluggable protocol for gateway execution transports (e.g., pooled SSH, CPRID, or Gaia API)."""
+
+    @property
+    def name(self) -> str:
+        """Canonical transport identifier (e.g. `'ssh'`, `'cprid'`, `'gaia_api'`)."""
+        ...
+
+    def supports_target(self, target: GatewayCliTarget) -> bool:
+        """Return `True` if this transport can execute against `target`."""
+        ...
+
+    async def execute(
+        self,
+        target: GatewayCliTarget,
+        script: str,
+        *,
+        timeout: float = 30.0,
+        bundle: GatewayCommandBundle | None = None,
+        repository_script_name: str | None = None,
+    ) -> GatewayCliResult:
+        """Execute `script` (or `bundle`) on `target` and return a `GatewayCliResult`."""
+        ...
+
+    async def close(self) -> None:
+        """Close underlying transport pools and connections."""
+        ...
 
 
 @runtime_checkable
@@ -695,12 +742,14 @@ __all__ = [
     "DomainCachePort",
     "GatewayCliCallable",
     "GatewayCliPort",
+    "GatewayTransportPort",
     "LockPort",
     "ObjectCachePort",
     "RulebaseCachePort",
     "RulebaseRefreshPort",
     "ServiceCachePort",
     "SidCachePort",
+    "SshHostKeyVerifier",
     "SyncStatePort",
     "TopologyCachePort",
 ]

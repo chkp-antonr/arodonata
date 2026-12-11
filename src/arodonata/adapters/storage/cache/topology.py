@@ -72,7 +72,8 @@ class TopologyCacheMixin(SqlCacheBase):
                 col(GatewayTopologyRecord.domain_name),
                 col(GatewayTopologyRecord.gateway_name),
                 col(GatewayTopologyRecord.interface_name),
-                col(GatewayTopologyRecord.ip_first_int),
+                col(GatewayTopologyRecord.ip_version),
+                col(GatewayTopologyRecord.ip_first_hex),
             )
             rows = (await session.execute(stmt)).scalars().all()
             return [_record_to_topology_entry(r) for r in rows]
@@ -303,8 +304,9 @@ class TopologyCacheMixin(SqlCacheBase):
                 col(TopologyNetworkExclusionRecord.domain_name),
                 col(TopologyNetworkExclusionRecord.gateway_name),
                 col(TopologyNetworkExclusionRecord.gateway_uid),
-                col(TopologyNetworkExclusionRecord.ip_first_int),
-                col(TopologyNetworkExclusionRecord.ip_last_int),
+                col(TopologyNetworkExclusionRecord.ip_version),
+                col(TopologyNetworkExclusionRecord.ip_first_hex),
+                col(TopologyNetworkExclusionRecord.ip_last_hex),
                 col(TopologyNetworkExclusionRecord.cidr_or_range),
             )
             rows = (await session.execute(stmt)).scalars().all()

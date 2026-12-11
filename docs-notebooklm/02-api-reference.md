@@ -5,14 +5,14 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 ## Package Map
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
-- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 64 module(s)
-- **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 29 module(s)
+- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 71 module(s)
+- **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 31 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 24 module(s)
 - **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 12 module(s)
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
-- **client** — 7 module(s)
+- **client** — 8 module(s)
 - **testing** — 33 module(s)
 
 
@@ -241,6 +241,20 @@ trace_modules: str = Field(default='', validation_alias=AliasChoices('ARODONATA_
 topology_confidence_weights: TopologyConfidenceWeights = Field(default_factory=TopologyConfidenceWeights, validation_alias=AliasChoices('ARODONATA_TOPOLOGY_CONFIDENCE_WEIGHTS'))
 cprid_script_mode: CpridScriptMode = Field(default='inline', validation_alias=AliasChoices('ARODONATA_CPRID_SCRIPT_MODE'))
 cprid_repository_script_name: str = Field(default='arodonata-collect-routes-v1', validation_alias=AliasChoices('ARODONATA_CPRID_REPOSITORY_SCRIPT_NAME'))
+deduplicate_ha_mds_domains: bool = Field(default=True, validation_alias=AliasChoices('ARODONATA_DEDUPLICATE_HA_MDS_DOMAINS'))
+vsnext_smo_map: dict[str, str] = Field(default_factory=dict, validation_alias=AliasChoices('ARODONATA_VSNEXT_SMO_MAP'))
+gateway_ssh_concurrency: int = Field(default=10, ge=1, le=64, validation_alias=AliasChoices('ARODONATA_GATEWAY_SSH_CONCURRENCY'))
+gateway_cprid_concurrency: int = Field(default=0, ge=0, le=16, validation_alias=AliasChoices('ARODONATA_GATEWAY_CPRID_CONCURRENCY'))
+gateway_ssh_connect_timeout: float = Field(default=10.0, gt=0, le=120.0, validation_alias=AliasChoices('ARODONATA_GATEWAY_SSH_CONNECT_TIMEOUT'))
+gateway_ssh_pool_idle_ttl: float = Field(default=300.0, ge=0.0, le=86400.0, validation_alias=AliasChoices('ARODONATA_GATEWAY_SSH_POOL_IDLE_TTL'))
+gateway_gexec_timeout: int = Field(default=30, ge=5, le=600, validation_alias=AliasChoices('ARODONATA_GATEWAY_GEXEC_TIMEOUT'))
+gateway_ssh_username: str | None = Field(default=None, validation_alias=AliasChoices('ARODONATA_GATEWAY_SSH_USERNAME'))
+gateway_ssh_port: int = Field(default=22, ge=1, le=65535, validation_alias=AliasChoices('ARODONATA_GATEWAY_SSH_PORT'))
+gateway_ssh_key_path: str | None = Field(default=None, validation_alias=AliasChoices('ARODONATA_GATEWAY_SSH_KEY_PATH'))
+gateway_ssh_password: SecretStr | None = Field(default=None, repr=False, validation_alias=AliasChoices('ARODONATA_GATEWAY_SSH_PASSWORD'))
+gateway_ssh_passphrase: SecretStr | None = Field(default=None, repr=False, validation_alias=AliasChoices('ARODONATA_GATEWAY_SSH_PASSPHRASE'))
+gateway_ssh_host_key_policy: SshHostKeyPolicy = Field(default='known_hosts', validation_alias=AliasChoices('ARODONATA_GATEWAY_SSH_HOST_KEY_POLICY'))
+gateway_ssh_known_hosts_path: str = Field(default_factory=lambda: str(Path.home() / '.config' / 'arodonata' / 'ssh_known_hosts'), validation_alias=AliasChoices('ARODONATA_GATEWAY_SSH_KNOWN_HOSTS_PATH'))
 ```
 ##### Methods
 
@@ -254,6 +268,13 @@ _No docstring._
 @property
 ```
 Return positional mapping of `mgmt_name -> ServerEndpointConfig`.
+
+###### `def effective_gateway_cprid_concurrency(self) -> int`
+
+```python
+@property
+```
+Resolved per-MDS CPRID concurrency (`gateway_cprid_concurrency` or fallback to `route_collect_concurrency`).
 
 ###### `def trace_modules_rules(self) -> dict[str, bool]`
 
@@ -1241,6 +1262,202 @@ error: str | None = None
 
 _No docstring._
 
+### `arodonata/core/models/gateway_exec.py`
+
+Declarative gateway command bundle and hierarchical execution outcome models.
+
+#### class `GatewayCommand(BaseModel)`
+
+Single declarative command inside a `GatewayCommandBundle`.
+
+##### Fields / Class Variables
+
+```python
+command: str
+shell: CommandShell = 'bash'
+sgm_scope: SgmScope = 'local'
+vs_scope: VsScope | list[int | str] = 'auto'
+include_down_sgms: bool = True
+gexec_timeout: int | None = None
+description: str = ''
+```
+##### Methods
+
+###### `def __init__(self, **data: Any) -> None`
+
+_No docstring._
+
+###### `def model_validate(cls, obj: Any, *, strict: bool | None = None, extra: Literal['allow', 'ignore', 'forbid'] | None = None, from_attributes: bool | None = None, context: Any | None = None, by_alias: bool | None = None, by_name: bool | None = None) -> Self`
+
+```python
+@classmethod
+```
+_No docstring._
+
+#### class `GatewayCommandBundle(BaseModel)`
+
+Declarative bundle of named commands compiled into a deterministic zero-argument script.
+
+##### Fields / Class Variables
+
+```python
+name: str
+commands: dict[str, GatewayCommand]
+description: str = ''
+vs_scope: VsScope | list[int | str] = 'auto'
+sgm_scope: SgmScope = 'local'
+include_down_sgms: bool = True
+gexec_timeout: int | None = None
+```
+##### Methods
+
+###### `def __init__(self, **data: Any) -> None`
+
+_No docstring._
+
+###### `def model_validate(cls, obj: Any, *, strict: bool | None = None, extra: Literal['allow', 'ignore', 'forbid'] | None = None, from_attributes: bool | None = None, context: Any | None = None, by_alias: bool | None = None, by_name: bool | None = None) -> Self`
+
+```python
+@classmethod
+```
+_No docstring._
+
+#### class `CommandExecutionResult(BaseModel)`
+
+Execution output for one named command key inside a VS or SGM context.
+
+##### Fields / Class Variables
+
+```python
+command_key: str
+stdout: str = ''
+stderr: str = ''
+exit_code: int = 0
+success: bool = True
+```
+##### Methods
+
+###### `def model_post_init(self, __context: Any) -> None`
+
+_No docstring._
+
+#### class `VsExecutionResult(BaseModel)`
+
+Per-Virtual-System command execution output slice on one SGM or standalone gateway.
+
+##### Fields / Class Variables
+
+```python
+vsid: int = 0
+vs_name: str = ''
+success: bool = True
+error: str | None = None
+commands: dict[str, CommandExecutionResult] = Field(default_factory=dict)
+raw_stdout: str = ''
+```
+##### Methods
+
+###### `def model_post_init(self, __context: Any) -> None`
+
+_No docstring._
+
+#### class `SgmExecutionResult(BaseModel)`
+
+Per-SGM (`"local"`, `"global"`, or `"1_01"`) execution output container.
+
+##### Fields / Class Variables
+
+```python
+sgm_id: str = 'local'
+matching_sgm_ids: list[str] = Field(default_factory=list)
+success: bool = True
+error: str | None = None
+vs_results: dict[str, VsExecutionResult] = Field(default_factory=dict)
+commands: dict[str, CommandExecutionResult] = Field(default_factory=dict)
+raw_stdout: str = ''
+```
+##### Methods
+
+###### `def model_post_init(self, __context: Any) -> None`
+
+_No docstring._
+
+#### class `NodeExecutionResult(BaseModel)`
+
+Execution outcome for a single resolved gateway/member/SMO/raw node.
+
+##### Fields / Class Variables
+
+```python
+mgmt_name: str
+domain_name: str
+gateway_id: str = ''
+gateway_asset_id: str = ''
+gateway_uid: str = ''
+gateway_name: str
+gateway_type: str = ''
+node_uid: str = ''
+node_name: str
+node_ipv4: str | None = None
+vsid: int | None = None
+vs_name: str | None = None
+success: bool = True
+executor: str = ''
+exit_code: int = 0
+error_code: str | None = None
+error_message: str | None = None
+stderr: str = ''
+raw_stdout: str = ''
+sgms: dict[str, SgmExecutionResult] = Field(default_factory=dict)
+warnings: list[str] = Field(default_factory=list)
+```
+##### Methods
+
+###### `def model_post_init(self, __context: Any) -> None`
+
+_No docstring._
+
+#### class `GatewayExecutionOutcome(BaseModel)`
+
+Aggregated outcome across all targeted nodes for a bundle or ad-hoc script execution.
+
+##### Fields / Class Variables
+
+```python
+bundle_name: str = ''
+total_targets: int = 0
+succeeded_targets: int = 0
+failed_targets: int = 0
+deduped_sgms: bool = False
+nodes: list[NodeExecutionResult] = Field(default_factory=list)
+```
+#### class `RawSshTarget(BaseModel)`
+
+Explicit unlinked/non-SIC host target for SSH execution (e.g. standalone MHO or management host).
+
+##### Fields / Class Variables
+
+```python
+host: str
+name: str = ''
+port: int | None = None
+mgmt_name: str = ''
+domain_name: str = ''
+target_role: str = 'raw_ssh'
+```
+##### Methods
+
+###### `def __init__(self, **data: Any) -> None`
+
+_No docstring._
+
+###### `def model_validate(cls, obj: Any, *, strict: bool | None = None, extra: Literal['allow', 'ignore', 'forbid'] | None = None, from_attributes: bool | None = None, context: Any | None = None, by_alias: bool | None = None, by_name: bool | None = None) -> Self`
+
+```python
+@classmethod
+```
+_No docstring._
+
 ### `arodonata/core/models/objects.py`
 
 Network object domain models (`CPObject`) and search result structures.
@@ -1830,7 +2047,7 @@ detail: str = ''
 ```
 #### class `GatewayTopologyEntry(BaseModel)`
 
-Normalized IPv4 interval behind a specific Check Point gateway/cluster/VS interface.
+Normalized IPv4 or IPv6 interval behind a specific Check Point gateway/cluster/VS interface.
 
 ##### Fields / Class Variables
 
@@ -1844,8 +2061,11 @@ gateway_uid: str
 gateway_name: str
 gateway_type: str
 interface_name: str
+ip_version: Literal[4, 6] = 4
 interface_ipv4: str | None = None
 interface_mask_length: int | None = None
+interface_ipv6: str | None = None
+interface_ipv6_mask_length: int | None = None
 topology_zone: TopologyZone = 'internal'
 leads_to_dmz: bool = False
 anti_spoofing_mode: AntiSpoofingMode = 'unknown'
@@ -1882,6 +2102,8 @@ gateway_type: str
 interface_name: str
 interface_ipv4: str | None = None
 interface_mask_length: int | None = None
+interface_ipv6: str | None = None
+interface_ipv6_mask_length: int | None = None
 topology_zone: TopologyZone
 leads_to_dmz: bool = False
 anti_spoofing_mode: AntiSpoofingMode = 'unknown'
@@ -1932,6 +2154,7 @@ gateway_uid: str
 gateway_name: str
 gateway_type: str
 ipv4_address: str | None = None
+ipv6_address: str | None = None
 parent_id: str | None = None
 parent_asset_id: str | None = None
 installed_access_policy: str | None = None
@@ -1965,6 +2188,9 @@ node_name: str
 node_ipv4: str | None = None
 vsid: int | None = None
 vs_name: str | None = None
+is_sic_managed: bool = True
+target_role: str = ''
+ssh_port: int | None = None
 ```
 ##### Methods
 
@@ -1983,7 +2209,7 @@ success: bool = True
 stdout: str = ''
 stderr: str = ''
 exit_code: int = 0
-executor: Literal['ssh', 'cprid'] = 'ssh'
+executor: str = 'ssh'
 error_code: str | None = None
 error_message: str | None = None
 bundle_stdout: str | None = None
@@ -2140,7 +2366,7 @@ _No docstring._
 
 #### class `TopologyNetworkExclusion(BaseModel)`
 
-Persistent global or per-gateway IPv4 network exclusion with CIDR containment matching.
+Persistent global or per-gateway IPv4/IPv6 network exclusion with CIDR containment matching.
 
 ##### Fields / Class Variables
 
@@ -2151,6 +2377,7 @@ mgmt_name: str = '*'
 domain_name: str = '*'
 gateway_uid: str = '*'
 gateway_name: str = ''
+ip_version: Literal[4, 6] = 4
 cidr_or_range: str
 ip_first_int: int = 0
 ip_last_int: int = 0
@@ -2179,8 +2406,11 @@ gateway_uid: str
 gateway_name: str
 gateway_type: str
 interface_name: str
+ip_version: Literal[4, 6] = 4
 interface_ipv4: str | None = None
 interface_mask_length: int | None = None
+interface_ipv6: str | None = None
+interface_ipv6_mask_length: int | None = None
 cidr_or_range: str
 prefix_len: int
 topology_zone: TopologyZone
@@ -2232,6 +2462,47 @@ Protocol for executing CLI scripts/commands on Check Point gateways (e.g., via S
 ###### `async def execute_command(self, target: GatewayCliTarget, command: str, *, timeout: float = 30.0) -> GatewayCliResult | str`
 
 Execute `command` on `target` and return `GatewayCliResult` or raw stdout string.
+
+#### class `SshHostKeyVerifier(Protocol)`
+
+```python
+@runtime_checkable
+```
+Protocol for verifying SSH server host public keys (fails closed on mismatch).
+
+##### Methods
+
+###### `def verify(self, host: str, port: int, key_type: str, fingerprint: str, raw_key: bytes) -> None`
+
+Verify an SSH server host key or raise `ServerIdentityError`.
+
+#### class `GatewayTransportPort(Protocol)`
+
+```python
+@runtime_checkable
+```
+Pluggable protocol for gateway execution transports (e.g., pooled SSH, CPRID, or Gaia API).
+
+##### Methods
+
+###### `def name(self) -> str`
+
+```python
+@property
+```
+Canonical transport identifier (e.g. `'ssh'`, `'cprid'`, `'gaia_api'`).
+
+###### `def supports_target(self, target: GatewayCliTarget) -> bool`
+
+Return `True` if this transport can execute against `target`.
+
+###### `async def execute(self, target: GatewayCliTarget, script: str, *, timeout: float = 30.0, bundle: GatewayCommandBundle | None = None, repository_script_name: str | None = None) -> GatewayCliResult`
+
+Execute `script` (or `bundle`) on `target` and return a `GatewayCliResult`.
+
+###### `async def close(self) -> None`
+
+Close underlying transport pools and connections.
 
 #### class `LockPort(Protocol)`
 
@@ -2623,6 +2894,10 @@ Integral floats (e.g. `24.0`) are accepted when `allow_prefix_int=True`.
 
 Convert an integer prefix length (`0..32`) into a dotted-quad IPv4 subnet mask string.
 
+##### `def ip_int_to_hex(val: int) -> str`
+
+Encode an IPv4 or IPv6 integer (`0..MAX_IPV6_INT`) as a 32-char zero-padded lowercase hex string.
+
 ##### `def effective_range_prefix_len(ip_first_int: int, ip_last_int: int, *, bits: int = 32) -> int`
 
 Compute an effective specificity (`0..bits`) from an IPv4 or IPv6 integer interval span.
@@ -2736,13 +3011,21 @@ Safely parse server-reported `total` domain count without throwing on malformed 
 
 Query `show-mdss` on the system domain (with `standard` RBAC fallback) to map MDS names/UIDs/domains to IPs.
 
-##### `async def fetch_global_domain_entry(mgmt_name: str, execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, default_host: str | None = None, mds_ip_by_name: dict[str, str] | None = None, mds_ip_by_domain: dict[str, str] | None = None, now_fn: Callable[[], datetime] = utc_now, require_uid: bool = True, fallback_uid: bool = False) -> DomainInfo | None`
+##### `async def fetch_global_domain_entry(mgmt_name: str, execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, global_name: str = 'Global', default_host: str | None = None, mds_ip_by_name: dict[str, str] | None = None, mds_ip_by_domain: dict[str, str] | None = None, now_fn: Callable[[], datetime] = utc_now, require_uid: bool = True, fallback_uid: bool = False) -> DomainInfo | None`
 
-Query `show-global-domain` and parse it into a normalized `Global` `DomainInfo` row.
+Query `show-global-domain` with an explicit selector and parse it into a `Global` `DomainInfo` row.
 
 ##### `async def discover_mds_domains(mgmt_name: str, execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, existing_domains: Sequence[DomainInfo], default_host: str | None = None, use_default_host_on_parse: bool = True, fallback_uid: bool = False, need_mdss_for_global: bool = False, now_fn: Callable[[], datetime] = utc_now, on_mds_ip: Callable[[str], None] | None = None, log: Any = logger) -> MdsDiscoveryResult`
 
 Execute bounded `show-domains` (with RBAC fallback) and `show-mdss` discovery.
+
+##### `def extract_mds_cluster_ips(domains: Sequence[DomainInfo], mds_ip_by_name: Mapping[str, str] | None = None) -> set[str]`
+
+Collect canonicalized MDS member IPs from `show-mdss` output and cached `DomainInfo.servers`.
+
+##### `def deduplicate_ha_mds_domains(domains: Sequence[DomainInfo], servers: Mapping[str, ServerEndpointConfig], *, mds_cluster_ips_by_mgmt: Mapping[str, set[str]] | None = None) -> tuple[list[DomainInfo], list[tuple[str, ...]]]`
+
+Deduplicate domains owned by HA MDS peer servers to each domain's active MDS owner.
 
 #### class `MdsDiscoveryResult`
 
@@ -2957,6 +3240,211 @@ Explicitly refresh the domain list for `mgmt_name` (or all configured servers).
 @traced
 ```
 Re-query the MDS system domain to update `active_ip` and `active_mds_ip` after a failover.
+
+### `arodonata/core/services/gateway_exec/__init__.py`
+
+Unified gateway CLI/script execution engine (compiler, parser, resolver, orchestrator, lifecycle).
+
+_No public classes or functions in this module._
+
+### `arodonata/core/services/gateway_exec/compiler.py`
+
+Deterministic zero-argument bash compiler for `GatewayCommandBundle` and ad-hoc VS-wrapped scripts.
+
+#### Module-Level Functions
+
+##### `def compile_gateway_command_bundle(bundle: GatewayCommandBundle, *, gexec_timeout: int | None = None, max_gexec_inner_bytes: int = MAX_GEXEC_INNER_BYTES) -> str`
+
+Compile a `GatewayCommandBundle` into a deterministic, zero-argument, self-detecting bash script.
+
+##### `def compile_adhoc_vs_wrapped_script(script: str, *, vs_scope: VsScope | list[int | str] = 'auto', vsid: int | None = None, vs_name: str | None = None) -> str`
+
+Wrap an ad-hoc bash script in `CP.sh`/`vsenv.sh` VS context switching without Script Repository writes.
+
+### `arodonata/core/services/gateway_exec/lifecycle.py`
+
+Fixed zero-argument bundle Script Repository lifecycle and offline `mgmt_cli` bootstrap generators.
+
+#### Module-Level Functions
+
+##### `async def check_command_bundle_script(script_service: ScriptRepositoryService, mgmt_name: str, bundle: GatewayCommandBundle, *, domain: str | None = None, script_name: str | None = None, gexec_timeout: int | None = None) -> RepositoryScriptStatus`
+
+Check strictly read-only whether the compiled zero-arg bundle script exists and matches in `domain`.
+
+##### `async def ensure_command_bundle_script(script_service: ScriptRepositoryService, mgmt_name: str, bundle: GatewayCommandBundle, *, domain: str | None = None, script_name: str | None = None, comments: str | None = None, color: str | None = None, tags: Sequence[str] | None = None, gexec_timeout: int | None = None) -> EnsureRepositoryScriptResult`
+
+Idempotently provision or update the compiled zero-arg bundle script in `domain` under RW credentials.
+
+##### `async def delete_command_bundle_script(script_service: ScriptRepositoryService, mgmt_name: str, bundle_or_name: GatewayCommandBundle | str, *, domain: str | None = None) -> bool`
+
+Delete a provisioned bundle repository script from `domain`.
+
+##### `def build_mgmt_cli_bootstrap_script(bundle: GatewayCommandBundle, domain_statuses: Sequence[RepositoryScriptStatus] | Mapping[str, str], *, script_name: str | None = None, comments: str | None = None, gexec_timeout: int | None = None) -> str`
+
+Generate an offline `mgmt_cli -r true` shell script provisioning missing/outdated domains.
+
+##### `def build_mgmt_cli_cleanup_script(bundle_or_name: GatewayCommandBundle | str, domains: Sequence[str], *, script_name: str | None = None) -> str`
+
+Generate an offline `mgmt_cli -r true` shell script deleting a bundle repository script across `domains`.
+
+### `arodonata/core/services/gateway_exec/orchestrator.py`
+
+Pluggable gateway execution orchestrator with split SSH/CPRID concurrency and VSX/SMO coalescing.
+
+#### class `CliPortGatewayTransport`
+
+`GatewayTransportPort` adapter wrapping a `GatewayCliPort` or `GatewayCliCallable`.
+
+##### Methods
+
+###### `def __init__(self, cli: GatewayCliPort | GatewayCliCallable, *, name: str = 'ssh') -> None`
+
+_No docstring._
+
+###### `def name(self) -> str`
+
+```python
+@property
+```
+_No docstring._
+
+###### `def supports_target(self, target: GatewayCliTarget) -> bool`
+
+_No docstring._
+
+###### `async def execute(self, target: GatewayCliTarget, script: str, *, timeout: float = 30.0, bundle: GatewayCommandBundle | None = None, repository_script_name: str | None = None) -> GatewayCliResult`
+
+_No docstring._
+
+###### `async def close(self) -> None`
+
+_No docstring._
+
+#### class `CpridGatewayTransport`
+
+`GatewayTransportPort` adapter executing via Check Point `run-script` (`inline`/`repository`/`auto`).
+
+##### Methods
+
+###### `def __init__(self, *, api: ApiPort, script_service: ScriptRepositoryService, cprid_script_mode: CpridScriptMode = 'inline', repository_script_name: str | None = None, session_getter: Callable[[str, str], Awaitable[tuple[str, str]]] | None = None, auto_mode_resolver: AutoScriptModeResolver | None = None) -> None`
+
+_No docstring._
+
+###### `def name(self) -> str`
+
+```python
+@property
+```
+_No docstring._
+
+###### `def supports_target(self, target: GatewayCliTarget) -> bool`
+
+_No docstring._
+
+###### `async def execute(self, target: GatewayCliTarget, script: str, *, timeout: float = 30.0, bundle: GatewayCommandBundle | None = None, repository_script_name: str | None = None) -> GatewayCliResult`
+
+_No docstring._
+
+###### `async def close(self) -> None`
+
+_No docstring._
+
+#### class `GatewayExecutionService`
+
+Unified gateway execution orchestrator supporting declarative bundles, multi-SGM, SSH->CPRID, and VSX coalescing.
+
+##### Methods
+
+###### `def __init__(self, *, settings: ArodonataSettings, api: ApiPort, cache: _ExecCachePort, asset_service: AssetRefreshService, script_service: ScriptRepositoryService | None = None, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, transports: Sequence[GatewayTransportPort] | Mapping[str, GatewayTransportPort] | None = None, now_fn: Callable[[], datetime] = utc_now) -> None`
+
+_No docstring._
+
+###### `def gateway_cli(self) -> GatewayCliPort | GatewayCliCallable | None`
+
+```python
+@property
+```
+_No docstring._
+
+###### `def set_gateway_cli(self, gateway_cli: GatewayCliPort | GatewayCliCallable | None) -> None`
+
+Register or replace the default SSH/CLI `GatewayCliPort` or callable.
+
+###### `def set_gateway_transport(self, name_or_transport: str | GatewayTransportPort, transport: GatewayTransportPort | None = None) -> None`
+
+Register, replace, or remove (`transport=None`) a pluggable `GatewayTransportPort`.
+
+###### `async def close(self) -> None`
+
+Close any registered `GatewayTransportPort` or `GatewayCliPort` pools.
+
+###### `async def collect_gateway_commands(self, bundle: GatewayCommandBundle, *, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, raw_targets: Sequence[RawSshTarget | Mapping[str, Any] | str] | None = None, include_global: bool = False, include_non_sic: bool = False, transports: Sequence[str | GatewayTransportPort] | None = None, fallback: bool = True, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, timeout: float = 45.0, gexec_timeout: int | None = None, ssh_concurrency: int | None = None, cprid_concurrency: int | None = None, dedupe_sgms: bool = False, normalize_dedupe_headers: bool = True) -> GatewayExecutionOutcome`
+
+```python
+@traced
+```
+Compile `bundle` into a zero-arg script and execute concurrently across resolved targets.
+
+###### `async def run_gateway_script(self, script: str, *, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, raw_targets: Sequence[RawSshTarget | Mapping[str, Any] | str] | None = None, include_global: bool = False, include_non_sic: bool = False, wrap_vs_context: bool = False, vs_scope: VsScope | list[int | str] = 'auto', transports: Sequence[str | GatewayTransportPort] | None = None, fallback: bool = True, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, timeout: float = 45.0, ssh_concurrency: int | None = None, cprid_concurrency: int | None = None) -> GatewayExecutionOutcome`
+
+```python
+@traced
+```
+Execute an ad-hoc one-time bash script across targets without writing to Check Point Script Repository.
+
+### `arodonata/core/services/gateway_exec/parser.py`
+
+Output demultiplexer, VS/command marker parser, SGM deduplicator, and secret scrubber.
+
+#### Module-Level Functions
+
+##### `def dedupe_sgm_results(sgms: Mapping[str, SgmExecutionResult], *, normalize_headers: bool = True) -> dict[str, SgmExecutionResult]`
+
+Collapse identical physical SGM slices into representative entries carrying `matching_sgm_ids`.
+
+##### `def parse_bundle_stdout(stdout: str, *, dedupe_sgms: bool = False, normalize_dedupe_headers: bool = True, known_secrets: Sequence[str] | None = None) -> dict[str, SgmExecutionResult]`
+
+Parse multi-SGM/multi-VS bundle output into `sgm_id -> SgmExecutionResult`.
+
+##### `def slice_sgms_for_vs(sgms: Mapping[str, SgmExecutionResult], *, vsid: int | None = None, vs_name: str | None = None) -> tuple[dict[str, SgmExecutionResult], bool, str | None, str | None]`
+
+Slice a coalesced multi-VS execution down to the requested Virtual System.
+
+##### `def scrub_cli_result(result: GatewayCliResult, known_secrets: Sequence[str] | None) -> GatewayCliResult`
+
+Scrub `known_secrets` and regex SID/secret patterns across all text fields of `GatewayCliResult`.
+
+##### `def scrub_node_result(node: NodeExecutionResult, known_secrets: Sequence[str] | None) -> NodeExecutionResult`
+
+Recursively scrub `known_secrets` across `NodeExecutionResult` and nested SGM/VS/Command outputs.
+
+### `arodonata/core/services/gateway_exec/resolver.py`
+
+Unified gateway, cluster member, cross-domain VSX, VSNext SMO, and non-SIC target resolution.
+
+#### Module-Level Functions
+
+##### `def classify_execution_role(asset: Asset) -> str`
+
+Classify an `Asset` for execution, detecting Maestro Orchestrators (`maestro_orchestrator`) and non-SIC hosts.
+
+##### `def is_non_sic_target(target: GatewayCliTarget) -> bool`
+
+Return `True` if `target` is non-SIC managed and MUST NOT fall back to Check Point CPRID `run-script`.
+
+##### `def resolve_gateway_cli_targets(gateway_asset: Asset, all_assets: Sequence[Asset], *, smo_mapping: Mapping[str, str] | None = None) -> list[GatewayCliTarget]`
+
+Resolve a gateway, cluster, VSX/VSNext VS, or non-SIC management/MHO asset into CLI execution targets.
+
+- `virtual_switch` -> `[]` (L2-only switch excluded from CLI execution)
+- `management_server` / `mds` / `log_server` / `maestro_orchestrator` -> `[target]` (`is_sic_managed=False`)
+- `simple-gateway` -> `[gateway_asset]` (or ElasticXL SMO chassis/members when mapped/discovered for VSNext VGW)
+- `simple-cluster` / `CpmiGatewayCluster` -> each `cluster-member` linked to the cluster
+- `virtual-system` / `CpmiVsNetobj` / `CpmiVsClusterNetobj` -> cross-domain physical VSX parent (`VS0`) or members
+
+##### `def resolve_execution_targets(assets: Sequence[Asset], all_assets: Sequence[Asset], *, raw_targets: Sequence[RawSshTarget | Mapping[str, Any] | str] | None = None, smo_mapping: Mapping[str, str] | None = None, include_non_sic: bool = False) -> list[GatewayCliTarget]`
+
+Resolve Check Point inventory assets and explicit raw SSH hosts into deduplicated `GatewayCliTarget` items.
 
 ### `arodonata/core/services/object_service.py`
 
@@ -3540,9 +4028,9 @@ Pure CIDR containment helpers and cache loaders for global and per-gateway netwo
 
 Return True if an enabled `TopologyNetworkExclusion` applies to the given gateway.
 
-##### `def is_interval_excluded(*, mgmt_name: str, domain_name: str, gateway_uid: str, gateway_name: str, ip_first_int: int, ip_last_int: int, exclusions: Sequence[TopologyNetworkExclusion], gateway_id: str = '', gateway_asset_id: str = '') -> bool`
+##### `def is_interval_excluded(*, mgmt_name: str, domain_name: str, gateway_uid: str, gateway_name: str, ip_first_int: int, ip_last_int: int, exclusions: Sequence[TopologyNetworkExclusion], ip_version: Literal[4, 6] = 4, gateway_id: str = '', gateway_asset_id: str = '') -> bool`
 
-Return True if `[ip_first_int, ip_last_int]` (excluding `0.0.0.0/0`) is contained in any active exclusion.
+Return True if `[ip_first_int, ip_last_int]` (excluding `0.0.0.0/0` and `::/0`) is contained in any active exclusion.
 
 ##### `def is_entry_excluded(entry: GatewayTopologyEntry, exclusions: Sequence[TopologyNetworkExclusion]) -> bool`
 
@@ -3678,7 +4166,7 @@ Multi-gateway live IPv4 route collection orchestration and sync-state persistenc
 
 #### Module-Level Functions
 
-##### `async def collect_gateway_routes(*, settings: ArodonataSettings, api: ApiPort, cache: _TopologyServiceCachePort, asset_service: AssetRefreshService, rulebase_refresh: RulebaseRefreshPort | None, script_service: ScriptRepositoryService, default_gateway_cli: GatewayCliPort | GatewayCliCallable | None, now_fn: Callable[[], datetime], route_collect_flights: dict[tuple[Any, ...], asyncio.Future[RouteCollectionOutcome]], get_node_lock: Callable[[str, str], asyncio.Lock], get_semaphore: Callable[[str, int], asyncio.Semaphore], mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, include_global: bool = True, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 30.0, concurrency: int | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, repository_script_args_fn: RepositoryScriptArgsCallable | None = None) -> RouteCollectionOutcome`
+##### `async def collect_gateway_routes(*, settings: ArodonataSettings, api: ApiPort, cache: _TopologyServiceCachePort, asset_service: AssetRefreshService, rulebase_refresh: RulebaseRefreshPort | None, script_service: ScriptRepositoryService, default_gateway_cli: GatewayCliPort | GatewayCliCallable | None, now_fn: Callable[[], datetime], route_collect_flights: dict[tuple[Any, ...], asyncio.Future[RouteCollectionOutcome]], get_node_lock: Callable[[str, str], asyncio.Lock], get_semaphore: Callable[[str, int], asyncio.Semaphore], get_ssh_semaphore: Callable[[int], asyncio.Semaphore] | None = None, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, include_global: bool = True, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 30.0, concurrency: int | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, repository_script_args_fn: RepositoryScriptArgsCallable | None = None) -> RouteCollectionOutcome`
 
 Collect live IPv4 routing tables (`ip -4 route show` and `clish -c "show route"`) from gateways via SSH DI or `cprid` `run-script`.
 
@@ -3688,7 +4176,7 @@ Live CLI execution (`SSH` + `cprid` inline and repository `run-script` fallback)
 
 #### Module-Level Functions
 
-##### `async def execute_gateway_cli(target: GatewayCliTarget, script: str, *, api: ApiPort, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 30.0, cprid_session_getter: Callable[[str, str], Awaitable[tuple[str, str]]] | None = None, cprid_script_mode: CpridScriptMode = 'inline', repository_script_name: str = DEFAULT_ROUTE_COLLECT_REPOSITORY_SCRIPT_NAME, repository_script_args_fn: RepositoryScriptArgsCallable | None = None, max_routes: int | None = None, script_service: ScriptRepositoryService | None = None, domain_fallback_inline: dict[tuple[str, str], bool] | None = None, auto_mode_resolver: AutoScriptModeResolver | None = None, preclaimed_auto_probe: bool = False, known_sids: Sequence[str] | None = None) -> GatewayCliResult`
+##### `async def execute_gateway_cli(target: GatewayCliTarget, script: str, *, api: ApiPort, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 30.0, cprid_session_getter: Callable[[str, str], Awaitable[tuple[str, str]]] | None = None, cprid_script_mode: CpridScriptMode = 'inline', repository_script_name: str = DEFAULT_ROUTE_COLLECT_REPOSITORY_SCRIPT_NAME, repository_script_args_fn: RepositoryScriptArgsCallable | None = None, max_routes: int | None = None, script_service: ScriptRepositoryService | None = None, domain_fallback_inline: dict[tuple[str, str], bool] | None = None, auto_mode_resolver: AutoScriptModeResolver | None = None, preclaimed_auto_probe: bool = False, known_sids: Sequence[str] | None = None, ssh_semaphore: asyncio.Semaphore | None = None, cprid_semaphore: asyncio.Semaphore | None = None) -> GatewayCliResult`
 
 Execute `script` on `target` via injected `gateway_cli` (SSH) with optional `cprid` `run-script` fallback.
 
@@ -3702,7 +4190,7 @@ Parsers for Check Point `run-script` task output, Gaia `ip route` / `clish` tabl
 
 Parse a multi-VS text bundle emitted by zero-argument `arodonata-collect-routes-v1`.
 
-##### `def extract_vs_slice_from_bundle(stdout: str, *, vsid: int | None = None, vs_name: str | None = None, executor: Literal['ssh', 'cprid'] = 'cprid', base_result: GatewayCliResult | None = None) -> GatewayCliResult`
+##### `def extract_vs_slice_from_bundle(stdout: str, *, vsid: int | None = None, vs_name: str | None = None, executor: str = 'cprid', base_result: GatewayCliResult | None = None) -> GatewayCliResult`
 
 Extract a specific Virtual System slice from VSX bundle output, or return original output if not bundled.
 
@@ -3710,17 +4198,21 @@ Extract a specific Virtual System slice from VSX bundle output, or return origin
 
 Extract and Base64-decode `responseMessage` / `responseError` from Check Point `run-script` / `show-task`.
 
-##### `def parse_ip_route_show(output: str) -> list[ParsedCliRoute]`
+##### `def parse_ip_route_show(output: str, *, default_ip_version: Literal[4, 6] | None = None, sync_ifs: set[str] | None = None) -> list[ParsedCliRoute]`
 
-Parse Linux/Gaia `ip -4 route show` output into `ParsedCliRoute` items (including multi-line ECMP).
+Parse Linux/Gaia `ip -4/-6 route show` output into `ParsedCliRoute` items (including multi-line ECMP).
 
-##### `def parse_clish_show_route(output: str) -> list[ParsedCliRoute]`
+##### `def parse_clish_show_route(output: str, *, default_ip_version: Literal[4, 6] | None = None, sync_ifs: set[str] | None = None) -> list[ParsedCliRoute]`
 
-Parse Gaia `clish -c "show route"` output into `ParsedCliRoute` items (including ECMP continuations).
+Parse Gaia `clish -c "show route"` and `show ipv6 route` output (including R81.20/R82+/gclish/ECMP).
+
+##### `def parse_clish_bgp_peers(output: str) -> list[dict[str, str]]`
+
+Parse Gaia `clish -c "show bgp peers"` output including wrapped two-line IPv6 peer rows.
 
 ##### `def parse_combined_cli_routes_with_status(stdout: str, *, max_routes: int | None = None, require_markers: bool = False) -> tuple[list[ParsedCliRoute], bool]`
 
-Parse combined `ip -4 route show` and `clish -c "show route"` stdout and report whether `max_routes` truncated any entry.
+Parse combined IPv4/IPv6 `ip route` and `clish` stdout and report whether `max_routes` truncated any entry.
 
 ##### `def parse_combined_cli_routes(stdout: str, *, max_routes: int | None = None) -> list[ParsedCliRoute]`
 
@@ -3756,42 +4248,25 @@ Route-collection bash script builders, argument formatting, VSX target resolutio
 
 ##### `def build_route_collection_script(vsid: int | None = None, vs_name: str | None = None, *, max_routes: int | None = None) -> str`
 
-Build a safe bash script for collecting IPv4 routes from Gaia OS or a VSX Virtual System context.
+Build a safe bash script for collecting IPv4 and IPv6 routes from Gaia OS or a VSX Virtual System context.
 
-When `vsid` is specified (`> 0`), switches context via `vsenv "$vsid" >/dev/null 2>&1 </dev/null`
-and verifies that `$FWDIR` contains `printf "CTX%05d" "$vsid"` before querying routes, redirecting
-stdin from `/dev/null` so nested loops or parent shells never lose stdin. When `vsid` is `None`
-but `vs_name` is set, dynamically resolves `vsid` via `vsx stat -l` on `VS0` and fails cleanly
-if the VSID cannot be resolved. When `max_routes` (`> 0`) is specified, caps CLI output lines via
-`awk` and skips `clish -c "show route"` on BGP full-view / large tables (`> 10000` kernel routes).
+When `vsid` is specified (`> 0`) or `vs_name` is set, sources `/etc/profile.d/CP.sh` and
+`/etc/profile.d/vsenv.sh` when readable, restores `vsenv 0` on exit, switches context via
+`vsenv "$vsid" >/dev/null 2>&1 </dev/null`, and verifies `$FWDIR` contains `CTX%05d` before
+collecting IPv4/IPv6 kernel routes and `clish` routes (preferring `clish` over `gclish`).
 
 ##### `def build_route_collection_repository_script(*, default_max_routes: int = DEFAULT_REPOSITORY_MAX_ROUTES, default_skip_threshold: int = DEFAULT_CLISH_SKIP_THRESHOLD) -> str`
 
 Build the canonical self-detecting bash script (`arodonata-collect-routes-v1`) for Check Point Script Repository.
 
-Execution modes:
-- Zero-argument (`$# -eq 0`): auto-detects VSX via `vsx stat -l </dev/null 2>/dev/null`.
-  - On VSX chassis: iterates all L3 Virtual Systems / Virtual Routers (`VSID > 0`, skipping Virtual Switches),
-    emitting a bundle delimited by `===ARODONATA_VSX_BUNDLE_START===` ... `===ARODONATA_VSX_BUNDLE_END===`
-    with per-VS markers `===ARODONATA_VS_START vsid=<id> name=<name>===` ... `===ARODONATA_VS_END===`
-    and isolating failed `vsenv` contexts with `===ARODONATA_VS_ERROR vsid=<id> name=<name> error=<err>===`.
-  - On non-VSX gateways: executes with built-in route limit (`default_max_routes`) and clish skip threshold.
-- Parameterized (`$# -gt 0`): preserves backward-compatible positional argument handling:
-  - `$1`: `max_routes` (digits-only; `0` or empty = unlimited)
-  - `$2`: `vsid` (digits-only; `0` or empty = host / non-VSX)
-  - `$3`: `vs_name` (optional Virtual System name resolved dynamically via `vsx stat -l` when `vsid=0`)
+Sources `/etc/profile.d/CP.sh` and `/etc/profile.d/vsenv.sh` when readable before detecting VSX.
+Iterates Virtual Systems without pipeline subshells around `vsenv` so `vsset $$ $VSID` mutates
+the active shell namespace, skips Virtual Switches (including `VSID 500`), restores `vsenv 0`
+on exit, and collects IPv4/IPv6 kernel and `clish` routes inside each L3 VS (`vsid >= 0`).
 
 ##### `def format_route_collection_repository_args(target: GatewayCliTarget, *, max_routes: int | None = None) -> str`
 
 Format safe positional `args` (`<max_routes> <vsid> [<vs_name>]`) for `arodonata-collect-routes-v1`.
-
-##### `def resolve_gateway_cli_targets(gateway_asset: Asset, all_assets: Sequence[Asset]) -> list[GatewayCliTarget]`
-
-Resolve a policy-enforcing gateway, cluster, or VSX Virtual System into concrete CLI execution targets.
-
-- `simple-gateway` -> `[gateway_asset]`
-- `simple-cluster` / `CpmiGatewayCluster` -> each `cluster-member` linked to the cluster (or the cluster itself if no members exist in cache)
-- `virtual-system` / `CpmiVsNetobj` / `CpmiVsClusterNetobj` -> the physical VSX parent (`VS0`) or its cluster members, carrying `vsid` and `vs_name`
 
 #### class `AutoScriptModeResolver`
 
@@ -3824,16 +4299,17 @@ Release the in-flight probe slot if the prober exited before resolving.
 ```python
 @dataclass(frozen=True)
 ```
-Normalized IPv4 route entry parsed from `ip -4 route show` or `clish -c "show route"`.
+Normalized IPv4 or IPv6 route entry parsed from `ip` or `clish` output.
 
 ##### Fields / Class Variables
 
 ```python
-destination: ipaddress.IPv4Network
+destination: ipaddress.IPv4Network | ipaddress.IPv6Network
 interface_name: str
-nexthop: ipaddress.IPv4Address | None
+nexthop: ipaddress.IPv4Address | ipaddress.IPv6Address | None
 source_type: TopologySourceType
 protocol_label: str
+ip_version: Literal[4, 6] = 4
 ```
 ### `arodonata/core/services/topology/scoring.py`
 
@@ -5190,6 +5666,97 @@ retry: int | None = None
 
 Serialize the event into a standard SSE wire frame (`event: ...\ndata: ...\n\n`).
 
+### `arodonata/adapters/ssh/__init__.py`
+
+Optional pooled async SSH gateway CLI adapter (`arodonata[ssh]`).
+
+_No public classes or functions in this module._
+
+### `arodonata/adapters/ssh/asyncssh_adapter.py`
+
+Pooled, multiplexed `asyncssh` gateway CLI adapter and host-key verifiers (`arodonata[ssh]`).
+
+#### Module-Level Functions
+
+##### `def compute_ssh_host_key_fingerprint(raw_key: bytes) -> str`
+
+Compute canonical OpenSSH `SHA256:<b64>` fingerprint from raw key bytes or OpenSSH public-key bytes.
+
+#### class `KnownHostsSshVerifier`
+
+Fail-closed SSH host-key verifier requiring the host key to match an OpenSSH `known_hosts` file.
+
+##### Methods
+
+###### `def __init__(self, known_hosts_path: str | Path = DEFAULT_SSH_KNOWN_HOSTS_PATH) -> None`
+
+_No docstring._
+
+###### `def verify(self, host: str, port: int, key_type: str, fingerprint: str, raw_key: bytes) -> None`
+
+_No docstring._
+
+#### class `TofuSshHostKeyVerifier`
+
+Trust-On-First-Use SSH host-key verifier persisting keys to `known_hosts` and failing closed on drift.
+
+##### Methods
+
+###### `def __init__(self, known_hosts_path: str | Path = DEFAULT_SSH_KNOWN_HOSTS_PATH, *, lock_timeout: float = 5.0) -> None`
+
+_No docstring._
+
+###### `def verify(self, host: str, port: int, key_type: str, fingerprint: str, raw_key: bytes) -> None`
+
+_No docstring._
+
+#### class `StrictSshHostKeyVerifier`
+
+Strict pinned/known_hosts SSH verifier failing closed on unknown hosts or key mismatches.
+
+##### Methods
+
+###### `def __init__(self, known_hosts_path: str | Path | None = DEFAULT_SSH_KNOWN_HOSTS_PATH, *, pinned_fingerprints: Mapping[str, str] | None = None) -> None`
+
+_No docstring._
+
+###### `def verify(self, host: str, port: int, key_type: str, fingerprint: str, raw_key: bytes) -> None`
+
+_No docstring._
+
+#### class `AsyncSshGatewayCliAdapter`
+
+Pooled, multiplexed `asyncssh` adapter implementing `GatewayCliPort` and `GatewayTransportPort`.
+
+##### Methods
+
+###### `def __init__(self, settings: ArodonataSettings | None = None, *, username: str | None = None, password: str | None = None, client_keys: Sequence[str] | None = None, passphrase: str | None = None, port: int | None = None, connect_timeout: float | None = None, idle_ttl: float | None = None, host_key_policy: SshHostKeyPolicy | None = None, known_hosts_path: str | Path | None = None, host_key_verifier: SshHostKeyVerifier | None = None, monotonic_fn: Callable[[], float] = time.monotonic, connect_fn: Callable[..., Awaitable[Any]] | None = None) -> None`
+
+_No docstring._
+
+###### `def name(self) -> str`
+
+```python
+@property
+```
+Transport name (`'ssh'`).
+
+###### `def supports_target(self, target: GatewayCliTarget) -> bool`
+
+Return `True` when `target` provides a reachable IPv4 address or node hostname.
+
+###### `async def execute(self, target: GatewayCliTarget, script: str, *, timeout: float = 30.0, bundle: GatewayCommandBundle | None = None, repository_script_name: str | None = None) -> GatewayCliResult`
+
+Execute `script` on `target` via `/bin/bash -s` using the multiplexed SSH connection pool.
+
+###### `async def execute_command(self, target: GatewayCliTarget, command: str, *, timeout: float = 30.0) -> GatewayCliResult`
+
+`GatewayCliPort` entrypoint executing `command` on `target`.
+
+###### `async def close(self) -> None`
+
+Close all pooled SSH connections deterministically.
+
 ### `arodonata/adapters/storage/__init__.py`
 
 SQL storage adapters (`DatabaseManager`, `SqlCacheAdapter`, `SqlLockAdapter`, and SQLModel tables).
@@ -6111,7 +6678,7 @@ updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(
 ```
 #### class `GatewayTopologyRecord(SQLModel)`
 
-Cached pre-expanded IPv4 topology interval behind a gateway interface in `arodonata_gateway_topology`.
+Cached pre-expanded IPv4/IPv6 topology interval behind a gateway interface in `arodonata_gateway_topology`.
 
 ##### Fields / Class Variables
 
@@ -6125,16 +6692,21 @@ gateway_uid: str = Field(index=True)
 gateway_name: str = Field(index=True)
 gateway_type: str = Field(default='simple-gateway')
 interface_name: str = Field(index=True)
+ip_version: int = Field(default=4, index=True)
 interface_ipv4: str | None = Field(default=None)
 interface_mask_length: int | None = Field(default=None)
+interface_ipv6: str | None = Field(default=None)
+interface_ipv6_mask_length: int | None = Field(default=None)
 topology_zone: str = Field(default='internal', index=True)
 leads_to_dmz: bool = Field(default=False)
 anti_spoofing_mode: str = Field(default='unknown')
 source_type: str = Field(default='interface_connected', index=True)
 source_ref: str = Field(default='')
 cidr_or_range: str = Field(default='')
-ip_first_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
-ip_last_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
+ip_first_hex: str = Field(default='', index=True)
+ip_last_hex: str = Field(default='', index=True)
+ip_first_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
+ip_last_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
 prefix_len: int = Field(default=32)
 updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
 ```
@@ -6163,7 +6735,7 @@ updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(
 ```
 #### class `TopologyNetworkExclusionRecord(SQLModel)`
 
-Persistent global or per-gateway IPv4 network exclusion in `arodonata_topology_network_exclusions`.
+Persistent global or per-gateway IPv4/IPv6 network exclusion in `arodonata_topology_network_exclusions`.
 
 ##### Fields / Class Variables
 
@@ -6174,9 +6746,12 @@ mgmt_name: str = Field(default='*', index=True)
 domain_name: str = Field(default='*', index=True)
 gateway_uid: str = Field(default='*', index=True)
 gateway_name: str = Field(default='', index=True)
+ip_version: int = Field(default=4, index=True)
 cidr_or_range: str = Field(index=True)
-ip_first_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
-ip_last_int: int = Field(sa_column=Column(BigInteger, nullable=False, index=True))
+ip_first_hex: str = Field(default='', index=True)
+ip_last_hex: str = Field(default='', index=True)
+ip_first_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
+ip_last_int: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True, index=True))
 enabled: bool = Field(default=True, index=True)
 comment: str = Field(default='')
 updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
@@ -8719,7 +9294,7 @@ into core domain services (`DomainService`, `DomainSyncCoordinator`, `ObjectServ
 `ServiceCacheService`, `AssetRefreshService`, `SearchService`), defaulting `engine=None` to an
 auto-owned in-memory SQLite engine (`sqlite+aiosqlite:///:memory:`).
 
-#### class `ArodonataClient(ClientTopologyMixin, ClientRulebaseReportsMixin, ClientInventoryMixin, ClientLifecycleMixin)`
+#### class `ArodonataClient(ClientGatewayExecMixin, ClientTopologyMixin, ClientRulebaseReportsMixin, ClientInventoryMixin, ClientLifecycleMixin)`
 
 Unified composition root and async facade for Check Point Management & MDSM.
 
@@ -8853,6 +9428,13 @@ Core `SearchService`.
 ```
 Core `TopologyService`.
 
+###### `def gateway_exec_service(self) -> GatewayExecutionService`
+
+```python
+@property
+```
+Core `GatewayExecutionService`.
+
 ###### `def script_service(self) -> ScriptRepositoryService`
 
 ```python
@@ -8894,6 +9476,67 @@ Offline Check Point API Reference & Payload Validation Engine (`ApiReferenceEngi
 @property
 ```
 Currently running background warm-up tasks.
+
+### `arodonata/client/gateway_exec.py`
+
+Unified gateway execution and bundle repository lifecycle facades for `ArodonataClient`.
+
+#### class `ClientGatewayExecMixin(ClientBase)`
+
+Provides unified gateway command bundle execution, ad-hoc scripts, and offline bootstrap facades.
+
+##### Methods
+
+###### `def set_gateway_transport(self, name_or_transport: str | GatewayTransportPort, transport: GatewayTransportPort | None = None) -> None`
+
+Register, replace, or remove (`transport=None`) a pluggable `GatewayTransportPort`.
+
+###### `def compile_gateway_command_bundle(self, bundle: GatewayCommandBundle, *, gexec_timeout: int | None = None) -> str`
+
+Compile `bundle` into a deterministic, zero-argument, self-detecting bash script.
+
+###### `async def collect_gateway_commands(self, bundle: GatewayCommandBundle, *, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, raw_targets: Sequence[RawSshTarget | Mapping[str, Any] | str] | None = None, include_global: bool = False, include_non_sic: bool = False, transports: Sequence[str | GatewayTransportPort] | None = None, fallback: bool = True, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, timeout: float = 45.0, gexec_timeout: int | None = None, ssh_concurrency: int | None = None, cprid_concurrency: int | None = None, dedupe_sgms: bool = False, normalize_dedupe_headers: bool = True) -> GatewayExecutionOutcome`
+
+```python
+@traced
+```
+Compile `bundle` and execute concurrently across resolved gateways, SMOs, non-SIC hosts, or raw SSH targets.
+
+###### `async def run_gateway_script(self, script: str, *, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, raw_targets: Sequence[RawSshTarget | Mapping[str, Any] | str] | None = None, include_global: bool = False, include_non_sic: bool = False, wrap_vs_context: bool = False, vs_scope: VsScope | list[int | str] = 'auto', transports: Sequence[str | GatewayTransportPort] | None = None, fallback: bool = True, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, timeout: float = 45.0, ssh_concurrency: int | None = None, cprid_concurrency: int | None = None) -> GatewayExecutionOutcome`
+
+```python
+@traced
+```
+Execute an ad-hoc bash script (optionally VS-wrapped) without writing to Script Repository.
+
+###### `async def check_command_bundle_script(self, mgmt_name: str, bundle: GatewayCommandBundle, *, domain: str | None = None, script_name: str | None = None, gexec_timeout: int | None = None) -> RepositoryScriptStatus`
+
+```python
+@traced
+```
+Check read-only whether the compiled zero-arg bundle repository script exists and matches.
+
+###### `async def ensure_command_bundle_script(self, mgmt_name: str, bundle: GatewayCommandBundle, *, domain: str | None = None, script_name: str | None = None, comments: str | None = None, color: str | None = None, tags: Sequence[str] | None = None, gexec_timeout: int | None = None) -> EnsureRepositoryScriptResult`
+
+```python
+@traced
+```
+Idempotently provision or update the compiled zero-arg bundle repository script.
+
+###### `async def delete_command_bundle_script(self, mgmt_name: str, bundle_or_name: GatewayCommandBundle | str, *, domain: str | None = None) -> bool`
+
+```python
+@traced
+```
+Delete a provisioned bundle repository script from `domain`.
+
+###### `def build_mgmt_cli_bootstrap_script(self, bundle: GatewayCommandBundle, domain_statuses: Sequence[RepositoryScriptStatus] | Mapping[str, str], *, script_name: str | None = None, comments: str | None = None, gexec_timeout: int | None = None) -> str`
+
+Generate an offline `mgmt_cli -r true` shell script provisioning missing/outdated domains.
+
+###### `def build_mgmt_cli_cleanup_script(self, bundle_or_name: GatewayCommandBundle | str, domains: Sequence[str], *, script_name: str | None = None) -> str`
+
+Generate an offline `mgmt_cli -r true` shell script deleting a bundle repository script.
 
 ### `arodonata/client/inventory.py`
 
@@ -9546,9 +10189,9 @@ Write UTF-8 text content to `path`, creating parent directories.
 
 Build a Check Point `show-task` JSON payload with Base64-encoded CLI stdout.
 
-##### `def make_cli_output(ip_routes: list[str], clish_routes: list[str] | None = None) -> str`
+##### `def make_cli_output(ip_routes: Sequence[str], clish_routes: Sequence[str] | None = None, *, ipv6_ip_routes: Sequence[str] | None = None, clish_ipv6_routes: Sequence[str] | None = None, cphaprob_lines: Sequence[str] | None = None) -> str`
 
-Render delimited `ip -4 route show` and optional `clish -c "show route"` CLI output.
+Render delimited `ip -4/-6 route show`, `clish`, and optional `cphaprob` CLI output.
 
 ##### `def make_internal_if(name: str, ip_addr: str) -> dict[str, Any]`
 
@@ -9647,9 +10290,9 @@ chassis2_vs_uids: list[str] = field(default_factory=list)
 
 Initialize `vsx stat -l` output buffer for VSX chassis `host_name`.
 
-###### `def append_vsx_stat(self, host_name: str, vs_id: int, vs_name: str) -> None`
+###### `def append_vsx_stat(self, host_name: str, vs_id: int, vs_name: str, *, vs_type: str = 'Virtual System') -> None`
 
-Append a Virtual System entry to `vsx stat -l` output for `host_name`.
+Append a Virtual System (or Virtual Switch) entry to `vsx stat -l` output for `host_name`.
 
 ###### `def add_gw(self, domain: str, gw: dict[str, Any], *, full_detail: dict[str, Any] | None = None) -> None`
 
@@ -10240,6 +10883,18 @@ Clear all CLI execution counters and logs.
 ###### `def set_cli_stdout(self, node_name: str, vsid: int, stdout: str) -> None`
 
 Override the raw CLI stdout returned for `(node_name, vsid)` in memory.
+
+###### `def set_bundle_stdout(self, node_name: str, stdout: str) -> None`
+
+Override the full multi-SGM/bundle stdout returned for `node_name`.
+
+###### `def set_sgm_command_output(self, node_name: str, sgm_id: str, command_key: str, stdout: str, *, vsid: int = 0, vs_name: str = '', exit_code: int = 0) -> None`
+
+Register synthetic per-SGM/per-VS command output for `GatewayCommandBundle` replay tests.
+
+###### `def render_exec_bundle_stdout(self, node_name: str, command: str) -> str`
+
+Render a synthetic `GatewayCommandBundle` execution output for `node_name`.
 
 ###### `def get_raw_cli_stdout(self, node_name: str, vsid: int | None = 0) -> str | None`
 

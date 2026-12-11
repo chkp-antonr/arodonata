@@ -5,11 +5,12 @@ from __future__ import annotations
 import base64
 import json
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
-DATASET_VERSION = "1.2.0"
+DATASET_VERSION = "1.3.0"
 DEFAULT_SEED = 20261108
 
 USER_DOMAINS: tuple[str, ...] = (
@@ -123,13 +124,28 @@ def encode_task_payload(task_id: str, node_name: str, stdout: str, *, status: st
     }
 
 
-def make_cli_output(ip_routes: list[str], clish_routes: list[str] | None = None) -> str:
-    """Render delimited `ip -4 route show` and optional `clish -c "show route"` CLI output."""
+def make_cli_output(
+    ip_routes: Sequence[str],
+    clish_routes: Sequence[str] | None = None,
+    *,
+    ipv6_ip_routes: Sequence[str] | None = None,
+    clish_ipv6_routes: Sequence[str] | None = None,
+    cphaprob_lines: Sequence[str] | None = None,
+) -> str:
+    """Render delimited `ip -4/-6 route show`, `clish`, and optional `cphaprob` CLI output."""
     parts = [
         "===ARODONATA_IP_ROUTE_START===",
         *ip_routes,
         "===ARODONATA_IP_ROUTE_END===",
     ]
+    if ipv6_ip_routes is not None:
+        parts.extend(
+            [
+                "===ARODONATA_IP6_ROUTE_START===",
+                *ipv6_ip_routes,
+                "===ARODONATA_IP6_ROUTE_END===",
+            ]
+        )
     if clish_routes is not None:
         parts.extend(
             [
@@ -137,6 +153,23 @@ def make_cli_output(ip_routes: list[str], clish_routes: list[str] | None = None)
                 "Codes: C - Connected, S - Static, R - RIP, B - BGP, O - OSPF, I - IS-IS, A - Aggregate, K - Kernel",
                 *clish_routes,
                 "===ARODONATA_CLISH_ROUTE_END===",
+            ]
+        )
+    if clish_ipv6_routes is not None:
+        parts.extend(
+            [
+                "===ARODONATA_CLISH_IP6_ROUTE_START===",
+                "Codes: C - Connected, S - Static, R - RIP, B - BGP, O - OSPF, I - IS-IS, A - Aggregate, K - Kernel",
+                *clish_ipv6_routes,
+                "===ARODONATA_CLISH_IP6_ROUTE_END===",
+            ]
+        )
+    if cphaprob_lines is not None:
+        parts.extend(
+            [
+                "===ARODONATA_CPHAPROB_START===",
+                *cphaprob_lines,
+                "===ARODONATA_CPHAPROB_END===",
             ]
         )
     return "\n".join(parts) + "\n"
@@ -250,14 +283,21 @@ class DatasetBuildContext:
             "Type:            VSX Gateway",
         ]
 
-    def append_vsx_stat(self, host_name: str, vs_id: int, vs_name: str) -> None:
-        """Append a Virtual System entry to `vsx stat -l` output for `host_name`."""
+    def append_vsx_stat(
+        self,
+        host_name: str,
+        vs_id: int,
+        vs_name: str,
+        *,
+        vs_type: str = "Virtual System",
+    ) -> None:
+        """Append a Virtual System (or Virtual Switch) entry to `vsx stat -l` output for `host_name`."""
         self.vsx_stat_lines_by_host[host_name].extend(
             [
                 "",
                 f"VSID:            {vs_id}",
                 f"Name:            {vs_name}",
-                "Type:            Virtual System",
+                f"Type:            {vs_type}",
             ]
         )
 

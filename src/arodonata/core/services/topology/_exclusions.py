@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 from arodonata.core.models.topology import GatewayTopologyEntry, TopologyNetworkExclusion
-from arodonata.core.primitives import MAX_IPV4_INT
+from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT
 
 
 def exclusion_matches_gateway(
@@ -62,17 +62,20 @@ def is_interval_excluded(
     ip_first_int: int,
     ip_last_int: int,
     exclusions: Sequence[TopologyNetworkExclusion],
+    ip_version: Literal[4, 6] = 4,
     gateway_id: str = "",
     gateway_asset_id: str = "",
 ) -> bool:
-    """Return True if `[ip_first_int, ip_last_int]` (excluding `0.0.0.0/0`) is contained in any active exclusion."""
+    """Return True if `[ip_first_int, ip_last_int]` (excluding `0.0.0.0/0` and `::/0`) is contained in any active exclusion."""
     if not exclusions:
         return False
-    if ip_first_int == 0 and ip_last_int == MAX_IPV4_INT:
+    if ip_version == 4 and ip_first_int == 0 and ip_last_int == MAX_IPV4_INT:
+        return False
+    if ip_version == 6 and ip_first_int == 0 and ip_last_int == MAX_IPV6_INT:
         return False
 
     for exc in exclusions:
-        if not exc.enabled:
+        if not exc.enabled or exc.ip_version != ip_version:
             continue
         if (
             exc.ip_first_int <= ip_first_int
@@ -106,6 +109,7 @@ def is_entry_excluded(
         ip_first_int=entry.ip_first_int,
         ip_last_int=entry.ip_last_int,
         exclusions=exclusions,
+        ip_version=entry.ip_version,
         gateway_id=entry.gateway_id,
         gateway_asset_id=entry.gateway_asset_id,
     )

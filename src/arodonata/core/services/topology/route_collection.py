@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
-from collections.abc import Callable, Collection, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -49,8 +49,11 @@ from arodonata.core.services.topology.route_parsers import (
 from arodonata.core.services.topology.route_scripts import (
     CLISH_SKIPPED_LARGE_TABLE_MARKER,
     DEFAULT_ROUTE_COLLECT_REPOSITORY_SCRIPT_NAME,
+    VSX_BUNDLE_START_MARKER,
     AutoScriptModeResolver,
     ParsedCliRoute,
+    _is_unlinked_vgw_candidate,
+    build_route_collection_repository_script,
     build_route_collection_script,
     resolve_gateway_cli_targets,
 )
@@ -64,7 +67,8 @@ async def _execute_coalesced_target(
     eff_cli: GatewayCliPort | GatewayCliCallable | None,
     fallback_to_cprid: bool,
     timeout: float,
-    eff_concurrency: int,
+    eff_cprid_concurrency: int,
+    eff_ssh_concurrency: int,
     eff_script_mode: CpridScriptMode,
     eff_script_name: str,
     repository_script_args_fn: RepositoryScriptArgsCallable | None,
@@ -72,22 +76,35 @@ async def _execute_coalesced_target(
     script_service: ScriptRepositoryService,
     cprid_session_getter: Callable[[str, str], Any],
     auto_mode_resolver: AutoScriptModeResolver,
-    repo_node_flights: dict[tuple[str, str, str], asyncio.Future[GatewayCliResult]],
-    repo_node_locks: dict[tuple[str, str, str], asyncio.Lock],
+    repo_node_flights: dict[tuple[str, ...], asyncio.Future[GatewayCliResult]],
+    repo_node_locks: dict[tuple[str, ...], asyncio.Lock],
+    targets_per_node: Mapping[tuple[str, ...], int],
     get_node_lock: Callable[[str, str], Any],
     get_semaphore: Callable[[str, int], Any],
+    get_ssh_semaphore: Callable[[int], asyncio.Semaphore],
     known_sids: Sequence[str] | None = None,
 ) -> tuple[GatewayCliTarget, GatewayCliResult]:
-    """Execute or coalesce a single target's CLI route collection across concurrent VSX targets."""
+    """Execute or coalesce a single target's CLI route collection across concurrent VSX/SMO targets."""
     preclaimed = False
     if eff_script_mode == "auto" and eff_cli is None:
         preclaimed = await auto_mode_resolver.acquire_probe_turn(target.mgmt_name, target.domain_name)
 
     probe_exc: BaseException | None = None
     node_key = str(target.node_uid or target.node_ipv4 or target.node_name or target.gateway_uid)
-    coalesce_key = (target.mgmt_name, target.domain_name, node_key)
+    coalesce_key: tuple[str, ...] = (
+        (target.mgmt_name, node_key)
+        if eff_cli is not None and repository_script_args_fn is None
+        else (target.mgmt_name, target.domain_name, node_key)
+    )
+    is_vs_target = (target.vsid is not None and int(target.vsid) > 0) or bool(target.vs_name and target.vs_name.strip())
 
-    should_coalesce = (
+    should_ssh_coalesce = (
+        eff_cli is not None
+        and repository_script_args_fn is None
+        and is_vs_target
+        and targets_per_node.get(coalesce_key, 0) > 1
+    )
+    should_cprid_coalesce = (
         eff_cli is None
         and repository_script_args_fn is None
         and (
@@ -100,6 +117,7 @@ async def _execute_coalesced_target(
             )
         )
     )
+    should_coalesce = should_ssh_coalesce or should_cprid_coalesce
 
     flight_fut: asyncio.Future[GatewayCliResult] | None = None
     is_leader = False
@@ -138,26 +156,40 @@ async def _execute_coalesced_target(
                     executor="cprid",
                 )
 
-            raw_bundle = bundle_res.bundle_stdout or bundle_res.stdout
-            res = extract_vs_slice_from_bundle(
-                raw_bundle,
-                vsid=target.vsid,
-                vs_name=target.vs_name,
-                executor=bundle_res.executor,
-                base_result=bundle_res,
-            )
-            return target, res
+            if should_ssh_coalesce and not bundle_res.bundle_stdout:
+                if bundle_res.success:
+                    # Legacy SSH test double or inline CPRID fallback returned single-VS output
+                    # without VSX bundle markers: fall through to per-VS execution serialized under `node_lock`.
+                    should_coalesce = False
+                else:
+                    return target, bundle_res
+            else:
+                raw_bundle = bundle_res.bundle_stdout or bundle_res.stdout
+                res = extract_vs_slice_from_bundle(
+                    raw_bundle,
+                    vsid=target.vsid,
+                    vs_name=target.vs_name,
+                    executor=bundle_res.executor,
+                    base_result=bundle_res,
+                )
+                return target, res
 
     try:
         node_lock = get_node_lock(target.mgmt_name, node_key)
-        mgmt_sem = get_semaphore(target.mgmt_name, eff_concurrency)
-        # Acquire per-node lock BEFORE management concurrency slot so multiple VSX Virtual Systems
+        mgmt_sem = get_semaphore(target.mgmt_name, eff_cprid_concurrency)
+        ssh_sem = get_ssh_semaphore(eff_ssh_concurrency)
+        # Acquire per-node lock BEFORE transport semaphores so multiple VSX Virtual Systems
         # hosted on the same physical VSX chassis serialize cleanly without starving other gateways.
-        async with node_lock, mgmt_sem:
-            script = build_route_collection_script(
-                vsid=target.vsid,
-                vs_name=target.vs_name,
-                max_routes=max_routes,
+        async with node_lock:
+            use_bundle_script = should_ssh_coalesce and is_leader
+            script = (
+                build_route_collection_repository_script(default_max_routes=max_routes)
+                if use_bundle_script
+                else build_route_collection_script(
+                    vsid=target.vsid,
+                    vs_name=target.vs_name,
+                    max_routes=max_routes,
+                )
             )
             res = await execute_gateway_cli(
                 target,
@@ -175,7 +207,39 @@ async def _execute_coalesced_target(
                 auto_mode_resolver=auto_mode_resolver,
                 preclaimed_auto_probe=preclaimed,
                 known_sids=known_sids,
+                ssh_semaphore=ssh_sem,
+                cprid_semaphore=mgmt_sem,
             )
+            if use_bundle_script:
+                raw_bundle = res.bundle_stdout or res.stdout
+                if VSX_BUNDLE_START_MARKER in raw_bundle:
+                    sliced_res = extract_vs_slice_from_bundle(
+                        raw_bundle,
+                        vsid=target.vsid,
+                        vs_name=target.vs_name,
+                        executor=res.executor,
+                        base_result=res,
+                    ).model_copy(update={"bundle_stdout": raw_bundle})
+                    if flight_fut is not None and not flight_fut.done():
+                        bundle_for_followers = (
+                            res.model_copy(
+                                update={
+                                    "success": True,
+                                    "error_code": None,
+                                    "error_message": None,
+                                    "exit_code": 0,
+                                    "bundle_stdout": raw_bundle,
+                                }
+                            )
+                            if (res.error_code in ("vs_context_error", "vs_not_found_in_bundle") or res.success)
+                            else res.model_copy(update={"bundle_stdout": raw_bundle})
+                        )
+                        flight_fut.set_result(bundle_for_followers)
+                    return target, sliced_res
+                if flight_fut is not None and not flight_fut.done():
+                    flight_fut.set_result(res.model_copy(update={"bundle_stdout": None}))
+                return target, res
+
             if should_coalesce and is_leader and flight_fut is not None and not flight_fut.done():
                 bundle_for_followers = (
                     res.model_copy(update={"success": True, "error_code": None, "error_message": None, "exit_code": 0})
@@ -355,6 +419,7 @@ async def collect_gateway_routes(
     route_collect_flights: dict[tuple[Any, ...], asyncio.Future[RouteCollectionOutcome]],
     get_node_lock: Callable[[str, str], asyncio.Lock],
     get_semaphore: Callable[[str, int], asyncio.Semaphore],
+    get_ssh_semaphore: Callable[[int], asyncio.Semaphore] | None = None,
     mgmt_name: str | None = None,
     domain: str | None = None,
     domains: Sequence[str] | str | None = None,
@@ -369,9 +434,20 @@ async def collect_gateway_routes(
     repository_script_args_fn: RepositoryScriptArgsCallable | None = None,
 ) -> RouteCollectionOutcome:
     """Collect live IPv4 routing tables (`ip -4 route show` and `clish -c "show route"`) from gateways via SSH DI or `cprid` `run-script`."""
-    eff_concurrency = (
-        max(1, int(concurrency)) if concurrency is not None else max(1, int(settings.route_collect_concurrency))
+    eff_cprid_concurrency = (
+        max(1, int(concurrency)) if concurrency is not None else settings.effective_gateway_cprid_concurrency
     )
+    eff_ssh_concurrency = max(1, int(settings.gateway_ssh_concurrency))
+    eff_get_ssh_semaphore: Callable[[int], asyncio.Semaphore]
+    if get_ssh_semaphore is None:
+        local_ssh_sem = asyncio.Semaphore(eff_ssh_concurrency)
+
+        def _local_get_ssh_semaphore(_limit: int) -> asyncio.Semaphore:
+            return local_ssh_sem
+
+        eff_get_ssh_semaphore = _local_get_ssh_semaphore
+    else:
+        eff_get_ssh_semaphore = get_ssh_semaphore
     eff_script_mode: CpridScriptMode = (
         cprid_script_mode if cprid_script_mode is not None else settings.cprid_script_mode
     )
@@ -382,7 +458,8 @@ async def collect_gateway_routes(
         mgmt_name=mgmt_name,
         domain=domain,
         fallback_to_cprid=fallback_to_cprid,
-        concurrency=eff_concurrency,
+        concurrency=eff_cprid_concurrency,
+        ssh_concurrency=eff_ssh_concurrency,
         cprid_script_mode=eff_script_mode,
     )
 
@@ -424,6 +501,7 @@ async def collect_gateway_routes(
             now_fn=now_fn,
             get_node_lock=get_node_lock,
             get_semaphore=get_semaphore,
+            get_ssh_semaphore=eff_get_ssh_semaphore,
             mgmt_name=mgmt_name,
             domain_set=domain_set,
             gw_tokens=gw_tokens,
@@ -431,7 +509,8 @@ async def collect_gateway_routes(
             gateway_cli=gateway_cli,
             fallback_to_cprid=fallback_to_cprid,
             timeout=timeout,
-            eff_concurrency=eff_concurrency,
+            eff_cprid_concurrency=eff_cprid_concurrency,
+            eff_ssh_concurrency=eff_ssh_concurrency,
             eff_script_mode=eff_script_mode,
             eff_script_name=eff_script_name,
             repository_script_args_fn=repository_script_args_fn,
@@ -451,6 +530,7 @@ async def _collect_gateway_routes_impl(
     now_fn: Callable[[], datetime],
     get_node_lock: Callable[[str, str], asyncio.Lock],
     get_semaphore: Callable[[str, int], asyncio.Semaphore],
+    get_ssh_semaphore: Callable[[int], asyncio.Semaphore],
     mgmt_name: str | None,
     domain_set: set[str] | None,
     gw_tokens: set[str],
@@ -458,7 +538,8 @@ async def _collect_gateway_routes_impl(
     gateway_cli: GatewayCliPort | GatewayCliCallable | None,
     fallback_to_cprid: bool,
     timeout: float,
-    eff_concurrency: int,
+    eff_cprid_concurrency: int,
+    eff_ssh_concurrency: int,
     eff_script_mode: CpridScriptMode,
     eff_script_name: str,
     repository_script_args_fn: RepositoryScriptArgsCallable | None,
@@ -545,8 +626,22 @@ async def _collect_gateway_routes_impl(
             return cprid_sessions[key]
 
     auto_mode_resolver = AutoScriptModeResolver()
-    repo_node_flights: dict[tuple[str, str, str], asyncio.Future[GatewayCliResult]] = {}
-    repo_node_locks: dict[tuple[str, str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
+    repo_node_flights: dict[tuple[str, ...], asyncio.Future[GatewayCliResult]] = {}
+    repo_node_locks: dict[tuple[str, ...], asyncio.Lock] = defaultdict(asyncio.Lock)
+    gw_targets_map: dict[str, list[GatewayCliTarget]] = {
+        gw.uid: resolve_gateway_cli_targets(gw, all_mgmt_assets, smo_mapping=settings.vsnext_smo_map or None)
+        for gw in sorted_gateways
+    }
+    use_cross_domain_ssh_coalesce = eff_cli is not None and repository_script_args_fn is None
+    targets_per_node: Counter[tuple[str, ...]] = Counter(
+        (
+            (t.mgmt_name, str(t.node_uid or t.node_ipv4 or t.node_name or t.gateway_uid))
+            if use_cross_domain_ssh_coalesce
+            else (t.mgmt_name, t.domain_name, str(t.node_uid or t.node_ipv4 or t.node_name or t.gateway_uid))
+        )
+        for ts in gw_targets_map.values()
+        for t in ts
+    )
 
     async def _run_target(
         target: GatewayCliTarget,
@@ -559,7 +654,8 @@ async def _collect_gateway_routes_impl(
             eff_cli=eff_cli,
             fallback_to_cprid=fallback_to_cprid,
             timeout=timeout,
-            eff_concurrency=eff_concurrency,
+            eff_cprid_concurrency=eff_cprid_concurrency,
+            eff_ssh_concurrency=eff_ssh_concurrency,
             eff_script_mode=eff_script_mode,
             eff_script_name=eff_script_name,
             repository_script_args_fn=repository_script_args_fn,
@@ -569,13 +665,30 @@ async def _collect_gateway_routes_impl(
             auto_mode_resolver=auto_mode_resolver,
             repo_node_flights=repo_node_flights,
             repo_node_locks=repo_node_locks,
+            targets_per_node=targets_per_node,
             get_node_lock=get_node_lock,
             get_semaphore=get_semaphore,
+            get_ssh_semaphore=get_ssh_semaphore,
             known_sids=known_sids,
         )
 
     async def _collect_for_gateway(gw_asset: Asset) -> tuple[GatewayRouteCollectionStatus, int]:
-        cli_targets = resolve_gateway_cli_targets(gw_asset, all_mgmt_assets)
+        cli_targets = gw_targets_map.get(gw_asset.uid, [])
+        if not cli_targets:
+            return (
+                GatewayRouteCollectionStatus(
+                    mgmt_name=gw_asset.mgmt_name,
+                    domain_name=gw_asset.domain_name,
+                    gateway_id=gw_asset.id,
+                    gateway_asset_id=gw_asset.asset_id,
+                    gateway_uid=gw_asset.uid,
+                    gateway_name=gw_asset.name,
+                    gateway_type=gw_asset.type,
+                    success=False,
+                    error="No CLI execution targets resolved for gateway asset",
+                ),
+                0,
+            )
         pre_known_sids = (
             await collect_known_sids(
                 cache,
@@ -614,7 +727,23 @@ async def _collect_gateway_routes_impl(
                 if cli_res.error_code:
                     node_error_codes.append(cli_res.error_code)
                 raw_node_err = f"{target.node_name}: {cli_res.error_message or cli_res.stderr or 'CLI command failed'}"
-                node_errors.append(redact_sid(raw_node_err, known_sids=known_sids) if known_sids else raw_node_err)
+                err_low = raw_node_err.lower()
+                if target.vs_name is not None and not target.node_uid and target.node_ipv4 is None:
+                    raw_node_err += (
+                        f" (uncached vsnext_smo_map target {target.node_name!r} was not found in cached "
+                        "inventory and is not an IPv4 address)"
+                    )
+                elif (
+                    target.vs_name is None
+                    and _is_unlinked_vgw_candidate(gw_asset)
+                    and any(tok in err_low for tok in ("refused", "port 22", "ssh", "timed out"))
+                ):
+                    raw_node_err += (
+                        " (VSNext Virtual Gateway requires execution via its parent ElasticXL SMO chassis "
+                        "VS 0 because sshd does not run on VGW port 22; configure vsnext_smo_map / "
+                        "ARODONATA_VSNEXT_SMO_MAP or enable cprid run-script fallback)"
+                    )
+                node_errors.append(redact_sid(raw_node_err, known_sids=known_sids))
                 continue
             raw_stdout = cli_res.stdout
             if not target.vs_name and "===ARODONATA_IP_ROUTE_START===" not in raw_stdout:

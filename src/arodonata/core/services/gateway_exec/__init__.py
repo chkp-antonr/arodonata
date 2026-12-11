@@ -1,0 +1,81 @@
+"""Unified gateway CLI/script execution engine (compiler, parser, resolver, orchestrator, lifecycle)."""
+
+from arodonata.core.services.gateway_exec.compiler import (
+    CMD_END_PREFIX,
+    CMD_START_PREFIX,
+    DEFAULT_GEXEC_TIMEOUT,
+    EXEC_BUNDLE_END_MARKER,
+    EXEC_BUNDLE_START_MARKER,
+    GEXEC_END_MARKER,
+    GEXEC_START_MARKER,
+    MAX_GEXEC_INNER_BYTES,
+    SGM_END_MARKER,
+    SGM_START_PREFIX,
+    VS_END_MARKER,
+    VS_ERROR_PREFIX,
+    VS_START_PREFIX,
+    compile_adhoc_vs_wrapped_script,
+    compile_gateway_command_bundle,
+)
+from arodonata.core.services.gateway_exec.lifecycle import (
+    build_mgmt_cli_bootstrap_script,
+    build_mgmt_cli_cleanup_script,
+    check_command_bundle_script,
+    delete_command_bundle_script,
+    ensure_command_bundle_script,
+)
+from arodonata.core.services.gateway_exec.orchestrator import (
+    CliPortGatewayTransport,
+    CpridGatewayTransport,
+    GatewayExecutionService,
+)
+from arodonata.core.services.gateway_exec.parser import (
+    dedupe_sgm_results,
+    parse_bundle_stdout,
+    scrub_cli_result,
+    scrub_node_result,
+    slice_sgms_for_vs,
+)
+from arodonata.core.services.gateway_exec.resolver import (
+    NON_SIC_ROLES,
+    classify_execution_role,
+    is_non_sic_target,
+    resolve_execution_targets,
+    resolve_gateway_cli_targets,
+)
+
+__all__ = [
+    "CMD_END_PREFIX",
+    "CMD_START_PREFIX",
+    "CliPortGatewayTransport",
+    "CpridGatewayTransport",
+    "DEFAULT_GEXEC_TIMEOUT",
+    "EXEC_BUNDLE_END_MARKER",
+    "EXEC_BUNDLE_START_MARKER",
+    "GEXEC_END_MARKER",
+    "GEXEC_START_MARKER",
+    "GatewayExecutionService",
+    "MAX_GEXEC_INNER_BYTES",
+    "NON_SIC_ROLES",
+    "SGM_END_MARKER",
+    "SGM_START_PREFIX",
+    "VS_END_MARKER",
+    "VS_ERROR_PREFIX",
+    "VS_START_PREFIX",
+    "build_mgmt_cli_bootstrap_script",
+    "build_mgmt_cli_cleanup_script",
+    "check_command_bundle_script",
+    "classify_execution_role",
+    "compile_adhoc_vs_wrapped_script",
+    "compile_gateway_command_bundle",
+    "dedupe_sgm_results",
+    "delete_command_bundle_script",
+    "ensure_command_bundle_script",
+    "is_non_sic_target",
+    "parse_bundle_stdout",
+    "resolve_execution_targets",
+    "resolve_gateway_cli_targets",
+    "scrub_cli_result",
+    "scrub_node_result",
+    "slice_sgms_for_vs",
+]

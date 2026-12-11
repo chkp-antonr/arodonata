@@ -1597,7 +1597,39 @@ async def test_cold_cache_search_and_query_objects_gateway_types_multiserver_and
     - `exact_match=True` on IPv4 and CIDR excludes wider containing supernets (e.g. `10.0.0.0/8`).
     """
     fake_api = MCPFakeApi()
+    orig_api_call = fake_api.api_call
     orig_api_query = fake_api.api_query
+
+    async def _distinct_sms2_api_call(
+        mgmt_name: str,
+        command: str,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> ApiCallResult:
+        if mgmt_name == "sms2" and command == "show-domains":
+            return ApiCallResult(
+                success=True,
+                data={
+                    "objects": [
+                        {
+                            "uid": "dom-sms2-corp",
+                            "name": "Corp",
+                            "type": "domain",
+                            "servers": [
+                                {
+                                    "name": "sms2-cma-1",
+                                    "ipv4-address": "10.20.0.1",
+                                    "active": True,
+                                    "multi-domain-server": {"ipv4-address": "10.0.0.2"},
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        return await orig_api_call(mgmt_name, command, payload, **kwargs)
+
+    fake_api.api_call = _distinct_sms2_api_call  # type: ignore[method-assign]
 
     async def _strict_api_query(
         mgmt_name: str,

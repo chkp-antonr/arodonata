@@ -176,6 +176,21 @@
           "uid": "uid-dc-pod-local-vs02",
           "name": "dc-pod-local-vs02",
           "type": "CpmiVsNetobj"
+        },
+        {
+          "uid": "uid-dc-pod-exl-smo-01",
+          "name": "dc-pod-exl-smo-01",
+          "type": "simple-gateway"
+        },
+        {
+          "uid": "uid-dc-pod-vgw-exl-01",
+          "name": "dc-pod-vgw-exl-01",
+          "type": "simple-gateway"
+        },
+        {
+          "uid": "uid-dc-pod-vsw207",
+          "name": "dc-pod-vsw207",
+          "type": "CpmiVsNetobj"
         }
       ],
       "access-layers": [
@@ -364,6 +379,21 @@
         {
           "uid": "uid-dc-pod-local-vs02",
           "name": "dc-pod-local-vs02",
+          "type": "CpmiVsNetobj"
+        },
+        {
+          "uid": "uid-dc-pod-exl-smo-01",
+          "name": "dc-pod-exl-smo-01",
+          "type": "simple-gateway"
+        },
+        {
+          "uid": "uid-dc-pod-vgw-exl-01",
+          "name": "dc-pod-vgw-exl-01",
+          "type": "simple-gateway"
+        },
+        {
+          "uid": "uid-dc-pod-vsw207",
+          "name": "dc-pod-vsw207",
           "type": "CpmiVsNetobj"
         }
       ],
