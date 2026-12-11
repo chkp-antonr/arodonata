@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
-__version__ = "2.8.1"
+__version__ = "2.9.0"
 
 from arodonata.adapters.checkpoint import AMgmtClient
 from arodonata.api_reference import (

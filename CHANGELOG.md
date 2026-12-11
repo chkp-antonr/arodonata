@@ -5,7 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## v2.9.0 (2026-12-11)
+
+### Feat
+
+- **reports**: add offline Landscape A4 PDF change report rendering (#143)
+- **topology,assets,sessions**: add dual-stack IPv6 topology, platform hardening, and HA MDS deduplication (#141)
 
 ### Added
 
@@ -15,10 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **config,topology**: Added `ArodonataSettings.vsnext_smo_map` (`ARODONATA_VSNEXT_SMO_MAP`) for explicit ElasticXL/SMO chassis mapping alongside inventory-based discovery, plus cross-domain `vs_slot_obj` parent resolution and `cprid` `run-script` fallback diagnostics when VSNext VGWs refuse direct SSH port 22 (`REQ-TOPO-033`).
 - **assets**: Added `"elasticxl"` to `AssetPlatform`, `"virtual_switch"` to `AssetRole` (excluded from policy and execution target sets), standalone `vs_slot_obj` cross-domain VSX reconciliation in `VSXRelationshipManager`, and nested `CPVersion` dict normalization in `Asset.from_cp_dict()` (`REQ-CACHE-029`).
 - **topology,storage**: Added full dual-stack IPv4/IPv6 support to `GatewayTopologyEntry`, `TopologyNetworkExclusion`, and `ParsedCliRoute` (`ip_version`, `interface_ipv6`, `interface_ipv6_mask_length`, sortable 128-bit `ip_first_hex`/`ip_last_hex` bounds, nullable `BigInteger` IPv4 bounds) with AF-isolated exclusions, IPv6 `"default"` route hint resolution, reconciliation, and flow/NAT64 matching (`REQ-TOPO-032`).
-- **testing,examples**: Extended enterprise replay dataset (`1.3.0`) and `FileReplayApiMock`/`FileReplayCliMock` with ElasticXL, unlinked VSNext VGWs, `vs_slot_obj`, Virtual Switch (`VSID 500`), `*_dls`, `CPVersion` dicts, member-only Sync, `show-global-domain` selector validation, `GatewayCommandBundle`/`[<sgm_id>]` replay helpers (`set_bundle_stdout`, `set_sgm_command_output`), and R81.20/R82+/IPv6/wrapped-BGP/kernel-noise CLI outputs (`REQ-ITEST-028`).
+- **testing,examples**: Extended enterprise replay dataset (`1.3.0`) and `FileReplayApiMock`/`FileReplayCliMock` with ElasticXL, unlinked VSNext VGWs, `vs_slot_obj`, Virtual Switch (`VSID 500`), `*_dls`, `CPVersion` dicts, member-only Sync, `show-global-domain` selector validation, `GatewayCommandBundle`/`[<sgm_id>]` replay helpers (`set_bundle_stdout`, `set_sgm_command_output`), and R81.20/R82+/IPv6/wrapped-BGP/kernel-noise CLI outputs (`REQ-ITEST-028`), plus clean standalone recipes under `examples/recipes/` (`01_change_request_evidence.py`).
 - **gateway-exec,client**: Added `GatewayExecutionService`, `GatewayCommandBundle`/`GatewayCommand`/`GatewayExecutionOutcome` models, deterministic zero-arg bash compiler (`CP.sh`/`vsenv.sh`/`gexec [-a] -x <tmo>` + Base64 payloads), `[<sgm_id>]` demultiplexer with optional `dedupe_sgms=True` and `redact_sid()` credential scrubbing, pluggable `GatewayTransportPort` chain (`ssh` -> custom -> `cprid`), Script Repository bundle lifecycle, offline `mgmt_cli -r true` generators, and 9 additive `ArodonataClient` facade methods (`ClientGatewayExecMixin`) (`REQ-GWEXEC-001`..`006`, `REQ-CLIENT-024`).
 - **ssh,config**: Added optional `arodonata[ssh]` extra (`asyncssh>=2.17.0`, EPL-2.0) with lazy exports, pooled multiplexed `AsyncSshGatewayCliAdapter` (`KnownHostsSshVerifier`, `TofuSshHostKeyVerifier`, `StrictSshHostKeyVerifier`), and `gateway_ssh_*`, `gateway_cprid_concurrency`, and `gateway_gexec_timeout` settings with `SecretStr` masking (`REQ-GWEXEC-007`, `REQ-CONFIG-015`).
 - **topology**: Added independent SSH vs. CPRID route-collection concurrency semaphores and cross-domain SSH VSX/SMO coalescing in `TopologyService.collect_gateway_routes()` while preserving `arodonata-collect-routes-v1` and `GatewayCliPort` DI compatibility (`REQ-TOPO-034`).
+
+### Fix
+
+- **reports,examples**: fix RangeScope show-sessions pagination, add early-stop, and add evidence recipe 01 (#144)
 
 ### Fixed
 
