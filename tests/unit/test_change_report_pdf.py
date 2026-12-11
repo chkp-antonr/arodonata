@@ -611,7 +611,7 @@ def test_pdf_large_first_rule_and_many_warnings_paginate_without_layout_error() 
     _, pages_text = _extract_pages_text(pdf_bytes)
     assert len(pages_text) >= 2
     full_text = "\n".join(pages_text)
-    assert "Host_Internal_Segment_Prod_119" in full_text
+    assert "Host_Internal_Segment_Prod_119" in full_text.replace("\n", "")
     assert "Transient warning #084" in full_text
 
     # Builtin Type1 Helvetica fallback must transliterate bullet U+2022 to '-' rather than black box
