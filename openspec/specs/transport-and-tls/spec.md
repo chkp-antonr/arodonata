@@ -162,6 +162,11 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 - **WHEN** `api_query` executes a task-based query command (such as `show-changes` or `show-logs`)
 - **THEN** each page SHALL run via `api_call` (`show-task` polling unpacking `tasks[].task-details[]`) until `to >= total`, failing the entire query if any page fails or stops advancing
 
+#### Scenario: SCN-TRANS-006-4 — Optional early-stop predicate halts descending pagination safely
+
+- **WHEN** `paginate_objects(..., stop_when=...)` (or `api_query(..., stop_when=...)`) completes boundary-swap recovery on a page and `stop_when(items)` returns `True`
+- **THEN** pagination SHALL stop cleanly without fetching remaining older pages and SHALL return `success=True` with the collected pages and server `total` without triggering a final-count `paging_inconsistent` error
+
 ### Requirement: Socket-Level Connect and Read Timeouts Without Automatic Resend
 
 **ID**: REQ-TRANS-007\

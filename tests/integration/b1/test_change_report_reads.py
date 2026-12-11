@@ -80,4 +80,5 @@ async def test_change_report_range_scope(
         to_date=now + timedelta(minutes=5),
     )
     report = await apikey_client.collect_change_report([scope])
+    assert not report.warnings, f"Unexpected RangeScope warnings: {report.warnings}"
     assert isinstance(report.sessions, list)

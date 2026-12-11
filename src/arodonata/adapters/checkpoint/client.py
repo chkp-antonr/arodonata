@@ -24,7 +24,7 @@ from typing import Any
 import arlogi
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from arodonata.adapters.checkpoint.pager import DEFAULT_PAGE_LIMIT, paginate_objects
+from arodonata.adapters.checkpoint.pager import DEFAULT_PAGE_LIMIT, PageStopPredicate, paginate_objects
 from arodonata.adapters.checkpoint.rate_limiter import LoginGate, RateLimiter
 from arodonata.adapters.checkpoint.sessions import (
     SYSTEM_DOMAIN_SENTINEL,
@@ -731,6 +731,7 @@ class AMgmtClient:
         sid: str | None = None,
         server_ip: str | None = None,
         limit: int = DEFAULT_PAGE_LIMIT,
+        stop_when: PageStopPredicate | None = None,
     ) -> ApiQueryResult:
         """Execute a continuity-verified paginated Check Point object listing query."""
         if not self._db.is_initialized:
@@ -755,6 +756,7 @@ class AMgmtClient:
             limit=limit,
             max_pages=self._settings.max_query_pages,
             max_objects=self._settings.max_query_objects,
+            stop_when=stop_when,
         )
 
     @traced

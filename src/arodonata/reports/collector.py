@@ -3,9 +3,9 @@
 Implements `collect_change_report`:
 - Validates `SessionScope` and `RangeScope` inputs strictly (raising `ValidationError` or
   `ChangeReportInputError` on invalid bounds or naive datetimes).
-- Converts timezone-aware `from_date` / `to_date` to UTC, widens server query bounds safely
-  (or omits server date parameters when `from_session` is also given), and filters returned
-  sessions by exact UTC publish timestamp.
+- Converts timezone-aware `from_date` / `to_date` bounds to UTC, queries published sessions via
+  `show-sessions` without unsupported server date parameters (`from`/`to`), and filters returned
+  sessions client-side by exact UTC publish timestamp.
 - Deduplicates sessions named across multiple scopes while preserving any attached `OwnedSession`.
 - Resolves up to 200 distinct bare reference UIDs per report via read-only `show-object` calls,
   emitting a `names_unresolved` `ReportWarning` if the cap is exceeded or a lookup fails.
@@ -14,8 +14,9 @@ Implements `collect_change_report`:
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 import arlogi
@@ -26,7 +27,7 @@ from arodonata.core.errors import (
     redact_sid,
     sanitize_mapping,
 )
-from arodonata.core.models.common import parse_cp_publish_timestamp, utc_now
+from arodonata.core.models.common import parse_cp_publish_timestamp, to_naive_utc, utc_now
 from arodonata.core.ports import ApiPort, ObjectCachePort, RulebaseCachePort, ServiceCachePort, SyncStatePort
 from arodonata.core.telemetry import span_attrs, traced
 from arodonata.reports._collector_changes import (
@@ -54,8 +55,43 @@ from arodonata.reports.placement import apply_session_rule_placement
 logger = arlogi.get_logger(__name__)
 
 MAX_UID_LOOKUPS = 200
+_RANGE_EARLY_STOP_MARGIN = timedelta(minutes=5)
+_RANGE_EARLY_STOP_PAGE_LIMIT = 100
 
 _TargetSessionEntry = tuple[str, str, str, dict[str, Any] | None, OwnedSession | None]
+
+
+def _build_range_stop_predicate(scope: RangeScope) -> Callable[[list[dict[str, Any]]], bool] | None:
+    """Stop descending `show-sessions` pagination once published timestamps drop past `from_date`."""
+    if scope.from_date is None or scope.from_session is not None or scope.to_session is not None:
+        return None
+    from_utc = to_naive_utc(scope.from_date)
+    if from_utc is None:
+        return None
+    cutoff = from_utc - _RANGE_EARLY_STOP_MARGIN
+
+    def _stop_when(page_items: list[dict[str, Any]]) -> bool:
+        dts: list[datetime] = []
+        for item in page_items:
+            if not isinstance(item, dict):
+                continue
+            dt = parse_cp_publish_timestamp(item.get("publish-time") or item.get("last-modify-time"))
+            if dt is not None:
+                dts.append(dt)
+        if not dts or dts[0] < dts[-1]:
+            return False
+        return dts[-1] < cutoff
+
+    return _stop_when
+
+
+def _supports_stop_when(api: ApiPort) -> bool:
+    """Return True if `api.api_query` accepts a `stop_when` keyword argument."""
+    try:
+        params = inspect.signature(api.api_query).parameters
+    except (TypeError, ValueError):
+        return False
+    return "stop_when" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 class _ReportCachePort(ObjectCachePort, ServiceCachePort, RulebaseCachePort, SyncStatePort, Protocol):
@@ -116,20 +152,27 @@ async def _discover_target_sessions(
                 "details-level": "full",
                 "view-published-sessions": True,
             }
-            if scope.from_session is None and scope.to_session is None:
-                if scope.from_date is not None:
-                    payload["from"] = (scope.from_date.astimezone(UTC) - timedelta(days=1)).isoformat()
-                if scope.to_date is not None:
-                    payload["to"] = (scope.to_date.astimezone(UTC) + timedelta(days=1)).isoformat()
 
             try:
-                q_res = await api.api_query(
-                    mgmt_name,
-                    "show-sessions",
-                    domain=dom_name or None,
-                    details_level="full",
-                    payload=payload,
-                )
+                stop_when = _build_range_stop_predicate(scope)
+                if stop_when is not None and _supports_stop_when(api):
+                    q_res = await api.api_query(
+                        mgmt_name,
+                        "show-sessions",
+                        domain=dom_name or None,
+                        details_level="full",
+                        payload=payload,
+                        limit=_RANGE_EARLY_STOP_PAGE_LIMIT,
+                        stop_when=stop_when,
+                    )
+                else:
+                    q_res = await api.api_query(
+                        mgmt_name,
+                        "show-sessions",
+                        domain=dom_name or None,
+                        details_level="full",
+                        payload=payload,
+                    )
                 if not q_res.success:
                     safe_fail = redact_sid(
                         q_res.error_message or q_res.code or "query failed",

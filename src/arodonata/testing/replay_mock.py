@@ -23,7 +23,7 @@ from typing import Any, Final
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
-from arodonata.adapters.checkpoint.pager import DEFAULT_PAGE_LIMIT, paginate_objects
+from arodonata.adapters.checkpoint.pager import DEFAULT_PAGE_LIMIT, PageStopPredicate, paginate_objects
 from arodonata.core.context import AuthContext
 from arodonata.core.errors import REDACTED_PLACEHOLDER, SessionError
 from arodonata.core.models.common import ApiCallResult, ApiQueryResult
@@ -548,6 +548,7 @@ class FileReplayApiMock(ApiPort):
         sid: str | None = None,
         server_ip: str | None = None,
         limit: int = DEFAULT_PAGE_LIMIT,
+        stop_when: PageStopPredicate | None = None,
     ) -> ApiQueryResult:
         """Execute a continuity-verified paginated listing query via `paginate_objects`."""
         clean_cmd = validate_command_name(command)
@@ -578,6 +579,7 @@ class FileReplayApiMock(ApiPort):
             details_level=details_level,
             payload=payload,
             limit=limit,
+            stop_when=stop_when,
         )
 
     @traced

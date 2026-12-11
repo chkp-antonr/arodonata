@@ -5,11 +5,14 @@ Run:
 
 Demonstrates:
 1. Creating a baseline setup session and a change session in a lab domain (`Domain5` by default).
-2. Collecting and rendering a `ChangeReport` while the session is still unpublished using
+2. Staging newly created objects (`network`, `host`, `service-tcp`) alongside pre-existing built-in
+   objects (`CP_default_Office_Mode_addresses_pool`, `https`) in a single access rule so the report
+   contrasts `NEW` session objects in Object Changes against reused built-ins in Rule Changes.
+3. Collecting and rendering a `ChangeReport` while the session is still unpublished using
    `OwnedSession(sid=..., server_ip=...)` (`numbering_source == "owned_session"`).
-3. Publishing the session and rendering the final auditable bundle (`html`, `markdown`, `json`, `pdf`)
+4. Publishing the session and rendering the final auditable bundle (`html`, `markdown`, `json`, `pdf`)
    to `examples/_tmp/`.
-4. Reverting the domain to its original baseline via `_session_guard.guarded_session`.
+5. Reverting the domain to its original baseline via `_session_guard.guarded_session`.
 """
 
 from __future__ import annotations
@@ -19,7 +22,9 @@ import logging
 import os
 import sys
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -32,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from _session_guard import guarded_session  # noqa: E402
 
 from arodonata import ArodonataClient, ArodonataSettings  # noqa: E402
+from arodonata.core.errors import redact_sid  # noqa: E402
 from arodonata.reports import (  # noqa: E402
     OwnedSession,
     RenderedReportBundle,
@@ -40,6 +46,13 @@ from arodonata.reports import (  # noqa: E402
 )
 
 OUT_DIR = Path(__file__).parent / "_tmp"
+
+
+def _require_ok(resp: Any, action: str, *, known_sids: Sequence[str] = ()) -> None:
+    """Raise a RuntimeError when a Check Point API call fails (without exposing secrets or SIDs)."""
+    if not resp.success:
+        safe_msg = redact_sid(resp.error_message or "unknown error", known_sids=known_sids)
+        raise RuntimeError(f"{action} failed: {safe_msg}")
 
 
 def _write_bundle(bundle: RenderedReportBundle, prefix: str) -> None:
@@ -87,7 +100,9 @@ async def main() -> None:
         )
 
         print(
-            f"[Step 3/5] Opening dedicated session on {mgmt_name}:{domain} and staging host + rule in {layer_name!r}...",
+            f"[Step 3/5] Opening dedicated session on {mgmt_name}:{domain} and staging network, host, "
+            f"TCP/1234 service, and rule referencing pre-existing CP_default_Office_Mode_addresses_pool "
+            f"and https in {layer_name!r}...",
             flush=True,
         )
         sid, server_ip = await client.create_dedicated_session(
@@ -105,33 +120,84 @@ async def main() -> None:
                 sid=sid,
                 server_ip=server_ip,
             )
+            _require_ok(s_info, "show-session", known_sids=(sid,))
             session_uid = str(s_info.data["uid"])
 
+            existing_src_net = "CP_default_Office_Mode_addresses_pool"
+            existing_svc = "https"
+            src_net_name = f"cr-branch-net-{tag}"
             host_name = f"cr-web-{tag}"
+            svc_name = f"cr-tcp-1234-{tag}"
             rule_name = f"cr-allow-web-{tag}"
-            await client.api_call(
-                mgmt_name,
-                "add-host",
-                {"name": host_name, "ipv4-address": "198.51.100.245", "comments": "DMZ web server"},
-                domain=domain,
-                sid=sid,
-                server_ip=server_ip,
+
+            _require_ok(
+                await client.api_call(
+                    mgmt_name,
+                    "add-network",
+                    {
+                        "name": src_net_name,
+                        "subnet4": "203.0.113.0",
+                        "mask-length4": 24,
+                        "comments": "Remote branch office subnet",
+                    },
+                    domain=domain,
+                    sid=sid,
+                    server_ip=server_ip,
+                ),
+                "add-network",
+                known_sids=(sid,),
             )
-            await client.api_call(
-                mgmt_name,
+            _require_ok(
+                await client.api_call(
+                    mgmt_name,
+                    "add-host",
+                    {"name": host_name, "ipv4-address": "198.51.100.245", "comments": "DMZ web server"},
+                    domain=domain,
+                    sid=sid,
+                    server_ip=server_ip,
+                ),
+                "add-host",
+                known_sids=(sid,),
+            )
+            _require_ok(
+                await client.api_call(
+                    mgmt_name,
+                    "add-service-tcp",
+                    {
+                        "name": svc_name,
+                        "port": "1234",
+                        "comments": "Custom application API port",
+                        # TCP/1234 overlaps built-in Check Point `search-agent`; ignore warning in demo
+                        "ignore-warnings": True,
+                    },
+                    domain=domain,
+                    sid=sid,
+                    server_ip=server_ip,
+                ),
+                "add-service-tcp",
+                known_sids=(sid,),
+            )
+            _require_ok(
+                await client.api_call(
+                    mgmt_name,
+                    "add-access-rule",
+                    {
+                        "layer": layer_name,
+                        "position": "top",
+                        "name": rule_name,
+                        "source": [existing_src_net, src_net_name],
+                        "destination": host_name,
+                        "service": [existing_svc, svc_name],
+                        "action": "Accept",
+                        "track": {"type": "Log"},
+                        "comments": "Allow Office Mode & branch subnet to DMZ web/API (RITM-EXAMPLE)",
+                    },
+                    domain=domain,
+                    sid=sid,
+                    server_ip=server_ip,
+                ),
                 "add-access-rule",
-                {
-                    "layer": layer_name,
-                    "position": "top",
-                    "name": rule_name,
-                    "source": "Any",
-                    "destination": host_name,
-                    "service": "https",
-                    "action": "Accept",
-                },
-                domain=domain,
-                sid=sid,
-                server_ip=server_ip,
+                known_sids=(sid,),
             )
 
             # 1. Pending session evidence numbered live via OwnedSession
@@ -158,7 +224,7 @@ async def main() -> None:
 
             # 2. Publish the session and refresh rulebase cache
             print("[Step 5/5] Publishing session and building published change report...", flush=True)
-            await client.api_call(
+            pub_resp = await client.api_call(
                 mgmt_name,
                 "publish",
                 {},
@@ -167,6 +233,7 @@ async def main() -> None:
                 server_ip=server_ip,
                 wait_for_task=True,
             )
+            _require_ok(pub_resp, "publish", known_sids=(sid,))
         finally:
             await client.logout_sid(mgmt_name, sid, server_ip=server_ip)
 

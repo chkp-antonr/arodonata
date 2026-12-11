@@ -210,3 +210,61 @@ async def test_boundary_recovery_enforces_max_pages_and_max_objects() -> None:
     res_objs = await paginate_objects("show-hosts", dup_page_caller, limit=4, max_pages=5, max_objects=5)
     assert res_objs.success is False
     assert res_objs.code == "paging_limit_exceeded"
+
+
+@pytest.mark.spec("SCN-TRANS-006-4")
+async def test_paginate_objects_stop_when_halts_early_without_count_mismatch() -> None:
+    """SCN-TRANS-006-4: Optional `stop_when` stops descending pagination cleanly without `paging_inconsistent`."""
+    calls: list[int] = []
+
+    async def multi_page_caller(payload: dict[str, Any]) -> ApiCallResult:
+        offset = int(payload["offset"])
+        limit = int(payload["limit"])
+        calls.append(offset)
+        items = [{"uid": f"u{i}"} for i in range(offset + 1, min(offset + limit, 10) + 1)]
+        return ApiCallResult(
+            success=True,
+            data={"objects": items, "from": offset + 1, "to": offset + len(items), "total": 10},
+        )
+
+    # 1. Stop immediately on page 1
+    res1 = await paginate_objects("show-sessions", multi_page_caller, limit=4, stop_when=lambda _items: True)
+    assert res1.success is True
+    assert res1.total == 10
+    assert [o["uid"] for o in res1.objects] == ["u1", "u2", "u3", "u4"]
+    assert calls == [0]
+
+    # 2. Stop on page 2 when page contains u6
+    calls.clear()
+    res2 = await paginate_objects(
+        "show-sessions",
+        multi_page_caller,
+        limit=4,
+        stop_when=lambda items: any(x["uid"] == "u6" for x in items),
+    )
+    assert res2.success is True
+    assert res2.total == 10
+    assert [o["uid"] for o in res2.objects] == [f"u{i}" for i in range(1, 9)]
+    assert calls == [0, 4]
+
+    # 3. Mid-listing `total` discontinuity still triggers restart/failure even with stop_when
+    async def drifting_total_caller(payload: dict[str, Any]) -> ApiCallResult:
+        offset = int(payload["offset"])
+        if offset == 0:
+            return ApiCallResult(
+                success=True,
+                data={"objects": [{"uid": f"u{i}"} for i in range(1, 5)], "from": 1, "to": 4, "total": 10},
+            )
+        return ApiCallResult(
+            success=True,
+            data={"objects": [{"uid": f"u{i}"} for i in range(5, 9)], "from": 5, "to": 8, "total": 12},
+        )
+
+    res_drift = await paginate_objects(
+        "show-sessions",
+        drifting_total_caller,
+        limit=4,
+        stop_when=lambda items: any(x["uid"] == "u6" for x in items),
+    )
+    assert res_drift.success is False
+    assert res_drift.code == "paging_inconsistent"

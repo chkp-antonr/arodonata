@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Self, Unpack
 
-from arodonata.adapters.checkpoint.pager import DEFAULT_PAGE_LIMIT
+from arodonata.adapters.checkpoint.pager import DEFAULT_PAGE_LIMIT, PageStopPredicate
 from arodonata.client._base import ClientBase
 from arodonata.core.context import (
     AuthContext,
@@ -138,19 +138,21 @@ class ClientLifecycleMixin(ClientBase):
         sid: str | None = None,
         server_ip: str | None = None,
         limit: int = DEFAULT_PAGE_LIMIT,
+        stop_when: PageStopPredicate | None = None,
     ) -> ApiQueryResult:
         """Execute a continuity-verified paginated Check Point object listing query."""
         await self._ensure_initialized()
-        return await self._api.api_query(
-            mgmt_name,
-            command,
-            domain=domain,
-            details_level=details_level,
-            payload=payload,
-            sid=sid,
-            server_ip=server_ip,
-            limit=limit,
-        )
+        kwargs: dict[str, Any] = {
+            "domain": domain,
+            "details_level": details_level,
+            "payload": payload,
+            "sid": sid,
+            "server_ip": server_ip,
+            "limit": limit,
+        }
+        if stop_when is not None:
+            kwargs["stop_when"] = stop_when
+        return await self._api.api_query(mgmt_name, command, **kwargs)
 
     async def create_dedicated_session(
         self,

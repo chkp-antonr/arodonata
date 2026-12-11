@@ -703,6 +703,7 @@ class ApiPort(Protocol):
         sid: str | None = None,
         server_ip: str | None = None,
         limit: int = 300,
+        stop_when: Callable[[list[dict[str, Any]]], bool] | None = None,
     ) -> ApiQueryResult:
         """Execute a continuity-verified paginated Check Point object listing query."""
         ...
