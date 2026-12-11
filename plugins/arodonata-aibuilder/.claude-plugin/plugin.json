@@ -1,7 +1,7 @@
 {
   "name": "arodonata-aibuilder",
   "description": "Multi-agent skill, SDK quick-reference, Check Point quirk guides, and verified Python 3.13/uv templates for building Check Point automation scripts with Arodonata v2 and arlogi.",
-  "version": "2.8.1",
+  "version": "2.9.0",
   "author": {
     "name": "Anton Razumov",
     "url": "https://github.com/chkp-antonr"
