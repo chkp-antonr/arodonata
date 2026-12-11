@@ -137,6 +137,15 @@ class TopologyService:
             store[sem_key] = sem
         return sem
 
+    def _get_route_ssh_semaphore(self, limit: int) -> asyncio.Semaphore:
+        eff_limit = max(1, int(limit))
+        store = self._get_topology_registry().state().route_ssh_sems
+        sem = store.get(eff_limit)
+        if sem is None:
+            sem = asyncio.Semaphore(eff_limit)
+            store[eff_limit] = sem
+        return sem
+
     def _get_route_node_lock(self, mgmt_key: str, node_key: str) -> asyncio.Lock:
         lock_key = (mgmt_key, node_key)
         store = self._get_topology_registry().state().route_node_locks
@@ -433,6 +442,7 @@ class TopologyService:
             route_collect_flights=self._get_route_collect_flights(),
             get_node_lock=self._get_route_node_lock,
             get_semaphore=self._get_route_collect_semaphore,
+            get_ssh_semaphore=self._get_route_ssh_semaphore,
             mgmt_name=mgmt_name,
             domain=domain,
             domains=domains,

@@ -31,6 +31,7 @@ from arodonata.core.services import (
     DomainListRefreshTracker,
     DomainService,
     DomainSyncCoordinator,
+    GatewayExecutionService,
     ObjectService,
     ScriptRepositoryService,
     SearchService,
@@ -193,6 +194,15 @@ class ClientBase:
             script_service=self._script_service,
             now_fn=now_fn,
         )
+        self._gateway_exec_service = GatewayExecutionService(
+            settings=self._settings,
+            api=self._api,
+            cache=self._cache,
+            asset_service=self._asset_service,
+            script_service=self._script_service,
+            gateway_cli=gateway_cli,
+            now_fn=now_fn,
+        )
         self._rulebase_source = CachedRulebaseSource(
             cache=self._cache,
             refresh_service=self._rulebase_refresh,
@@ -343,6 +353,11 @@ class ClientBase:
     def topology_service(self) -> TopologyService:
         """Core `TopologyService`."""
         return self._topology_service
+
+    @property
+    def gateway_exec_service(self) -> GatewayExecutionService:
+        """Core `GatewayExecutionService`."""
+        return self._gateway_exec_service
 
     @property
     def script_service(self) -> ScriptRepositoryService:

@@ -373,6 +373,11 @@ GUIDE_SOURCES: list[tuple[str, str, str]] = [
     ("11-mcp-server.md", "MCP Server & Consolidated Tool Surface", "mcp/index.md"),
     ("12-user-guide-cpcrud.md", "User Guide — Declarative CPCRUD Operations", "user-guide/cpcrud.md"),
     ("13-change-report.md", "User Guide — Auditable Change Reports", "user-guide/change-report.md"),
+    (
+        "13a-gateway-execution.md",
+        "User Guide — Unified Gateway Execution & Async SSH",
+        "user-guide/gateway-execution.md",
+    ),
     ("14-configuration.md", "Configuration — Environment & Settings", "configuration/index.md"),
     ("15-multi-server.md", "Configuration — Multi-Server Topology & Auth", "configuration/multi-server.md"),
     ("16-tls-verification.md", "Configuration — TLS Certificate Verification", "configuration/tls-verification.md"),
@@ -629,6 +634,9 @@ def build_sdk_quickref() -> str:
     client_topology = _extract_class_method_sigs(
         "client/topology.py", "ClientTopologyMixin", exclude_prefixes=("stream_",)
     )
+    client_gw_exec = _extract_class_method_sigs(
+        "client/gateway_exec.py", "ClientGatewayExecMixin", exclude_prefixes=("stream_",)
+    )
 
     settings_fields = _extract_class_fields("core/config.py", "ArodonataSettings")
 
@@ -690,8 +698,10 @@ def build_sdk_quickref() -> str:
         "",
         "## 1. `ArodonataClient` (`arodonata.ArodonataClient`)",
         "",
-        "Async-first facade (`ClientTopologyMixin`, `ClientRulebaseReportsMixin`, `ClientInventoryMixin`, `ClientLifecycleMixin`, `ClientBase`).",
-        "Properties: `settings`, `db`, `owns_engine`, `cache`, `lock_port`, `api`, `amgmt`, `cpcrud`, `api_reference`, `script_service`, `topology_service`.",
+        "Async-first facade (`ClientGatewayExecMixin`, `ClientTopologyMixin`, `ClientRulebaseReportsMixin`, "
+        "`ClientInventoryMixin`, `ClientLifecycleMixin`, `ClientBase`).",
+        "Properties: `settings`, `db`, `owns_engine`, `cache`, `lock_port`, `api`, `amgmt`, `cpcrud`, "
+        "`api_reference`, `script_service`, `topology_service`, `gateway_exec_service`.",
         "Streaming variants (`AsyncIterator[SyncProgressEvent | CPCRUDEvent]`): `stream_refresh_objects`, `stream_refresh_services`, `stream_refresh_assets`, `stream_refresh_rulebases`, `stream_refresh_policy_packages`, `stream_refresh_topology`, `stream_publish_staged_session`.",
         "",
         "### Initialization & Lifecycle",
@@ -709,6 +719,10 @@ def build_sdk_quickref() -> str:
         "### Gateway Topology & Route Collection",
         "",
         _code_block("\n".join(client_topology), "python"),
+        "",
+        "### Unified Gateway Execution & Async SSH",
+        "",
+        _code_block("\n".join(client_gw_exec), "python"),
         "",
         "## 2. `ArodonataSettings` (`arodonata.ArodonataSettings`)",
         "",

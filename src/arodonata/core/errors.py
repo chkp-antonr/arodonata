@@ -12,7 +12,7 @@ REDACTED_PLACEHOLDER = "***REDACTED***"
 # Patterns matching Check Point SIDs or secret fields in JSON/text payloads and headers
 _KEY_EXPR = (
     r"(?:[A-Za-z0-9_.-]*[_.-])?(?:x-chkp-sid|x-api-key|sid|session[-_]id|api[-_]keys?"
-    r"|passwords?|passwd|shared[-_]secret|one[-_]time[-_]password|secret|tokens?)"
+    r"|passwords?|passwd|passphrases?|shared[-_]secret|one[-_]time[-_]password|secret|tokens?)"
 )
 _SID_HEADER_RE = re.compile(r"(?i)(x-chkp-sid\s*[:=]\s*['\"]?)([A-Za-z0-9_\-+/=]{8,})(['\"]?)")
 _X_API_KEY_HEADER_RE = re.compile(r"(?i)(x-api-key\s*[:=]\s*['\"]?)([^\s,'\";]+)(['\"]?)")
@@ -36,6 +36,8 @@ SENSITIVE_FIELD_NAMES: frozenset[str] = frozenset(
         "api_keys",
         "password",
         "passwd",
+        "passphrase",
+        "ssh_passphrase",
         "one_time_password",
         "shared_secret",
         "secret",
@@ -54,7 +56,7 @@ def is_sensitive_key(key: str) -> bool:
     if normalized.startswith("arodonata."):
         normalized = normalized.removeprefix("arodonata.")
     return normalized in SENSITIVE_FIELD_NAMES or normalized.endswith(
-        ("_sid", "_password", "_api_key", "_api_keys", "_secret", "_token", "_tokens")
+        ("_sid", "_password", "_passphrase", "_api_key", "_api_keys", "_secret", "_token", "_tokens")
     )
 
 

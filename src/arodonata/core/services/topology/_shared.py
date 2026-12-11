@@ -176,6 +176,7 @@ class _LoopTopologyState:
     refresh_flights: dict[tuple[Any, ...], asyncio.Future[RefreshOutcome]] = field(default_factory=dict)
     route_collect_flights: dict[tuple[Any, ...], asyncio.Future[RouteCollectionOutcome]] = field(default_factory=dict)
     route_collect_sems: dict[tuple[str, int], asyncio.Semaphore] = field(default_factory=dict)
+    route_ssh_sems: dict[int, asyncio.Semaphore] = field(default_factory=dict)
     route_node_locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict)
 
 

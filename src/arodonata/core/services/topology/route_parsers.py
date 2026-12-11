@@ -182,7 +182,7 @@ def extract_vs_slice_from_bundle(
     *,
     vsid: int | None = None,
     vs_name: str | None = None,
-    executor: Literal["ssh", "cprid"] = "cprid",
+    executor: str = "cprid",
     base_result: GatewayCliResult | None = None,
 ) -> GatewayCliResult:
     """Extract a specific Virtual System slice from VSX bundle output, or return original output if not bundled."""
@@ -526,13 +526,15 @@ def parse_ip_route_show(
             continue
 
         dest_tok = tokens[0]
-        if dest_tok.lower() == "default":
-            use_v6 = default_ip_version == 6 or (default_ip_version is None and any(":" in tok for tok in tokens[1:]))
+        clean_dest = dest_tok.split("%", 1)[0]
+        if clean_dest.lower() in {"default", "0.0.0.0"}:
+            use_v6 = clean_dest.lower() == "default" and (
+                default_ip_version == 6 or (default_ip_version is None and any(":" in tok for tok in tokens[1:]))
+            )
             dest_net: ipaddress.IPv4Network | ipaddress.IPv6Network = (
                 ipaddress.IPv6Network("::/0") if use_v6 else ipaddress.IPv4Network("0.0.0.0/0")
             )
         else:
-            clean_dest = dest_tok.split("%", 1)[0]
             try:
                 dest_net = ipaddress.ip_network(clean_dest, strict=False)
             except ValueError:
@@ -606,8 +608,10 @@ def parse_clish_show_route(
         nh_raw = m.group("nh")
         via_if = m.group("via_if")
 
-        if dest_raw.lower() == "default":
-            use_v6 = default_ip_version == 6 or (default_ip_version is None and bool(nh_raw and ":" in nh_raw))
+        if dest_raw.lower() in {"default", "0.0.0.0"}:
+            use_v6 = dest_raw.lower() == "default" and (
+                default_ip_version == 6 or (default_ip_version is None and bool(nh_raw and ":" in nh_raw))
+            )
             dest_net: ipaddress.IPv4Network | ipaddress.IPv6Network = (
                 ipaddress.IPv6Network("::/0") if use_v6 else ipaddress.IPv4Network("0.0.0.0/0")
             )

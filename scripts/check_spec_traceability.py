@@ -18,6 +18,7 @@ CAPABILITY_PREFIXES: dict[str, str] = {
     "client-and-facade": "CLIENT",
     "configuration": "CONFIG",
     "cpcrud": "CPCRUD",
+    "gateway-execution": "GWEXEC",
     "gateway-topology": "TOPO",
     "integration-testing-and-examples": "ITEST",
     "mcp-server": "MCP",

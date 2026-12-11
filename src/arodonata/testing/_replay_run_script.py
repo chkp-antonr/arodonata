@@ -123,7 +123,10 @@ def handle_run_script(
         custom_stdout: str | None = None
 
         if script_type == "one time":
-            m_vsid = VSID_SCRIPT_RE.search(inline_script)
+            if "===ARODONATA_EXEC_BUNDLE_START===" in inline_script:
+                custom_stdout = mock._cli_mock.render_exec_bundle_stdout(node_name, inline_script)
+            else:
+                m_vsid = VSID_SCRIPT_RE.search(inline_script)
             m_vs_name = VS_NAME_SCRIPT_RE.search(inline_script)
             if m_vsid is not None:
                 vsid = int(m_vsid.group(1))
@@ -148,7 +151,9 @@ def handle_run_script(
             assert repo_script is not None
             repo_body = str(repo_script.get("script-body") or "")
             raw_args = str(payload.get("args") or "").strip()
-            if "===ARODONATA_IP_ROUTE_START===" in repo_body or "===ARODONATA_VSX_BUNDLE_START===" in repo_body:
+            if "===ARODONATA_EXEC_BUNDLE_START===" in repo_body:
+                custom_stdout = mock._cli_mock.render_exec_bundle_stdout(node_name, repo_body)
+            elif "===ARODONATA_IP_ROUTE_START===" in repo_body or "===ARODONATA_VSX_BUNDLE_START===" in repo_body:
                 if raw_args:
                     tokens = raw_args.split()
                     max_tok = tokens[0] if len(tokens) >= 1 else "0"

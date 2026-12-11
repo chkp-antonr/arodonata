@@ -60,9 +60,14 @@ mcp = [
 crypto = [
     "cryptography>=44.0.0",
 ]
+ssh = [
+    # License reviewed: asyncssh is dual-licensed EPL-2.0 OR GPL-2.0-or-later (used under EPL-2.0)
+    "asyncssh>=2.17.0",
+]
 all = [
     "arlogi[otel]>=0.1.0",
     "asyncpg>=0.30.0",
+    "asyncssh>=2.17.0",
     "cryptography>=44.0.0",
     "mcp>=1.2.0",
     "starlette>=0.41.0",
@@ -82,6 +87,7 @@ Documentation = "https://github.com/chkp-antonr/arodonata/tree/master_v2/docs"
 dev = [
     "arlogi[otel]>=0.1.0",
     "asyncpg>=0.30.0",
+    "asyncssh>=2.17.0",
     "commitizen>=4.1.0",
     "cryptography>=44.0.0",
     "fastapi>=0.115.0",

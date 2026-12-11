@@ -38,6 +38,7 @@ class ClientTopologyMixin(ClientBase):
     def set_gateway_cli(self, gateway_cli: GatewayCliPort | GatewayCliCallable | None) -> None:
         """Register or replace the optional SSH/CLI callback or `GatewayCliPort` adapter."""
         self._topology_service.set_gateway_cli(gateway_cli)
+        self._gateway_exec_service.set_gateway_cli(gateway_cli)
 
     @traced
     async def refresh_topology(

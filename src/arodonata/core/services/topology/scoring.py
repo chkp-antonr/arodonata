@@ -106,10 +106,10 @@ def _is_cidr_covered_by_entries(
     hi: int,
     entries: Sequence[GatewayTopologyEntry],
     *,
-    ip_version: Literal[4, 6] | None = None,
+    ip_version: Literal[4, 6],
 ) -> bool:
     """Return `True` if `[lo, hi]` is covered by any single entry or the union of `entries` (isolated by `ip_version`)."""
-    pool = [e for e in entries if ip_version is None or e.ip_version == ip_version]
+    pool = [e for e in entries if e.ip_version == ip_version]
     for e in pool:
         if e.ip_first_int <= lo and hi <= e.ip_last_int:
             return True

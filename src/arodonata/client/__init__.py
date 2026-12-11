@@ -15,6 +15,7 @@ from arodonata.client._base import (
     build_validated_trust_policy as build_validated_trust_policy,
 )
 from arodonata.client._base import logger as logger
+from arodonata.client.gateway_exec import ClientGatewayExecMixin
 from arodonata.client.inventory import ClientInventoryMixin
 from arodonata.client.lifecycle import ClientLifecycleMixin
 from arodonata.client.rulebase_reports import ClientRulebaseReportsMixin
@@ -22,6 +23,7 @@ from arodonata.client.topology import ClientTopologyMixin
 
 
 class ArodonataClient(
+    ClientGatewayExecMixin,
     ClientTopologyMixin,
     ClientRulebaseReportsMixin,
     ClientInventoryMixin,

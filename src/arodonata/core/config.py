@@ -34,8 +34,10 @@ from arodonata.core.telemetry import apply_trace_modules, parse_trace_modules
 
 AuthMode = Literal["api_key", "credential", "dynamic"]
 TlsTrustMode = Literal["pinned", "tofu", "lab-memory"]
+SshHostKeyPolicy = Literal["known_hosts", "tofu", "strict"]
 
 DEFAULT_TLS_KNOWN_HOSTS_PATH: str = str(Path.home() / ".config" / "arodonata" / "tls_known_hosts.json")
+DEFAULT_SSH_KNOWN_HOSTS_PATH: str = str(Path.home() / ".config" / "arodonata" / "ssh_known_hosts")
 
 
 def mask_database_url(url: str) -> str:
@@ -713,6 +715,70 @@ class ArodonataSettings(BaseSettings):
         validation_alias=AliasChoices("ARODONATA_VSNEXT_SMO_MAP"),
     )
 
+    # Unified gateway execution & optional pooled SSH parameters
+    gateway_ssh_concurrency: int = Field(
+        default=10,
+        ge=1,
+        le=64,
+        validation_alias=AliasChoices("ARODONATA_GATEWAY_SSH_CONCURRENCY"),
+    )
+    gateway_cprid_concurrency: int = Field(
+        default=0,
+        ge=0,
+        le=16,
+        validation_alias=AliasChoices("ARODONATA_GATEWAY_CPRID_CONCURRENCY"),
+    )
+    gateway_ssh_connect_timeout: float = Field(
+        default=10.0,
+        gt=0,
+        le=120.0,
+        validation_alias=AliasChoices("ARODONATA_GATEWAY_SSH_CONNECT_TIMEOUT"),
+    )
+    gateway_ssh_pool_idle_ttl: float = Field(
+        default=300.0,
+        ge=0.0,
+        le=86400.0,
+        validation_alias=AliasChoices("ARODONATA_GATEWAY_SSH_POOL_IDLE_TTL"),
+    )
+    gateway_gexec_timeout: int = Field(
+        default=30,
+        ge=5,
+        le=600,
+        validation_alias=AliasChoices("ARODONATA_GATEWAY_GEXEC_TIMEOUT"),
+    )
+    gateway_ssh_username: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARODONATA_GATEWAY_SSH_USERNAME"),
+    )
+    gateway_ssh_port: int = Field(
+        default=22,
+        ge=1,
+        le=65535,
+        validation_alias=AliasChoices("ARODONATA_GATEWAY_SSH_PORT"),
+    )
+    gateway_ssh_key_path: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARODONATA_GATEWAY_SSH_KEY_PATH"),
+    )
+    gateway_ssh_password: SecretStr | None = Field(
+        default=None,
+        repr=False,
+        validation_alias=AliasChoices("ARODONATA_GATEWAY_SSH_PASSWORD"),
+    )
+    gateway_ssh_passphrase: SecretStr | None = Field(
+        default=None,
+        repr=False,
+        validation_alias=AliasChoices("ARODONATA_GATEWAY_SSH_PASSPHRASE"),
+    )
+    gateway_ssh_host_key_policy: SshHostKeyPolicy = Field(
+        default="known_hosts",
+        validation_alias=AliasChoices("ARODONATA_GATEWAY_SSH_HOST_KEY_POLICY"),
+    )
+    gateway_ssh_known_hosts_path: str = Field(
+        default_factory=lambda: str(Path.home() / ".config" / "arodonata" / "ssh_known_hosts"),
+        validation_alias=AliasChoices("ARODONATA_GATEWAY_SSH_KNOWN_HOSTS_PATH"),
+    )
+
     def __init__(self, **data: Any) -> None:
         model_fields = type(self).model_fields
         remapped: dict[str, Any] = {}
@@ -906,9 +972,13 @@ class ArodonataSettings(BaseSettings):
         else:
             self.auth_mode = "dynamic"
 
-        # 5. Normalize tls_known_hosts_path (~ expansion)
+        # 5. Normalize tls_known_hosts_path & SSH paths (~ expansion)
         if self.tls_known_hosts_path:
             self.tls_known_hosts_path = str(Path(self.tls_known_hosts_path).expanduser())
+        if self.gateway_ssh_known_hosts_path:
+            self.gateway_ssh_known_hosts_path = str(Path(self.gateway_ssh_known_hosts_path).expanduser())
+        if self.gateway_ssh_key_path:
+            self.gateway_ssh_key_path = str(Path(self.gateway_ssh_key_path).expanduser())
 
         # 6. Validate trace_modules syntax eagerly (without overwriting global host rules if empty)
         if self.trace_modules:
@@ -936,6 +1006,13 @@ class ArodonataSettings(BaseSettings):
         return registry
 
     @property
+    def effective_gateway_cprid_concurrency(self) -> int:
+        """Resolved per-MDS CPRID concurrency (`gateway_cprid_concurrency` or fallback to `route_collect_concurrency`)."""
+        if self.gateway_cprid_concurrency > 0:
+            return self.gateway_cprid_concurrency
+        return max(1, int(self.route_collect_concurrency))
+
+    @property
     def trace_modules_rules(self) -> dict[str, bool]:
         """Parsed OpenTelemetry module span gating rules."""
         return parse_trace_modules(self.trace_modules)
@@ -955,9 +1032,9 @@ class ArodonataSettings(BaseSettings):
         """Mask optional string credentials during Pydantic serialization."""
         return REDACTED_PLACEHOLDER if value else value
 
-    @field_serializer("sid_cache_encryption_key")
-    def _mask_sid_cache_encryption_key(self, value: SecretStr | None) -> str | None:
-        """Mask optional SID cache encryption key during Pydantic serialization."""
+    @field_serializer("sid_cache_encryption_key", "gateway_ssh_password", "gateway_ssh_passphrase")
+    def _mask_secret_str(self, value: SecretStr | None) -> str | None:
+        """Mask optional `SecretStr` credentials during Pydantic serialization."""
         return REDACTED_PLACEHOLDER if (value is not None and value.get_secret_value()) else None
 
     @field_serializer("api_keys")
@@ -974,7 +1051,14 @@ class ArodonataSettings(BaseSettings):
         fields_repr: list[str] = []
         for name in type(self).model_fields:
             val = getattr(self, name)
-            if name in ("api_keys", "api_key", "password", "sid_cache_encryption_key"):
+            if name in (
+                "api_keys",
+                "api_key",
+                "password",
+                "sid_cache_encryption_key",
+                "gateway_ssh_password",
+                "gateway_ssh_passphrase",
+            ):
                 raw_secret = val.get_secret_value() if isinstance(val, SecretStr) else val
                 masked: Any = (
                     [REDACTED_PLACEHOLDER for _ in raw_secret]

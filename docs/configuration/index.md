@@ -5,7 +5,7 @@ Arodonata v2 uses `ArodonataSettings` (`src/arodonata/core/config.py`) built on 
 ## Core Design Principles
 
 1. **No Implicit `.env` Loading**: `ArodonataSettings` reads from explicit constructor keyword arguments and `os.environ` (`env_file=None`). Host applications and CLIs control when `.env` files are loaded.
-2. **Automatic Secret Redaction**: `api_key`, `api_keys`, `password`, and `database_url` passwords are automatically masked (`"***REDACTED***"`) in `__repr__()`, `__str__()`, `model_dump()`, and `model_dump_json()`.
+2. **Automatic Secret Redaction**: `api_key`, `api_keys`, `password`, `gateway_ssh_password`, `gateway_ssh_passphrase`, and `database_url` passwords are automatically masked (`"***REDACTED***"`) in `__repr__()`, `__str__()`, `model_dump()`, and `model_dump_json()`.
 3. **Dual Alias Support**: Every setting supports both prefixed `ARODONATA_*` environment variables and legacy `MGMT_*` / unprefixed aliases.
 
 ## `ArodonataSettings` Reference
@@ -62,3 +62,22 @@ Arodonata v2 uses `ArodonataSettings` (`src/arodonata/core/config.py`) built on 
 | `cprid_repository_script_name` | `ARODONATA_CPRID_REPOSITORY_SCRIPT_NAME` | `str` | `"arodonata-collect-routes-v1"` | Default Check Point Script Repository entry used in `"repository"` and `"auto"` modes |
 | `deduplicate_ha_mds_domains` | `ARODONATA_DEDUPLICATE_HA_MDS_DOMAINS` | `bool` | `True` | Deduplicate domains across configured HA MDS peers to active MDS owners during unscoped discovery/sync |
 | `vsnext_smo_map` | `ARODONATA_VSNEXT_SMO_MAP` | `dict[str, str]` (JSON/CSV) | `{}` | Optional mapping from unlinked VSNext Virtual Gateways to parent ElasticXL SMO chassis names or IPs (`VS 0`) |
+
+### Gateway Execution & Async SSH
+
+| Field | Env Variable | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| `gateway_ssh_username` | `ARODONATA_GATEWAY_SSH_USERNAME` | `str \| None` | `None` | SSH login username for built-in `AsyncSshGatewayCliAdapter` (`arodonata[ssh]`) |
+| `gateway_ssh_password` | `ARODONATA_GATEWAY_SSH_PASSWORD` | `SecretStr \| None` | `None` | SSH login password (auto-masked and scrubbed from outputs) |
+| `gateway_ssh_key_path` | `ARODONATA_GATEWAY_SSH_KEY_PATH` | `str \| None` | `None` | Private key path (`~` expanded) for SSH key authentication |
+| `gateway_ssh_passphrase` | `ARODONATA_GATEWAY_SSH_PASSPHRASE` | `SecretStr \| None` | `None` | Private key passphrase (auto-masked and scrubbed from outputs) |
+| `gateway_ssh_port` | `ARODONATA_GATEWAY_SSH_PORT` | `int` (`1..65535`) | `22` | Default SSH TCP port when not overridden per target |
+| `gateway_ssh_host_key_policy` | `ARODONATA_GATEWAY_SSH_HOST_KEY_POLICY` | `"tofu" \| "pinned" \| "lab-memory"` | `"tofu"` | SSH host-key trust policy |
+| `gateway_ssh_known_hosts_path` | `ARODONATA_GATEWAY_SSH_KNOWN_HOSTS_PATH` | `str` | `~/.config/arodonata/ssh_known_hosts` | Path to persistent `0600` SSH `known_hosts` trust store (`~` expanded) |
+| `gateway_ssh_host_key_fingerprints` | `ARODONATA_GATEWAY_SSH_HOST_KEY_FINGERPRINTS` | `str` | `""` | Comma-separated pinned SHA-256 SSH host-key fingerprints (`host=SHA256:...` or bare) |
+| `gateway_ssh_connect_timeout` | `ARODONATA_GATEWAY_SSH_CONNECT_TIMEOUT` | `float` | `15.0` | SSH TCP/handshake timeout in seconds |
+| `gateway_ssh_command_timeout` | `ARODONATA_GATEWAY_SSH_COMMAND_TIMEOUT` | `float` | `45.0` | Default per-command SSH execution timeout in seconds |
+| `gateway_ssh_concurrency` | `ARODONATA_GATEWAY_SSH_CONCURRENCY` | `int` (`>= 1`) | `10` | Max concurrent SSH gateway CLI executions (`SSH` semaphore) |
+| `gateway_ssh_pool_idle_timeout` | `ARODONATA_GATEWAY_SSH_POOL_IDLE_TIMEOUT` | `float` | `120.0` | Idle SSH connection pool TTL in seconds (`0` disables pooling) |
+| `gateway_cprid_concurrency` | `ARODONATA_GATEWAY_CPRID_CONCURRENCY` | `int` (`>= 0`) | `0` | Independent CPRID `run-script` semaphore (`0` inherits `concurrent_limit`) |
+| `gateway_gexec_timeout` | `ARODONATA_GATEWAY_GEXEC_TIMEOUT` | `int` (`5..600`) | `30` | Default `-x <seconds>` timeout passed to Scalable Platform `gexec` |

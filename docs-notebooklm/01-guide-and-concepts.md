@@ -374,6 +374,7 @@ In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, 
 | **Declarative CPCRUD** | `arodonata.cpcrud` | `CPCRUDService`, `Plan`, `ApplyReport`, `NamingPrefixes`, `StagedSessionInfo` | `checkpoint_ops_schema.json` |
 | **Evidence & Reports** | `arodonata.reports` | `collect_change_report`, `render_change_report`, `build_change_report` | `SessionScope`, `RangeScope`, `RenderOptions` |
 | **MCP Integration** | `arodonata.mcp` | `create_mcp_server`, `create_asgi_app`, `ArodonataMCPSettings` | `ARODONATA_MCP_*` env vars |
+| **Unified Gateway Exec & SSH** | `arodonata.core.services.gateway_exec`, `arodonata.adapters.ssh` | `GatewayExecutionService`, `GatewayCommandBundle`, `GatewayExecutionOutcome`, `AsyncSshGatewayCliAdapter` | `ARODONATA_GATEWAY_SSH_*`, `ARODONATA_GATEWAY_GEXEC_TIMEOUT` |
 
 ---
 
@@ -454,6 +455,10 @@ await client.publish_staged_session(mgmt, "Domain4", session_uid=staged_uid)
 - **Idempotent provisioning (`WriteSession`)**: `ensure_repository_script` normalizes line endings (`\r\n` -> `\n`), short-circuits with `action="unchanged"` and zero publishes when the script body (and any explicitly supplied `comments`/`color`/`tags`) already matches, and otherwise creates/updates inside an isolated `WriteSession` (or reuses an active matching `WriteSession`) without polluting `SessionOverlay`.
 - **Execution (`script-type="repository"`)**: `run_repository_script(mgmt_name, script_name_or_uid, targets, *, domain=None, args=None, ...)` forwards caller `args` verbatim (`str`) or space-joined (`Sequence[str]`) over a dedicated non-read-only session (without `publish` or `discard`) and Base64-decodes per-target `show-task` results into `RepositoryScriptExecutionOutcome`, mapping missing scripts or insufficient permissions to `RepositoryScriptNotFoundError` / `RepositoryScriptPermissionError`.
 - **Route collection consumer**: `TopologyService.collect_gateway_routes()` consumes this layer when `cprid_script_mode` is `"repository"` or `"auto"`, defaulting to `"inline"` for backward compatibility and providing `check_route_collection_script` / `ensure_route_collection_script`.
+
+### 3.6 Unified Gateway Command Execution & Async SSH
+
+`GatewayExecutionService` (`client.collect_gateway_commands`, `client.run_gateway_script`, `client.compile_gateway_command_bundle`) compiles multi-command `GatewayCommandBundle` specs into zero-argument self-detecting bash scripts (`vsenv.sh` + `gexec -x <timeout>` + Base64 inner payloads) and cascades transports cleanly (`ssh` via optional `arodonata[ssh]` `AsyncSshGatewayCliAdapter`, custom `GatewayTransportPort` via `client.set_gateway_transport()`, or Management API `cprid`), with independent SSH/CPRID concurrency semaphores, cross-domain VSX/SMO coalescing, SGM deduplication (`dedupe_sgms=True`), non-SIC/raw SSH target support, and offline `mgmt_cli` bootstrap generation (`build_mgmt_cli_bootstrap_script`, `build_mgmt_cli_cleanup_script`).
 
 
 ---
@@ -1812,6 +1817,120 @@ A key capability in Arodonata v2 is accurate SmartConsole rule numbering (`1`, `
 
 ---
 
+## User Guide — Unified Gateway Execution & Async SSH
+
+*(source: `docs/user-guide/gateway-execution.md`)*
+
+# Unified Gateway Execution & Async SSH
+
+**Version:** 2.8.1 · **Capability:** `gateway-execution` · **Status:** Stable
+
+Arodonata v2 provides a unified, transport-agnostic engine (`GatewayExecutionService`) to compile declarative read-only CLI bundles and execute them across Check Point gateways, cluster members, VSX virtual systems, ElasticXL/Maestro Single Management Objects (SMOs), non-SIC appliances (e.g., Gaia Log/Event Servers or Management HA peers), and ad-hoc SSH targets.
+
+## 1. Declarative Command Bundles
+
+Use `GatewayCommand` and `GatewayCommandBundle` to define named commands with explicit shell, SGM, and Virtual System scopes:
+
+```python
+from arodonata import ArodonataClient, ArodonataSettings, GatewayCommand, GatewayCommandBundle
+
+bundle = GatewayCommandBundle(
+    name="health-and-cert-audit",
+    description="Collect Gaia version, CPHA state, and certificate status across SGMs",
+    commands={
+        "fw_ver": GatewayCommand(command="fw ver", vs_scope="vs0"),
+        "cpha": GatewayCommand(command="cphaprob state", sgm_scope="all_sgms", vs_scope="vs0"),
+        "routes": GatewayCommand(command="ip route show", vs_scope="all"),
+    },
+)
+
+compiled_bash = client.compile_gateway_command_bundle(bundle, gexec_timeout=30)
+```
+
+### Zero-Arg Compiler & Marker Protocol
+
+`compile_gateway_command_bundle(bundle, gexec_timeout=...)` compiles the bundle into a deterministic, zero-argument bash script guarded by strict validation:
+
+- **Zero-Argument Portability:** Works identically over direct SSH (`bash -s`) and Check Point Script Repository (`cprid` `run-script` with `script-type="repository"` and empty `args`), avoiding `eval "$1"` RBAC issues.
+- **Self-Detecting Environment:** Sources `/etc/profile.d/CP.sh` and `/etc/profile.d/vsenv.sh` when available, enumerates active IPv4/IPv6/L3 Virtual Systems safely via `vsx stat -l` / `ip netns` (`vsenv <vsid>` or `ip netns exec CTX<vsid>` fallback), and never hardcodes platform assumptions.
+- **Scalable Platform (`gexec`) Fan-Out:** Commands with `sgm_scope="all_sgms"` or `sgm_scope="global"` base64-encode an inner bash payload into `gexec [-a] -x <timeout> -c "bash -c 'echo <b64> | base64 -d | bash'"` (bounded by `MAX_GEXEC_INNER_BYTES`), falling back cleanly to `local` execution on non-Scalable Platforms.
+- **Structured Markers:** Emits `===ARODONATA_EXEC_BUNDLE_START===`, `===ARODONATA_SGM_START id=...===`, `===ARODONATA_VS_START vsid=... name=...===`, and `===ARODONATA_CMD_START <key>===` / `===ARODONATA_CMD_END <key> rc=<code>===` markers parsed into typed `GatewayExecutionOutcome -> NodeExecutionResult -> SgmExecutionResult -> VsExecutionResult -> CommandExecutionResult` models.
+
+## 2. Executing Bundles & Ad-Hoc Scripts
+
+```python
+outcome = await client.collect_gateway_commands(
+    bundle,
+    mgmt_name="mds",
+    domains=["Branch"],
+    dedupe_sgms=True,
+)
+
+for node in outcome.nodes:
+    for sgm_id, sgm in node.sgms.items():
+        print(node.node_name, sgm_id, sgm.matching_sgm_ids, sgm.vs_results.keys())
+```
+
+Key capabilities on `ArodonataClient`:
+
+- **Transport Cascade & Custom Transports:** Orders transports automatically (`["ssh", ...custom..., "cprid"]` when SSH or custom transports are registered; override per call via `transports=[...]`, `fallback=False`). Register pluggable `GatewayTransportPort` implementations with `client.set_gateway_transport(name, transport)`.
+- **Independent Concurrency Limits:** `gateway_ssh_concurrency` (default `10`) and `gateway_cprid_concurrency` (default `0`, inheriting `concurrent_limit` for Management API `run-script`) run on independent semaphores so fast SSH execution never starves slower Management API `cprid` calls.
+- **VSX/SMO Cross-Domain Coalescing:** Concurrent VS targets sharing a chassis or SMO execute one compiled bundle and slice per-VS results cleanly.
+- **SGM Deduplication (`dedupe_sgms=True`):** Collapses identical SGM command outputs into representative SGM entries while preserving `matching_sgm_ids` (`["1_01", "1_02", ...]`) without re-serializing duplicate payloads.
+- **Non-SIC & Raw SSH Targets:** Pass `include_non_sic=True` to target discovered non-SIC appliances over SSH (CPRID is skipped for non-SIC targets), or supply `raw_targets=[RawSshTarget(host="10.0.0.50", name="log-srv-01")]` without Management API login.
+- **Ad-Hoc Scripts:** Run arbitrary bash scripts with `await client.run_gateway_script(script, wrap_vs_context=True, vs_scope="all")`.
+- **SID & Secret Hygiene:** Every error, stderr, and raw output string is scrubbed against active Management SIDs, `gateway_ssh_password`, and `gateway_ssh_passphrase` via `redact_sid()`.
+
+## 3. Built-In Async SSH Adapter (`arodonata[ssh]`)
+
+Install the optional SSH extra (`asyncssh>=2.17.0`, dual-licensed `EPL-2.0 OR GPL-2.0-or-later`, used under `EPL-2.0`) to enable the built-in `AsyncSshGatewayCliAdapter`:
+
+```bash
+pip install "arodonata[ssh]"
+```
+
+When SSH credentials (`gateway_ssh_username` with `gateway_ssh_password` or `gateway_ssh_key_path`) are configured in `ArodonataSettings`, `ArodonataClient` wires `AsyncSshGatewayCliAdapter` automatically (using idle connection pooling and persistent `0600` host-key pinning).
+
+Supported host-key verification policies (`SshHostKeyPolicy` / `ARODONATA_GATEWAY_SSH_HOST_KEY_POLICY`):
+
+- `"tofu"` (default): Trust on First Use persisted atomically (`0600`) to `gateway_ssh_known_hosts_path` (`~/.config/arodonata/ssh_known_hosts`), raising `TrustStoreError` on key mismatch.
+- `"pinned"`: Strict SHA-256 fingerprint match against `gateway_ssh_host_key_fingerprints` (`host=SHA256:...` or bare fingerprint) or pre-seeded `known_hosts`.
+- `"lab-memory"`: Ephemeral in-memory verification for short-lived test labs.
+
+Custom verifiers can implement the `SshHostKeyVerifier` protocol and be passed directly to `AsyncSshGatewayCliAdapter(..., host_key_verifier=...)`.
+
+## 4. Script Repository Lifecycle & Offline Bootstrap
+
+For RBAC environments that restrict inline scripts in `cprid`:
+
+- `await client.check_command_bundle_script(mgmt_name, bundle, domain=...)`: Read-only check returning `RepositoryScriptStatus` (`exists`, `matches_expected`).
+- `await client.ensure_command_bundle_script(mgmt_name, bundle, domain=...)`: Idempotently provisions or updates the zero-arg compiled bundle script via `WriteSession`.
+- `await client.delete_command_bundle_script(mgmt_name, bundle_or_name, domain=...)`: Removes the script cleanly.
+- `client.build_mgmt_cli_bootstrap_script(bundle, domain_statuses)` / `client.build_mgmt_cli_cleanup_script(bundle_or_name, domains)`: Generates offline `mgmt_cli -r true` shell scripts (using safe Base64 payloads and POSIX escaping) for air-gapped or change-window provisioning.
+
+## 5. Offline Replay Testing with `FileReplayCliMock`
+
+Test multi-SGM clusters, ElasticXL chassis, and failure paths completely offline using `FileReplayCliMock`:
+
+```python
+from arodonata.testing import FileReplayApiMock, FileReplayCliMock
+
+cli_mock = FileReplayCliMock()
+cli_mock.set_sgm_command_output(
+    "br-spb-gw-01",
+    sgm_id="1_01",
+    command_key="fw_ver",
+    stdout="This is Check Point's software version R82\n",
+    vsid=0,
+    vs_name="VS0",
+    exit_code=0,
+)
+cli_mock.set_bundle_stdout("perim-dmz-gw-01", "===ARODONATA_EXEC_BUNDLE_START===\n...")
+```
+
+
+---
+
 ## Configuration — Environment & Settings
 
 *(source: `docs/configuration/index.md`)*
@@ -1823,7 +1942,7 @@ Arodonata v2 uses `ArodonataSettings` (`src/arodonata/core/config.py`) built on 
 ## Core Design Principles
 
 1. **No Implicit `.env` Loading**: `ArodonataSettings` reads from explicit constructor keyword arguments and `os.environ` (`env_file=None`). Host applications and CLIs control when `.env` files are loaded.
-2. **Automatic Secret Redaction**: `api_key`, `api_keys`, `password`, and `database_url` passwords are automatically masked (`"***REDACTED***"`) in `__repr__()`, `__str__()`, `model_dump()`, and `model_dump_json()`.
+2. **Automatic Secret Redaction**: `api_key`, `api_keys`, `password`, `gateway_ssh_password`, `gateway_ssh_passphrase`, and `database_url` passwords are automatically masked (`"***REDACTED***"`) in `__repr__()`, `__str__()`, `model_dump()`, and `model_dump_json()`.
 3. **Dual Alias Support**: Every setting supports both prefixed `ARODONATA_*` environment variables and legacy `MGMT_*` / unprefixed aliases.
 
 ## `ArodonataSettings` Reference
@@ -1880,6 +1999,25 @@ Arodonata v2 uses `ArodonataSettings` (`src/arodonata/core/config.py`) built on 
 | `cprid_repository_script_name` | `ARODONATA_CPRID_REPOSITORY_SCRIPT_NAME` | `str` | `"arodonata-collect-routes-v1"` | Default Check Point Script Repository entry used in `"repository"` and `"auto"` modes |
 | `deduplicate_ha_mds_domains` | `ARODONATA_DEDUPLICATE_HA_MDS_DOMAINS` | `bool` | `True` | Deduplicate domains across configured HA MDS peers to active MDS owners during unscoped discovery/sync |
 | `vsnext_smo_map` | `ARODONATA_VSNEXT_SMO_MAP` | `dict[str, str]` (JSON/CSV) | `{}` | Optional mapping from unlinked VSNext Virtual Gateways to parent ElasticXL SMO chassis names or IPs (`VS 0`) |
+
+### Gateway Execution & Async SSH
+
+| Field | Env Variable | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| `gateway_ssh_username` | `ARODONATA_GATEWAY_SSH_USERNAME` | `str \| None` | `None` | SSH login username for built-in `AsyncSshGatewayCliAdapter` (`arodonata[ssh]`) |
+| `gateway_ssh_password` | `ARODONATA_GATEWAY_SSH_PASSWORD` | `SecretStr \| None` | `None` | SSH login password (auto-masked and scrubbed from outputs) |
+| `gateway_ssh_key_path` | `ARODONATA_GATEWAY_SSH_KEY_PATH` | `str \| None` | `None` | Private key path (`~` expanded) for SSH key authentication |
+| `gateway_ssh_passphrase` | `ARODONATA_GATEWAY_SSH_PASSPHRASE` | `SecretStr \| None` | `None` | Private key passphrase (auto-masked and scrubbed from outputs) |
+| `gateway_ssh_port` | `ARODONATA_GATEWAY_SSH_PORT` | `int` (`1..65535`) | `22` | Default SSH TCP port when not overridden per target |
+| `gateway_ssh_host_key_policy` | `ARODONATA_GATEWAY_SSH_HOST_KEY_POLICY` | `"tofu" \| "pinned" \| "lab-memory"` | `"tofu"` | SSH host-key trust policy |
+| `gateway_ssh_known_hosts_path` | `ARODONATA_GATEWAY_SSH_KNOWN_HOSTS_PATH` | `str` | `~/.config/arodonata/ssh_known_hosts` | Path to persistent `0600` SSH `known_hosts` trust store (`~` expanded) |
+| `gateway_ssh_host_key_fingerprints` | `ARODONATA_GATEWAY_SSH_HOST_KEY_FINGERPRINTS` | `str` | `""` | Comma-separated pinned SHA-256 SSH host-key fingerprints (`host=SHA256:...` or bare) |
+| `gateway_ssh_connect_timeout` | `ARODONATA_GATEWAY_SSH_CONNECT_TIMEOUT` | `float` | `15.0` | SSH TCP/handshake timeout in seconds |
+| `gateway_ssh_command_timeout` | `ARODONATA_GATEWAY_SSH_COMMAND_TIMEOUT` | `float` | `45.0` | Default per-command SSH execution timeout in seconds |
+| `gateway_ssh_concurrency` | `ARODONATA_GATEWAY_SSH_CONCURRENCY` | `int` (`>= 1`) | `10` | Max concurrent SSH gateway CLI executions (`SSH` semaphore) |
+| `gateway_ssh_pool_idle_timeout` | `ARODONATA_GATEWAY_SSH_POOL_IDLE_TIMEOUT` | `float` | `120.0` | Idle SSH connection pool TTL in seconds (`0` disables pooling) |
+| `gateway_cprid_concurrency` | `ARODONATA_GATEWAY_CPRID_CONCURRENCY` | `int` (`>= 0`) | `0` | Independent CPRID `run-script` semaphore (`0` inherits `concurrent_limit`) |
+| `gateway_gexec_timeout` | `ARODONATA_GATEWAY_GEXEC_TIMEOUT` | `int` (`5..600`) | `30` | Default `-x <seconds>` timeout passed to Scalable Platform `gexec` |
 
 
 ---
@@ -2917,8 +3055,12 @@ Operational rules and field-proven edge cases for building Check Point automatio
   - Long multi-page `show-*` loops on busy MDS clusters can hit mid-stream chunked payload truncation (`TransferEncodingError` / `ServerDisconnectedError`) from Apache `httpd2`/`cpm`; Arodonata automatically retries strictly read-only `show-*` commands on a fresh non-pooled socket up to `ARODONATA_READONLY_TRANSPORT_RETRIES` (default `2`) while keeping C8 non-resend enforcement intact for all mutating and session-lifecycle commands.
   - Single-domain SmartCenter (SMS) deployments report domain `""` or `"SMC User"` in `show-domains` / session payloads; pass `domain=None` (or the configured SMS domain label) consistently.
 - **Zero-Asset Failed-Scope Guard**: Never treat an empty `get_assets()` result after a failed or partially failed `refresh_assets()` (`RefreshOutcome.failed_domains` non-empty) as "zero gateways exist"—abort or report the failed domain scope before making inventory or cleanup decisions.
-- **Maestro & Quantum Spark Platform Nuances**:
+- **Maestro, ElasticXL, VSNext & Quantum Spark Platform Nuances**:
   - **Check Point Maestro**: Single Management Objects (`SMO`) and Security Group Members (`SGM`) use `gclish` and `asg_cp2blades` for multi-blade operations; non-interactive scripts invoked over `run-script` or SSH must source `/etc/profile.d/CP.sh` (or `$CPDIR/tmp/.CPprofile.sh`) so Check Point environment variables (`$CPDIR`, `$FWDIR`) are defined.
+  - **ElasticXL & VSNext**:
+    - Direct SSH port `22` to individual VSNext Virtual Gateway management IPs returns `Connection refused` because `sshd` runs only on the parent SMO chassis (`VS 0`). Connect to the SMO chassis (`VS 0`), source `/etc/profile.d/CP.sh` and `/etc/profile.d/vsenv.sh`, switch VS context outside pipeline subshells (`while ... <<EOF`), verify `$FWDIR` contains `CTX%05d`, restore `vsenv 0` in an `EXIT` trap, and skip `VSID 500` / Virtual Switches.
+    - On Maestro and ElasticXL, a local `vsenv <vsid>` in the SMO shell does **not** propagate automatically to remote SGMs; switch `vsenv <vsid>` inside the remote script executed on each SGM.
+    - SGMs in the same cluster (even within the same site) can diverge in local Gaia configuration (`show configuration`) and active per-VS dynamic routing (`routed`/BGP), and `gclish -c "show configuration"` can differ from local `clish -c "show configuration"`. Collect per-SGM outputs separately when auditing configuration or multi-SGM routing rather than assuming SMO-only `clish` or `gclish` reflects every blade.
   - **Quantum Spark / SMB (`Gaia Embedded`)**: Runs BusyBox POSIX `sh` with a restricted CLI and **no `python3`**; any script targeting SMB appliances must avoid bashisms, GNU-only flags, and Python dependencies.
 
 ## 2. On-Box Execution (`run-script`, `ScriptRepositoryService`, Gaia `python3`, `clish`)
@@ -2937,6 +3079,14 @@ Operational rules and field-proven edge cases for building Check Point automatio
   - Issue a single trailing `clish -c "save config" < /dev/null` after all `set`/`add`/`delete` commands succeed rather than saving after every line.
   - Watch for Gaia `R81.x` vs. `R82+` `clish` grammar differences (for example, NTP server syntax errors returning `CLINFR0329` and stricter multi-line MOTD/banner quoting on R82+).
   - **Never** run `clish -c "show route"` on gateways carrying large BGP/OSPF routing tables (`>10,000` routes)—`clish` serialization can stall management CPU (`confd`); use kernel `ip route` / `vtysh` or Arodonata's `TopologyService` (`collect_gateway_routes`) instead.
+- **SSH vs. CPRID (`run-script`) Performance & Concurrency**:
+  - Direct SSH over a pooled or multiplexed connection (`10+` concurrent hosts, zero MDS load) is roughly `8x` faster than Management API CPRID (`~3.5 s` vs. `~28 s` across 9 gateways).
+  - CPRID saturates around `2–3` concurrent tasks per MDS (higher concurrency grows CPM/FWM queues with minimal throughput gain) and is bounded by `task_waiter` polling floors. Maintain separate concurrency limits for SSH (`10+`) vs. CPRID (`2–3` per MDS) and treat CPRID as a fallback when SSH is blocked or keys are unavailable.
+- **Zero-Argument Repository Scripts (Security & RO Execution)**:
+  - Never deploy generic `eval "$1"` wrappers into Check Point Script Repository (arbitrary command execution risk for any caller). Instead, compile fixed, self-detecting, zero-argument bash bundles (omitting `args` on `run-script`), provision them idempotently once under RW credentials (`ensure_repository_script()` or offline `mgmt_cli -r true` bootstrap), and execute the exact same script body over SSH (fast path) or CPRID `repository` (RO API key fallback).
+- **Multi-SGM Fan-Out (`gexec` vs. `g_all` vs. `gclish` vs. `asg_route`)**:
+  - Prefer `gexec [-a] [-x TMO] -c "echo <b64> | base64 -d | bash" </dev/null` for parallel multi-SGM execution: Base64 wrapping eliminates remote shell quoting bugs, avoids `gclish` `tcgetattr()` errors and `g_all --vs` `CLINFR0139`/`CLINFR0771` races, and prefixes every line with `[<sgm_id>]` (e.g., `[1_01]`, `[2_01]`) for unambiguous demultiplexing. Note `-a` includes non-UP members (default without `-a` targets UP members only) and `-x <seconds>` caps waits on unresponsive blades.
+  - Avoid unquoted `g_all` commands (arguments are re-split remotely; `g_all --vs 1,2` can trigger `CLINFR0139`/`CLINFR0771` lock/temp-file races), avoid `g_allc` for `show configuration` deduplication (per-blade hostname/timestamp headers always differ—deduplicate in Python instead), and avoid `asg_route --vs all` for bulk polling (`~40 s`, consumes `stdin` without `</dev/null`, IPv4-only unless `-6` is run separately, includes `VS 500`).
 
 ## 3. Software Inventory, Hotfixes & Central Deployment Tool (CDT, `sk111158`)
 
@@ -2984,13 +3134,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **config,topology**: Added `ArodonataSettings.vsnext_smo_map` (`ARODONATA_VSNEXT_SMO_MAP`) for explicit ElasticXL/SMO chassis mapping alongside inventory-based discovery, plus cross-domain `vs_slot_obj` parent resolution and `cprid` `run-script` fallback diagnostics when VSNext VGWs refuse direct SSH port 22 (`REQ-TOPO-033`).
 - **assets**: Added `"elasticxl"` to `AssetPlatform`, `"virtual_switch"` to `AssetRole` (excluded from policy and execution target sets), standalone `vs_slot_obj` cross-domain VSX reconciliation in `VSXRelationshipManager`, and nested `CPVersion` dict normalization in `Asset.from_cp_dict()` (`REQ-CACHE-029`).
 - **topology,storage**: Added full dual-stack IPv4/IPv6 support to `GatewayTopologyEntry`, `TopologyNetworkExclusion`, and `ParsedCliRoute` (`ip_version`, `interface_ipv6`, `interface_ipv6_mask_length`, sortable 128-bit `ip_first_hex`/`ip_last_hex` bounds, nullable `BigInteger` IPv4 bounds) with AF-isolated exclusions, IPv6 `"default"` route hint resolution, reconciliation, and flow/NAT64 matching (`REQ-TOPO-032`).
-- **testing,examples**: Extended enterprise replay dataset (`1.3.0`) and `FileReplayApiMock`/`FileReplayCliMock` with ElasticXL, unlinked VSNext VGWs, `vs_slot_obj`, Virtual Switch (`VSID 500`), `*_dls`, `CPVersion` dicts, member-only Sync, `show-global-domain` selector validation, and R81.20/R82+/IPv6/wrapped-BGP/kernel-noise CLI outputs (`REQ-ITEST-028`).
+- **testing,examples**: Extended enterprise replay dataset (`1.3.0`) and `FileReplayApiMock`/`FileReplayCliMock` with ElasticXL, unlinked VSNext VGWs, `vs_slot_obj`, Virtual Switch (`VSID 500`), `*_dls`, `CPVersion` dicts, member-only Sync, `show-global-domain` selector validation, `GatewayCommandBundle`/`[<sgm_id>]` replay helpers (`set_bundle_stdout`, `set_sgm_command_output`), and R81.20/R82+/IPv6/wrapped-BGP/kernel-noise CLI outputs (`REQ-ITEST-028`).
+- **gateway-exec,client**: Added `GatewayExecutionService`, `GatewayCommandBundle`/`GatewayCommand`/`GatewayExecutionOutcome` models, deterministic zero-arg bash compiler (`CP.sh`/`vsenv.sh`/`gexec [-a] -x <tmo>` + Base64 payloads), `[<sgm_id>]` demultiplexer with optional `dedupe_sgms=True` and `redact_sid()` credential scrubbing, pluggable `GatewayTransportPort` chain (`ssh` -> custom -> `cprid`), Script Repository bundle lifecycle, offline `mgmt_cli -r true` generators, and 9 additive `ArodonataClient` facade methods (`ClientGatewayExecMixin`) (`REQ-GWEXEC-001`..`006`, `REQ-CLIENT-024`).
+- **ssh,config**: Added optional `arodonata[ssh]` extra (`asyncssh>=2.17.0`, EPL-2.0) with lazy exports, pooled multiplexed `AsyncSshGatewayCliAdapter` (`KnownHostsSshVerifier`, `TofuSshHostKeyVerifier`, `StrictSshHostKeyVerifier`), and `gateway_ssh_*`, `gateway_cprid_concurrency`, and `gateway_gexec_timeout` settings with `SecretStr` masking (`REQ-GWEXEC-007`, `REQ-CONFIG-015`).
+- **topology**: Added independent SSH vs. CPRID route-collection concurrency semaphores and cross-domain SSH VSX/SMO coalescing in `TopologyService.collect_gateway_routes()` while preserving `arodonata-collect-routes-v1` and `GatewayCliPort` DI compatibility (`REQ-TOPO-034`).
 
 ### Fixed
 
 - **assets**: Excluded `"secondary"` from `_MGMT_POLICY_BLADE_KEYS` so `*_dls` Domain Log Servers classify accurately as `"log_server"` (`REQ-CACHE-029`).
 - **topology**: Updated VSX route collection scripts to source `/etc/profile.d/CP.sh` and `vsenv.sh`, avoid pipeline subshells around `vsenv`, restore `vsenv 0` on exit, query IPv4/IPv6 `ip` and `clish` tables on L3 VSs while skipping Virtual Switches (`VSID 500`) (`REQ-TOPO-030`), map Linux `proto 7` with `clish` precedence, handle R81.20 `via 0.0.0.0` / R82+ `cost None` / `gclish` headers / wrapped IPv6 BGP peers, exclude `loop*`/Sync/`cpfifo_*`/`br500`/`wrpj*`/`(S)`/`fe80::/64`/VSX internal kernel subnets (`REQ-TOPO-031`), and gate IPv6 `::/0` external entries on `nif.ipv6_address` plus IPv4-validated uncached `vsnext_smo_map` targets (`REQ-TOPO-032`, `REQ-TOPO-033`).
 - **examples**: Normalized empty `EXAMPLE_DOMAIN=""` to `None` in `examples/03_gateway_relationships.py` (`REQ-ITEST-028`).
+- **ssh**: Enforced `known_hosts=([], [], [])` and `config=None` in `AsyncSshGatewayCliAdapter` so `_VerifyingSshClient.validate_host_public_key` runs on every handshake, and switched `TofuSshHostKeyVerifier` to lock-free known-host reads with bounded non-blocking `flock` retry.
+- **topology**: Handled markerless leader CPRID fallbacks cleanly for SSH-coalesced VSX followers, restored bare `0.0.0.0` default-route parsing in CLISH and `ip route`, and required explicit `ip_version` filtering in `_is_cidr_covered_by_entries`.
 
 ## v2.8.1 (2026-12-10)
 

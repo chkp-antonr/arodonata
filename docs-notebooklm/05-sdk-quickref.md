@@ -4,8 +4,8 @@ Auto-generated deterministic cheat sheet from `src/arodonata` (`arodonata==2.8.1
 
 ## 1. `ArodonataClient` (`arodonata.ArodonataClient`)
 
-Async-first facade (`ClientTopologyMixin`, `ClientRulebaseReportsMixin`, `ClientInventoryMixin`, `ClientLifecycleMixin`, `ClientBase`).
-Properties: `settings`, `db`, `owns_engine`, `cache`, `lock_port`, `api`, `amgmt`, `cpcrud`, `api_reference`, `script_service`, `topology_service`.
+Async-first facade (`ClientGatewayExecMixin`, `ClientTopologyMixin`, `ClientRulebaseReportsMixin`, `ClientInventoryMixin`, `ClientLifecycleMixin`, `ClientBase`).
+Properties: `settings`, `db`, `owns_engine`, `cache`, `lock_port`, `api`, `amgmt`, `cpcrud`, `api_reference`, `script_service`, `topology_service`, `gateway_exec_service`.
 Streaming variants (`AsyncIterator[SyncProgressEvent | CPCRUDEvent]`): `stream_refresh_objects`, `stream_refresh_services`, `stream_refresh_assets`, `stream_refresh_rulebases`, `stream_refresh_policy_packages`, `stream_refresh_topology`, `stream_publish_staged_session`.
 
 ### Initialization & Lifecycle
@@ -109,6 +109,20 @@ async def delete_topology_network_exclusions(self, exclusion_ids: Sequence[str] 
 async def export_topology_prefixes(self, *, mgmt_name: str | None = None, domain: str | None = None, gateways: Sequence[str] | str | None = None, gateway: str | None = None, include_external: bool = False, include_ignored: bool = False, include_excluded: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[ExportedTopologyPrefix]
 ```
 
+### Unified Gateway Execution & Async SSH
+
+```python
+def set_gateway_transport(self, name_or_transport: str | GatewayTransportPort, transport: GatewayTransportPort | None = None) -> None
+def compile_gateway_command_bundle(self, bundle: GatewayCommandBundle, *, gexec_timeout: int | None = None) -> str
+async def collect_gateway_commands(self, bundle: GatewayCommandBundle, *, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, raw_targets: Sequence[RawSshTarget | Mapping[str, Any] | str] | None = None, include_global: bool = False, include_non_sic: bool = False, transports: Sequence[str | GatewayTransportPort] | None = None, fallback: bool = True, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, timeout: float = 45.0, gexec_timeout: int | None = None, ssh_concurrency: int | None = None, cprid_concurrency: int | None = None, dedupe_sgms: bool = False, normalize_dedupe_headers: bool = True) -> GatewayExecutionOutcome
+async def run_gateway_script(self, script: str, *, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, raw_targets: Sequence[RawSshTarget | Mapping[str, Any] | str] | None = None, include_global: bool = False, include_non_sic: bool = False, wrap_vs_context: bool = False, vs_scope: VsScope | list[int | str] = 'auto', transports: Sequence[str | GatewayTransportPort] | None = None, fallback: bool = True, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, timeout: float = 45.0, ssh_concurrency: int | None = None, cprid_concurrency: int | None = None) -> GatewayExecutionOutcome
+async def check_command_bundle_script(self, mgmt_name: str, bundle: GatewayCommandBundle, *, domain: str | None = None, script_name: str | None = None, gexec_timeout: int | None = None) -> RepositoryScriptStatus
+async def ensure_command_bundle_script(self, mgmt_name: str, bundle: GatewayCommandBundle, *, domain: str | None = None, script_name: str | None = None, comments: str | None = None, color: str | None = None, tags: Sequence[str] | None = None, gexec_timeout: int | None = None) -> EnsureRepositoryScriptResult
+async def delete_command_bundle_script(self, mgmt_name: str, bundle_or_name: GatewayCommandBundle | str, *, domain: str | None = None) -> bool
+def build_mgmt_cli_bootstrap_script(self, bundle: GatewayCommandBundle, domain_statuses: Sequence[RepositoryScriptStatus] | Mapping[str, str], *, script_name: str | None = None, comments: str | None = None, gexec_timeout: int | None = None) -> str
+def build_mgmt_cli_cleanup_script(self, bundle_or_name: GatewayCommandBundle | str, domains: Sequence[str], *, script_name: str | None = None) -> str
+```
+
 ## 2. `ArodonataSettings` (`arodonata.ArodonataSettings`)
 
 ```python
@@ -163,6 +177,18 @@ cprid_script_mode: CpridScriptMode = 'inline'
 cprid_repository_script_name: str = 'arodonata-collect-routes-v1'
 deduplicate_ha_mds_domains: bool = True
 vsnext_smo_map: dict[str, str] = {}
+gateway_ssh_concurrency: int = 10
+gateway_cprid_concurrency: int = 0
+gateway_ssh_connect_timeout: float = 10.0
+gateway_ssh_pool_idle_ttl: float = 300.0
+gateway_gexec_timeout: int = 30
+gateway_ssh_username: str | None = None
+gateway_ssh_port: int = 22
+gateway_ssh_key_path: str | None = None
+gateway_ssh_password: SecretStr | None = None
+gateway_ssh_passphrase: SecretStr | None = None
+gateway_ssh_host_key_policy: SshHostKeyPolicy = 'known_hosts'
+gateway_ssh_known_hosts_path: str = str(Path.home() / '.config' / 'arodonata' / 'ssh_known_hosts')
 ```
 
 ## 3. Core Models (`Asset`, `CPObject`, `CPService`, `DomainInfo`)
@@ -444,6 +470,9 @@ async def close(self, *, logout: bool | None = None) -> None
 def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, fail_ssh_nodes: set[str] | None = None) -> None
 def reset_counters(self) -> None
 def set_cli_stdout(self, node_name: str, vsid: int, stdout: str) -> None
+def set_bundle_stdout(self, node_name: str, stdout: str) -> None
+def set_sgm_command_output(self, node_name: str, sgm_id: str, command_key: str, stdout: str, *, vsid: int = 0, vs_name: str = '', exit_code: int = 0) -> None
+def render_exec_bundle_stdout(self, node_name: str, command: str) -> str
 def get_raw_cli_stdout(self, node_name: str, vsid: int | None = 0) -> str | None
 def resolve_vsid_from_stat(self, node_name: str, vs_name: str) -> int | None
 def list_virtual_systems(self, node_name: str) -> list[tuple[int, str]]

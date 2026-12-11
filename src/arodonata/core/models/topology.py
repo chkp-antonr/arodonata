@@ -247,6 +247,9 @@ class GatewayCliTarget(BaseModel):
     node_ipv4: str | None = None
     vsid: int | None = None
     vs_name: str | None = None
+    is_sic_managed: bool = True
+    target_role: str = ""
+    ssh_port: int | None = None
 
     def model_post_init(self, __context: Any) -> None:
         if not self.gateway_id:
@@ -264,7 +267,7 @@ class GatewayCliResult(BaseModel):
     stdout: str = ""
     stderr: str = ""
     exit_code: int = 0
-    executor: Literal["ssh", "cprid"] = "ssh"
+    executor: str = "ssh"
     error_code: str | None = None
     error_message: str | None = None
     bundle_stdout: str | None = None
