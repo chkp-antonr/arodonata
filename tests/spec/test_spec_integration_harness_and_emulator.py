@@ -143,7 +143,7 @@ def test_unknown_integration_target_exits_2_before_pytest_collection(tmp_path: P
 
     res = subprocess.run(_runner_cmd(script_path, "int-unknown"), capture_output=True, text=True, env=env, check=False)
     assert res.returncode == 2
-    assert "Valid: unit | cov | int-1 .. int-7 | int-full" in res.stderr
+    assert "Valid: unit | cov | int-1 .. int-8 | int-full | int-inventory | int-ro | int-smoke-rw" in res.stderr
     assert not log_file.exists()
 
 

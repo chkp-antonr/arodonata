@@ -23,11 +23,15 @@ even if ``.env.test`` sets one.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off", ""})
+_LOCK_SAFE_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class LabProfileMissing(RuntimeError):
@@ -78,3 +82,44 @@ def is_test_domain(name: str) -> bool:
         return False
     allowed = allowed_test_domains()
     return allowed is None or name in allowed
+
+
+def _env_bool(name: str, *, default: bool = False) -> bool:
+    """Parse a boolean environment variable (`1/true/yes/on` vs `0/false/no/off`)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in _TRUTHY:
+        return True
+    if cleaned in _FALSY:
+        return False
+    return default
+
+
+def is_read_only_lab() -> bool:
+    """Return ``True`` when ``ARODONATA_LAB_READ_ONLY`` enables strict read-only mode."""
+    return _env_bool("ARODONATA_LAB_READ_ONLY", default=False)
+
+
+def allow_ro_cprid() -> bool:
+    """Return ``True`` when read-only CPRID ``run-script`` execution is explicitly permitted."""
+    return _env_bool("ARODONATA_LAB_ALLOW_RO_CPRID", default=False)
+
+
+def resolve_lock_file(active_lab: str | None, repo_root: Path = REPO_ROOT) -> Path:
+    """Return the exclusive OS lock file path isolated per active ``ARODONATA_LAB`` profile."""
+    lab = (active_lab or "").strip()
+    if not lab:
+        return repo_root / "_tmp" / "integration.lock"
+    sanitized = _LOCK_SAFE_CHARS_RE.sub("_", lab).strip("._") or "lab"
+    return repo_root / "_tmp" / f"integration.{sanitized}.lock"
+
+
+def configured_test_gateways() -> list[str] | None:
+    """Return optional comma-separated ``ARODONATA_TEST_GATEWAYS`` names, or ``None`` if unset."""
+    raw = os.environ.get("ARODONATA_TEST_GATEWAYS", "").strip()
+    if not raw:
+        return None
+    names = [g.strip() for g in raw.split(",") if g.strip()]
+    return names or None

@@ -24,8 +24,17 @@ import uuid
 from typing import Any
 
 import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
 
-from arodonata import ArodonataClient, Outcome
+from arodonata import (
+    APPLICATION_SITE_OBJECT_TYPES,
+    DEFAULT_OBJECT_TYPES,
+    ArodonataClient,
+    ArodonataSettings,
+    Outcome,
+    parse_object_expression,
+)
+from arodonata.adapters.storage import DatabaseManager
 
 pytestmark = pytest.mark.cp_mutates
 
@@ -422,3 +431,271 @@ async def test_cpcrud_application_site_and_access_rule_negate(
             session_name=f"cpcrud-b2-appsite-inv-{tag}",
         )
         assert inv_report.success, [r.error for r in inv_report.results if r.error]
+
+
+@pytest.mark.spec("SCN-ITEST-034-1")
+async def test_cpcrud_ipv6_dual_stack_rfc5952_and_inverse(
+    antonr_client: ArodonataClient,
+    mgmt_name: str,
+    test_domain_a: str,
+) -> None:
+    """Verify live IPv6/dual-stack CPCRUD, RFC-5952 reuse, dual-stack upgrade, and inverse rollback."""
+    tag = f"{(uuid.uuid4().int % 0xEFFF) + 0x1000:04x}"
+    h6_name = f"it-b2-h6-{tag}"
+    n6_name = f"it-b2-n6-{tag}"
+    r6_name = f"it-b2-r6-{tag}"
+    ds_name = f"it-b2-ds-{tag}"
+    icmp6_name = f"it-b2-icmp6-{tag}"
+
+    v6_ip = f"2001:db8:{tag}::1"
+    v6_subnet = f"2001:db8:{tag}:1::"
+    v6_first = f"2001:db8:{tag}:2::1"
+    v6_last = f"2001:db8:{tag}:2::10"
+    v4_ds_ip = "198.51.100.221"
+    v6_ds_ip = f"2001:db8:{tag}:3::1"
+
+    template: dict[str, Any] = {
+        "mgmt_name": mgmt_name,
+        "domain": test_domain_a,
+        "on_name_conflict": "error",
+        "objects": [
+            {"type": "host", "name": h6_name, "ipv6-address": v6_ip, "comments": "CPCRUD B2 IPv6 host"},
+            {
+                "type": "network",
+                "name": n6_name,
+                "subnet6": v6_subnet,
+                "mask-length6": 64,
+                "comments": "CPCRUD B2 IPv6 net",
+            },
+            {
+                "type": "address-range",
+                "name": r6_name,
+                "ipv6-address-first": v6_first,
+                "ipv6-address-last": v6_last,
+                "comments": "CPCRUD B2 IPv6 range",
+            },
+            {"type": "host", "name": ds_name, "ipv4-address": v4_ds_ip, "comments": "CPCRUD B2 dual-stack base"},
+        ],
+        "services": [
+            {
+                "type": "service-icmp6",
+                "name": icmp6_name,
+                "icmp-type": 200,
+                "icmp-code": 1,
+                "comments": "CPCRUD B2 ICMPv6 service",
+            }
+        ],
+    }
+
+    assert antonr_client.cpcrud.validate(template) == []
+    plan = await antonr_client.cpcrud.plan(template)
+    assert not plan.has_errors, [a.error for a in plan.actions if a.error]
+    assert [a.outcome for a in plan.actions] == [Outcome.CREATE] * 5
+
+    report = await antonr_client.cpcrud.apply(plan, session_name=f"cpcrud-b2-v6-{tag}")
+    assert report.success, [r.error for r in report.results if r.error]
+    assert report.created_count == 5
+
+    try:
+        # 1. RFC-5952 canonical reuse with non-canonical uppercase / zero-padded IPv6 inputs
+        reuse_template: dict[str, Any] = {
+            "mgmt_name": mgmt_name,
+            "domain": test_domain_a,
+            "on_ip_conflict": "reuse",
+            "objects": [
+                {"type": "host", "name": f"alias-h6-{tag}", "ipv6-address": f"2001:0DB8:{tag.upper()}:0000::0001"},
+                {
+                    "type": "network",
+                    "name": f"alias-n6-{tag}",
+                    "subnet6": f"2001:0db8:{tag}:0001::0",
+                    "mask-length6": 64,
+                },
+                {
+                    "type": "address-range",
+                    "name": f"alias-r6-{tag}",
+                    "ipv6-address-first": f"2001:0db8:{tag}:2::0001",
+                    "ipv6-address-last": f"2001:0db8:{tag}:2::0010",
+                },
+            ],
+        }
+        reuse_plan = await antonr_client.cpcrud.plan(reuse_template)
+        assert not reuse_plan.has_errors, [a.error for a in reuse_plan.actions if a.error]
+        assert [a.outcome for a in reuse_plan.actions] == [Outcome.REUSE, Outcome.REUSE, Outcome.REUSE]
+        assert [a.resolved_name for a in reuse_plan.actions] == [h6_name, n6_name, r6_name]
+
+        # 2. In-place IPv4 -> dual-stack host upgrade + update rollback via inverse()
+        upgrade_template: dict[str, Any] = {
+            "mgmt_name": mgmt_name,
+            "domain": test_domain_a,
+            "on_name_conflict": "update",
+            "on_ip_conflict": "reuse",
+            "objects": [
+                {
+                    "type": "host",
+                    "name": ds_name,
+                    "ipv4-address": v4_ds_ip,
+                    "ipv6-address": f"2001:0db8:{tag}:0003::0001",
+                    "comments": "CPCRUD B2 dual-stack base",
+                }
+            ],
+        }
+        up_plan = await antonr_client.cpcrud.plan(upgrade_template)
+        assert not up_plan.has_errors, [a.error for a in up_plan.actions if a.error]
+        assert up_plan.actions[0].outcome == Outcome.UPDATE
+
+        up_report = await antonr_client.cpcrud.apply(up_plan, session_name=f"cpcrud-b2-ds-{tag}")
+        assert up_report.success, [r.error for r in up_report.results if r.error]
+
+        shown_ds = await antonr_client.api_call(
+            mgmt_name,
+            "show-host",
+            payload={"name": ds_name},
+            domain=test_domain_a,
+        )
+        assert shown_ds.success, shown_ds.error_message
+        assert (shown_ds.data or {}).get("ipv4-address") == v4_ds_ip
+        assert (shown_ds.data or {}).get("ipv6-address") == v6_ds_ip
+
+        up_inv_template = antonr_client.cpcrud.inverse(up_plan, up_report)
+        up_inv_plan = await antonr_client.cpcrud.plan(up_inv_template)
+        assert not up_inv_plan.has_errors, [a.error for a in up_inv_plan.actions if a.error]
+        up_inv_report = await antonr_client.cpcrud.apply(up_inv_plan, session_name=f"cpcrud-b2-ds-inv-{tag}")
+        assert up_inv_report.success, [r.error for r in up_inv_report.results if r.error]
+    finally:
+        inv_template = antonr_client.cpcrud.inverse(plan, report)
+        inv_plan = await antonr_client.cpcrud.plan(inv_template)
+        inv_report = await antonr_client.cpcrud.apply(inv_plan, session_name=f"cpcrud-b2-v6-inv-{tag}")
+        assert inv_report.success, [r.error for r in inv_report.results if r.error]
+        assert inv_report.deleted_count == 5
+
+
+@pytest.mark.spec("SCN-ITEST-034-2")
+async def test_cpcrud_dns_domain_reuse_custom_name_and_app_site_opt_in(
+    antonr_client: ArodonataClient,
+    mgmt_name: str,
+    mgmt_ip: str,
+    api_key: str,
+    test_domain_a: str,
+) -> None:
+    """Verify ``dns-domain`` reuse, ``CustomName:Value`` shorthand, and ``application-site`` opt-in."""
+    tag = uuid.uuid4().hex[:6]
+    custom_host_name = f"CustomHost_{tag}"
+    custom_host = parse_object_expression(f"{custom_host_name}:198.51.100.222")
+    assert custom_host == {"type": "host", "name": custom_host_name, "ipv4-address": "198.51.100.222"}
+
+    dns_obj = parse_object_expression(f".it-b2-{tag}.example.com")
+    assert dns_obj["type"] == "dns-domain"
+    dns_name = dns_obj["name"]
+
+    site_name = f"Site_b2_optin_{tag}.example.com"
+    template: dict[str, Any] = {
+        "mgmt_name": mgmt_name,
+        "domain": test_domain_a,
+        "on_name_conflict": "error",
+        "objects": [custom_host, dns_obj],
+        "services": [
+            {
+                "type": "application-site",
+                "name": site_name,
+                "primary-category": "Custom_Application_Site",
+                "url-list": [f"\\.{tag}\\.example\\.com"],
+                "urls-defined-as-regular-expression": True,
+                "comments": "Opt-in cache verification site",
+            }
+        ],
+    }
+
+    assert antonr_client.cpcrud.validate(template) == []
+    plan = await antonr_client.cpcrud.plan(template)
+    assert not plan.has_errors, [a.error for a in plan.actions if a.error]
+    assert [a.outcome for a in plan.actions] == [Outcome.CREATE, Outcome.CREATE, Outcome.CREATE]
+
+    report = await antonr_client.cpcrud.apply(plan, session_name=f"cpcrud-b2-dd-{tag}")
+    assert report.success, [r.error for r in report.results if r.error]
+    assert report.created_count == 3
+
+    try:
+        cached_dd = await antonr_client.get_dns_domains(mgmt_name=mgmt_name, domain=test_domain_a, cache_mode="smart")
+        assert any(o.name == dns_name for o in cached_dd)
+
+        replan = await antonr_client.cpcrud.plan(template)
+        assert [a.outcome for a in replan.actions] == [Outcome.UNCHANGED, Outcome.UNCHANGED, Outcome.UNCHANGED]
+
+        dd_reuse = await antonr_client.cpcrud.plan(
+            {
+                "mgmt_name": mgmt_name,
+                "domain": test_domain_a,
+                "on_name_conflict": "reuse",
+                "objects": [{"type": "dns-domain", "name": dns_name, "is-sub-domain": False}],
+            }
+        )
+        assert not dd_reuse.has_errors
+        assert dd_reuse.actions[0].outcome == Outcome.REUSE
+        assert dd_reuse.actions[0].resolved_name == dns_name
+
+        dd_err = await antonr_client.cpcrud.plan(
+            {
+                "mgmt_name": mgmt_name,
+                "domain": test_domain_a,
+                "on_name_conflict": "error",
+                "objects": [{"type": "dns-domain", "name": dns_name, "is-sub-domain": False}],
+            }
+        )
+        assert dd_err.has_errors
+        assert dd_err.actions[0].outcome == Outcome.ERROR
+
+        # Verify application-site requires explicit opt-in via default_object_types.
+        default_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+        optin_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+        default_client: ArodonataClient | None = None
+        optin_client: ArodonataClient | None = None
+        try:
+            await DatabaseManager(engine=default_engine).initialize()
+            await DatabaseManager(engine=optin_engine).initialize()
+
+            default_cfg = ArodonataSettings(
+                mgmt_names=[mgmt_name],
+                mgmt_servers=[mgmt_ip],
+                api_keys=[api_key],
+                default_object_types=list(DEFAULT_OBJECT_TYPES),
+            )
+            default_client = ArodonataClient(settings=default_cfg, engine=default_engine)
+            await default_client.initialize(run_startup_cleanup=False)
+            await default_client.refresh_objects(mgmt_name=mgmt_name, domains=[test_domain_a], types=None, mode="force")
+            default_sites = await default_client.get_objects(
+                mgmt_name=mgmt_name,
+                domain=test_domain_a,
+                types=["application-site"],
+                cache_mode="cache",
+            )
+            assert default_sites == []
+
+            optin_cfg = ArodonataSettings(
+                mgmt_names=[mgmt_name],
+                mgmt_servers=[mgmt_ip],
+                api_keys=[api_key],
+                default_object_types=[*DEFAULT_OBJECT_TYPES, *APPLICATION_SITE_OBJECT_TYPES],
+            )
+            optin_client = ArodonataClient(settings=optin_cfg, engine=optin_engine)
+            await optin_client.initialize(run_startup_cleanup=False)
+            await optin_client.refresh_objects(mgmt_name=mgmt_name, domains=[test_domain_a], types=None, mode="force")
+            optin_sites = await optin_client.get_objects(
+                mgmt_name=mgmt_name,
+                domain=test_domain_a,
+                types=["application-site"],
+                cache_mode="cache",
+            )
+            assert any(s.name == site_name for s in optin_sites)
+        finally:
+            if default_client is not None:
+                await default_client.close(logout=False)
+            if optin_client is not None:
+                await optin_client.close(logout=False)
+            await default_engine.dispose()
+            await optin_engine.dispose()
+    finally:
+        inv_template = antonr_client.cpcrud.inverse(plan, report)
+        inv_plan = await antonr_client.cpcrud.plan(inv_template)
+        inv_report = await antonr_client.cpcrud.apply(inv_plan, session_name=f"cpcrud-b2-dd-inv-{tag}")
+        assert inv_report.success, [r.error for r in inv_report.results if r.error]
+        assert inv_report.deleted_count == 3

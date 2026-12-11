@@ -162,6 +162,11 @@ markers = [
     "bucket_5: Bucket 5 - rulebase, large layer, change report",
     "bucket_6: Bucket 6 - soak / stability",
     "bucket_7: Bucket 7 - MCP server and tools",
+    "bucket_8: Bucket 8 - read-only gateway inventory, dual-stack topology, and SSH/CPRID execution",
+    "read_only: strictly read-only live integration test (safe for ARODONATA_LAB_READ_ONLY=true)",
+    "inventory: live gateway inventory, Asset classification, and policy-tolerant smoke",
+    "topology: live dual-stack IPv4/IPv6 topology and route collection",
+    "gwexec: live read-only gateway command execution over SSH and CPRID",
     "cp_mutates: test mutates live Check Point state (relies on session revert)",
     "spec(id): links a test to an OpenSpec scenario ID (e.g. SCN-CPCRUD-001-1)",
 ]

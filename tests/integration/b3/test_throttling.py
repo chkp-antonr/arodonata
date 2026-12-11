@@ -16,9 +16,10 @@ import asyncio
 from typing import Any
 from unittest.mock import patch
 
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from arodonata import ArodonataClient, ArodonataSettings
+from arodonata.adapters.storage import DatabaseManager
 from arodonata.core.ports import ApiCallResult
 
 _THROTTLED_CYCLE_BUDGET_SECONDS = 300.0
@@ -51,7 +52,6 @@ async def test_throttle_error_code_is_retried_not_fatal(
     apikey_client: ArodonataClient,
     mgmt_name: str,
     mgmt_ip: str,
-    db_engine: AsyncEngine,
 ) -> None:
     """Verify ``err_too_many_requests`` on login triggers a throttle wait + retry, not a fatal error."""
     settings = ArodonataSettings(
@@ -66,7 +66,9 @@ async def test_throttle_error_code_is_retried_not_fatal(
 
     throttle_count = 0
 
-    client = ArodonataClient(settings=settings, engine=db_engine)
+    local_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+    await DatabaseManager(engine=local_engine).initialize()
+    client = ArodonataClient(settings=settings, engine=local_engine)
     await client.initialize(run_startup_cleanup=False)
     try:
         # Warm and capture a real SID while the server is unthrottled
@@ -116,6 +118,7 @@ async def test_throttle_error_code_is_retried_not_fatal(
             )
             assert res.success, f"api_call must succeed after throttle retry: {res.error_message}"
     finally:
-        await client.close(logout=False)
+        await client.close(logout=True)
+        await local_engine.dispose()
 
     assert throttle_count == 2

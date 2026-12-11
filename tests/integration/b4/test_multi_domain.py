@@ -11,16 +11,20 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 
 import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
 
-from arodonata import ArodonataClient
+from arodonata import ArodonataClient, ArodonataSettings
+from arodonata.adapters.storage import DatabaseManager
 from tests.integration.cp_revision import (
     BaselineSnapshot,
     last_published_session,
     revert_domain_to,
 )
+from tests.integration.lab_ready import LabNotReady, wait_until_ready
 
 
 @pytest.mark.cp_mutates
@@ -190,3 +194,43 @@ async def test_global_domain_resolves_active_mds_and_creates_dedicated_session(
         assert check.data.get("name") == session_name
     finally:
         await apikey_client.logout_sid(mgmt_name, sid, server_ip=server_ip)
+
+
+@pytest.mark.spec("SCN-ITEST-034-3")
+async def test_ha_multi_mds_peer_domain_deduplication(
+    mgmt_ip: str,
+    api_key: str,
+) -> None:
+    """Verify HA Multi-MDS client deduplicates peer domains across ``API_MGMT`` and ``API_MGMT_STANDBY``."""
+    standby_ip = os.environ.get("API_MGMT_STANDBY", "").strip()
+    if not standby_ip:
+        pytest.skip("API_MGMT_STANDBY is not configured for this lab profile")
+
+    try:
+        await wait_until_ready(standby_ip, timeout=10.0, interval=2.0)
+    except LabNotReady:
+        pytest.skip(f"Standby MDS {standby_ip} is not reachable/ready")
+
+    ha_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+    await DatabaseManager(engine=ha_engine).initialize()
+    cfg = ArodonataSettings(
+        mgmt_names=["mds_primary", "mds_standby"],
+        mgmt_servers=[mgmt_ip, standby_ip],
+        api_keys=[api_key, api_key],
+        deduplicate_ha_mds_domains=True,
+    )
+    ha_client = ArodonataClient(settings=cfg, engine=ha_engine)
+    await ha_client.initialize(run_startup_cleanup=False)
+    try:
+        domains = await ha_client.get_domains(include_global=True, cache_mode="force")
+        assert domains
+        names = [d.name for d in domains]
+        assert len(names) == len(set(names)), f"Duplicate HA peer domains returned: {names}"
+        assert "Global" in names
+
+        resp = await ha_client.api_call("mds_primary", "show-global-domain", {"name": "Global"})
+        assert resp.success, resp.error_message
+        assert (resp.data or {}).get("name") == "Global"
+    finally:
+        await ha_client.close(logout=False)
+        await ha_engine.dispose()
