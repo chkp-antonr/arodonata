@@ -47,6 +47,11 @@ if TYPE_CHECKING:
     from .replay_mock import FileReplayApiMock
 
 
+_SHOW_SESSIONS_ALLOWED_PARAMS: frozenset[str] = frozenset(
+    {"filter", "limit", "offset", "order", "view-published-sessions", "details-level"}
+)
+
+
 def _system_data_session() -> dict[str, Any]:
     """Return the synthetic published `System Data` session payload."""
     return {
@@ -343,6 +348,13 @@ def dispatch_api_call(
             return cp_ok(_system_data_session())
 
     if clean_cmd == "show-sessions":
+        unknown_params = sorted(k for k in req if k not in _SHOW_SESSIONS_ALLOWED_PARAMS)
+        if unknown_params:
+            return cp_error(
+                "generic_err_invalid_parameter",
+                f"Unrecognized parameter [{unknown_params[0]}]",
+                status_code=400,
+            )
         if req.get("view-published-sessions") is False:
             open_sessions = [
                 ws.to_checkpoint_dict()

@@ -50,6 +50,7 @@ _COLLECTION_KEYS: tuple[str, ...] = (
 )
 
 PageCaller = Callable[[dict[str, Any]], Awaitable[ApiCallResult]]
+PageStopPredicate = Callable[[list[dict[str, Any]]], bool]
 
 
 def _unpack_task_details_page(data: dict[str, Any]) -> dict[str, Any]:
@@ -131,6 +132,7 @@ async def paginate_objects(
     collection_key: str | None = None,
     max_pages: int = DEFAULT_MAX_QUERY_PAGES,
     max_objects: int = DEFAULT_MAX_QUERY_OBJECTS,
+    stop_when: PageStopPredicate | None = None,
 ) -> ApiQueryResult:
     """Execute a continuity-verified paginated Check Point query (`api_query`).
 
@@ -163,6 +165,7 @@ async def paginate_objects(
                 collection_key=collection_key,
                 max_pages=max_pages,
                 max_objects=max_objects,
+                stop_when=stop_when,
             )
         except _PaginationLimitExceededError as exc:
             return ApiQueryResult(
@@ -197,12 +200,14 @@ async def _run_single_pagination_pass(
     collection_key: str | None,
     max_pages: int = DEFAULT_MAX_QUERY_PAGES,
     max_objects: int = DEFAULT_MAX_QUERY_OBJECTS,
+    stop_when: PageStopPredicate | None = None,
 ) -> ApiQueryResult:
     offset = initial_offset
     expected_total: int | None = None
     collected: list[dict[str, Any]] = []
     seen_uids: set[str] = set()
     pages_fetched = 0
+    stopped_early = False
 
     while True:
         if pages_fetched >= max_pages:
@@ -341,9 +346,12 @@ async def _run_single_pagination_pass(
         offset = effective_to
         if offset >= expected_total:
             break
+        if stop_when is not None and stop_when(items):
+            stopped_early = True
+            break
 
     expected_distinct_count = max(0, expected_total - initial_offset)
-    if len(collected) != expected_distinct_count:
+    if not stopped_early and len(collected) != expected_distinct_count:
         raise _DiscontinuityError(
             f"Final distinct object count mismatch for {command!r}: "
             f"collected {len(collected)} distinct objects, expected {expected_distinct_count} (total={expected_total})."
@@ -363,5 +371,6 @@ __all__ = [
     "DEFAULT_PAGE_LIMIT",
     "MAX_PAGE_LIMIT",
     "TASK_QUERY_COMMANDS",
+    "PageStopPredicate",
     "paginate_objects",
 ]

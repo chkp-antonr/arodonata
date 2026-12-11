@@ -34,6 +34,7 @@ from arodonata.reports.models import (
     SessionScope,
 )
 from arodonata.reports.renderer import build_change_report, render_change_report
+from arodonata.testing._replay_dispatch import _SHOW_SESSIONS_ALLOWED_PARAMS
 
 
 class FakeReportsApi:
@@ -155,6 +156,9 @@ class FakeReportsApi:
         limit: int = 300,
     ) -> ApiQueryResult:
         if command == "show-sessions":
+            unknown = sorted(k for k in (payload or {}) if k not in _SHOW_SESSIONS_ALLOWED_PARAMS)
+            if unknown:
+                return ApiQueryResult(success=False, error_message=f"Unrecognized parameter [{unknown[0]}]")
             dom = domain or "Global"
             all_sess = self.sessions_list_by_domain.get(dom, [])
             return ApiQueryResult(success=True, objects=list(all_sess), total=len(all_sess))
@@ -3386,3 +3390,137 @@ async def test_placement_warmed_flag_and_redacted_refresh_fallback_warnings(
     )
     assert live_calls == []
     assert rep3.numbering_source == "unnumbered"
+
+
+@pytest.mark.asyncio
+async def test_range_scope_replay_mock_rejects_from_and_collects_cleanly() -> None:
+    """FileReplayApiMock rejects unsupported `from` on `show-sessions`, and RangeScope succeeds with zero warnings."""
+    from arodonata import ArodonataClient, ArodonataSettings
+    from arodonata.testing import FileReplayApiMock, FileReplayCliMock
+
+    cli_mock = FileReplayCliMock()
+    api_mock = FileReplayApiMock(cli_mock=cli_mock)
+    bad = await api_mock.api_query(
+        "mds",
+        "show-sessions",
+        domain="Branch",
+        payload={"view-published-sessions": True, "from": "2026-11-01T00:00:00+00:00"},
+    )
+    assert not bad.success
+    assert "Unrecognized parameter [from]" in (bad.error_message or "")
+
+    settings = ArodonataSettings(
+        database_url="sqlite+aiosqlite:///:memory:",
+        mgmt_name="mds",
+        mgmt_ip="127.0.0.1",
+        mgmt_port=8443,
+        api_key="mock-key",
+    )
+    async with ArodonataClient(settings=settings, api=api_mock, gateway_cli=cli_mock) as client:
+        report = await client.collect_change_report(
+            [
+                RangeScope(
+                    mgmt_name="mds",
+                    domain="Branch",
+                    from_date=datetime(2026, 1, 1, tzinfo=UTC),
+                    to_date=datetime(2027, 1, 1, tzinfo=UTC),
+                )
+            ]
+        )
+        assert not report.warnings
+        assert isinstance(report.sessions, list)
+
+
+@pytest.mark.asyncio
+async def test_range_scope_early_stop_pagination_descending_and_ascending_safety() -> None:
+    """RangeScope stops after page 1 on descending history, scans fully on ascending/session-bounded scopes."""
+    from arodonata import ArodonataClient, ArodonataSettings
+    from arodonata.testing import FileReplayApiMock, FileReplayCliMock
+
+    now = datetime.now(UTC).replace(microsecond=0)
+
+    def _make_sessions(*, descending: bool) -> list[dict[str, Any]]:
+        indices = range(250) if descending else range(249, -1, -1)
+        out: list[dict[str, Any]] = []
+        for idx in indices:
+            ts = now - timedelta(days=idx)
+            out.append(
+                {
+                    "uid": f"sess-hist-{idx:03d}",
+                    "name": f"CHG-{idx:03d}",
+                    "type": "session",
+                    "state": "published",
+                    "publish-time": {
+                        "posix": int(ts.timestamp() * 1000),
+                        "iso-8601": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    },
+                    "changes": 0,
+                }
+            )
+        return out
+
+    cli_mock = FileReplayCliMock()
+    api_mock = FileReplayApiMock(cli_mock=cli_mock)
+    settings = ArodonataSettings(
+        database_url="sqlite+aiosqlite:///:memory:",
+        mgmt_name="mds",
+        mgmt_ip="127.0.0.1",
+        mgmt_port=8443,
+        api_key="mock-key",
+    )
+
+    # 1. Descending (Check Point default): 250 sessions -> fetches only 1 page (limit=100) for last 48h
+    desc_sessions = _make_sessions(descending=True)
+    api_mock._domain_data["Branch"]["show-sessions"] = {
+        "objects": desc_sessions,
+        "from": 1,
+        "to": len(desc_sessions),
+        "total": len(desc_sessions),
+    }
+    async with ArodonataClient(settings=settings, api=api_mock, gateway_cli=cli_mock) as client:
+        rep_desc = await client.collect_change_report(
+            [RangeScope(mgmt_name="mds", domain="Branch", from_date=now - timedelta(hours=36), to_date=now)]
+        )
+        assert not rep_desc.warnings
+        assert [s.session_uid for s in rep_desc.sessions] == ["sess-hist-000", "sess-hist-001"]
+        desc_calls = api_mock.get_calls(domain="Branch", command="show-sessions")
+        assert len(desc_calls) == 1
+
+        # 2. Session-bounded RangeScope scans all pages (3 pages at limit=300? 1 page at 300; so test ascending with limit=100)
+        api_mock.call_log.clear()
+        asc_sessions = _make_sessions(descending=False)
+        api_mock._domain_data["Branch"]["show-sessions"] = {
+            "objects": asc_sessions,
+            "from": 1,
+            "to": len(asc_sessions),
+            "total": len(asc_sessions),
+        }
+        rep_asc = await client.collect_change_report(
+            [RangeScope(mgmt_name="mds", domain="Branch", from_date=now - timedelta(hours=36), to_date=now)]
+        )
+        assert not rep_asc.warnings
+        assert {s.session_uid for s in rep_asc.sessions} == {"sess-hist-000", "sess-hist-001"}
+        asc_calls = api_mock.get_calls(domain="Branch", command="show-sessions")
+        assert len(asc_calls) == 3
+
+        # 3. Missing from_session bound does NOT early-stop and emits range_session_not_found
+        api_mock.call_log.clear()
+        api_mock._domain_data["Branch"]["show-sessions"] = {
+            "objects": desc_sessions,
+            "from": 1,
+            "to": len(desc_sessions),
+            "total": len(desc_sessions),
+        }
+        rep_missing = await client.collect_change_report(
+            [
+                RangeScope(
+                    mgmt_name="mds",
+                    domain="Branch",
+                    from_date=now - timedelta(hours=36),
+                    to_date=now,
+                    from_session="missing-uid",
+                )
+            ]
+        )
+        assert any(w.code == "range_session_not_found" for w in rep_missing.warnings)
+        assert not rep_missing.sessions

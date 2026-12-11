@@ -911,8 +911,8 @@ async def test_show_changes_wire_payload_and_session_uid_filtering() -> None:
 
 
 @pytest.mark.spec("SCN-REPORT-001-2")
-async def test_range_scope_widens_utc_dates_or_omits_dates_when_from_session_set() -> None:
-    """SCN-REPORT-001-2: `show-sessions` widens `from`/`to` dates by +/-1 UTC day, and omits dates with `from_session`."""
+async def test_range_scope_omits_unsupported_server_dates_and_filters_client_side() -> None:
+    """SCN-REPORT-001-2: `show-sessions` omits unsupported `from`/`to` dates and filters UTC publish times client-side."""
     db = DatabaseManager(engine=None)
     await db.initialize()
     cache = SqlCacheAdapter(db)
@@ -921,19 +921,22 @@ async def test_range_scope_widens_utc_dates_or_omits_dates_when_from_session_set
     t_to = datetime(2026, 10, 12, 12, 0, 0, tzinfo=UTC)
     api.sessions_list = [
         {"uid": "s1", "state": "published", "publish-time": {"iso-8601": "2026-10-11T10:00:00Z"}},
+        {"uid": "s-out", "state": "published", "publish-time": {"iso-8601": "2026-10-13T10:00:00Z"}},
     ]
     api.show_changes_data["s1"] = {"changes": []}
+    api.show_changes_data["s-out"] = {"changes": []}
     try:
-        # 1. Date range -> +/-1 day UTC widening on wire payload
-        await collect_change_report(
+        # 1. Date range -> omits unsupported `from`/`to` on wire payload and filters client-side
+        rep_1 = await collect_change_report(
             api, cache, [RangeScope(mgmt_name="mds1", domain="Corp", from_date=t_from, to_date=t_to)]
         )
         s_calls_1 = [c for c in api.calls if c[1] == "query:show-sessions"]
         assert len(s_calls_1) == 1
-        assert str(s_calls_1[0][2]["from"]).startswith("2026-10-09")
-        assert str(s_calls_1[0][2]["to"]).startswith("2026-10-13")
+        assert "from" not in (s_calls_1[0][2] or {})
+        assert "to" not in (s_calls_1[0][2] or {})
+        assert [s.session_uid for s in rep_1.sessions] == ["s1"]
 
-        # 2. from_session set -> server date params omitted
+        # 2. from_session/to_session set -> server date params also omitted
         api.calls.clear()
         await collect_change_report(
             api, cache, [RangeScope(mgmt_name="mds1", domain="Corp", from_session="s0", to_session="s1")]

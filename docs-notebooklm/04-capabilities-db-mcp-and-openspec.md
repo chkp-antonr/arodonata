@@ -2549,12 +2549,13 @@ Defines read-only collection (`collect_change_report`), rulebase placement numbe
 - **AND** it SHALL filter returned `changes[]` containers to the matching `session-uid`
 - **AND** it SHALL classify `modified-objects` entries containing `new-object` without `old-object` as `"added"`
 
-#### Scenario: SCN-REPORT-001-2 — Timezone-aware date range conversion and exact publish-time filtering
+#### Scenario: SCN-REPORT-001-2 — Timezone-aware date range conversion, early-stop descending pagination, and exact publish-time filtering
 
 - **GIVEN** a `RangeScope` with timezone-aware `from_date` and/or `to_date`
 - **WHEN** `collect_change_report` queries published sessions in the range
-- **THEN** it SHALL convert bounds to the server's UTC offset and widen the server query window safely (or omit server date parameters when `from_session` is also given)
-- **AND** it SHALL filter returned sessions by exact UTC publish timestamp
+- **THEN** it SHALL omit unsupported `from` and `to` server date parameters from `show-sessions`
+- **AND** it SHALL convert bounds to UTC and filter returned sessions client-side by exact UTC publish timestamp
+- **AND** when `from_date` is set without `from_session` or `to_session`, it SHALL stop descending `show-sessions` pagination early once a confirmed descending page drops older than `from_date` minus a 5-minute safety margin, while continuing full pagination on ascending/unparsed pages or session-bounded ranges
 
 #### Scenario: SCN-REPORT-001-3 — Reference UID name resolution with bounded show-object lookups
 
@@ -2774,13 +2775,13 @@ The change report builder SHALL number added, modified, moved, and deleted rules
 **Intent**: Ensure `to_session`-bounded ranges omit server-side date filters symmetrically with `from_session`, keep `WarningCode` aligned with emitted codes, and centralize `OwnedSession` invalidation cleanly.\
 **Non-goals**: Unparsed timestamp fail-closed behavior (`REQ-REPORT-008`) or inline Markdown escaping (`REQ-REPORT-008`).
 
-`RangeScope` SHALL omit server date bounds whenever `to_session` is specified, `WarningCode` SHALL include `"range_session_not_found"`, and `_OwnedSessionContext` SHALL track and disable failing `OwnedSession` credentials cleanly with a single warning.
+`RangeScope` SHALL always omit unsupported `from` and `to` server date parameters on `show-sessions` (including when `to_session` is paired with `from_date`/`to_date`), `WarningCode` SHALL include `"range_session_not_found"`, and `_OwnedSessionContext` SHALL track and disable failing `OwnedSession` credentials cleanly with a single warning.
 
 #### Scenario: SCN-REPORT-009-1 — RangeScope to_session server-date omission, range_session_not_found schema parity, and single-disable OwnedSession context
 
 - **GIVEN** a `RangeScope(to_session=..., from_date=..., to_date=...)` alongside a `SessionScope` whose `OwnedSession` fails on initial `show-session`
 - **WHEN** `collect_change_report()` discovers target sessions and collects metadata/changes/UIDs
-- **THEN** `show-sessions` SHALL omit `from` and `to` date parameters when `to_session` is set, `WarningCode` SHALL validate `"range_session_not_found"`, and `_OwnedSessionContext` SHALL disable the failing `OwnedSession` once with a single warning so subsequent calls never reuse it
+- **THEN** `show-sessions` SHALL omit `from` and `to` parameters when `to_session` is set, `WarningCode` SHALL validate `"range_session_not_found"`, and `_OwnedSessionContext` SHALL disable the failing `OwnedSession` once with a single warning so subsequent calls never reuse it
 
 ### Requirement: Backslash-Safe Markdown Escaping, Owned-Session Fallback, and Partial-Slice Warming
 
@@ -7820,6 +7821,11 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 
 - **WHEN** `api_query` executes a task-based query command (such as `show-changes` or `show-logs`)
 - **THEN** each page SHALL run via `api_call` (`show-task` polling unpacking `tasks[].task-details[]`) until `to >= total`, failing the entire query if any page fails or stops advancing
+
+#### Scenario: SCN-TRANS-006-4 — Optional early-stop predicate halts descending pagination safely
+
+- **WHEN** `paginate_objects(..., stop_when=...)` (or `api_query(..., stop_when=...)`) completes boundary-swap recovery on a page and `stop_when(items)` returns `True`
+- **THEN** pagination SHALL stop cleanly without fetching remaining older pages and SHALL return `success=True` with the collected pages and server `total` without triggering a final-count `paging_inconsistent` error
 
 ### Requirement: Socket-Level Connect and Read Timeouts Without Automatic Resend
 

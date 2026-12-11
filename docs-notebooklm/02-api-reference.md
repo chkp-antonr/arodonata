@@ -2810,7 +2810,7 @@ Protocol for Check Point Management Web API transport and session operations.
 
 Execute a single Check Point Management API command.
 
-###### `async def api_query(self, mgmt_name: str, command: str, *, domain: str | None = None, details_level: str = 'standard', payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, limit: int = 300) -> ApiQueryResult`
+###### `async def api_query(self, mgmt_name: str, command: str, *, domain: str | None = None, details_level: str = 'standard', payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, limit: int = 300, stop_when: Callable[[list[dict[str, Any]]], bool] | None = None) -> ApiQueryResult`
 
 Execute a continuity-verified paginated Check Point object listing query.
 
@@ -4683,7 +4683,7 @@ Execute a single Check Point Management API command (`/web_api/<command>`).
 - Polls returned `task-id` / `tasks` via `TaskWaiter` when `wait_for_task=True`.
 - Updates `WriteSession.overlay` on `add-*` / `set-*` / `delete-*` and invalidates domain on `publish`.
 
-###### `async def api_query(self, mgmt_name: str, command: str, *, domain: str | None = None, details_level: str = 'standard', payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, limit: int = DEFAULT_PAGE_LIMIT) -> ApiQueryResult`
+###### `async def api_query(self, mgmt_name: str, command: str, *, domain: str | None = None, details_level: str = 'standard', payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, limit: int = DEFAULT_PAGE_LIMIT, stop_when: PageStopPredicate | None = None) -> ApiQueryResult`
 
 ```python
 @traced
@@ -4891,7 +4891,7 @@ via a single `±10` window re-read on duplicate UID, and restarting once on
 
 #### Module-Level Functions
 
-##### `async def paginate_objects(command: str, page_caller: PageCaller, *, details_level: str = 'standard', payload: dict[str, Any] | None = None, limit: int = DEFAULT_PAGE_LIMIT, collection_key: str | None = None, max_pages: int = DEFAULT_MAX_QUERY_PAGES, max_objects: int = DEFAULT_MAX_QUERY_OBJECTS) -> ApiQueryResult`
+##### `async def paginate_objects(command: str, page_caller: PageCaller, *, details_level: str = 'standard', payload: dict[str, Any] | None = None, limit: int = DEFAULT_PAGE_LIMIT, collection_key: str | None = None, max_pages: int = DEFAULT_MAX_QUERY_PAGES, max_objects: int = DEFAULT_MAX_QUERY_OBJECTS, stop_when: PageStopPredicate | None = None) -> ApiQueryResult`
 
 ```python
 @traced
@@ -8303,9 +8303,9 @@ Read-only session change collector (`arodonata.reports.collector`).
 Implements `collect_change_report`:
 - Validates `SessionScope` and `RangeScope` inputs strictly (raising `ValidationError` or
   `ChangeReportInputError` on invalid bounds or naive datetimes).
-- Converts timezone-aware `from_date` / `to_date` to UTC, widens server query bounds safely
-  (or omits server date parameters when `from_session` is also given), and filters returned
-  sessions by exact UTC publish timestamp.
+- Converts timezone-aware `from_date` / `to_date` bounds to UTC, queries published sessions via
+  `show-sessions` without unsupported server date parameters (`from`/`to`), and filters returned
+  sessions client-side by exact UTC publish timestamp.
 - Deduplicates sessions named across multiple scopes while preserving any attached `OwnedSession`.
 - Resolves up to 200 distinct bare reference UIDs per report via read-only `show-object` calls,
   emitting a `names_unresolved` `ReportWarning` if the cap is exceeded or a lookup fails.
@@ -9772,7 +9772,7 @@ Cancel running background warm-up tasks immediately, drain startup cleanup, clos
 ```
 Execute a Check Point Management API command, updating active `WriteSession` overlay and invalidating domain on `publish`.
 
-###### `async def api_query(self, mgmt_name: str, command: str, *, domain: str | None = None, details_level: str = 'standard', payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, limit: int = DEFAULT_PAGE_LIMIT) -> ApiQueryResult`
+###### `async def api_query(self, mgmt_name: str, command: str, *, domain: str | None = None, details_level: str = 'standard', payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, limit: int = DEFAULT_PAGE_LIMIT, stop_when: PageStopPredicate | None = None) -> ApiQueryResult`
 
 ```python
 @traced
@@ -11422,7 +11422,7 @@ Simulate a new `publish` in `domain` by updating `show-last-published-session` a
 ```
 Execute a single Check Point Management API command with stateful sessions, overlays, and OTEL spans.
 
-###### `async def api_query(self, mgmt_name: str, command: str, *, domain: str | None = None, details_level: str = 'standard', payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, limit: int = DEFAULT_PAGE_LIMIT) -> ApiQueryResult`
+###### `async def api_query(self, mgmt_name: str, command: str, *, domain: str | None = None, details_level: str = 'standard', payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, limit: int = DEFAULT_PAGE_LIMIT, stop_when: PageStopPredicate | None = None) -> ApiQueryResult`
 
 ```python
 @traced
