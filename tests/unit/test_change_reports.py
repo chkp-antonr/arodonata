@@ -3524,3 +3524,107 @@ async def test_range_scope_early_stop_pagination_descending_and_ascending_safety
         )
         assert any(w.code == "range_session_not_found" for w in rep_missing.warnings)
         assert not rep_missing.sessions
+
+
+@pytest.mark.spec("SCN-REPORT-014-2")
+def test_range_stop_predicate_requires_two_strictly_descending_timestamps() -> None:
+    """SCN-REPORT-014-2 (DA-038): Early-stop requires len(dts) >= 2 and dts[0] > dts[-1]."""
+    from datetime import UTC, datetime, timedelta
+
+    from arodonata.reports.collector import _build_range_stop_predicate
+    from arodonata.reports.models import RangeScope
+
+    from_dt = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    stop_fn = _build_range_stop_predicate(RangeScope(mgmt_name="mds", domain="Branch", from_date=from_dt))
+    assert stop_fn is not None
+
+    # 1. Single old item on a page -> len(dts) == 1 -> MUST NOT early-stop
+    very_old = (from_dt - timedelta(days=5)).isoformat()
+    assert stop_fn([{"publish-time": {"iso-8601": very_old}}]) is False
+
+    # 2. Equal timestamps (dts[0] == dts[-1]) -> MUST NOT early-stop
+    assert (
+        stop_fn(
+            [
+                {"publish-time": {"iso-8601": very_old}},
+                {"publish-time": {"iso-8601": very_old}},
+            ]
+        )
+        is False
+    )
+
+    # 3. Strictly descending page past cutoff -> triggers early-stop
+    older_still = (from_dt - timedelta(days=6)).isoformat()
+    assert (
+        stop_fn(
+            [
+                {"publish-time": {"iso-8601": very_old}},
+                {"publish-time": {"iso-8601": older_still}},
+            ]
+        )
+        is True
+    )
+
+
+@pytest.mark.spec("SCN-REPORT-014-3")
+def test_warning_codes_and_shared_rule_row_cells_isolate_duplicate_uids() -> None:
+    """SCN-REPORT-014-3 (DA-043, DA-049): WarningCode accepts rulebase refresh/fallback codes; duplicate UIDs do not overwrite changed_f."""
+    from arodonata.reports import render_change_report
+    from arodonata.reports.models import ChangeReport, FieldDiff, ReportWarning, RuleChangeEntry, SessionChangeReport
+
+    w1 = ReportWarning(code="rulebase_refresh_failed", message="Refresh failed")
+    w2 = ReportWarning(code="rulebase_fallback_failed", message="Fallback failed")
+    rep = ChangeReport(
+        title="Duplicate Rule UID Diff Isolation",
+        warnings=[w1, w2],
+        sessions=[
+            SessionChangeReport(
+                session_uid="sess-dup-1",
+                session_name="DupUIDs",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                rule_changes=[
+                    RuleChangeEntry(
+                        uid="same-uid-1",
+                        operation="modified",
+                        rule_number="1",
+                        name="First",
+                        layer_name="Network",
+                        rulebase_type="access",
+                        source=["HostA"],
+                        destination=["Any"],
+                        service=["Any"],
+                        action="Accept",
+                        track="Log",
+                        comments="Rule1StaticComment",
+                        field_diffs=[FieldDiff(field_name="name", old_value="OldFirst", new_value="First")],
+                    ),
+                    RuleChangeEntry(
+                        uid="same-uid-1",
+                        operation="modified",
+                        rule_number="2",
+                        name="Second",
+                        layer_name="Network",
+                        rulebase_type="access",
+                        source=["HostB"],
+                        destination=["Any"],
+                        service=["Any"],
+                        action="Drop",
+                        track="None",
+                        field_diffs=[FieldDiff(field_name="comments", old_value="", new_value="ChangedComment")],
+                        comments="ChangedComment",
+                    ),
+                ],
+            )
+        ],
+    )
+    bundle = render_change_report(rep, formats=("html", "markdown", "pdf"))
+    assert bundle.html is not None
+    html_str = bundle.html.decode("utf-8")
+    assert "rulebase_refresh_failed" in html_str
+    assert "rulebase_fallback_failed" in html_str
+    assert "OldFirst" in html_str
+    assert "ChangedComment" in html_str
+    assert '<span class="diff-highlight">Rule1StaticComment</span>' not in html_str
+    assert bundle.markdown is not None and "ChangedComment" in bundle.markdown
+    assert bundle.pdf is not None and bundle.pdf.startswith(b"%PDF-")

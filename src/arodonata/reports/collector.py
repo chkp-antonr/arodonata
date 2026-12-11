@@ -78,7 +78,7 @@ def _build_range_stop_predicate(scope: RangeScope) -> Callable[[list[dict[str, A
             dt = parse_cp_publish_timestamp(item.get("publish-time") or item.get("last-modify-time"))
             if dt is not None:
                 dts.append(dt)
-        if not dts or dts[0] < dts[-1]:
+        if len(dts) < 2 or dts[0] <= dts[-1]:
             return False
         return dts[-1] < cutoff
 

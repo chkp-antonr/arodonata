@@ -14,6 +14,7 @@ Streaming variants (`AsyncIterator[SyncProgressEvent | CPCRUDEvent]`): `stream_r
 def __init__(self, settings: ArodonataSettings | None = None, *, engine: AsyncEngine | str | None = None, db_manager: DatabaseManager | None = None, cache: CachePort | None = None, lock_port: LockPort | None = None, api: ApiPort | None = None, transport: ApiTransport | None = None, trust_policy: TrustPolicy | None = None, connection_pool: VerifiedConnectionPool | None = None, task_waiter: TaskWaiter | None = None, rate_limiter: RateLimiter | None = None, login_gate: LoginGate | None = None, auth_provider: AuthProvider | None = None, domain_tracker: DomainListRefreshTracker | None = None, cluster_manager: ClusterRelationshipManager | None = None, vsx_manager: VSXRelationshipManager | None = None, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, monotonic_fn: Callable[[], float] = time.monotonic, now_fn: Callable[[], datetime] = utc_now, sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep, **settings_kwargs: Any) -> None
 def invalidate_domain(self, mgmt_name: str, domain: str | None = None) -> None
 def get_active_dedicated_sids(self, mgmt_name: str | None = None) -> list[str]
+async def list_known_sids(self, mgmt_name: str | None = None) -> list[str]
 async def initialize(self, *, run_startup_cleanup: bool = True) -> None
 async def close(self, *, logout: bool | None = None) -> None
 async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, *, domain: str | None = None, sid: str | None = None, server_ip: str | None = None, wait_for_task: bool = True, timeout: float | None = None, task_timeout: float | None = None) -> ApiCallResult
@@ -510,6 +511,8 @@ allow_one_time_script: bool = True
 allow_repository_script: bool = True
 manage_repository_scripts: str = 'write'
 encode_repository_script_body_base64: bool = False
+bundle_overrides: dict[str, str] = field(default_factory=dict)
+sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = field(default_factory=dict)
 
 # Dataset Generators
 def generate_enterprise_raw_dataset(output_dir: Path | str | None = None, *, seed: int = DEFAULT_SEED) -> dict[str, Any]

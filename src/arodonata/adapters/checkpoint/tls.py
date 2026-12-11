@@ -16,6 +16,7 @@ import ssl
 import stat
 import sys
 import tempfile
+import threading
 import time
 import weakref
 from collections.abc import Mapping, Sequence
@@ -210,6 +211,7 @@ class TrustStore:
         self._entries: dict[str, KnownHostEntry] = {}
         self._loaded = False
         self._disk_stat: tuple[int, int, int] | None = None
+        self._lock = threading.RLock()
 
     def _stat_signature(self) -> tuple[int, int, int] | None:
         """Return `(st_ino, st_mtime_ns, st_size)` for `self._path`, or `None` if absent/in-memory."""
@@ -234,8 +236,9 @@ class TrustStore:
     @property
     def entries(self) -> dict[str, KnownHostEntry]:
         """Return a copy of loaded known-host entries."""
-        self.load()
-        return dict(self._entries)
+        with self._lock:
+            self.load()
+            return dict(self._entries)
 
     def _validate_parent_dir_security(self, parent: Path) -> None:
         """Verify parent directory is not a symlink, owned safely, and not non-sticky group/world writable."""
@@ -341,8 +344,10 @@ class TrustStore:
         for raw_key, raw_val in hosts_map.items():
             if not isinstance(raw_key, str):
                 continue
-            key = format_host_port(raw_key)
+            label = raw_key
             try:
+                key = format_host_port(raw_key)
+                label = key
                 if isinstance(raw_val, str):
                     fp = normalize_fingerprint(raw_val)
                     parsed_entries[key] = KnownHostEntry(fingerprint=fp, source="stored")
@@ -356,51 +361,55 @@ class TrustStore:
                     )
             except ConfigurationError as exc:
                 raise TrustStoreError(
-                    f"Corrupted fingerprint for {key!r} in {str(self._path)!r}: {exc}. No request was sent."
+                    f"Corrupted fingerprint for {label!r} in {str(self._path)!r}: {exc}. No request was sent."
                 ) from exc
         return parsed_entries
 
     def load(self) -> dict[str, KnownHostEntry]:
         """Load entries from disk if not already loaded (or no-op in memory mode)."""
-        if self._loaded or self._in_memory:
+        with self._lock:
+            if self._loaded or self._in_memory:
+                self._loaded = True
+                return self._entries
+
+            self._entries = self._read_entries_from_disk()
+            self._disk_stat = self._stat_signature()
             self._loaded = True
             return self._entries
 
-        self._entries = self._read_entries_from_disk()
-        self._disk_stat = self._stat_signature()
-        self._loaded = True
-        return self._entries
-
     def _refresh_from_disk_if_changed(self) -> None:
         """Re-read `self._path` only when its stat signature changed since last load/read."""
-        if self._in_memory:
-            return
-        current_stat = self._stat_signature()
-        if current_stat is not None and current_stat != self._disk_stat:
-            disk_entries = self._read_entries_from_disk()
-            self._entries.update(disk_entries)
-            self._disk_stat = self._stat_signature()
+        with self._lock:
+            if self._in_memory:
+                return
+            current_stat = self._stat_signature()
+            if current_stat is not None and current_stat != self._disk_stat:
+                disk_entries = self._read_entries_from_disk()
+                self._entries.update(disk_entries)
+                self._disk_stat = self._stat_signature()
 
     def get(self, host: str, port: int = 443) -> KnownHostEntry | None:
         """Return the `KnownHostEntry` for `(host, port)`, if present."""
-        self.load()
-        key = format_host_port(host, port)
-        entry = self._entries.get(key)
-        if entry is None and not self._in_memory:
-            self._refresh_from_disk_if_changed()
+        with self._lock:
+            self.load()
+            key = format_host_port(host, port)
             entry = self._entries.get(key)
-        return entry
+            if entry is None and not self._in_memory:
+                self._refresh_from_disk_if_changed()
+                entry = self._entries.get(key)
+            return entry
 
     def has_fingerprint_anywhere(self, fingerprint: str) -> bool:
         """Return `True` if `fingerprint` is already trusted for any address in the store."""
-        self.load()
-        normalized = normalize_fingerprint(fingerprint)
-        if any(entry.fingerprint == normalized for entry in self._entries.values()):
-            return True
-        if not self._in_memory:
-            self._refresh_from_disk_if_changed()
-            return any(entry.fingerprint == normalized for entry in self._entries.values())
-        return False
+        with self._lock:
+            self.load()
+            normalized = normalize_fingerprint(fingerprint)
+            if any(entry.fingerprint == normalized for entry in self._entries.values()):
+                return True
+            if not self._in_memory:
+                self._refresh_from_disk_if_changed()
+                return any(entry.fingerprint == normalized for entry in self._entries.values())
+            return False
 
     def record(
         self,
@@ -429,35 +438,36 @@ class TrustStore:
         before writing or replacing `tls_known_hosts.json` so a conflict on any target never
         persists a partial write for sibling targets.
         """
-        self.load()
-        normalized = normalize_fingerprint(fingerprint)
-        now_iso = utc_now().isoformat()
-        updates: dict[str, KnownHostEntry] = {}
-        for host, port in targets:
-            key = format_host_port(host, port)
-            if key in updates:
-                continue
-            existing = self._entries.get(key)
-            updates[key] = KnownHostEntry(
-                fingerprint=normalized,
-                source=source,
-                first_seen_at=existing.first_seen_at if existing else now_iso,
-                last_seen_at=now_iso,
-            )
-        if not updates:
-            return {}
-        if persist and not self._in_memory:
-            self._save_atomic(updates=updates)
-        else:
-            for key, entry in updates.items():
+        with self._lock:
+            self.load()
+            normalized = normalize_fingerprint(fingerprint)
+            now_iso = utc_now().isoformat()
+            updates: dict[str, KnownHostEntry] = {}
+            for host, port in targets:
+                key = format_host_port(host, port)
+                if key in updates:
+                    continue
                 existing = self._entries.get(key)
-                if existing is not None and existing.fingerprint != entry.fingerprint:
-                    raise CertificateMismatchError(
-                        f"TLS certificate fingerprint mismatch for {key}: "
-                        f"expected {existing.fingerprint}, got {entry.fingerprint}. No request was sent."
-                    )
-            self._entries.update(updates)
-        return updates
+                updates[key] = KnownHostEntry(
+                    fingerprint=normalized,
+                    source=source,
+                    first_seen_at=existing.first_seen_at if existing else now_iso,
+                    last_seen_at=now_iso,
+                )
+            if not updates:
+                return {}
+            if persist and not self._in_memory:
+                self._save_atomic(updates=updates)
+            else:
+                for key, entry in updates.items():
+                    existing = self._entries.get(key)
+                    if existing is not None and existing.fingerprint != entry.fingerprint:
+                        raise CertificateMismatchError(
+                            f"TLS certificate fingerprint mismatch for {key}: "
+                            f"expected {existing.fingerprint}, got {entry.fingerprint}. No request was sent."
+                        )
+                self._entries.update(updates)
+            return updates
 
     def _save_atomic(
         self,
@@ -467,7 +477,8 @@ class TrustStore:
         updates: Mapping[str, KnownHostEntry] | None = None,
     ) -> None:
         """Atomically merge and write `self._entries` to `self._path` with `fcntl.flock` and mode `0600`."""
-        parent = self._path.parent
+        with self._lock:
+            parent = self._path.parent
         lock_path = parent / f".{self._path.name}.lock"
         pending: dict[str, KnownHostEntry] = dict(updates) if updates else {}
         if updated_key is not None and updated_entry is not None:

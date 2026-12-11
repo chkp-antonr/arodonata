@@ -337,12 +337,26 @@ def _unpack_topology_raw_object(
                 m_uid = str(item.get("uid") or "") or None
                 m_name = str(item.get("name") or "") or None
                 m_type = str(item.get("type") or "")
-                has_host_ip = bool(item.get("ipv4-address") or item.get("ipv4_address") or item.get("ipv6-address"))
-                has_net = bool(
-                    item.get("subnet4")
-                    and (item.get("mask-length4") is not None or item.get("subnet-mask") is not None)
+                has_host_ip = bool(
+                    item.get("ipv4-address")
+                    or item.get("ipv4_address")
+                    or item.get("ipv6-address")
+                    or item.get("ipv6_address")
                 )
-                has_range = bool(item.get("ipv4-address-first") and item.get("ipv4-address-last"))
+                has_net = bool(
+                    (
+                        item.get("subnet4")
+                        and (item.get("mask-length4") is not None or item.get("subnet-mask") is not None)
+                    )
+                    or (
+                        item.get("subnet6")
+                        and (item.get("mask-length6") is not None or item.get("mask_length6") is not None)
+                    )
+                )
+                has_range = bool(
+                    (item.get("ipv4-address-first") and item.get("ipv4-address-last"))
+                    or (item.get("ipv6-address-first") and item.get("ipv6-address-last"))
+                )
                 has_inline_group = m_type in ("group", "group-with-exclusion") and (
                     isinstance(item.get("members"), list)
                     or item.get("include") is not None

@@ -2280,3 +2280,48 @@ async def test_verify_session_clean_fails_closed_even_on_unsupported_mock_text()
             )
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-030-1")
+async def test_collect_discovery_failures_reports_failed_system_state_even_with_cached_domains() -> None:
+    """SCN-CACHE-030-1 (DA-007): Preserved cached domains never mask failed show-domains discovery."""
+    from unittest.mock import MagicMock
+
+    from arodonata.core.context import SYSTEM_DOMAIN_KEY
+    from arodonata.core.models.domains import DomainInfo, DomainSyncState
+    from arodonata.core.services.domain_service import DomainService
+    from arodonata.core.services.sync.probe import collect_discovery_failures
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = MagicMock()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+    domain_service = DomainService(settings=settings, api=api, cache=cache)
+    try:
+        dom = DomainInfo(id="mds1:Corp", mgmt_name="mds1", uid="d1", name="Corp")
+        await cache.upsert_domains([dom])
+        await cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name=SYSTEM_DOMAIN_KEY,
+                scope="domains",
+                item_type="*",
+                status="failed",
+                last_error="show-domains failed timeout",
+            )
+        )
+        failed, events = await collect_discovery_failures(
+            cache=cache,
+            domain_service=domain_service,
+            scope="objects",
+            mgmt_name="mds1",
+            domains=None,
+            target_domains=[dom],
+            mode="smart",
+        )
+        assert f"mds1:{SYSTEM_DOMAIN_KEY}" in failed
+        assert len(events) == 1
+        assert events[0].domain == SYSTEM_DOMAIN_KEY
+    finally:
+        await db.close()

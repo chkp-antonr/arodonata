@@ -372,6 +372,26 @@ def match_rule(
 
     # Traffic tuple matching when no explicit uid/rule_number matched (and either name wasn't set or didn't match)
     if rulebase_type == "nat":
+        has_nat_traffic_fields = any(
+            k in spec
+            for k in (
+                "original_source",
+                "original-source",
+                "original_destination",
+                "original-destination",
+                "original_service",
+                "original-service",
+                "translated_source",
+                "translated-source",
+                "translated_destination",
+                "translated-destination",
+                "translated_service",
+                "translated-service",
+                "method",
+            )
+        )
+        if not has_nat_traffic_fields:
+            return None
         des_nat = desired_nat_traffic_tuple(spec, name_resolutions=name_resolutions)
         for r in rules:
             if req_name and r.name.strip() and r.name != req_name:
@@ -380,32 +400,30 @@ def match_rule(
                 return r
         return None
 
-    # Access / HTTPS / Threat rule traffic tuple matching (only if at least one traffic attribute is specified or name is empty)
-    has_traffic_fields = any(
-        k in spec
-        for k in (
-            "source",
-            "destination",
-            "service",
-            "rule_action",
-            "action",
-        )
+    # Access / HTTPS / Threat rule traffic tuple matching requires explicit traffic attributes
+    explicit_rule_action = extract_explicit_rule_action(spec)
+    has_traffic_fields = (
+        any(k in spec for k in ("source", "destination", "service", "rule_action")) or explicit_rule_action is not None
     )
-    if not req_name or has_traffic_fields:
-        des_acc = desired_access_traffic_tuple(
-            spec,
-            name_resolutions=name_resolutions,
-            rulebase_type=rulebase_type,
-        )
-        for r in rules:
-            if isinstance(r, (AccessRuleEntry, HttpsRuleEntry, ThreatRuleEntry)):
-                # Skip matching the trailing Cleanup rule unless explicitly named "Cleanup rule"
-                if r.name.strip().lower() == "cleanup rule" and req_name.lower() != "cleanup rule":
-                    continue
-                if req_name and r.name.strip() and r.name != req_name:
-                    continue
-                if existing_access_traffic_tuple(r, obj_dict=obj_dict) == des_acc:
-                    return r
+    if not has_traffic_fields:
+        return None
+    des_acc = desired_access_traffic_tuple(
+        spec,
+        name_resolutions=name_resolutions,
+        rulebase_type=rulebase_type,
+    )
+    for r in rules:
+        if isinstance(r, (AccessRuleEntry, HttpsRuleEntry, ThreatRuleEntry)):
+            r_clean_name = r.name.strip()
+            # Skip matching unnamed or Cleanup Any/Any/Any rules unless explicit matching traffic is declared
+            if r_clean_name.lower() == "cleanup rule" and req_name.lower() != "cleanup rule":
+                continue
+            if not r_clean_name and des_acc[:3] == (("any",), ("any",), ("any",)):
+                continue
+            if req_name and r_clean_name and r.name != req_name:
+                continue
+            if existing_access_traffic_tuple(r, obj_dict=obj_dict) == des_acc:
+                return r
     return None
 
 

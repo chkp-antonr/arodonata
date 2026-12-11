@@ -351,6 +351,8 @@ class ReplayStateSnapshot:
     allow_repository_script: bool = True
     manage_repository_scripts: str = "write"
     encode_repository_script_body_base64: bool = False
+    bundle_overrides: dict[str, str] = field(default_factory=dict)
+    sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = field(default_factory=dict)
 
 
 def sanitize_call_payload(

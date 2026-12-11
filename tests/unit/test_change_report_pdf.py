@@ -550,6 +550,74 @@ async def test_pdf_dry_run_plan_json_roundtrip_default_formats_and_errors() -> N
         assert built.pdf is not None
         assert "pdf" in built
         _, built_pages = _extract_pages_text(built.pdf)
-        assert "web_01" in "\n".join(built_pages)
+        built_text = "\n".join(built_pages)
+        assert "web_01" in built_text
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-REPORT-014-1")
+def test_pdf_large_first_rule_and_many_warnings_paginate_without_layout_error() -> None:
+    """SCN-REPORT-014-1 (DA-005, DA-011): 120-host section-first rule, 80+ warnings, and bullet transliteration fit cleanly."""
+    from arodonata.reports._renderer_pdf import _render_pdf_document
+    from arodonata.reports.models import ReportWarning
+
+    many_hosts = [f"Host_Internal_Segment_Prod_{i:03d}" for i in range(120)]
+    many_warnings = [
+        ReportWarning(
+            code="changes_fetch_failed",
+            mgmt_name="mds1",
+            domain="Corp",
+            session_uid=f"sess-w-{i:03d}",
+            message=f"Transient warning #{i:03d} while inspecting session details.",
+        )
+        for i in range(85)
+    ]
+    report = ChangeReport(
+        title="Large PDF Pagination Test",
+        warnings=many_warnings,
+        sessions=[
+            SessionChangeReport(
+                session_uid="sess-large-1",
+                session_name="Large_Policy_Change",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                state="published",
+                user_name="ops",
+                published_at=datetime(2026, 12, 11, 10, 0, tzinfo=UTC),
+                numbering_basis="Published numbering",
+                rule_changes=[
+                    RuleChangeEntry(
+                        uid="r-huge-first",
+                        operation="added",
+                        rule_number="1",
+                        name="HugeFirstRuleInSection",
+                        section_name="Giant Section",
+                        section_range="1-1",
+                        layer_name="Network",
+                        rulebase_type="access",
+                        source=many_hosts,
+                        destination=["Any"],
+                        service=["Any"],
+                        action="Accept",
+                        track="Log",
+                    )
+                ],
+            )
+        ],
+    )
+    pdf_bytes = render_change_report(report, formats=("pdf",)).pdf
+    assert pdf_bytes is not None and pdf_bytes.startswith(b"%PDF-")
+    _, pages_text = _extract_pages_text(pdf_bytes)
+    assert len(pages_text) >= 2
+    full_text = "\n".join(pages_text)
+    assert "Host_Internal_Segment_Prod_119" in full_text
+    assert "Transient warning #084" in full_text
+
+    # Builtin Type1 Helvetica fallback must transliterate bullet U+2022 to '-' rather than black box
+    builtin_bytes = _render_pdf_document(report, RenderOptions(), force_builtin_fonts=True)
+    assert builtin_bytes.startswith(b"%PDF-")
+    _, builtin_pages = _extract_pages_text(builtin_bytes)
+    builtin_text = "\n".join(builtin_pages)
+    assert "\u2022" not in builtin_text
+    assert "- changes_fetch_failed:" in builtin_text

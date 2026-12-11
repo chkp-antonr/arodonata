@@ -21,10 +21,12 @@ from arodonata.core.services.gateway_exec.compiler import (
     GEXEC_START_MARKER,
     SGM_END_MARKER,
     VS_END_MARKER,
+    VS_ERROR_PREFIX,
 )
 
 _SGM_START_RE = re.compile(r"^===ARODONATA_SGM_START\s+id=(?P<sgm_id>[A-Za-z0-9_.-]+)===$")
 _GEXEC_LINE_RE = re.compile(r"^\[(?P<sgm_id>[A-Za-z0-9]+_[A-Za-z0-9]+|[A-Za-z0-9_.-]+)\]\s?(?P<rest>.*)$")
+_GEXEC_ERROR_RE = re.compile(r"^===ARODONATA_GEXEC_ERROR\s+rc=(?P<rc>-?\d+)===$")
 _VS_START_RE = re.compile(r"^===ARODONATA_VS_START\s+vsid=(?P<vsid>\d+)\s+name=(?P<name>.*?)===$")
 _VS_ERROR_RE = re.compile(r"^===ARODONATA_VS_ERROR\s+vsid=\d+\s+name=.*?\s+error=(?P<err>.*?)===$")
 _CMD_START_RE = re.compile(r"^===ARODONATA_CMD_START\s+(?P<key>[A-Za-z0-9._-]+)===$")
@@ -41,11 +43,25 @@ def _scrub(text: str, known_secrets: Sequence[str] | None) -> str:
     return redact_sid(text, known_sids=known_secrets)
 
 
+def extract_gexec_error_rc(stdout: str) -> int | None:
+    """Return the first non-zero `===ARODONATA_GEXEC_ERROR rc=<N>===` exit code found in `stdout`, if any."""
+    if not stdout:
+        return None
+    for raw_line in stdout.splitlines():
+        m = _GEXEC_ERROR_RE.match(raw_line.strip())
+        if m:
+            rc = int(m.group("rc"))
+            return rc if rc != 0 else 1
+    return None
+
+
 def _demux_sgm_streams(stdout: str) -> dict[str, list[str]]:
     """Split raw bundle stdout into per-SGM line streams (`global`, `local`, `1_01`, ...)."""
     streams: dict[str, list[str]] = {}
     in_gexec = False
     active_sgm: str | None = None
+    gexec_saw_sgm = False
+    gexec_errors: list[int] = []
 
     for raw_line in stdout.splitlines():
         stripped = raw_line.strip()
@@ -54,9 +70,20 @@ def _demux_sgm_streams(stdout: str) -> dict[str, list[str]]:
         if stripped == GEXEC_START_MARKER:
             in_gexec = True
             active_sgm = None
+            gexec_saw_sgm = False
             continue
         if stripped == GEXEC_END_MARKER:
+            if not gexec_saw_sgm and gexec_errors:
+                for rc in gexec_errors:
+                    streams.setdefault("local", []).append(
+                        f"{VS_ERROR_PREFIX}vsid=0 name=gexec error=gexec exited with rc={rc}==="
+                    )
+            gexec_errors.clear()
             in_gexec = False
+            continue
+        gerr_m = _GEXEC_ERROR_RE.match(stripped)
+        if gerr_m:
+            gexec_errors.append(int(gerr_m.group("rc")))
             continue
         sgm_m = _SGM_START_RE.match(stripped)
         if sgm_m:
@@ -70,6 +97,7 @@ def _demux_sgm_streams(stdout: str) -> dict[str, list[str]]:
         if in_gexec:
             g_m = _GEXEC_LINE_RE.match(raw_line)
             if g_m:
+                gexec_saw_sgm = True
                 sid = g_m.group("sgm_id")
                 streams.setdefault(sid, []).append(g_m.group("rest"))
             elif stripped:
@@ -86,6 +114,12 @@ def _demux_sgm_streams(stdout: str) -> dict[str, list[str]]:
             streams.setdefault(sid, []).append(g_m.group("rest"))
         elif stripped:
             streams.setdefault("local", []).append(raw_line)
+
+    if gexec_errors and not gexec_saw_sgm:
+        for rc in gexec_errors:
+            streams.setdefault("local", []).append(
+                f"{VS_ERROR_PREFIX}vsid=0 name=gexec error=gexec exited with rc={rc}==="
+            )
 
     return streams
 

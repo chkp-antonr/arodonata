@@ -12,7 +12,7 @@ Async-first Python 3.13+ library, declarative Policy-as-Code (`CPCRUD`) engine, 
 ```bash
 # Core SDK (SQLite cache included)
 uv add arodonata
-# or with optional extras (PostgreSQL, MCP server, OpenTelemetry):
+# or with optional extras (PostgreSQL, MCP server, OpenTelemetry, crypto, SSH):
 uv add "arodonata[all]"
 ```
 
@@ -40,7 +40,7 @@ uv add "arodonata @ git+https://github.com/chkp-antonr/arodonata.git@master_v1"
   - [`01-guide-and-concepts.md`](docs-notebooklm/01-guide-and-concepts.md) — complete narrative architecture, database schema, MCP server, and user guides.
   - [`02-api-reference.md`](docs-notebooklm/02-api-reference.md) — full public API reference extracted directly from `src/arodonata` via AST.
   - [`03-examples-and-recipes.md`](docs-notebooklm/03-examples-and-recipes.md) — all 14 runnable examples (`01`..`14`) with inline source code.
-  - [`04-capabilities-db-mcp-and-openspec.md`](docs-notebooklm/04-capabilities-db-mcp-and-openspec.md) — downstream integration guide, SQLModel table definitions (`tables.py`), MCP tool specs, and all 13 OpenSpec system specifications.
+  - [`04-capabilities-db-mcp-and-openspec.md`](docs-notebooklm/04-capabilities-db-mcp-and-openspec.md) — downstream integration guide, SQLModel table definitions (`tables.py`), MCP tool specs, and all 14 OpenSpec system specifications.
   - [`05-sdk-quickref.md`](docs-notebooklm/05-sdk-quickref.md) — compact AST-derived SDK & CLI quick-reference for AI coding agents.
 - **AI Coding Agent Plugin (`plugins/arodonata-aibuilder/` & `arodonata-skill`)**: Self-contained multi-agent skill bundle for Claude Code, Antigravity, Codex CLI, Cursor, and Gemini CLI — bundled directly inside the PyPI wheel (`arodonata-skill install` or `python -m arodonata.skill_cli install`, no `uv`, `npx`, or repo clone required). See [plugins/arodonata-aibuilder/README.md](plugins/arodonata-aibuilder/README.md) (quick setup) and the step-by-step [AI Builder Developer Guide](docs/guides/ai-builder-developer-guide.md) (for Check Point administrators). Running `uv run python docs/scripts/build_notebooklm_docs.py` also synchronizes `plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references/` (`sdk-quickref.md`, `checkpoint-api-quirks.md`, and `checkpoint-ops-quirks.md`).
 - **Runnable Examples (`examples/`)**: Progressive scripts (`01_basic_queries.py` through `14_ipv6_and_dual_stack.py`) — see [examples/README.md](examples/README.md) and [examples/README_CRUD.md](examples/README_CRUD.md).
@@ -86,6 +86,10 @@ All test execution is unified through `./pytest.sh`:
 ./pytest.sh int-4      # Bucket 4: Multi-domain isolation (Domain4 vs Domain5 vs Global) & cache mode matrix
 ./pytest.sh int-5      # Bucket 5: Full rebuilds, 120-rule layer pagination, publish matrix, and session reports
 ./pytest.sh int-6      # Bucket 6: Bounded soak loop (repeated publish -> smart-fast -> revert cycles)
-./pytest.sh int-7      # Bucket 7: Live MCP server and tool surface verification
-./pytest.sh int-full   # All live integration buckets (b1..b7)
+./pytest.sh int-7         # Bucket 7: Live MCP server and tool surface verification
+./pytest.sh int-8         # Bucket 8: Read-only inventory, topology, and SSH/CPRID gwexec
+./pytest.sh int-inventory # Bucket 8 read-only inventory & policy-tolerant smoke
+./pytest.sh int-ro        # All Bucket 8 read-only tests (inventory + topology + gwexec)
+./pytest.sh int-smoke-rw  # Fast read-write smoke (auth + session + CPCRUD + publish/revert + throttle retry)
+./pytest.sh int-full      # Sequential integration buckets (b1..b7)
 ```

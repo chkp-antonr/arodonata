@@ -401,3 +401,248 @@ def test_bare_zero_destination_parses_as_default_route() -> None:
     assert str(clish_routes[0].destination) == "0.0.0.0/0"
     assert len(ip_routes) == 1
     assert str(ip_routes[0].destination) == "0.0.0.0/0"
+
+
+@pytest.mark.spec("SCN-TOPO-035-1")
+@pytest.mark.asyncio
+async def test_cross_domain_ssh_fallback_isolates_cprid_per_domain() -> None:
+    """SCN-TOPO-035-1 (DA-009): Cross-domain SSH failure falls back to domain-scoped CPRID per follower domain."""
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        cprid_calls_by_domain: list[str] = []
+
+        class _CrossDomainCpridApi:
+            async def api_call(
+                self,
+                mgmt_name: str,
+                command: str,
+                payload: dict[str, Any] | None = None,
+                **kwargs: Any,
+            ) -> ApiCallResult:
+                _ = mgmt_name
+                if command == "run-script":
+                    dom_hint = str(kwargs.get("domain") or kwargs.get("sid") or "")
+                    cprid_calls_by_domain.append(dom_hint)
+                    if dom_hint == "DomA":
+                        return ApiCallResult(
+                            success=False, status_code=500, error_code="err_dom_a", error_message="DomA cprid failed"
+                        )
+                    body = (
+                        "===ARODONATA_IP_ROUTE_START===\n"
+                        "10.222.0.0/24 via 10.2.0.254 dev eth1 proto static\n"
+                        "===ARODONATA_IP_ROUTE_END===\n"
+                    )
+                    return ApiCallResult(
+                        success=True,
+                        data={"tasks": [{"status": "succeeded", "task-details": [{"responseMessage": body}]}]},
+                    )
+                _ = payload
+                return ApiCallResult(success=True, data={})
+
+            async def api_query(self, *_a: Any, **_kw: Any) -> ApiQueryResult:
+                return ApiQueryResult(success=True, objects=[])
+
+            async def create_dedicated_session(self, _m: str, domain: str = "", **_kw: Any) -> tuple[str, str]:
+                return f"sid-{domain}", "10.0.0.1"
+
+            async def logout_sid(self, *_a: Any, **_kw: Any) -> bool:
+                return True
+
+        settings = ArodonataSettings(
+            mgmt_name="mds1",
+            mgmt_ip="10.0.0.1",
+            api_key="k",
+            cprid_script_mode="inline",
+            vsnext_smo_map={"vgw-a": "smo-78", "vgw-b": "smo-78"},
+        )
+        api = _CrossDomainCpridApi()
+        dom_svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+        coord = DomainSyncCoordinator(
+            settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=dom_svc
+        )
+        asset_svc = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+        obj_svc = __import__("arodonata.core.services.object_service", fromlist=["ObjectService"]).ObjectService(
+            settings=settings, api=api, cache=cache, coordinator=coord
+        )
+        topo_svc = TopologyService(
+            settings=settings,
+            api=api,
+            cache=cache,
+            coordinator=coord,
+            asset_service=asset_svc,
+            object_service=obj_svc,
+        )
+
+        smo = Asset.from_cp_dict("mds1", "DomCore", {"uid": "u-smo", "name": "smo-78", "type": "CpmiVsxClusterNetobj"})
+        vgw_a = Asset.from_cp_dict(
+            "mds1",
+            "DomA",
+            {
+                "uid": "u-vgw-a",
+                "name": "vgw-a",
+                "type": "simple-gateway",
+                "interfaces": [{"name": "eth1", "ipv4-address": "10.1.0.1", "ipv4-mask-length": 24}],
+            },
+        ).model_copy(update={"raw_data": {"vsid": 1}})
+        vgw_b = Asset.from_cp_dict(
+            "mds1",
+            "DomB",
+            {
+                "uid": "u-vgw-b",
+                "name": "vgw-b",
+                "type": "simple-gateway",
+                "interfaces": [{"name": "eth1", "ipv4-address": "10.2.0.1", "ipv4-mask-length": 24}],
+            },
+        ).model_copy(update={"raw_data": {"vsid": 2}})
+        await cache.replace_domain_assets("mds1", "DomCore", [smo])
+        await cache.replace_domain_assets("mds1", "DomA", [vgw_a])
+        await cache.replace_domain_assets("mds1", "DomB", [vgw_b])
+
+        async def _ssh_fails(_t: GatewayCliTarget, _s: str) -> GatewayCliResult:
+            return GatewayCliResult(success=False, error_code="ssh_down", error_message="port 22 down", executor="ssh")
+
+        out = await topo_svc.collect_gateway_routes(
+            mgmt_name="mds1",
+            domains=["DomA", "DomB"],
+            gateway_cli=_ssh_fails,
+            fallback_to_cprid=True,
+        )
+        by_gw = {g.gateway_name: g for g in out.gateways}
+        assert by_gw["vgw-a"].success is False
+        assert by_gw["vgw-b"].success is True
+        assert by_gw["vgw-b"].routes_collected > 0
+        assert "DomA" in cprid_calls_by_domain and "DomB" in cprid_calls_by_domain
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-035-2")
+@pytest.mark.asyncio
+async def test_empty_cprid_payload_and_markerless_output_fail_closed_preserving_cache() -> None:
+    """SCN-TOPO-035-2 (DA-023): Empty task-details and marker-less route output fail closed without wiping cache."""
+    from datetime import UTC, datetime
+
+    from arodonata.core.models.topology import GatewayTopologyEntry
+
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+
+        class _EmptyPayloadApi:
+            async def api_call(self, _m: str, command: str, *_a: Any, **_kw: Any) -> ApiCallResult:
+                if command == "run-script":
+                    return ApiCallResult(success=True, data={})
+                if command == "show-repository-script":
+                    return ApiCallResult(success=True, data={"name": "arodonata-route-collect"})
+                return ApiCallResult(success=True, data={})
+
+            async def api_query(self, *_a: Any, **_kw: Any) -> ApiQueryResult:
+                return ApiQueryResult(success=True, objects=[])
+
+            async def create_dedicated_session(self, *_a: Any, **_kw: Any) -> tuple[str, str]:
+                return "sid-empty", "10.0.0.1"
+
+            async def logout_sid(self, *_a: Any, **_kw: Any) -> bool:
+                return True
+
+        settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k", cprid_script_mode="repository")
+        api = _EmptyPayloadApi()
+        dom_svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+        coord = DomainSyncCoordinator(
+            settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=dom_svc
+        )
+        asset_svc = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+        obj_svc = __import__("arodonata.core.services.object_service", fromlist=["ObjectService"]).ObjectService(
+            settings=settings, api=api, cache=cache, coordinator=coord
+        )
+        topo_svc = TopologyService(
+            settings=settings,
+            api=api,
+            cache=cache,
+            coordinator=coord,
+            asset_service=asset_svc,
+            object_service=obj_svc,
+        )
+
+        gw = Asset.from_cp_dict(
+            "mds1",
+            "DomA",
+            {"uid": "u-gw-keep", "name": "gw-keep", "type": "simple-gateway", "ipv4-address": "10.0.0.10"},
+        )
+        await cache.replace_domain_assets("mds1", "DomA", [gw])
+        cached_entry = GatewayTopologyEntry(
+            id="mds1:DomA:u-gw-keep:eth1:gaia_static_route:10.99.0.0/24",
+            mgmt_name="mds1",
+            domain_name="DomA",
+            gateway_id=gw.id,
+            gateway_asset_id=gw.asset_id,
+            gateway_uid=gw.uid,
+            gateway_name=gw.name,
+            gateway_type=gw.type,
+            interface_name="eth1",
+            ip_version=4,
+            source_type="gaia_static_route",
+            source_ref="nexthop:10.0.0.254",
+            cidr_or_range="10.99.0.0/24",
+            ip_first_hex="0000000000000000000000000a630000",
+            ip_last_hex="0000000000000000000000000a6300ff",
+            ip_first_int=174260224,
+            ip_last_int=174260479,
+            prefix_len=24,
+            updated_at=datetime.now(UTC),
+        )
+        await cache.replace_domain_topology(
+            "mds1", "DomA", [cached_entry], gateway_uids=[gw.uid], source_types=["gaia_static_route"]
+        )
+
+        out1 = await topo_svc.collect_gateway_routes(mgmt_name="mds1", domains=["DomA"])
+        assert out1.failed_gateways == 1
+        assert out1.gateways[0].error_code == "cprid_empty_payload"
+
+        async def _markerless_ssh(_t: GatewayCliTarget, _s: str) -> GatewayCliResult:
+            return GatewayCliResult(success=True, stdout="no route markers at all\n", executor="ssh")
+
+        out2 = await topo_svc.collect_gateway_routes(
+            mgmt_name="mds1", domains=["DomA"], gateway_cli=_markerless_ssh, fallback_to_cprid=False
+        )
+        assert out2.failed_gateways == 1
+        assert out2.gateways[0].error_code == "route_output_malformed"
+        remaining = await cache.get_gateway_topology(mgmt_name="mds1", domain_name="DomA", gateway_uids=[gw.uid])
+        assert len(remaining) == 1 and remaining[0].cidr_or_range == "10.99.0.0/24"
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-035-3")
+def test_vsx_ipv6_nexthop_and_inline_ipv6_objects_hydrate_cleanly() -> None:
+    """SCN-TOPO-035-3 (DA-024): ipv6-nexthop keys and inline IPv6 host/subnet6/range6 objects normalize cleanly."""
+    from arodonata.core.services.topology.normalizer import (
+        _parse_route_destination,
+        _parse_route_nexthop_and_interface,
+    )
+    from arodonata.core.services.topology.objects import _unpack_topology_raw_object
+
+    route1 = {"destination": {"subnet6": "2001:db8:10::", "mask-length6": 64}, "ipv6-nexthop": "2001:db8:1::fe"}
+    route2 = {"destination": {"ipv6-address": "2001:db8:20::5"}, "ipv6_nexthop": "2001:db8:1::fd"}
+
+    dst1 = _parse_route_destination(route1)
+    nh1, _ = _parse_route_nexthop_and_interface(route1)
+    assert str(dst1) == "2001:db8:10::/64" and str(nh1) == "2001:db8:1::fe"
+
+    dst2 = _parse_route_destination(route2)
+    nh2, _ = _parse_route_nexthop_and_interface(route2)
+    assert str(dst2) == "2001:db8:20::5/128" and str(nh2) == "2001:db8:1::fd"
+
+    assert _unpack_topology_raw_object({"subnet6": "2001:db8:30::", "mask-length6": 48}, {}, {}) is not None
+    assert _unpack_topology_raw_object({"ipv6-address": "2001:db8:40::1"}, {}, {}) is not None
+    assert (
+        _unpack_topology_raw_object(
+            {"ipv6-address-first": "2001:db8:50::1", "ipv6-address-last": "2001:db8:50::ff"}, {}, {}
+        )
+        is not None
+    )

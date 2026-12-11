@@ -6,15 +6,14 @@ import html
 from collections.abc import Sequence
 from typing import Any
 
-from arodonata.core.errors import redact_sid, sanitize_mapping
+from arodonata.core.errors import redact_sid
 from arodonata.reports._renderer_formatting import (
     _HTML_FMT,
     _esc_html,
     _format_dt_utc,
-    _render_enabled_cell,
-    _render_list_cell,
-    _render_nat_rule_cells,
+    _prepare_report_header,
     _render_object_details,
+    _render_rule_row_cells,
     _render_scalar_cell,
     render_safe_inline_markdown_html,
 )
@@ -311,45 +310,24 @@ def _render_session_html(s: SessionChangeReport, options: RenderOptions) -> str:
             "<th>Action</th><th>Track</th><th>Comments</th>"
             "</tr></thead><tbody>"
         )
-        diff_fields_by_rule: dict[str, set[str]] = {
-            rc.uid: {d.field_name.lower() for d in rc.field_diffs} for rc in s.rule_changes
-        }
         last_section_key: tuple[str, str, str] | None = None
         for rc in s.rule_changes:
-            changed_f = diff_fields_by_rule.get(rc.uid, set())
-            diffs_map: dict[str, FieldDiff] = (
-                {d.field_name.strip().lower(): d for d in rc.field_diffs} if rc.operation == "modified" else {}
-            )
             layer_label = rc.layer_name or rc.package_name or rc.layer_uid or "Policy"
             section_key = (layer_label, rc.section_name or "", rc.section_range or "")
             if section_key != last_section_key:
                 lines.append(_render_section_banner_html(rc))
                 last_section_key = section_key
 
-            en_cell, en_ann = _render_enabled_cell(rc.enabled, diffs_map.get("enabled"), _HTML_FMT)
-            if rc.rulebase_type == "nat":
-                src_str, src_ann, dst_str, dst_ann, svc_str, svc_ann, act_str, act_ann = _render_nat_rule_cells(
-                    rc, diffs_map, _HTML_FMT, arrow="→"
-                )
-            else:
-                src_str, src_ann = _render_list_cell(
-                    rc.source, diffs_map.get("source"), _HTML_FMT, empty_fallback="Any", negate=rc.source_negate
-                )
-                dst_str, dst_ann = _render_list_cell(
-                    rc.destination,
-                    diffs_map.get("destination"),
-                    _HTML_FMT,
-                    empty_fallback="Any",
-                    negate=rc.destination_negate,
-                )
-                svc_str, svc_ann = _render_list_cell(
-                    rc.service, diffs_map.get("service"), _HTML_FMT, empty_fallback="Any", negate=rc.service_negate
-                )
-                act_str, act_ann = _render_action_cell_html(rc.action or "", diffs_map.get("action"))
-
-            track_str, track_ann = _render_scalar_cell(rc.track or "", diffs_map.get("track"), _HTML_FMT)
-            name_str, name_ann = _render_scalar_cell(rc.name, diffs_map.get("name"), _HTML_FMT)
-            comments_str, comments_ann = _render_scalar_cell(rc.comments, diffs_map.get("comments"), _HTML_FMT)
+            cells = _render_rule_row_cells(rc, _HTML_FMT, nat_arrow="→", render_action=_render_action_cell_html)
+            changed_f = cells.changed_f
+            en_cell, en_ann = cells.en_cell, cells.en_ann
+            src_str, src_ann = cells.src_str, cells.src_ann
+            dst_str, dst_ann = cells.dst_str, cells.dst_ann
+            svc_str, svc_ann = cells.svc_str, cells.svc_ann
+            act_str, act_ann = cells.act_str, cells.act_ann
+            track_str, track_ann = cells.track_str, cells.track_ann
+            name_str, name_ann = cells.name_str, cells.name_ann
+            comments_str, comments_ann = cells.comments_str, cells.comments_ann
 
             def _hl(cell_html: str, is_annotated: bool, *field_names: str, _cf: set[str] = changed_f) -> str:
                 if not is_annotated and any(fn in _cf for fn in field_names):
@@ -429,10 +407,7 @@ def _render_html_document(
     options: RenderOptions,
 ) -> bytes:
     """Render a self-contained UTF-8 HTML document (`bytes`) with inline CSS and zero `<script>` tags."""
-    eff_title_raw = redact_sid(options.title if options.title else report.title)
-    raw_headers = dict(report.header_fields)
-    raw_headers.update(options.header_fields)
-    eff_headers = sanitize_mapping(raw_headers)
+    eff_title_raw, eff_headers = _prepare_report_header(report, options)
 
     title_html = render_safe_inline_markdown_html(eff_title_raw)
     plain_title = html.escape(eff_title_raw, quote=True)

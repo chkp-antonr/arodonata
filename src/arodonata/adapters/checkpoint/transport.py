@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -76,7 +76,12 @@ class RequestSenderProtocol(Protocol):
     ) -> tuple[RawHttpResponse, PooledSocketEntry | None]: ...
 
 
-def _parse_cp_json_response(status_code: int, raw_body: bytes) -> ApiCallResult:
+def _parse_cp_json_response(
+    status_code: int,
+    raw_body: bytes,
+    *,
+    known_sids: Sequence[str] | None = None,
+) -> ApiCallResult:
     """Parse a Check Point Web API HTTP status and JSON body into `ApiCallResult`."""
     text = raw_body.decode("utf-8", errors="replace").strip()
     data: dict[str, Any] = {}
@@ -110,6 +115,7 @@ def _parse_cp_json_response(status_code: int, raw_body: bytes) -> ApiCallResult:
             error_message = f"{msg} ({details})"
         else:
             error_message = str(msg)
+        error_message = redact_sid(error_message, known_sids=known_sids)
 
     return ApiCallResult(
         success=success,
@@ -408,7 +414,7 @@ class ApiTransport:
             should_close=should_close,
             session_scope=session_scope,
         )
-        return _parse_cp_json_response(raw_resp.status, raw_resp.body)
+        return _parse_cp_json_response(raw_resp.status, raw_resp.body, known_sids=known_sids)
 
     def _map_transport_exception(
         self,
@@ -582,6 +588,17 @@ class ApiTransport:
                 ) as response:
                     _arm_read_deadline()
                     status_code = response.status
+                    if 300 <= status_code < 400:
+                        response.close()
+                        self._pool.close_host(host, port)
+                        raise TransportError(
+                            f"Unexpected HTTP redirect (status {status_code}) from {host}:{port} on {command!r}. "
+                            "Redirects are forbidden.",
+                            phase="post-send",
+                            request_sent=True,
+                            retryable_readonly_read=False,
+                            known_sids=known_sids,
+                        )
                     conn_header = response.headers.get("Connection", "")
                     limit = self._max_response_bytes
                     declared_len = getattr(response, "content_length", None)
@@ -643,17 +660,6 @@ class ApiTransport:
             if pool_ctx_token is not None:
                 _transport_pool_ctx.reset(pool_ctx_token)
 
-        if 300 <= status_code < 400:
-            self._pool.close_host(host, port)
-            raise TransportError(
-                f"Unexpected HTTP redirect (status {status_code}) from {host}:{port} on {command!r}. "
-                "Redirects are forbidden.",
-                phase="post-send",
-                request_sent=True,
-                retryable_readonly_read=False,
-                known_sids=known_sids,
-            )
-
         if force_fresh_connection:
             self._pool.close_scope(host, port, session_scope)
         elif not is_poolable_command(command, session_scope=session_scope or None):
@@ -663,7 +669,7 @@ class ApiTransport:
         elif conn_header.lower() == "close":
             self._pool.close_scope(host, port, session_scope)
 
-        return _parse_cp_json_response(status_code, raw_body)
+        return _parse_cp_json_response(status_code, raw_body, known_sids=known_sids)
 
     @traced
     async def close(self) -> None:

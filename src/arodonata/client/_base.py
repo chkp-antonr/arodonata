@@ -222,6 +222,7 @@ class ClientBase:
             settings=self._settings,
             now_fn=now_fn,
             ensure_initialized=self._ensure_initialized,
+            collect_known_sids_fn=self.list_known_sids,
         )
         self._api_reference: ApiReferenceEngine | None = None
 
@@ -278,6 +279,22 @@ class ClientBase:
                     sid_val = item
                 if isinstance(sid_val, str) and sid_val and sid_val not in sids:
                     sids.append(sid_val)
+        return sids
+
+    async def list_known_sids(self, mgmt_name: str | None = None) -> list[str]:
+        """Collect active cached/in-memory read-only and dedicated SIDs for redaction."""
+        sids: list[str] = []
+        if self._amgmt is not None:
+            for sid_val in await self._amgmt.list_known_sids(mgmt_name=mgmt_name):
+                if sid_val and sid_val not in sids:
+                    sids.append(sid_val)
+        elif hasattr(self._cache, "list_sids"):
+            for entry in await self._cache.list_sids(mgmt_name=mgmt_name):
+                if entry.sid and entry.sid not in sids:
+                    sids.append(entry.sid)
+        for sid_val in self.get_active_dedicated_sids(mgmt_name=mgmt_name):
+            if sid_val and sid_val not in sids:
+                sids.append(sid_val)
         return sids
 
     # ------------------------------------------------------------------

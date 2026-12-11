@@ -636,3 +636,138 @@ async def test_object_service_single_overlay_isolation_and_empty_types_short_cir
         assert deleted_res is None
 
     await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-030-2")
+async def test_inventory_sql_pushdown_and_post_overlay_limit_truncation() -> None:
+    """SCN-CACHE-030-2 (DA-021): exclude_global/roles/platforms push to SQL and limit applies after WriteSession overlay."""
+    from arodonata.core.context import WriteSession, write_session_context
+    from arodonata.core.models.assets import Asset
+    from arodonata.core.models.objects import CPObject
+    from arodonata.core.models.services import CPService
+    from arodonata.core.services.asset_service import AssetRefreshService
+    from arodonata.core.services.service_cache import ServiceCacheService
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    api = ObjectFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret", cache_ttl=0)
+    domain_service = DomainService(settings=settings, api=api, cache=cache)
+    coord = DomainSyncCoordinator(
+        settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=domain_service
+    )
+    obj_service = ObjectService(settings=settings, api=api, cache=cache, coordinator=coord)
+    svc_service = ServiceCacheService(settings=settings, api=api, cache=cache, coordinator=coord)
+    asset_service = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+    try:
+        # 1. Global + DomA items with limit=2 and include_global=False must return 2 DomA items (SQL exclude_global)
+        g_objs = [
+            CPObject(
+                id=f"mds1:Global:ug{i}",
+                object_id=f"mds1:Global:ag{i}",
+                uid=f"ug{i}",
+                name=f"AGlobal{i}",
+                type="host",
+                mgmt_name="mds1",
+                domain_name="Global",
+            )
+            for i in range(2)
+        ]
+        d_objs = [
+            CPObject(
+                id=f"mds1:DomA:ud{i}",
+                object_id=f"mds1:DomA:hd{i}",
+                uid=f"ud{i}",
+                name=f"HostD{i}",
+                type="host",
+                mgmt_name="mds1",
+                domain_name="DomA",
+            )
+            for i in range(3)
+        ]
+        await cache.replace_domain_objects("mds1", "Global", g_objs, types=["host"])
+        await cache.replace_domain_objects("mds1", "DomA", d_objs, types=["host"])
+
+        got_objs = await obj_service.get_objects("mds1", include_global=False, cache_mode="cache", limit=2)
+        assert len(got_objs) == 2
+        assert all(o.domain_name == "DomA" for o in got_objs)
+
+        # WriteSession overlay delete + upsert still produces full `limit=2` non-Global items
+        ws = WriteSession(mgmt_name="mds1", domain_name="DomA", sid="ws-lim", server_ip="10.0.0.1")
+        ws.overlay.record_object_delete(uid="ud0")
+        ws.overlay.record_object_delete(uid="ud1")
+        ws.overlay.record_object_upsert(
+            CPObject(
+                id="mds1:DomA:unew",
+                object_id="mds1:DomA:hnew",
+                uid="unew",
+                name="HostNew",
+                type="host",
+                mgmt_name="mds1",
+                domain_name="DomA",
+            )
+        )
+        with write_session_context(ws):
+            overlaid_objs = await obj_service.get_objects("mds1", "DomA", cache_mode="cache", limit=2)
+            assert len(overlaid_objs) == 2
+            assert {o.uid for o in overlaid_objs} == {"ud2", "unew"}
+
+        # 2. Same SQL pushdown + overlay deferral for services
+        g_svcs = [
+            CPService(
+                id=f"mds1:Global:sg{i}",
+                service_id=f"mds1:Global:sg{i}",
+                uid=f"sg{i}",
+                name=f"ASvcG{i}",
+                type="service-tcp",
+                port="80",
+                mgmt_name="mds1",
+                domain_name="Global",
+            )
+            for i in range(2)
+        ]
+        d_svcs = [
+            CPService(
+                id=f"mds1:DomA:sd{i}",
+                service_id=f"mds1:DomA:sd{i}",
+                uid=f"sd{i}",
+                name=f"SvcD{i}",
+                type="service-tcp",
+                port="443",
+                mgmt_name="mds1",
+                domain_name="DomA",
+            )
+            for i in range(2)
+        ]
+        await cache.replace_domain_services("mds1", "Global", g_svcs, types=["service-tcp"])
+        await cache.replace_domain_services("mds1", "DomA", d_svcs, types=["service-tcp"])
+        got_svcs = await svc_service.get_services("mds1", include_global=False, cache_mode="cache", limit=2)
+        assert len(got_svcs) == 2
+        assert all(s.domain_name == "DomA" for s in got_svcs)
+
+        # 3. Asset roles/platforms/exclude_global push down before limit
+        await cache.replace_domain_assets(
+            "mds1",
+            "Global",
+            [Asset.from_cp_dict("mds1", "Global", {"uid": "a-g", "name": "AGlobMds", "type": "mds"})],
+        )
+        await cache.replace_domain_assets(
+            "mds1",
+            "DomA",
+            [
+                Asset.from_cp_dict(
+                    "mds1", "DomA", {"uid": "a-gw1", "name": "BGw1", "type": "simple-gateway", "os-name": "Gaia"}
+                ),
+                Asset.from_cp_dict(
+                    "mds1", "DomA", {"uid": "a-srv1", "name": "ASrv1", "type": "CpmiHostCkp", "os-name": "Linux"}
+                ),
+            ],
+        )
+        filtered_assets = await asset_service.get_assets(
+            "mds1", roles=["gateway"], platforms=["gaia"], include_global=False, cache_mode="cache", limit=1
+        )
+        assert [a.uid for a in filtered_assets] == ["a-gw1"]
+    finally:
+        await db.close()

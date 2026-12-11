@@ -610,9 +610,17 @@ class Executor:
                 error_code=error_code,
             )
         finally:
-            await shielded_best_effort(self._api.logout_sid(mgmt_name, active_sid, server_ip=active_ip))
+            await shielded_best_effort(
+                self._api.logout_sid(mgmt_name, active_sid, server_ip=active_ip),
+                label="cpcrud_staged.logout_active_sid",
+                known_sids=[active_sid] if active_sid else known_sids,
+            )
             if sid and sid != active_sid:
-                await shielded_best_effort(self._api.logout_sid(mgmt_name, sid, server_ip=server_ip))
+                await shielded_best_effort(
+                    self._api.logout_sid(mgmt_name, sid, server_ip=server_ip),
+                    label="cpcrud_staged.logout_caller_sid",
+                    known_sids=[sid] if sid else known_sids,
+                )
 
     @traced
     async def discard_staged_session(

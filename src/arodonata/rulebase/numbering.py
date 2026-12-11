@@ -564,8 +564,13 @@ def number_layer_rulebase(
                         index=index,
                     )
 
-            # 2. Inline layer expansion
-            elif expand_inline_layers and entry.inline_layer_uid and entry.inline_layer_uid not in visited:
+            # 2. Inline layer expansion (place-holder rules expand solely via expand_placeholders=True)
+            elif (
+                expand_inline_layers
+                and entry.rule_type != "place-holder"
+                and entry.inline_layer_uid
+                and entry.inline_layer_uid not in visited
+            ):
                 children, nested_sections = _expand_sub_layer_entries(
                     snapshot,
                     entry.inline_layer_uid,

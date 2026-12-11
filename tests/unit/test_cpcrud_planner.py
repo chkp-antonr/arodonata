@@ -3650,3 +3650,100 @@ async def test_where_used_cross_layer_isolation_exclusive_buckets_and_idempotent
         assert "SharedRule" in (plan.actions[1].error or "")
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-031-1")
+def test_named_rule_delete_and_action_only_specs_never_match_cleanup_or_nat_rules() -> None:
+    """SCN-CPCRUD-031-1 (DA-003): Named rule delete and action-only specs never delete unnamed cleanup or NAT rules."""
+    from arodonata.core.models.rulebase import AccessRuleEntry, NatRuleEntry
+    from arodonata.cpcrud.rule_identity import match_rule
+
+    cleanup_rule = AccessRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="u-cleanup",
+        name="",
+        layer_uid="l1",
+        layer_name="Network",
+        position=1,
+        rule_number="1",
+        action="Drop",
+        source=["Any"],
+        destination=["Any"],
+        service=["Any"],
+    )
+    nat_rule = NatRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="u-nat-1",
+        name="",
+        package_uid="pkg-1",
+        package_name="Standard",
+        position=1,
+        rule_number="1",
+        method="static",
+    )
+
+    # 1. Named delete for missing rule with strict_name=True never falls back to unnamed cleanup rule
+    assert (
+        match_rule(
+            {"action": "delete", "name": "MissingRule"}, [cleanup_rule], rulebase_type="access", strict_name=True
+        )
+        is None
+    )
+    # 2. Verb-only delete without explicit traffic tuple never deletes unnamed cleanup or NAT rule
+    assert match_rule({"action": "delete"}, [cleanup_rule], rulebase_type="access", strict_name=True) is None
+    assert match_rule({"action": "delete"}, [nat_rule], rulebase_type="nat", strict_name=True) is None
+
+
+@pytest.mark.spec("SCN-CPCRUD-031-2")
+@pytest.mark.asyncio
+async def test_explicit_entity_uid_and_virtual_overlay_enforce_authority_and_type() -> None:
+    """SCN-CPCRUD-031-2 (DA-006, DA-035): Explicit missing UID never falls back to name; virtual overlay checks entity_type."""
+    from arodonata.core.models.objects import CPObject
+    from arodonata.cpcrud.models import ConflictPolicy, NamingPrefixes
+    from arodonata.cpcrud.state_reader import HybridStateReader
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+    await _seed_fresh_cache(
+        cache,
+        session_uid=api.published_uid,
+        objects=[
+            CPObject(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="real-host-uid",
+                name="SameName",
+                type="host",
+                ipv4_address="10.0.0.1",
+            )
+        ],
+    )
+    reader = HybridStateReader(api=api, cache=cache)  # type: ignore[arg-type]
+    # Wrong entity_type in virtual overlay must return None instead of leaking host as network
+    reader.record_virtual_object(
+        CPObject(mgmt_name="mds1", domain_name="Corp", uid="virt-h1", name="VH1", type="host", ipv4_address="10.0.0.2"),
+    )
+    try:
+        assert await reader.get_object_by_uid("mds1", "Corp", "network", "virt-h1") is None
+
+        from arodonata.cpcrud._planner_entity_steps import plan_object_step
+
+        act = await plan_object_step(
+            action_id="a1",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            spec={"action": "delete", "type": "host", "uid": "nonexistent-uid", "name": "SameName"},
+            policy=ConflictPolicy(),
+            prefixes=NamingPrefixes(),
+            reader=reader,
+            res_map={},
+            collect_known_sids=lambda _m: __import__("asyncio").sleep(0, result=[]),  # type: ignore[arg-type]
+        )
+        assert act.outcome == Outcome.UNCHANGED
+        assert act.target_uid != "real-host-uid"
+    finally:
+        await db.close()

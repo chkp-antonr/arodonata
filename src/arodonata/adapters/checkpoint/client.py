@@ -329,12 +329,22 @@ class AMgmtClient:
 
         if sid is not None:
             active_sid = sid
-            pinned = await self._login_coordinator.resolve_pinned_target(
-                mgmt_name,
-                domain,
-                explicit_server_ip=server_ip,
-                sid=sid,
-            )
+            known_pin = self._login_coordinator.get_pinned_target_for_sid(mgmt_name, sid)
+            if server_ip is None and known_pin is not None:
+                pinned = await self._login_coordinator.resolve_internal_session_target(
+                    mgmt_name,
+                    domain,
+                    session_ip=known_pin.target_ip,
+                    sid=sid,
+                    explicit_server_ip=None,
+                )
+            else:
+                pinned = await self._login_coordinator.resolve_pinned_target(
+                    mgmt_name,
+                    domain,
+                    explicit_server_ip=server_ip,
+                    sid=sid,
+                )
             raw_target_ip = server_ip or pinned.tls_identity_host or pinned.target_ip
             target_ip, mds_ip, port, tls_identity_host = (
                 pinned.target_ip,
@@ -345,11 +355,12 @@ class AMgmtClient:
         elif active_ws is not None:
             active_sid = active_ws.sid
             raw_target_ip = server_ip or active_ws.server_ip
-            pinned = await self._login_coordinator.resolve_pinned_target(
+            pinned = await self._login_coordinator.resolve_internal_session_target(
                 mgmt_name,
                 active_ws.domain_name,
-                explicit_server_ip=raw_target_ip,
+                session_ip=active_ws.server_ip,
                 sid=active_ws.sid,
+                explicit_server_ip=server_ip,
             )
             target_ip, mds_ip, port, tls_identity_host = (
                 pinned.target_ip,
@@ -371,11 +382,12 @@ class AMgmtClient:
                 server_ip=server_ip,
             )
             raw_target_ip = server_ip or (endpoint.host if dom_key == SYSTEM_DOMAIN_SENTINEL else ro_ip)
-            pinned = await self._login_coordinator.resolve_pinned_target(
+            pinned = await self._login_coordinator.resolve_internal_session_target(
                 mgmt_name,
                 domain,
-                explicit_server_ip=ro_ip,
+                session_ip=ro_ip,
                 sid=active_sid,
+                explicit_server_ip=server_ip,
             )
             target_ip, mds_ip, port = pinned.target_ip, pinned.mds_ip, pinned.port
             tls_identity_host = resolve_tls_identity_host(raw_target_ip, target_ip) or pinned.tls_identity_host
@@ -502,11 +514,12 @@ class AMgmtClient:
                 server_ip=refreshed.active_ip,
                 force_new=True,
             )
-            ro_pinned = await self._login_coordinator.resolve_pinned_target(
+            ro_pinned = await self._login_coordinator.resolve_internal_session_target(
                 mgmt_name,
                 domain,
-                explicit_server_ip=ro_ip,
+                session_ip=ro_ip,
                 sid=new_sid,
+                explicit_server_ip=refreshed.active_ip,
             )
             ctx.active_sid = new_sid
             ctx.target_ip = ro_pinned.target_ip
@@ -536,11 +549,12 @@ class AMgmtClient:
             force_new=True,
         )
         raw_target_ip = server_ip or (endpoint.host if dom_key == SYSTEM_DOMAIN_SENTINEL else ro_ip)
-        pinned = await self._login_coordinator.resolve_pinned_target(
+        pinned = await self._login_coordinator.resolve_internal_session_target(
             mgmt_name,
             domain,
-            explicit_server_ip=ro_ip,
+            session_ip=ro_ip,
             sid=new_sid,
+            explicit_server_ip=server_ip,
         )
         ctx.active_sid = new_sid
         ctx.raw_target_ip = raw_target_ip
@@ -559,7 +573,7 @@ class AMgmtClient:
         ctx: _ResolvedCallSession,
     ) -> ApiCallResult:
         """Poll asynchronous Check Point tasks via `TaskWaiter` when `wait_for_task=True`."""
-        if not (res.success and wait_for_task and clean_cmd != "show-task"):
+        if not (res.success and wait_for_task and clean_cmd not in ("show-task", "show-tasks")):
             return res
         task_ids = extract_task_ids(res.data)
         if not task_ids:
@@ -718,6 +732,10 @@ class AMgmtClient:
             self.invalidate_domain(mgmt_name, eff_domain)
 
         return res
+
+    async def list_known_sids(self, mgmt_name: str | None = None) -> list[str]:
+        """Return deduplicated active read-only (DB or in-memory) and dedicated SIDs for redaction."""
+        return await self._login_coordinator.list_known_sids(mgmt_name=mgmt_name)
 
     @traced
     async def api_query(

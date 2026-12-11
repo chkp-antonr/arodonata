@@ -1,4 +1,4 @@
-"""Hexagonal architectural ports (`ApiPort`, `CachePort`, `LockPort`, `AuthProvider`, `GatewayCliPort`, `RulebaseRefreshPort`).
+"""Hexagonal architectural ports (`ApiPort`, `CachePort`, `LockPort`, `AuthProvider`, `GatewayCliPort`, `GatewayTransportPort`, `SshHostKeyVerifier`, `RulebaseRefreshPort`).
 
 Pure typing protocols with zero transport or ORM dependencies.
 """
@@ -294,6 +294,7 @@ class ObjectCachePort(Protocol):
         types: Sequence[str] | None = None,
         names: Sequence[str] | None = None,
         uids: Sequence[str] | None = None,
+        exclude_global: bool = False,
         limit: int | None = None,
     ) -> list[CPObject]:
         """Query cached network objects from `arodonata_objects`."""
@@ -384,6 +385,7 @@ class ServiceCachePort(Protocol):
         types: Sequence[str] | None = None,
         names: Sequence[str] | None = None,
         uids: Sequence[str] | None = None,
+        exclude_global: bool = False,
         limit: int | None = None,
     ) -> list[CPService]:
         """Query cached service objects from `arodonata_services`."""
@@ -456,6 +458,7 @@ class AssetCachePort(Protocol):
         platforms: Sequence[str] | None = None,
         is_policy_target: bool | None = None,
         is_execution_target: bool | None = None,
+        exclude_global: bool = False,
         limit: int | None = None,
     ) -> list[Asset]:
         """Query cached gateway/cluster/VSX/server assets from `arodonata_assets`."""

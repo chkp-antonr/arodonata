@@ -362,6 +362,10 @@ class SessionCleaner:
             cached_sids = await self._login_coordinator.list_cached_sids(mgmt_name=mgmt_name)
             cached_by_uid = {entry.session_uid: entry for entry in cached_sids if entry.session_uid}
 
+            discard_targets: list[tuple[str, SIDCacheEntry | None]] = []
+            truncated = False
+            completed_pages = False
+
             for _page_idx in range(max_cleanup_pages):
                 res = await self._fetch_sessions_page(
                     mgmt_name=mgmt_name,
@@ -375,11 +379,13 @@ class SessionCleaner:
                     offset=offset,
                 )
                 if res is None:
-                    return False
+                    truncated = True
+                    break
 
                 sessions_list = res.data.get("objects")
                 if not isinstance(sessions_list, list) or not sessions_list:
-                    return True
+                    completed_pages = True
+                    break
 
                 new_unique = 0
                 for sess_obj in sessions_list:
@@ -387,9 +393,10 @@ class SessionCleaner:
                         continue
                     target_uid = sess_obj.get("uid")
                     if isinstance(target_uid, str) and target_uid:
-                        if target_uid not in seen_uids:
-                            seen_uids.add(target_uid)
-                            new_unique += 1
+                        if target_uid in seen_uids:
+                            continue
+                        seen_uids.add(target_uid)
+                        new_unique += 1
                     else:
                         new_unique += 1
                     should_discard, cached_entry = self._is_discardable(
@@ -400,17 +407,7 @@ class SessionCleaner:
                         is_fresh_fn=self._login_coordinator.is_sid_entry_fresh,
                     )
                     if should_discard and isinstance(target_uid, str):
-                        await self._discard_and_evict(
-                            mgmt_name=mgmt_name,
-                            dom_key=dom_key,
-                            pinned_ip=pinned_ip,
-                            mds_ip=mds_ip,
-                            port=port,
-                            sid=sid,
-                            tls_identity_host=tls_identity_host,
-                            target_uid=target_uid,
-                            cached_entry=cached_entry,
-                        )
+                        discard_targets.append((target_uid, cached_entry))
 
                 if new_unique == 0:
                     logger.warning(
@@ -419,7 +416,8 @@ class SessionCleaner:
                         domain=dom_key,
                         offset=offset,
                     )
-                    return False
+                    truncated = True
+                    break
 
                 offset += len(sessions_list)
                 raw_total = res.data.get("total")
@@ -430,16 +428,34 @@ class SessionCleaner:
                 )
                 if total_sessions is not None:
                     if offset >= total_sessions:
-                        return True
+                        completed_pages = True
+                        break
                 elif len(sessions_list) < page_limit:
-                    return True
+                    completed_pages = True
+                    break
 
-            logger.warning(
-                f"Session cleanup truncated on '{mgmt_name}:{dom_key}': reached {max_cleanup_pages}-page ceiling at offset {offset}.",
-                mgmt_name=mgmt_name,
-                domain=dom_key,
-                offset=offset,
-            )
+            for target_uid, cached_entry in discard_targets:
+                await self._discard_and_evict(
+                    mgmt_name=mgmt_name,
+                    dom_key=dom_key,
+                    pinned_ip=pinned_ip,
+                    mds_ip=mds_ip,
+                    port=port,
+                    sid=sid,
+                    tls_identity_host=tls_identity_host,
+                    target_uid=target_uid,
+                    cached_entry=cached_entry,
+                )
+
+            if completed_pages:
+                return True
+            if not truncated:
+                logger.warning(
+                    f"Session cleanup truncated on '{mgmt_name}:{dom_key}': reached {max_cleanup_pages}-page ceiling at offset {offset}.",
+                    mgmt_name=mgmt_name,
+                    domain=dom_key,
+                    offset=offset,
+                )
             return False
         finally:
             await asyncio.shield(self._login_coordinator.logout_sid(mgmt_name, sid, server_ip=server_ip))

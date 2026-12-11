@@ -103,6 +103,7 @@ async def collect_known_sids(
     mgmt_name: str | None = None,
     *,
     extra_sids: Sequence[str] | None = None,
+    api: object | None = None,
 ) -> list[str]:
     """Collect active cached SIDs, server-scoped write SIDs, and extra SIDs for strict error redaction (`W22`)."""
     collected: list[str] = []
@@ -119,6 +120,13 @@ async def collect_known_sids(
             entries = await list_sids_fn(mgmt_name=mgmt_name)
             for entry in entries:
                 _add(getattr(entry, "sid", None))
+        except Exception:
+            pass
+    list_known_fn = getattr(api, "list_known_sids", None) if api is not None else None
+    if callable(list_known_fn):
+        try:
+            for sid in await list_known_fn(mgmt_name=mgmt_name):
+                _add(sid)
         except Exception:
             pass
     for sid in collect_active_write_sids(mgmt_name=mgmt_name, extra_sids=extra_sids):
@@ -477,17 +485,12 @@ async def collect_discovery_failures(
         (set(normalize_str_sequence(domains)) or None) if domains is not None else None
     )
     matched_dom_names = {d.name for d in target_domains}
-    all_explicit_resolved = (
-        mgmt_name is None and explicit_dom_names is not None and explicit_dom_names.issubset(matched_dom_names)
-    )
+    all_explicit_resolved = explicit_dom_names is not None and explicit_dom_names.issubset(matched_dom_names)
     if all_explicit_resolved:
         return failed_domains, events
 
     target_mgmts = domain_service.resolve_mgmt_names(mgmt_name)
-    mgmts_with_domains = {d.mgmt_name for d in target_domains}
     for m_name in target_mgmts:
-        if m_name in mgmts_with_domains:
-            continue
         dom_sync = await cache.get_sync_state(m_name, SYSTEM_DOMAIN_KEY, "domains", "*")
         if dom_sync is not None and dom_sync.status == "failed":
             known_sids = await collect_known_sids(cache, m_name)

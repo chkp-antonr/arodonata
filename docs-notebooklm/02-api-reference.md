@@ -5,7 +5,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 ## Package Map
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
-- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 71 module(s)
+- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 74 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 31 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 24 module(s)
@@ -2429,7 +2429,7 @@ custom_metadata: dict[str, Any] = Field(default_factory=dict)
 ```
 ### `arodonata/core/ports/__init__.py`
 
-Hexagonal architectural ports (`ApiPort`, `CachePort`, `LockPort`, `AuthProvider`, `GatewayCliPort`, `RulebaseRefreshPort`).
+Hexagonal architectural ports (`ApiPort`, `CachePort`, `LockPort`, `AuthProvider`, `GatewayCliPort`, `GatewayTransportPort`, `SshHostKeyVerifier`, `RulebaseRefreshPort`).
 
 Pure typing protocols with zero transport or ORM dependencies.
 
@@ -2613,7 +2613,7 @@ Protocol for persistent network object cache operations.
 
 ##### Methods
 
-###### `async def get_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, limit: int | None = None) -> list[CPObject]`
+###### `async def get_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, exclude_global: bool = False, limit: int | None = None) -> list[CPObject]`
 
 Query cached network objects from `arodonata_objects`.
 
@@ -2654,7 +2654,7 @@ Protocol for persistent service object cache operations.
 
 ##### Methods
 
-###### `async def get_services(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, limit: int | None = None) -> list[CPService]`
+###### `async def get_services(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, exclude_global: bool = False, limit: int | None = None) -> list[CPService]`
 
 Query cached service objects from `arodonata_services`.
 
@@ -2687,7 +2687,7 @@ Protocol for persistent gateway, cluster, VSX, and server asset cache operations
 
 ##### Methods
 
-###### `async def get_assets(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, limit: int | None = None) -> list[Asset]`
+###### `async def get_assets(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, exclude_global: bool = False, limit: int | None = None) -> list[Asset]`
 
 Query cached gateway/cluster/VSX/server assets from `arodonata_assets`.
 
@@ -3015,7 +3015,7 @@ Query `show-mdss` on the system domain (with `standard` RBAC fallback) to map MD
 
 Query `show-global-domain` with an explicit selector and parse it into a `Global` `DomainInfo` row.
 
-##### `async def discover_mds_domains(mgmt_name: str, execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, existing_domains: Sequence[DomainInfo], default_host: str | None = None, use_default_host_on_parse: bool = True, fallback_uid: bool = False, need_mdss_for_global: bool = False, now_fn: Callable[[], datetime] = utc_now, on_mds_ip: Callable[[str], None] | None = None, log: Any = logger) -> MdsDiscoveryResult`
+##### `async def discover_mds_domains(mgmt_name: str, execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, existing_domains: Sequence[DomainInfo], default_host: str | None = None, use_default_host_on_parse: bool = True, fallback_uid: bool = False, need_mdss_for_global: bool = False, now_fn: Callable[[], datetime] = utc_now, on_mds_ip: Callable[[str], None] | None = None, known_sids: Sequence[str] | None = None, log: Any = logger) -> MdsDiscoveryResult`
 
 Execute bounded `show-domains` (with RBAC fallback) and `show-mdss` discovery.
 
@@ -3072,6 +3072,10 @@ Attempt incremental refresh via `show-changes`; return `None` to fall back to fu
 ##### `async def full_reload_types(*, scope: Literal['objects', 'services'], probe: DomainProbeResult, emit: Callable[[SyncProgressEvent], Awaitable[None]], api: ApiPort, now_fn: Callable[[], datetime], resolve_command_fn: Callable[[str], tuple[str, dict[str, Any]]], model_from_cp_dict: Callable[[str, str, dict[str, Any]], TEntity], replace_domain_fn: Callable[[str, str, list[TEntity], Sequence[str], Sequence[DomainSyncState]], Awaitable[Any]]) -> int`
 
 Fetch all entities for `probe.stale_types` and atomically replace them in cache.
+
+##### `def has_matching_write_overlay(*, mgmt_name: str | None = None, domain_name: str | None = None, allowed_domains: Collection[str] | None = None, include_global: bool = True) -> bool`
+
+Return `True` when an active `WriteSession` matches the requested cache query scope.
 
 ##### `def apply_typed_context_overlay(cached_items: Sequence[TEntity], *, overlay_apply_fn: Callable[[Any, list[TEntity], Sequence[str] | None], list[TEntity]], mgmt_name: str | None = None, domain_name: str | None = None, allowed_domains: Collection[str] | None = None, include_global: bool = True, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None) -> list[TEntity]`
 
@@ -3247,6 +3251,146 @@ Unified gateway CLI/script execution engine (compiler, parser, resolver, orchest
 
 _No public classes or functions in this module._
 
+### `arodonata/core/services/gateway_exec/_coalescer.py`
+
+Shared VSX/SMO node coalescer isolating cross-domain SSH flights from domain-scoped CPRID fallback.
+
+#### Module-Level Functions
+
+##### `def target_node_key(target: GatewayCliTarget) -> str`
+
+Compute the physical chassis/node coalescing identifier for `target`.
+
+##### `def is_vs_target(target: GatewayCliTarget) -> bool`
+
+Return `True` when `target` addresses a non-zero Virtual System / VSNext VGW.
+
+#### class `CoalescedFlightPayload`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Completed leader flight result annotated with transport scope for safe follower reuse.
+
+##### Fields / Class Variables
+
+```python
+value: T
+leader_domain_key: str
+used_cprid: bool = False
+```
+#### class `VsxNodeCoalescer`
+
+Single-flight VSX/SMO coalescer keeping SSH cross-domain and CPRID strictly domain-scoped.
+
+##### Methods
+
+###### `def __init__(self, targets: Sequence[GatewayCliTarget], *, cross_domain_ssh: bool) -> None`
+
+_No docstring._
+
+###### `def ssh_target_count(self, target: GatewayCliTarget) -> int`
+
+_No docstring._
+
+###### `def domain_target_count(self, target: GatewayCliTarget) -> int`
+
+_No docstring._
+
+###### `def should_coalesce_ssh(self, target: GatewayCliTarget) -> bool`
+
+_No docstring._
+
+###### `async def run_ssh_flight(self, target: GatewayCliTarget, *, leader_fn: Callable[[], Awaitable[CoalescedFlightPayload[T]]], follower_fn: Callable[[CoalescedFlightPayload[T]], Awaitable[T]], cprid_fallback_fn: Callable[[], Awaitable[T]], on_leader_error: Callable[[BaseException], T]) -> T`
+
+Coalesce an SSH-primary VSX flight across domains, isolating CPRID fallback per domain.
+
+###### `async def run_domain_cprid_flight(self, target: GatewayCliTarget, *, leader_fn: Callable[[], Awaitable[CoalescedFlightPayload[T]]], follower_fn: Callable[[CoalescedFlightPayload[T]], Awaitable[T]], on_leader_error: Callable[[BaseException], T], reclaim_on_failed_future: bool = False) -> T`
+
+Coalesce a domain-scoped CPRID flight keyed strictly by `(mgmt_name, domain_key, node_key)`.
+
+### `arodonata/core/services/gateway_exec/_cprid_executor.py`
+
+Shared CPRID inline/repository `run-script` executor, SID scrubbing, and session cleanup.
+
+#### Module-Level Functions
+
+##### `def decode_cprid_task_output(data: dict[str, Any]) -> tuple[bool, str, str]`
+
+Extract and Base64-decode `responseMessage` / `responseError` from Check Point `run-script` / `show-task`.
+
+##### `def merge_known_sids(mgmt_name: str, extra_sids: Sequence[str] | None = None, *more_sids: str | None) -> list[str] | None`
+
+Collect active write SIDs for `mgmt_name` merged with explicit extra SIDs.
+
+##### `def scrub_known_sids(text: str, known_sids: Sequence[str] | None) -> str`
+
+Redact explicit session identifiers when bare `known_sids` are present.
+
+##### `def format_cli_error(ssh_error: str | None, cprid_detail: str, *, cprid_prefix: str = '', known_sids: Sequence[str] | None = None) -> str`
+
+Format an SSH/cprid failure message with bare-SID scrubbing.
+
+##### `def finalize_cli_result(result: GatewayCliResult, *, known_sids: Sequence[str] | None) -> GatewayCliResult`
+
+Scrub bare `known_sids` across all text fields of `result` before returning.
+
+##### `def make_cprid_error_result(exc: BaseException | str, *, ssh_error: str | None, known_sids: Sequence[str] | None, error_code: str | None = None, cprid_prefix: str = '', scrub_exc_for_stderr: bool = False) -> GatewayCliResult`
+
+Build a scrubbed failure `GatewayCliResult` for a `cprid` execution exception.
+
+##### `async def logout_cprid_sessions(api: ApiPort, cprid_sessions: Mapping[tuple[str, str], tuple[str, str]]) -> None`
+
+Log out cached dedicated CPRID sessions in a cancellation-safe loop.
+
+#### class `CpridExecutor`
+
+Shared CPRID inline and repository `run-script` executor used by `gateway_exec` and `topology`.
+
+##### Methods
+
+###### `def __init__(self, *, api: ApiPort, script_service: ScriptRepositoryService | None = None, session_name: str = 'arodonata-gateway-exec') -> None`
+
+_No docstring._
+
+###### `async def run_inline(self, target: GatewayCliTarget, script: str, *, script_label: str, timeout: float, session_getter: Callable[[str, str], Awaitable[tuple[str, str]]] | None = None, ssh_error: str | None = None, known_sids: Sequence[str] | None = None) -> tuple[GatewayCliResult, list[str]]`
+
+Execute an inline `run-script` command with dedicated-session fallback and bare-SID scrubbing.
+
+###### `async def run_repository(self, target: GatewayCliTarget, *, script_name: str, args: str | Sequence[str] | None = None, timeout: float, session_getter: Callable[[str, str], Awaitable[tuple[str, str]]] | None = None, ssh_error: str | None = None, known_sids: Sequence[str] | None = None) -> tuple[RepositoryScriptExecutionOutcome | None, GatewayCliResult | None, list[str]]`
+
+Execute a repository `run-script`, returning `(outcome, error_result, used_sids)`.
+
+### `arodonata/core/services/gateway_exec/_gaia_snippets.py`
+
+Shared Gaia OS bash snippet builders and VS token validation for `gateway_exec` and `topology`.
+
+#### Module-Level Functions
+
+##### `def validate_vs_token(name: str, *, label: str = 'vs_name') -> str`
+
+Validate that a Virtual System name/token is non-blank and free of shell metacharacters.
+
+##### `def profile_source_snippet(*, include_vsenv: bool = True, indent: str = '') -> str`
+
+Source Gaia profile scripts when readable so non-login SSH shells initialize Check Point tooling.
+
+##### `def vsenv_restore_trap_snippet(*, indent: str = '') -> str`
+
+Restore VS 0 network namespace on script exit.
+
+##### `def vsx_l3_enum_awk_snippet(*, out_var: str = '_vs_list', flag_var: str = '_is_vsx', indent: str = '') -> str`
+
+Return a shell snippet enumerating non-switch L3 Virtual Systems via `vsx stat -l`.
+
+##### `def vsid_lookup_awk_expr(*, target_var: str = 'vs_name', out_var: str = 'vsid', indent: str = '') -> str`
+
+Return the `vsx stat -l` AWK assignment resolving `target_var` into `out_var`.
+
+##### `def vs_context_verify_snippet(body_block: str, *, vsid_expr: str, on_vsenv_fail: str, on_ctx_fail: str, indent: str = '') -> str`
+
+Switch into `vsid_expr` via `vsenv`, verify `$FWDIR` contains `CTX%05d`, and run `body_block`.
+
 ### `arodonata/core/services/gateway_exec/compiler.py`
 
 Deterministic zero-argument bash compiler for `GatewayCommandBundle` and ad-hoc VS-wrapped scripts.
@@ -3397,6 +3541,10 @@ Execute an ad-hoc one-time bash script across targets without writing to Check P
 Output demultiplexer, VS/command marker parser, SGM deduplicator, and secret scrubber.
 
 #### Module-Level Functions
+
+##### `def extract_gexec_error_rc(stdout: str) -> int | None`
+
+Return the first non-zero `===ARODONATA_GEXEC_ERROR rc=<N>===` exit code found in `stdout`, if any.
 
 ##### `def dedupe_sgm_results(sgms: Mapping[str, SgmExecutionResult], *, normalize_headers: bool = True) -> dict[str, SgmExecutionResult]`
 
@@ -3952,7 +4100,7 @@ Domain staleness probing, session cleanliness verification, and discovery helper
 
 Collect active management-server `WriteSession` SIDs and caller-supplied SIDs for redaction.
 
-##### `async def collect_known_sids(cache: SidCachePort | object | None, mgmt_name: str | None = None, *, extra_sids: Sequence[str] | None = None) -> list[str]`
+##### `async def collect_known_sids(cache: SidCachePort | object | None, mgmt_name: str | None = None, *, extra_sids: Sequence[str] | None = None, api: object | None = None) -> list[str]`
 
 Collect active cached SIDs, server-scoped write SIDs, and extra SIDs for strict error redaction (`W22`).
 
@@ -4193,10 +4341,6 @@ Parse a multi-VS text bundle emitted by zero-argument `arodonata-collect-routes-
 ##### `def extract_vs_slice_from_bundle(stdout: str, *, vsid: int | None = None, vs_name: str | None = None, executor: str = 'cprid', base_result: GatewayCliResult | None = None) -> GatewayCliResult`
 
 Extract a specific Virtual System slice from VSX bundle output, or return original output if not bundled.
-
-##### `def decode_cprid_task_output(data: dict[str, Any]) -> tuple[bool, str, str]`
-
-Extract and Base64-decode `responseMessage` / `responseError` from Check Point `run-script` / `show-task`.
 
 ##### `def parse_ip_route_show(output: str, *, default_ip_version: Literal[4, 6] | None = None, sync_ifs: set[str] | None = None) -> list[ParsedCliRoute]`
 
@@ -4683,6 +4827,10 @@ Execute a single Check Point Management API command (`/web_api/<command>`).
 - Polls returned `task-id` / `tasks` via `TaskWaiter` when `wait_for_task=True`.
 - Updates `WriteSession.overlay` on `add-*` / `set-*` / `delete-*` and invalidates domain on `publish`.
 
+###### `async def list_known_sids(self, mgmt_name: str | None = None) -> list[str]`
+
+Return deduplicated active read-only (DB or in-memory) and dedicated SIDs for redaction.
+
 ###### `async def api_query(self, mgmt_name: str, command: str, *, domain: str | None = None, details_level: str = 'standard', payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, limit: int = DEFAULT_PAGE_LIMIT, stop_when: PageStopPredicate | None = None) -> ApiQueryResult`
 
 ```python
@@ -5093,7 +5241,7 @@ Return `True` if `entry` is within its extended `expires_at` window (or `session
 
 Return `True` if `entry` is fresh and belongs to the exact same `auth.identity_key` (`C4`).
 
-##### `async def handle_invalid_credentials(*, mgmt_name: str, dom_key: str, auth: AuthContext, res: ApiCallResult, cache: SidCachePort, settings: ArodonataSettings, auth_provider: AuthProvider | None, evicted_identities: set[tuple[str, str]]) -> None`
+##### `async def handle_invalid_credentials(*, mgmt_name: str, dom_key: str, auth: AuthContext, res: ApiCallResult, cache: SidCachePort, settings: ArodonataSettings, auth_provider: AuthProvider | None, evicted_identities: set[tuple[str, str]], evict_sid_fn: Callable[..., Awaitable[bool]] | None = None) -> None`
 
 Evict cached SID and credentials, notify `AuthProvider`, and raise `InvalidCredentialsError`.
 
@@ -5143,6 +5291,10 @@ Evict a cached shared read-only SID entry from DB or in-memory store (`persist_s
 
 List cached shared read-only SIDs from DB or in-memory store (`persist_sid_cache=False`).
 
+###### `async def list_known_sids(self, mgmt_name: str | None = None) -> list[str]`
+
+Return deduplicated active read-only (DB or in-memory) and dedicated SIDs for redaction.
+
 ###### `def active_dedicated_sids(self) -> dict[tuple[str, str], str]`
 
 ```python
@@ -5169,6 +5321,17 @@ Resolve `(server_ip, active_mds_ip, port)` for `(mgmt_name, domain)`.
 ###### `async def resolve_pinned_target(self, mgmt_name: str, domain: str | None = None, *, explicit_server_ip: str | None = None, sid: str | None = None, cached_entry: SIDCacheEntry | None = None) -> PinnedTarget`
 
 Resolve pinned target IP, MDS rate-limit IP, port, TLS identity host, and default-endpoint flag.
+
+###### `def get_pinned_target_for_sid(self, mgmt_name: str, sid: str) -> PinnedTarget | None`
+
+Return retained `PinnedTarget` metadata for `(mgmt_name, sid)` if cached in memory.
+
+###### `async def resolve_internal_session_target(self, mgmt_name: str, domain: str | None = None, *, session_ip: str | None = None, sid: str | None = None, explicit_server_ip: str | None = None) -> PinnedTarget`
+
+Resolve pinned endpoint for an internal session without redundant `list_sids()` or DNS checks.
+
+Caller-supplied `explicit_server_ip` values always run `REQ-SESS-008` validation (reusing
+a `PinnedTarget` validated in `get_readonly_session()` for the same call when present).
 
 ###### `async def resolve_credentials(self, mgmt_name: str, domain: str | None = None, *, explicit_auth: AuthContext | None = None) -> AuthContext`
 
@@ -5256,11 +5419,11 @@ Return canonical lowercase `raw_host` when it is a non-IP hostname that resolved
 
 Resolve the active MDS member IP hosting `target_ip` from `cached_domains`.
 
-##### `async def collect_trusted_hosts(*, cache: TargetResolverCachePort, known_mds_ips: set[str], active_dedicated_sids: Mapping[tuple[str, str], str], mgmt_name: str, endpoint_host: str) -> tuple[set[str], list[DomainInfo]]`
+##### `async def collect_trusted_hosts(*, cache: TargetResolverCachePort, known_mds_ips: set[str], active_dedicated_sids: Mapping[tuple[str, str], str], mgmt_name: str, endpoint_host: str, list_sid_server_ips_fn: Callable[[str], Awaitable[Sequence[str]]] | None = None) -> tuple[set[str], list[DomainInfo]]`
 
 Collect canonicalized trusted host/IP strings and cached `DomainInfo` rows for `mgmt_name`.
 
-##### `async def fetch_domain_topology_from_mds(*, mgmt_name: str, domain_name: str, endpoint: ServerEndpointConfig, transport: ApiTransport, cache: TargetResolverCachePort, rate_limiter: RateLimiter, settings: ArodonataSettings, known_mds_ips: set[str], get_readonly_session_fn: Callable[..., Awaitable[tuple[str, str]]], resolve_identity_fn: Callable[[], Awaitable[str | None]]) -> DomainInfo | None`
+##### `async def fetch_domain_topology_from_mds(*, mgmt_name: str, domain_name: str, endpoint: ServerEndpointConfig, transport: ApiTransport, cache: TargetResolverCachePort, rate_limiter: RateLimiter, settings: ArodonataSettings, known_mds_ips: set[str], get_readonly_session_fn: Callable[..., Awaitable[tuple[str, str]]], resolve_identity_fn: Callable[[], Awaitable[str | None]], evict_sid_fn: Callable[..., Awaitable[bool]] | None = None) -> DomainInfo | None`
 
 Query the MDS system domain (`show-domains` / `show-global-domain` / `show-mdss`) to update `active_ip`.
 
@@ -5755,7 +5918,7 @@ Execute `script` on `target` via `/bin/bash -s` using the multiplexed SSH connec
 
 ###### `async def close(self) -> None`
 
-Close all pooled SSH connections deterministically.
+Close all pooled SSH connections deterministically, synchronizing with in-flight connects.
 
 ### `arodonata/adapters/storage/__init__.py`
 
@@ -5858,6 +6021,10 @@ Remove a cached SID by `row_id`, `auth_identity`, or legacy `auth_identity IS NU
 ```
 List cached shared read-only SIDs, optionally filtered by `mgmt_name`.
 
+###### `async def list_sid_server_ips(self, mgmt_name: str | None = None) -> list[str]`
+
+List non-empty cached `server_ip` values without decrypting encrypted SID tokens.
+
 ###### `async def get_sync_state(self, mgmt_name: str, domain_name: str, scope: SyncScope, item_type: str = '*') -> DomainSyncState | None`
 
 ```python
@@ -5896,7 +6063,7 @@ Implements `ObjectCachePort`, `ServiceCachePort`, and `AssetCachePort` over SQL 
 
 ##### Methods
 
-###### `async def get_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, limit: int | None = None) -> list[CPObject]`
+###### `async def get_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, exclude_global: bool = False, limit: int | None = None) -> list[CPObject]`
 
 ```python
 @traced
@@ -5952,7 +6119,7 @@ Delete `CPObject` rows matching `uids` in `(mgmt_name, domain_name)`.
 ```
 Atomically delete `deleted_uids`, upsert `objects`, and update `sync_states` in one transaction.
 
-###### `async def get_services(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, limit: int | None = None) -> list[CPService]`
+###### `async def get_services(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, exclude_global: bool = False, limit: int | None = None) -> list[CPService]`
 
 ```python
 @traced
@@ -5994,7 +6161,7 @@ Delete `CPService` rows matching `uids` in `(mgmt_name, domain_name)`.
 ```
 Atomically delete `deleted_uids`, upsert `services`, and update `sync_states` in one transaction.
 
-###### `async def get_assets(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, limit: int | None = None) -> list[Asset]`
+###### `async def get_assets(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, exclude_global: bool = False, limit: int | None = None) -> list[Asset]`
 
 ```python
 @traced
@@ -6240,7 +6407,7 @@ Provide a transactional `AsyncSession` scope.
 ```python
 @traced
 ```
-Dispose of the underlying `AsyncEngine` if owned by this `DatabaseManager`.
+Detach any external SQLite listener and dispose owned `AsyncEngine`.
 
 ### `arodonata/adapters/storage/lock_adapter.py`
 
@@ -7824,6 +7991,7 @@ published_domains: list[str] = Field(default_factory=list)
 published_sessions: dict[str, str] = Field(default_factory=dict)
 staged_sessions: list[StagedSessionInfo] = Field(default_factory=list)
 stale_domains: list[str] = Field(default_factory=list)
+warnings: list[str] = Field(default_factory=list)
 retry_passes: int = 0
 retry_reports: list[ApplyReport] = Field(default_factory=list)
 ```
@@ -8201,6 +8369,10 @@ Validate `template` against `checkpoint_ops_schema.json` using `jsonschema.Draft
 Returns:
     Empty list `[]` when valid, or a non-empty list of human-readable validation error strings.
     Performs zero network or database calls.
+
+##### `def validate_bucket_exclusivity(parsed: Mapping[str, Any]) -> list[str]`
+
+Validate mutual exclusivity across `'targets'`/`'domains'`, root buckets, and `'operations'`.
 
 
 ---
@@ -9350,6 +9522,10 @@ Invalidate freshness memos for `(mgmt_name, domain)` so the next smart read re-c
 
 Return deduplicated active dedicated session SIDs tracked by the transport or injected API double.
 
+###### `async def list_known_sids(self, mgmt_name: str | None = None) -> list[str]`
+
+Collect active cached/in-memory read-only and dedicated SIDs for redaction.
+
 ###### `def settings(self) -> ArodonataSettings`
 
 ```python
@@ -10151,7 +10327,7 @@ Manages single-flight deduplicated background object/service cache warm-up tasks
 
 ##### Methods
 
-###### `def __init__(self, *, settings: ArodonataSettings, now_fn: Callable[[], datetime], ensure_initialized: Callable[[], Awaitable[None]]) -> None`
+###### `def __init__(self, *, settings: ArodonataSettings, now_fn: Callable[[], datetime], ensure_initialized: Callable[[], Awaitable[None]], collect_known_sids_fn: Callable[[str | None], Awaitable[list[str]]] | None = None) -> None`
 
 _No docstring._
 
@@ -10741,6 +10917,8 @@ allow_one_time_script: bool = True
 allow_repository_script: bool = True
 manage_repository_scripts: str = 'write'
 encode_repository_script_body_base64: bool = False
+bundle_overrides: dict[str, str] = field(default_factory=dict)
+sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = field(default_factory=dict)
 ```
 ### `arodonata/testing/_emulator_projection.py`
 

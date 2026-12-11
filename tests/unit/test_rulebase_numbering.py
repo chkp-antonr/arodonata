@@ -1684,3 +1684,92 @@ def test_placeholder_domain_layer_helper_and_retired_test_wrappers() -> None:
     )
     assert not hasattr(num_mod, "_find_layer_entry")
     assert not hasattr(src_mod.CachedRulebaseSource, "_ensure_and_load_snapshot")
+
+
+@pytest.mark.spec("SCN-RULE-017-1")
+@pytest.mark.asyncio
+async def test_placeholder_with_inline_layer_metadata_stays_unexpanded_when_expand_placeholders_false() -> None:
+    """SCN-RULE-017-1 (DA-016): place-holder rules never fall back to inline-layer expansion when expand_placeholders=False."""
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.rulebase.numbering import number_layer_rulebase
+    from arodonata.rulebase.pager import fetch_paged_rulebase
+
+    # 1. Even if a DomainRulebaseSnapshot has inline_layer_uid set on a place-holder rule,
+    # expand_placeholders=False leaves it unexpanded.
+    snap = DomainRulebaseSnapshot(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layers=[
+            RulebaseLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="l-global",
+                name="Global",
+                rulebase_type="access",
+                is_global=True,
+            ),
+            RulebaseLayerEntry(
+                mgmt_name="mds1", domain_name="Corp", uid="l-dom", name="CorpNet", rulebase_type="access"
+            ),
+        ],
+        access_rules=[
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-global",
+                layer_name="Global",
+                uid="r-ph-inline",
+                name="DomainRulesPlaceholder",
+                rule_type="place-holder",
+                position=1,
+                inline_layer_uid="l-dom",
+                inline_layer_name="CorpNet",
+                placeholder_domain_layer_uid="l-dom",
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-dom",
+                layer_name="CorpNet",
+                uid="r-dom-1",
+                name="CorpRule1",
+                position=1,
+            ),
+        ],
+    )
+    unexpanded = number_layer_rulebase(snap, "l-global", expand_inline_layers=True, expand_placeholders=False)
+    assert [r.uid for r in unexpanded.flat_rules] == ["r-ph-inline"]
+    assert unexpanded.flat_rules[0].children == []
+
+    # 2. Pager strips inline-layer references from place-holder rules so inline_layer_uid/name stay None
+    class _PhPagerApi:
+        async def api_call(self, *_a: Any, **_kw: Any) -> ApiCallResult:
+            return ApiCallResult(
+                success=True,
+                data={
+                    "uid": "l-global",
+                    "name": "Global",
+                    "total": 1,
+                    "to": 1,
+                    "rulebase": [
+                        {
+                            "uid": "r-ph-1",
+                            "name": "DomainPlaceholder",
+                            "type": "place-holder",
+                            "inline-layer": {"uid": "l-dom", "name": "CorpNet"},
+                        }
+                    ],
+                },
+            )
+
+    paged = await fetch_paged_rulebase(
+        _PhPagerApi(),  # type: ignore[arg-type]
+        "mds1",
+        "Corp",
+        rulebase_type="access",
+        layer_uid="l-global",
+        layer_name="Global",
+    )
+    assert len(paged.access_rules) == 1
+    assert paged.access_rules[0].inline_layer_uid is None
+    assert paged.access_rules[0].inline_layer_name is None

@@ -147,6 +147,10 @@ class WarmupStatusEntry(BaseModel):
     def model_post_init(self, __context: Any) -> None:
         self.started_at = to_naive_utc(self.started_at) or utc_now()
         self.completed_at = to_naive_utc(self.completed_at)
+        if self.error is not None:
+            self.error = redact_sid(self.error)
+        if self.failed_domains:
+            self.failed_domains = {k: redact_sid(str(v)) for k, v in self.failed_domains.items()}
 
 
 _LOG_SERVER_TYPES: frozenset[str] = frozenset(

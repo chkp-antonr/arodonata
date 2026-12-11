@@ -437,6 +437,12 @@ def handle_show_changes(
                     status_code=404,
                 )
     else:
+        if binding is not None and binding.domain not in ("System Data", dom_name):
+            return cp_error(
+                "generic_err_object_not_found",
+                f"Domain [{dom_name}] not found or out of session scope",
+                status_code=404,
+            )
         pub_list = mock._published_deltas.get(dom_name, [])
         in_range = not bool(from_uid)
         for p_delta in pub_list:

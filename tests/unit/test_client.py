@@ -17,6 +17,7 @@ from arodonata.adapters.storage import DatabaseManager
 from arodonata.core.config import ArodonataSettings
 from arodonata.core.context import AuthContext, get_auth_context
 from arodonata.core.models.common import ApiCallResult, ApiQueryResult
+from arodonata.core.models.domains import RefreshOutcome
 from arodonata.core.models.rulebase import (
     AccessRuleEntry,
     DomainRulebaseSnapshot,
@@ -1337,3 +1338,102 @@ async def test_client_close_nested_cleanup_and_prestep_cancelled_warmup_status(
     with pytest.raises(RuntimeError, match="api close boom"):
         await client.close(logout=False)
     assert calls == ["warmup", "api:False", "db"]
+
+
+@pytest.mark.spec("SCN-CLIENT-025-1")
+@pytest.mark.asyncio
+async def test_domain_discovery_and_warmup_scrub_known_sids_everywhere(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-CLIENT-025-1 (DA-030): Domain discovery, WarmupStatusEntry, and transport scrub known_sids."""
+    from unittest.mock import AsyncMock
+
+    from arodonata.adapters.checkpoint.transport import _parse_cp_json_response
+    from arodonata.core.models.domains import DomainSyncState, WarmupStatusEntry
+    from arodonata.core.services._domain_discovery import discover_mds_domains
+
+    bare_sid = "custom_bare_sid_token_8899"
+
+    # 1. _parse_cp_json_response scrubs bare known_sids
+    parsed = _parse_cp_json_response(
+        500,
+        f'{{"code": "generic_err", "message": "failed for {bare_sid}"}}'.encode(),
+        known_sids=[bare_sid],
+    )
+    assert bare_sid not in (parsed.error_message or "")
+
+    # 2. WarmupStatusEntry model_post_init scrubs error & failed_domains
+    ws_entry = WarmupStatusEntry(
+        mgmt_name="mds1",
+        status="failed",
+        error=f"boom sid={bare_sid}",
+        failed_domains={"mds1:DomA": f"err x-chkp-sid={bare_sid}"},
+    )
+    assert bare_sid not in (ws_entry.error or "")
+    assert bare_sid not in ws_entry.failed_domains["mds1:DomA"]
+
+    # 3. discover_mds_domains & CacheWarmupCoordinator scrub known_sids before storing status
+    async def _fail_exec(_cmd: str, _payload: dict[str, Any]) -> ApiCallResult:
+        raise RuntimeError(f"socket dropped with {bare_sid}")
+
+    disc = await discover_mds_domains(
+        "mds1",
+        _fail_exec,
+        existing_domains=[],
+        known_sids=[bare_sid],
+    )
+    assert bare_sid not in (disc.res.error_message or "")
+
+    monkeypatch.setenv("ARODONATA_LAB", "1")
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        tls_trust="lab-memory",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'warmup_redact.db'}",
+    )
+    async with ArodonataClient(settings) as client:
+        await client.cache.upsert_sync_state(
+            DomainSyncState(mgmt_name="mds1", domain_name="DomA", scope="objects", item_type="*", status="ok")
+        )
+        monkeypatch.setattr(client, "list_known_sids", AsyncMock(return_value=[bare_sid]))
+
+        async def _boom_refresh(**_kw: Any) -> RefreshOutcome:
+            raise RuntimeError(f"warmup failed token={bare_sid}")
+
+        t = client._warmup.start_object_cache_warmup(
+            mgmt_name="mds1",
+            domains=["DomA"],
+            refresh_objects_fn=_boom_refresh,
+            refresh_services_fn=_boom_refresh,
+        )
+        await t
+        st = client.get_warmup_status("mds1")
+        assert len(st) == 1
+        assert bare_sid not in (st[0].error or "")
+        assert all(bare_sid not in v for v in st[0].failed_domains.values())
+
+
+@pytest.mark.spec("SCN-CLIENT-025-2")
+def test_canonical_port_inventories_and_readme_extras_alignment() -> None:
+    """SCN-CLIENT-025-2 (DA-041, DA-044, DA-045): Canonical port inventories and README extras stay in sync."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    for rel in (
+        "src/arodonata/core/ports/__init__.py",
+        "openspec/specs/client-and-facade/spec.md",
+        "openspec/config.yaml",
+        "AGENTS.md",
+    ):
+        txt = (root / rel).read_text(encoding="utf-8")
+        assert "GatewayTransportPort" in txt, rel
+        assert "SshHostKeyVerifier" in txt, rel
+
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert "14 OpenSpec" in readme
+    assert "crypto" in readme and "SSH" in readme
+
+    getting_started = (root / "docs/getting-started/index.md").read_text(encoding="utf-8")
+    assert "`crypto`" in getting_started and "`ssh`" in getting_started

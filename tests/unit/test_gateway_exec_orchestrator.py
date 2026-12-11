@@ -634,3 +634,448 @@ async def test_gateway_exec_orchestrator_error_and_auto_mode_branches() -> None:
     finally:
         await svc.close()
         await db.close()
+
+
+@pytest.mark.spec("SCN-GWEXEC-008-2")
+@pytest.mark.asyncio
+async def test_failed_gexec_malformed_bundle_adhoc_vs_and_single_vs_slicing_fail_closed() -> None:
+    """SCN-GWEXEC-008-2 (DA-002, DA-014): gexec rc, malformed bundles, ad-hoc VS failure, and single-VS slicing."""
+    from arodonata.core.errors import ValidationError
+    from arodonata.core.models.gateway_exec import GatewayCommand, GatewayCommandBundle
+    from arodonata.core.services.gateway_exec.compiler import GEXEC_END_MARKER, GEXEC_ERROR_PREFIX, GEXEC_START_MARKER
+    from arodonata.core.services.gateway_exec.orchestrator import CliPortGatewayTransport
+    from arodonata.core.services.gateway_exec.parser import parse_bundle_stdout
+
+    # 1. Non-zero gexec exit marker propagates via extract_gexec_error_rc and fails NodeExecutionResult closed
+    raw_gexec = (
+        "===ARODONATA_EXEC_BUNDLE_START===\n"
+        f"{GEXEC_START_MARKER}\n"
+        "[1_01] ===ARODONATA_VS_START vsid=0 name=VS0===\n"
+        "[1_01] ===ARODONATA_CMD_START chk===\n"
+        "[1_01] partial output\n"
+        "[1_01] ===ARODONATA_CMD_END chk rc=0===\n"
+        "[1_01] ===ARODONATA_VS_END===\n"
+        f"{GEXEC_ERROR_PREFIX}rc=7===\n"
+        f"{GEXEC_END_MARKER}\n"
+        "===ARODONATA_EXEC_BUNDLE_END===\n"
+    )
+    sgms = parse_bundle_stdout(raw_gexec)
+    assert sgms["1_01"].vs_results["0"].commands["chk"].exit_code == 0
+    raw_gexec_no_sgm = (
+        "===ARODONATA_EXEC_BUNDLE_START===\n"
+        f"{GEXEC_START_MARKER}\n"
+        f"{GEXEC_ERROR_PREFIX}rc=7===\n"
+        f"{GEXEC_END_MARKER}\n"
+        "===ARODONATA_EXEC_BUNDLE_END===\n"
+    )
+    assert parse_bundle_stdout(raw_gexec_no_sgm)["local"].success is False
+
+    # 2. Malformed bundle output (no markers) triggers bundle_output_malformed & fallback;
+    # Single-VS target slices only its VS even on multi-VS bundle
+    class _FallbackCpridApi:
+        def __init__(self) -> None:
+            self.run_script_calls = 0
+
+        async def api_call(self, _m: str, cmd: str, *_a: Any, **_kw: Any) -> ApiCallResult:
+            if cmd == "run-script":
+                self.run_script_calls += 1
+                multi_vs = (
+                    "===ARODONATA_EXEC_BUNDLE_START===\n"
+                    "===ARODONATA_SGM_START id=local===\n"
+                    "===ARODONATA_VS_START vsid=1 name=vs-a===\n"
+                    "===ARODONATA_CMD_START v===\n"
+                    "vs1-ok\n"
+                    "===ARODONATA_CMD_END v rc=0===\n"
+                    "===ARODONATA_VS_END===\n"
+                    "===ARODONATA_VS_START vsid=2 name=vs-b===\n"
+                    "===ARODONATA_CMD_START v===\n"
+                    "vs2-ok\n"
+                    "===ARODONATA_CMD_END v rc=0===\n"
+                    "===ARODONATA_VS_END===\n"
+                    "===ARODONATA_SGM_END id=local===\n"
+                    "===ARODONATA_EXEC_BUNDLE_END===\n"
+                )
+                return ApiCallResult(
+                    success=True,
+                    data={"tasks": [{"status": "succeeded", "task-details": [{"responseMessage": multi_vs}]}]},
+                )
+            return ApiCallResult(success=True, data={})
+
+        async def api_query(self, *_a: Any, **_kw: Any) -> ApiQueryResult:
+            return ApiQueryResult(success=True, objects=[])
+
+        async def create_dedicated_session(self, *_a: Any, **_kw: Any) -> tuple[str, str]:
+            return "sid-gw2", "10.0.0.1"
+
+        async def logout_sid(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        async def close(self, *, logout: bool | None = None) -> None:
+            _ = logout
+
+    class _BadMarkerSshCli:
+        def __init__(self, payload: str = "garbled non-bundle stdout") -> None:
+            self._payload = payload
+
+        async def execute_command(
+            self, target: GatewayCliTarget, script: str, *, timeout: float = 30.0
+        ) -> GatewayCliResult:
+            _ = (target, script, timeout)
+            return GatewayCliResult(success=True, stdout=self._payload, executor="ssh")
+
+    db2 = DatabaseManager()
+    await db2.initialize()
+    try:
+        cache2 = SqlCacheAdapter(db2)
+        lock2 = SqlLockAdapter(db2)
+        settings2 = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k", cprid_script_mode="inline")
+        api2 = _FallbackCpridApi()
+        dom2 = DomainService(settings=settings2, api=api2, cache=cache2, lock_port=lock2)
+        coord2 = DomainSyncCoordinator(settings=settings2, api=api2, cache=cache2, lock_port=lock2, domain_service=dom2)
+        asset2 = AssetRefreshService(settings=settings2, api=api2, cache=cache2, coordinator=coord2)
+        svc = GatewayExecutionService(
+            settings=settings2,
+            api=api2,
+            cache=cache2,
+            asset_service=asset2,
+            transports=[CliPortGatewayTransport(_BadMarkerSshCli())],
+        )
+        await cache2.replace_domain_assets(
+            "mds1",
+            "DomA",
+            [
+                Asset.from_cp_dict(
+                    "mds1", "DomA", {"uid": "u-vs1", "name": "vs-a", "type": "CpmiVsNetobj", "ipv4-address": "10.0.0.2"}
+                ).model_copy(update={"raw_data": {"vsid": 1}}),
+            ],
+        )
+        out = await svc.collect_gateway_commands(
+            GatewayCommandBundle(name="v-chk", commands={"v": GatewayCommand(command="echo vs1-ok")}),
+            mgmt_name="mds1",
+            domains=["DomA"],
+            fallback=True,
+        )
+        assert api2.run_script_calls == 1
+        assert out.succeeded_targets == 1
+        assert "1" in out.nodes[0].sgms["local"].vs_results
+        assert "2" not in out.nodes[0].sgms["local"].vs_results
+        assert list(out.nodes[0].sgms["local"].vs_results["1"].commands.keys()) == ["v"]
+        assert "vs1-ok" in out.nodes[0].sgms["local"].vs_results["1"].commands["v"].stdout
+
+        # Verify non-zero gexec rc causes NodeExecutionResult fail-closed with exit_code=7
+        svc_gexec = GatewayExecutionService(
+            settings=settings2,
+            api=api2,
+            cache=cache2,
+            asset_service=asset2,
+            transports=[CliPortGatewayTransport(_BadMarkerSshCli(raw_gexec))],
+        )
+        gexec_out = await svc_gexec.collect_gateway_commands(
+            GatewayCommandBundle(name="chk-gexec", commands={"chk": GatewayCommand(command="echo hi")}),
+            mgmt_name="mds1",
+            domains=["DomA"],
+            fallback=False,
+        )
+        assert gexec_out.nodes[0].success is False
+        assert gexec_out.nodes[0].exit_code == 7
+
+        # Also validate run_gateway_script rejects unsafe vs_scope with ValidationError
+        with pytest.raises(ValidationError):
+            await svc.run_gateway_script(
+                "echo ok", raw_targets=["10.0.0.50"], wrap_vs_context=True, vs_scope=["bad$(id)"]
+            )
+    finally:
+        if svc is not None:
+            await svc.close()
+        await db2.close()
+
+
+@pytest.mark.spec("SCN-GWEXEC-008-3")
+@pytest.mark.asyncio
+async def test_custom_transport_exception_isolates_per_target_while_identity_error_aborts() -> None:
+    """SCN-GWEXEC-008-3 (DA-009, DA-014): Custom GatewayTransportPort exceptions isolate per target and fall back."""
+    from arodonata.core.errors import UnknownServerCertificateError
+    from arodonata.core.models.gateway_exec import GatewayCommandBundle
+
+    class _ExplodingCustomTransport:
+        name = "custom-boom"
+
+        def __init__(self, *, raise_identity_on: str | None = None) -> None:
+            self._id_target = raise_identity_on
+
+        def supports_target(self, target: GatewayCliTarget) -> bool:
+            _ = target
+            return True
+
+        async def execute(
+            self,
+            target: GatewayCliTarget,
+            script: str,
+            *,
+            timeout: float = 30.0,
+            **kwargs: Any,
+        ) -> GatewayCliResult:
+            _ = (script, timeout, kwargs)
+            if self._id_target and target.gateway_name == self._id_target:
+                raise UnknownServerCertificateError("untrusted peer")
+            if target.gateway_name == "gw-1":
+                raise RuntimeError("transient custom transport failure")
+            return GatewayCliResult(
+                success=True,
+                executor="custom-boom",
+                stdout=(
+                    "===ARODONATA_EXEC_BUNDLE_START===\n"
+                    "===ARODONATA_VS_START vsid=0 name=VS0===\n"
+                    "===ARODONATA_SGM_START id=local===\n"
+                    "===ARODONATA_CMD_START v===\nok-gw2\n===ARODONATA_CMD_END v rc=0===\n"
+                    "===ARODONATA_SGM_END id=local===\n"
+                    "===ARODONATA_VS_END===\n"
+                    "===ARODONATA_EXEC_BUNDLE_END===\n"
+                ),
+            )
+
+        async def close(self) -> None:
+            return None
+
+    class _SecondaryOkTransport:
+        name = "secondary-ok"
+
+        def supports_target(self, target: GatewayCliTarget) -> bool:
+            _ = target
+            return True
+
+        async def execute(
+            self,
+            target: GatewayCliTarget,
+            script: str,
+            *,
+            timeout: float = 30.0,
+            **kwargs: Any,
+        ) -> GatewayCliResult:
+            _ = (target, script, timeout, kwargs)
+            return GatewayCliResult(
+                success=True,
+                executor="secondary-ok",
+                stdout=(
+                    "===ARODONATA_EXEC_BUNDLE_START===\n"
+                    "===ARODONATA_VS_START vsid=0 name=VS0===\n"
+                    "===ARODONATA_SGM_START id=local===\n"
+                    "===ARODONATA_CMD_START v===\nfallback-ok\n===ARODONATA_CMD_END v rc=0===\n"
+                    "===ARODONATA_SGM_END id=local===\n"
+                    "===ARODONATA_VS_END===\n"
+                    "===ARODONATA_EXEC_BUNDLE_END===\n"
+                ),
+            )
+
+        async def close(self) -> None:
+            return None
+
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+        api = _FakeExecApi()
+        dom = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+        coord = DomainSyncCoordinator(settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=dom)
+        asset = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+        await cache.replace_domain_assets(
+            "mds1",
+            "DomA",
+            [
+                Asset.from_cp_dict(
+                    "mds1", "DomA", {"uid": "u1", "name": "gw-1", "type": "simple-gateway", "ipv4-address": "10.0.0.11"}
+                ),
+                Asset.from_cp_dict(
+                    "mds1", "DomA", {"uid": "u2", "name": "gw-2", "type": "simple-gateway", "ipv4-address": "10.0.0.12"}
+                ),
+            ],
+        )
+
+        svc = GatewayExecutionService(
+            settings=settings,
+            api=api,
+            cache=cache,
+            asset_service=asset,
+            transports=[_ExplodingCustomTransport(), _SecondaryOkTransport()],
+        )
+        out = await svc.collect_gateway_commands(
+            GatewayCommandBundle(name="iso", commands={"v": "echo 1"}),
+            mgmt_name="mds1",
+            domains=["DomA"],
+            transports=["custom-boom", "secondary-ok"],
+            fallback=True,
+        )
+        assert out.succeeded_targets == 2
+        by_gw = {n.gateway_name: n for n in out.nodes}
+        assert by_gw["gw-1"].executor == "secondary-ok"
+        assert by_gw["gw-2"].executor == "custom-boom"
+
+        svc_id = GatewayExecutionService(
+            settings=settings,
+            api=api,
+            cache=cache,
+            asset_service=asset,
+            transports=[_ExplodingCustomTransport(raise_identity_on="gw-1"), _SecondaryOkTransport()],
+        )
+        with pytest.raises(UnknownServerCertificateError):
+            await svc_id.collect_gateway_commands(
+                GatewayCommandBundle(name="id-fail", commands={"v": "echo 1"}),
+                mgmt_name="mds1",
+                domains=["DomA"],
+                transports=["custom-boom", "secondary-ok"],
+                fallback=True,
+            )
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_vsx_node_coalescer_error_cancel_and_reclaim_paths() -> None:
+    """Cover VsxNodeCoalescer leader error/cancel propagation, follower identity propagation, and reclaim."""
+    from arodonata.core.errors import UnknownServerCertificateError
+    from arodonata.core.services.gateway_exec._coalescer import CoalescedFlightPayload, VsxNodeCoalescer
+
+    t1 = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="DomA",
+        gateway_uid="gw-1",
+        gateway_name="VS1",
+        gateway_type="vsx",
+        node_uid="chassis-1",
+        node_name="chassis-1",
+        vsid=1,
+        vs_name="VS1",
+    )
+    t2 = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="DomA",
+        gateway_uid="gw-2",
+        gateway_name="VS2",
+        gateway_type="vsx",
+        node_uid="chassis-1",
+        node_name="chassis-1",
+        vsid=2,
+        vs_name="VS2",
+    )
+
+    # 1. Leader RuntimeError -> waiting follower calls on_leader_error; reclaim spawns a fresh leader
+    coalescer: VsxNodeCoalescer[str] = VsxNodeCoalescer([t1, t2], cross_domain_ssh=True)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _fail_leader() -> CoalescedFlightPayload[str]:
+        started.set()
+        await release.wait()
+        raise RuntimeError("boom leader")
+
+    async def _ok_follower(p: CoalescedFlightPayload[str]) -> str:
+        return f"follow:{p.value}"
+
+    task_lead = asyncio.create_task(
+        coalescer.run_domain_cprid_flight(
+            t1,
+            leader_fn=_fail_leader,
+            follower_fn=_ok_follower,
+            on_leader_error=lambda exc: f"handled:{exc}",
+            reclaim_on_failed_future=True,
+        )
+    )
+    await started.wait()
+    task_follow = asyncio.create_task(
+        coalescer.run_domain_cprid_flight(
+            t2,
+            leader_fn=lambda: asyncio.sleep(
+                0, result=CoalescedFlightPayload(value="reclaimed", leader_domain_key="doma")
+            ),  # type: ignore[arg-type, return-value]
+            follower_fn=_ok_follower,
+            on_leader_error=lambda exc: f"handled:{exc}",
+            reclaim_on_failed_future=True,
+        )
+    )
+    await asyncio.sleep(0.01)
+    release.set()
+    with pytest.raises(RuntimeError, match="boom leader"):
+        await task_lead
+    assert await task_follow == "handled:boom leader"
+
+    reclaimed = await coalescer.run_domain_cprid_flight(
+        t1,
+        leader_fn=lambda: asyncio.sleep(
+            0, result=CoalescedFlightPayload(value="ok-reclaimed", leader_domain_key="doma")
+        ),  # type: ignore[arg-type, return-value]
+        follower_fn=_ok_follower,
+        on_leader_error=lambda exc: f"handled:{exc}",
+        reclaim_on_failed_future=True,
+    )
+    assert reclaimed == "ok-reclaimed"
+
+    # 2. ServerIdentityError propagates through follower; leader CancelledError converts to on_leader_error
+    coalescer_id: VsxNodeCoalescer[str] = VsxNodeCoalescer([t1, t2], cross_domain_ssh=True)
+    id_started = asyncio.Event()
+    id_release = asyncio.Event()
+
+    async def _id_leader() -> CoalescedFlightPayload[str]:
+        id_started.set()
+        await id_release.wait()
+        raise UnknownServerCertificateError("bad host key")
+
+    t_lead_id = asyncio.create_task(
+        coalescer_id.run_ssh_flight(
+            t1,
+            leader_fn=_id_leader,
+            follower_fn=_ok_follower,
+            cprid_fallback_fn=lambda: asyncio.sleep(0, result="fb"),  # type: ignore[arg-type, return-value]
+            on_leader_error=lambda exc: f"err:{exc}",
+        )
+    )
+    await id_started.wait()
+    t_follow_id = asyncio.create_task(
+        coalescer_id.run_ssh_flight(
+            t2,
+            leader_fn=_id_leader,
+            follower_fn=_ok_follower,
+            cprid_fallback_fn=lambda: asyncio.sleep(0, result="fb"),  # type: ignore[arg-type, return-value]
+            on_leader_error=lambda exc: f"err:{exc}",
+        )
+    )
+    await asyncio.sleep(0.01)
+    id_release.set()
+    with pytest.raises(UnknownServerCertificateError):
+        await t_lead_id
+    with pytest.raises(UnknownServerCertificateError):
+        await t_follow_id
+
+    coalescer_cancel: VsxNodeCoalescer[str] = VsxNodeCoalescer([t1, t2], cross_domain_ssh=True)
+    c_started = asyncio.Event()
+
+    async def _cancel_leader() -> CoalescedFlightPayload[str]:
+        c_started.set()
+        await asyncio.sleep(10)
+        return CoalescedFlightPayload(value="never", leader_domain_key="doma")
+
+    t_lead_c = asyncio.create_task(
+        coalescer_cancel.run_ssh_flight(
+            t1,
+            leader_fn=_cancel_leader,
+            follower_fn=_ok_follower,
+            cprid_fallback_fn=lambda: asyncio.sleep(0, result="fb"),  # type: ignore[arg-type, return-value]
+            on_leader_error=lambda exc: f"err:{exc}",
+        )
+    )
+    await c_started.wait()
+    t_follow_c = asyncio.create_task(
+        coalescer_cancel.run_ssh_flight(
+            t2,
+            leader_fn=_cancel_leader,
+            follower_fn=_ok_follower,
+            cprid_fallback_fn=lambda: asyncio.sleep(0, result="fb"),  # type: ignore[arg-type, return-value]
+            on_leader_error=lambda exc: f"err:{exc}",
+        )
+    )
+    await asyncio.sleep(0.01)
+    t_lead_c.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_lead_c
+    assert "cancelled" in await t_follow_c

@@ -127,26 +127,26 @@ def handle_run_script(
                 custom_stdout = mock._cli_mock.render_exec_bundle_stdout(node_name, inline_script)
             else:
                 m_vsid = VSID_SCRIPT_RE.search(inline_script)
-            m_vs_name = VS_NAME_SCRIPT_RE.search(inline_script)
-            if m_vsid is not None:
-                vsid = int(m_vsid.group(1))
-                if 'vsenv "$vsid"' not in inline_script or "CTX%05d" not in inline_script:
-                    script_error = f"_vs_error=vsenv_{vsid}_missing_guard"
-            elif m_vs_name is not None:
-                vs_name_val = m_vs_name.group(1)
-                if (
-                    "vsx stat -l" not in inline_script
-                    or 'vsenv "$vsid"' not in inline_script
-                    or "CTX%05d" not in inline_script
-                ):
-                    script_error = f"_vs_error=vsx_stat_missing_guard:{vs_name_val}"
-                else:
-                    resolved = mock._cli_mock.resolve_vsid_from_stat(node_name, vs_name_val)
-                    if resolved is None:
-                        script_error = f"_vs_error=vs_not_found:{vs_name_val}"
+                m_vs_name = VS_NAME_SCRIPT_RE.search(inline_script)
+                if m_vsid is not None:
+                    vsid = int(m_vsid.group(1))
+                    if 'vsenv "$vsid"' not in inline_script or "CTX%05d" not in inline_script:
+                        script_error = f"_vs_error=vsenv_{vsid}_missing_guard"
+                elif m_vs_name is not None:
+                    vs_name_val = m_vs_name.group(1)
+                    if (
+                        "vsx stat -l" not in inline_script
+                        or 'vsenv "$vsid"' not in inline_script
+                        or "CTX%05d" not in inline_script
+                    ):
+                        script_error = f"_vs_error=vsx_stat_missing_guard:{vs_name_val}"
                     else:
-                        vsid = resolved
-                        prepend_resolved = True
+                        resolved = mock._cli_mock.resolve_vsid_from_stat(node_name, vs_name_val)
+                        if resolved is None:
+                            script_error = f"_vs_error=vs_not_found:{vs_name_val}"
+                        else:
+                            vsid = resolved
+                            prepend_resolved = True
         else:
             assert repo_script is not None
             repo_body = str(repo_script.get("script-body") or "")

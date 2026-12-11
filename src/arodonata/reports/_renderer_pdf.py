@@ -37,16 +37,15 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-from arodonata.core.errors import redact_sid, sanitize_mapping
+from arodonata.core.errors import redact_sid
 from arodonata.reports._renderer_formatting import (
     _CellFormatter,
     _esc_pdf,
     _format_dt_utc,
     _make_pdf_formatter,
-    _render_enabled_cell,
-    _render_list_cell,
-    _render_nat_rule_cells,
+    _prepare_report_header,
     _render_object_details,
+    _render_rule_row_cells,
     _render_scalar_cell,
     render_safe_inline_markdown_pdf,
 )
@@ -87,6 +86,7 @@ _ASCII_TRANSLITERATIONS: tuple[tuple[str, str], ...] = (
     ("✗", "NO"),
     ("▾", ">"),
     ("●", "*"),
+    ("•", "-"),
     ("—", "-"),
     ("–", "-"),
     ("…", "..."),
@@ -524,18 +524,11 @@ def _build_rule_changes_flowables(
         ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
     ]
 
-    diff_fields_by_rule: dict[str, set[str]] = {
-        rc.uid: {d.field_name.lower() for d in rc.field_diffs} for rc in s.rule_changes
-    }
     last_section_key: tuple[str, str, str] | None = None
     arrow = "→" if fonts.unicode_symbols else "->"
     caret = "▾" if fonts.unicode_symbols else ">"
 
     for rc in s.rule_changes:
-        changed_f = diff_fields_by_rule[rc.uid]
-        diffs_map: dict[str, FieldDiff] = (
-            {d.field_name.strip().lower(): d for d in rc.field_diffs} if rc.operation == "modified" else {}
-        )
         layer_label = rc.layer_name or rc.package_name or rc.layer_uid or "Policy"
         section_key = (layer_label, rc.section_name or "", rc.section_range or "")
         if section_key != last_section_key:
@@ -555,37 +548,27 @@ def _build_rule_changes_flowables(
                     ("BACKGROUND", (0, sec_idx), (9, sec_idx), _COLOR_SECTION_BG),
                     ("LINEABOVE", (0, sec_idx), (9, sec_idx), 0.75, _COLOR_SECTION_BORDER),
                     ("LINEBELOW", (0, sec_idx), (9, sec_idx), 0.75, _COLOR_SECTION_BORDER),
-                    ("NOSPLIT", (0, sec_idx), (9, sec_idx + 1)),
                 ]
             )
             last_section_key = section_key
 
-        en_cell, en_ann = _render_enabled_cell(rc.enabled, diffs_map.get("enabled"), pdf_fmt)
-        if rc.rulebase_type == "nat":
-            src_str, src_ann, dst_str, dst_ann, svc_str, svc_ann, act_str, act_ann = _render_nat_rule_cells(
-                rc, diffs_map, pdf_fmt, arrow=arrow
-            )
-        else:
-            src_str, src_ann = _render_list_cell(
-                rc.source, diffs_map.get("source"), pdf_fmt, empty_fallback="Any", negate=rc.source_negate
-            )
-            dst_str, dst_ann = _render_list_cell(
-                rc.destination,
-                diffs_map.get("destination"),
-                pdf_fmt,
-                empty_fallback="Any",
-                negate=rc.destination_negate,
-            )
-            svc_str, svc_ann = _render_list_cell(
-                rc.service, diffs_map.get("service"), pdf_fmt, empty_fallback="Any", negate=rc.service_negate
-            )
-            act_str, act_ann = _render_action_cell_pdf(
-                rc.action or "", diffs_map.get("action"), pdf_fmt, unicode_symbols=fonts.unicode_symbols
-            )
-
-        track_str, track_ann = _render_scalar_cell(rc.track or "", diffs_map.get("track"), pdf_fmt)
-        name_str, name_ann = _render_scalar_cell(rc.name, diffs_map.get("name"), pdf_fmt)
-        comments_str, comments_ann = _render_scalar_cell(rc.comments, diffs_map.get("comments"), pdf_fmt)
+        cells = _render_rule_row_cells(
+            rc,
+            pdf_fmt,
+            nat_arrow=arrow,
+            render_action=lambda val, diff: _render_action_cell_pdf(
+                val, diff, pdf_fmt, unicode_symbols=fonts.unicode_symbols
+            ),
+        )
+        changed_f = cells.changed_f
+        en_cell, en_ann = cells.en_cell, cells.en_ann
+        src_str, src_ann = cells.src_str, cells.src_ann
+        dst_str, dst_ann = cells.dst_str, cells.dst_ann
+        svc_str, svc_ann = cells.svc_str, cells.svc_ann
+        act_str, act_ann = cells.act_str, cells.act_ann
+        track_str, track_ann = cells.track_str, cells.track_ann
+        name_str, name_ann = cells.name_str, cells.name_ann
+        comments_str, comments_ann = cells.comments_str, cells.comments_ann
 
         def _hl(cell_xml: str, is_annotated: bool, *field_names: str, _cf: set[str] = changed_f) -> str:
             if not is_annotated and any(fn in _cf for fn in field_names):
@@ -739,7 +722,12 @@ def _render_session_flowables(
     out.append(Spacer(1, 4))
 
     if s.rule_changes and s.numbering_basis:
-        banner_tbl = Table([[_p(_esc_pdf(s.numbering_basis), styles.banner, fonts)]], colWidths=[_USABLE_WIDTH])
+        banner_tbl = Table(
+            [[_p(_esc_pdf(s.numbering_basis), styles.banner, fonts)]],
+            colWidths=[_USABLE_WIDTH],
+            splitByRow=1,
+            splitInRow=1,
+        )
         banner_tbl.setStyle(
             TableStyle(
                 [
@@ -773,10 +761,7 @@ def _render_pdf_document(
     styles = _build_styles(fonts)
     pdf_fmt = _make_pdf_formatter(unicode_symbols=fonts.unicode_symbols)
 
-    eff_title_raw = redact_sid(options.title if options.title else report.title)
-    raw_headers = dict(report.header_fields)
-    raw_headers.update(options.header_fields)
-    eff_headers = sanitize_mapping(raw_headers)
+    eff_title_raw, eff_headers = _prepare_report_header(report, options)
 
     story: list[Flowable] = [_p(render_safe_inline_markdown_pdf(eff_title_raw, mono_font=fonts.mono), styles.h1, fonts)]
 
@@ -797,7 +782,7 @@ def _render_pdf_document(
         while len(chunk) < cols:
             chunk.append(_p("", styles.meta, fonts))
         meta_rows.append(chunk)
-    meta_tbl = Table(meta_rows, colWidths=[_USABLE_WIDTH / cols] * cols)
+    meta_tbl = Table(meta_rows, colWidths=[_USABLE_WIDTH / cols] * cols, splitByRow=1, splitInRow=1)
     meta_tbl.setStyle(
         TableStyle(
             [
@@ -815,12 +800,12 @@ def _render_pdf_document(
     story.append(Spacer(1, 8))
 
     if options.include_warnings and report.warnings:
-        warn_lines = ["<b>Warnings</b>"]
+        warn_rows: list[list[Paragraph]] = [[_p("<b>Warnings</b>", styles.warning, fonts)]]
         for w in report.warnings:
             ctx_bits = [b for b in (w.mgmt_name, w.domain, w.session_uid) if b]
             prefix = f"[{_esc_pdf(':'.join(ctx_bits))}] " if ctx_bits else ""
-            warn_lines.append(f"• <b>{_esc_pdf(w.code)}</b>: {prefix}{_esc_pdf(w.message)}")
-        warn_tbl = Table([[_p("<br/>".join(warn_lines), styles.warning, fonts)]], colWidths=[_USABLE_WIDTH])
+            warn_rows.append([_p(f"• <b>{_esc_pdf(w.code)}</b>: {prefix}{_esc_pdf(w.message)}", styles.warning, fonts)])
+        warn_tbl = Table(warn_rows, colWidths=[_USABLE_WIDTH], splitByRow=1, splitInRow=1)
         warn_tbl.setStyle(
             TableStyle(
                 [
@@ -828,8 +813,10 @@ def _render_pdf_document(
                     ("LINEBEFORE", (0, 0), (0, -1), 3, _COLOR_WARN_BORDER),
                     ("LEFTPADDING", (0, 0), (-1, -1), 8),
                     ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                    ("TOPPADDING", (0, 0), (-1, -1), 5),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                    ("TOPPADDING", (0, 0), (-1, -1), 2),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+                    ("TOPPADDING", (0, 0), (-1, 0), 5),
+                    ("BOTTOMPADDING", (0, -1), (-1, -1), 5),
                 ]
             )
         )

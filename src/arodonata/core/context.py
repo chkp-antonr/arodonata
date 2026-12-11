@@ -602,6 +602,39 @@ async def shielded_best_effort[T](
         return None
 
 
+async def _discard_write_session_best_effort(
+    ws: WriteSession,
+    api_call_fn: Callable[..., Awaitable[ApiCallResult]],
+    *,
+    domain: str | None,
+    label: str,
+) -> None:
+    """Invoke `discard` under `shielded_best_effort`, setting `ws.discarded` only on confirmed success."""
+    known = [ws.sid] if ws.sid else None
+    res = await shielded_best_effort(
+        api_call_fn(
+            ws.mgmt_name,
+            "discard",
+            {},
+            domain=domain,
+            sid=ws.sid,
+            server_ip=ws.server_ip,
+        ),
+        label=label,
+        known_sids=known,
+    )
+    if res is not None and res.success:
+        ws.discarded = True
+    elif res is not None:
+        detail = redact_sid(res.error_message or f"status={res.status_code}", known_sids=known)
+        logger.warning(
+            f"{label} failed on '{ws.mgmt_name}:{ws.domain_name}': {detail}",
+            mgmt_name=ws.mgmt_name,
+            domain=ws.domain_name,
+            error_code=res.error_code,
+        )
+
+
 @asynccontextmanager
 async def run_write_session_lifecycle(
     ws: WriteSession,
@@ -615,23 +648,19 @@ async def run_write_session_lifecycle(
     """Bind `ws` to `contextvars`, auto-discard on error, auto-publish on clean exit, and always log out."""
     mgmt_name = ws.mgmt_name
     dom_key = ws.domain_name
+    known = [ws.sid] if ws.sid else None
     try:
         with write_session_context(ws):
             try:
                 yield ws
             except BaseException:
                 if not ws.discarded and not ws.published:
-                    await shielded_best_effort(
-                        api_call_fn(
-                            mgmt_name,
-                            "discard",
-                            {},
-                            domain=domain,
-                            sid=ws.sid,
-                            server_ip=ws.server_ip,
-                        )
+                    await _discard_write_session_best_effort(
+                        ws,
+                        api_call_fn,
+                        domain=domain,
+                        label="write_session.discard_on_error",
                     )
-                    ws.discarded = True
                     ws.overlay.clear()
                 raise
 
@@ -651,36 +680,26 @@ async def run_write_session_lifecycle(
                         isinstance(pub_exc, TransportError) and not pub_exc.request_sent
                     )
                     if should_discard and not ws.discarded and not ws.published:
-                        await shielded_best_effort(
-                            api_call_fn(
-                                mgmt_name,
-                                "discard",
-                                {},
-                                domain=domain,
-                                sid=ws.sid,
-                                server_ip=ws.server_ip,
-                            )
+                        await _discard_write_session_best_effort(
+                            ws,
+                            api_call_fn,
+                            domain=domain,
+                            label="write_session.discard_on_publish_abort",
                         )
-                        ws.discarded = True
                         ws.overlay.clear()
                     raise
                 if not pub_res.success:
-                    await shielded_best_effort(
-                        api_call_fn(
-                            mgmt_name,
-                            "discard",
-                            {},
-                            domain=domain,
-                            sid=ws.sid,
-                            server_ip=ws.server_ip,
-                        )
+                    await _discard_write_session_best_effort(
+                        ws,
+                        api_call_fn,
+                        domain=domain,
+                        label="write_session.discard_on_publish_failure",
                     )
-                    ws.discarded = True
                     ws.overlay.clear()
                     raise SessionError(
                         f"Failed to publish WriteSession on {mgmt_name!r} ({dom_key!r}): "
                         f"{pub_res.error_message or 'publish failed'}",
-                        known_sids=[ws.sid],
+                        known_sids=known,
                     )
                 ws.published = True
                 ws.overlay.clear()
@@ -688,7 +707,11 @@ async def run_write_session_lifecycle(
                     on_domain_invalidated(mgmt_name, domain)
     finally:
         ws.overlay.clear()
-        await shielded_best_effort(logout_fn(mgmt_name, ws.sid, server_ip=ws.server_ip))
+        await shielded_best_effort(
+            logout_fn(mgmt_name, ws.sid, server_ip=ws.server_ip),
+            label="write_session.logout",
+            known_sids=known,
+        )
 
 
 @asynccontextmanager

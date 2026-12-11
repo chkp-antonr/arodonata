@@ -234,6 +234,7 @@ class ApplyReport(BaseModel):
     published_sessions: dict[str, str] = Field(default_factory=dict)
     staged_sessions: list[StagedSessionInfo] = Field(default_factory=list)
     stale_domains: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     retry_passes: int = 0
     retry_reports: list[ApplyReport] = Field(default_factory=list)
 

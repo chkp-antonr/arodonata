@@ -496,7 +496,7 @@ class _HybridStateReaderBase:
             return None
         virt = virt_map.get(f"uid:{uid}")
         if virt is not None:
-            return virt
+            return virt if virt.type == entity_type else None
 
         global_dom_key = (mgmt_name, "Global")
         global_del_set = deleted_store.get(global_dom_key, set())

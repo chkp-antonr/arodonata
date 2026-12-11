@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 
@@ -137,9 +138,11 @@ async def handle_invalid_credentials(
     settings: ArodonataSettings,
     auth_provider: AuthProvider | None,
     evicted_identities: set[tuple[str, str]],
+    evict_sid_fn: Callable[..., Awaitable[bool]] | None = None,
 ) -> None:
     """Evict cached SID and credentials, notify `AuthProvider`, and raise `InvalidCredentialsError`."""
-    await cache.evict_sid(mgmt_name, dom_key, auth_identity=auth.identity_key)
+    evictor = evict_sid_fn or cache.evict_sid
+    await evictor(mgmt_name, dom_key, auth_identity=auth.identity_key)
     if settings.auth_mode == "dynamic" or get_auth_context() is not None or auth_provider is not None:
         evicted_identities.add((mgmt_name, auth.identity_key))
 

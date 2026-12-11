@@ -237,6 +237,15 @@ class ControlCacheMixin(SqlCacheBase):
                 for entry in entries
             ]
 
+    async def list_sid_server_ips(self, mgmt_name: str | None = None) -> list[str]:
+        """List non-empty cached `server_ip` values without decrypting encrypted SID tokens."""
+        async with self._db.session() as session:
+            stmt = select(col(SIDCacheRecord.server_ip))
+            if mgmt_name is not None:
+                stmt = stmt.where(col(SIDCacheRecord.mgmt_name) == mgmt_name)
+            rows = (await session.execute(stmt)).scalars().all()
+            return [ip for ip in rows if isinstance(ip, str) and ip.strip()]
+
     @traced
     async def get_sync_state(
         self,

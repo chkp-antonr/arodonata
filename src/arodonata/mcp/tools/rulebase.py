@@ -330,14 +330,16 @@ def register_rulebase_tools(
             elif not non_global and len(known_domains) == 1:
                 target_domain = known_domains[0].name
             elif len(non_global) > 1:
-                rollback_active_quota_if_needed()
+                if not live_domain_refresh:
+                    rollback_active_quota_if_needed(live_only=True)
                 raise ToolFailure(
                     f"Multiple domains found on {eff_mgmt!r} ({', '.join(non_global[:5])}). "
                     "Specify `domain` when listing the rulebase catalog without `package` or `layer`.",
                     mgmt_name=eff_mgmt,
                 )
             else:
-                rollback_active_quota_if_needed()
+                if not live_domain_refresh:
+                    rollback_active_quota_if_needed(live_only=True)
                 raise ToolFailure(
                     f"No domains found on {eff_mgmt!r}. Specify `domain` explicitly for `show_rulebase`.",
                     mgmt_name=eff_mgmt,

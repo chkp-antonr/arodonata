@@ -432,6 +432,9 @@ class AssetRefreshService:
             mgmt_name=mgmt_name,
             domain_name=domain,
             types=expanded_types,
+            roles=sorted(role_set) if role_set is not None else None,
+            platforms=sorted(platform_set) if platform_set is not None else None,
+            exclude_global=(not include_global and domain is None),
             limit=limit,
         )
         if expanded_types is not None:

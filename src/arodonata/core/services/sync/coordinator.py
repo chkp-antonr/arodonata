@@ -95,7 +95,7 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
 
     async def _collect_known_sids(self, mgmt_name: str | None = None) -> list[str]:
         """Collect active cached SIDs from `arodonata_sid_cache` for strict error redaction (`W22`)."""
-        return await collect_known_sids(self._cache, mgmt_name=mgmt_name)
+        return await collect_known_sids(self._cache, mgmt_name=mgmt_name, api=self._api)
 
     def invalidate_domain(self, mgmt_name: str, domain_name: str | None = None) -> None:
         """Invalidate freshness memo for `(mgmt_name, domain_name)` (or all domains on `mgmt_name` if None)."""

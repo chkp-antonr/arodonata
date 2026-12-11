@@ -1036,6 +1036,18 @@
           "default": false,
           "description": "When true with delete, verify where-used before deleting and block if active references remain."
         },
+        "ignore_warnings": {
+          "type": "boolean"
+        },
+        "ignore-warnings": {
+          "type": "boolean"
+        },
+        "set_if_exists": {
+          "type": "boolean"
+        },
+        "set-if-exists": {
+          "type": "boolean"
+        },
         "depends_on": {
           "type": "array",
           "items": {
@@ -1085,6 +1097,25 @@
               "minLength": 1
             }
           }
+        }
+      ]
+    },
+    "RuleListCell": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "$ref": "#/definitions/IncrementalListDelta"
         }
       ]
     },
@@ -1172,61 +1203,13 @@
           "type": "string"
         },
         "source": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/RuleListCell"
         },
         "destination": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/RuleListCell"
         },
         "service": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/RuleListCell"
         },
         "source_negate": {
           "type": "boolean"
@@ -1250,42 +1233,10 @@
           "type": ["string", "object"]
         },
         "install_on": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/RuleListCell"
         },
         "install-on": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/RuleListCell"
         },
         "inline_layer": {
           "type": "string"
@@ -1294,80 +1245,16 @@
           "type": "string"
         },
         "protected_scope": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/RuleListCell"
         },
         "protected-scope": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/RuleListCell"
         },
         "site_category": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/RuleListCell"
         },
         "site-category": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/RuleListCell"
         },
         "certificate": {
           "type": "string"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import Column, Integer, MetaData, String, Table, inspect, select, text
@@ -1623,3 +1624,60 @@ async def test_scn_topo_032_1_portable_128bit_ipv6_persistence() -> None:
             assert excl_rec.ip_first_hex < excl_rec.ip_last_hex
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-030-3")
+async def test_external_sqlite_listener_detach_and_cpobject_round_trip(tmp_path: Path) -> None:
+    """SCN-CACHE-030-3 (DA-013, DA-037): DatabaseManager.close() detaches its listener; CPObject metadata survives cache round-trip."""
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from arodonata.core.models.objects import CPObject
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'shared_ext.db'}")
+    sibling_calls = 0
+
+    def _sibling_listener(_conn: Any, _rec: Any) -> None:
+        nonlocal sibling_calls
+        sibling_calls += 1
+
+    event.listen(engine.sync_engine, "connect", _sibling_listener)
+    try:
+        db1 = DatabaseManager(engine=engine)
+        listener_ref = db1._sqlite_connect_listener
+        assert listener_ref is not None
+        assert event.contains(engine.sync_engine, "connect", listener_ref) is True
+        await db1.initialize()
+
+        cache = SqlCacheAdapter(db1)
+        direct_obj = CPObject(
+            id="mds1:DomA:app-1",
+            object_id="mds1:DomA:AppSite",
+            uid="app-1",
+            name="AppSite",
+            type="application-site",
+            mgmt_name="mds1",
+            domain_name="DomA",
+            primary_category="Social Networking",
+            additional_categories=["Custom_Cat"],
+            url_list=["https://example.test/api"],
+            urls_defined_as_regular_expression=True,
+            description="Custom app site",
+            groups=["AppGrp1"],
+        )
+        await cache.replace_domain_objects("mds1", "DomA", [direct_obj], types=["application-site"])
+        loaded = await cache.get_object_by_uid("mds1", "DomA", "app-1")
+        assert loaded is not None
+        assert loaded.primary_category == "Social Networking"
+        assert loaded.additional_categories == ["Custom_Cat"]
+        assert loaded.url_list == ["https://example.test/api"]
+        assert loaded.urls_defined_as_regular_expression is True
+        assert loaded.description == "Custom app site"
+        assert loaded.groups == ["AppGrp1"]
+
+        await db1.close()
+        assert db1._sqlite_connect_listener is None
+        assert event.contains(engine.sync_engine, "connect", listener_ref) is False
+        assert event.contains(engine.sync_engine, "connect", _sibling_listener) is True
+    finally:
+        await engine.dispose()

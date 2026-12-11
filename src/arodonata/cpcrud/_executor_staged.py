@@ -471,7 +471,11 @@ async def adopt_staged_session(
         return adopt_sid, adopt_ip, adopt_res
     finally:
         if not adopted:
-            await shielded_best_effort(api.logout_sid(mgmt_name, fresh_sid, server_ip=fresh_ip))
+            await shielded_best_effort(
+                api.logout_sid(mgmt_name, fresh_sid, server_ip=fresh_ip),
+                label="cpcrud_staged.logout_fresh_sid",
+                known_sids=[fresh_sid] if fresh_sid else known_sids,
+            )
 
 
 async def _register_staged_session(
@@ -485,6 +489,7 @@ async def _register_staged_session(
     staged_registry: OrderedDict[tuple[str, str, str], StagedSessionInfo],
     stamp: DomainStamp | None = None,
     owner_key: str = "",
+    cleaned_up_ref: list[bool] | None = None,
 ) -> tuple[str, str]:
     """Query `show-session` (retrying once) and register `StagedSessionInfo`, failing closed if `session_uid` is missing."""
     session_uid: str | None = (
@@ -522,7 +527,6 @@ async def _register_staged_session(
                 last_err = redact_sid(str(exc), known_sids=[ws.sid])
 
     if not session_uid:
-        ws.discarded = True
         untrackable = StagedSessionInfo(
             mgmt_name=mgmt_name,
             domain_name=dom_name,
@@ -533,6 +537,8 @@ async def _register_staged_session(
             owner_key=owner_key,
         )
         await _discard_and_logout_staged_info(api, untrackable)
+        if cleaned_up_ref is not None:
+            cleaned_up_ref.append(True)
         reason = redact_sid(last_err or "session_uid unavailable", known_sids=[ws.sid])
         raise SessionStateError(
             f"Failed to recover session_uid for staged CPCRUD session on {mgmt_name}:{dom_name}: {reason}"
@@ -560,8 +566,9 @@ async def _register_staged_session(
             staged_registry.pop(st_key, None)
             if staged_sessions and staged_sessions[-1] is staged_info:
                 staged_sessions.pop()
-            ws.discarded = True
             await _discard_and_logout_staged_info(api, staged_info)
+            if cleaned_up_ref is not None:
+                cleaned_up_ref.append(True)
             raise CacheError(
                 "Executor staged session registry is full (256 distinct single-session callers); "
                 "publish or discard an existing staged session before staging another."

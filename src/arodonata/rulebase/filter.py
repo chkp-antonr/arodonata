@@ -372,9 +372,13 @@ def _rule_ref_values(rule: NumberedRule, field: str) -> list[str]:
         if rule.translated_service:
             values.append(rule.translated_service.lower())
 
-    raw_val = rule.raw_data.get(field)
-    if isinstance(raw_val, list):
-        for item in raw_val:
+    raw_keys = [field]
+    if field in ("source", "destination", "service"):
+        raw_keys.extend((f"original-{field}", f"translated-{field}"))
+    for raw_key in raw_keys:
+        raw_val = rule.raw_data.get(raw_key)
+        raw_items = raw_val if isinstance(raw_val, list) else ([raw_val] if raw_val is not None else ())
+        for item in raw_items:
             if isinstance(item, str):
                 values.append(item.lower())
             elif isinstance(item, dict):
@@ -671,8 +675,17 @@ def rule_to_cpcrud_operation(
         op["translated-destination"] = normalize_nat_original_sentinel(trans_dst)
         op["translated-service"] = normalize_nat_original_sentinel(trans_svc)
     else:
-        eff_layer = layer or getattr(rule, "layer_name", "") or getattr(rule, "layer_uid", "")
-        op["layer"] = eff_layer or "Network"
+        eff_layer = next(
+            (
+                cand.strip()
+                for cand in (layer, getattr(rule, "layer_name", None), getattr(rule, "layer_uid", None))
+                if isinstance(cand, str) and cand.strip()
+            ),
+            "",
+        )
+        if not eff_layer:
+            raise ValidationError("Non-NAT rule CPCRUD export requires non-empty layer metadata.")
+        op["layer"] = eff_layer
         eff_pkg_opt = package or getattr(rule, "package_name", None)
         if eff_pkg_opt:
             op["package"] = eff_pkg_opt
@@ -744,14 +757,20 @@ def filter_numbered_rulebase(
         target_name = rulebase.package_name
         target_uid = rulebase.package_uid
         pkg_ctx: str | None = rulebase.package_name
+        layer_ctx: str | None = None
     else:
         target_name = rulebase.layer_name
         target_uid = rulebase.layer_uid
         pkg_ctx = rulebase.package_name
+        layer_ctx = (rulebase.layer_name or rulebase.layer_uid or "").strip() or None
 
     if output_format == "cpcrud":
         raw_items = [
-            rule_to_cpcrud_operation(r, package=pkg_ctx)
+            rule_to_cpcrud_operation(
+                r,
+                package=pkg_ctx,
+                layer=(getattr(r, "layer_name", None) or getattr(r, "layer_uid", None) or layer_ctx),
+            )
             for r in matched_rules
             if getattr(r, "rule_type", None) != "place-holder"
         ]

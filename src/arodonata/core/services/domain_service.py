@@ -443,7 +443,10 @@ class DomainService:
             host=default_host or mgmt_name,
         )
 
+        from arodonata.core.services.sync.probe import collect_known_sids
+
         existing_domains = await self._cache.get_domains(mgmt_name, include_global=True)
+        known_sids = await collect_known_sids(self._cache, mgmt_name, api=self._api) or None
 
         async def _exec_cmd(cmd: str, payload: dict[str, Any]) -> ApiCallResult:
             return await self._api.api_call(mgmt_name, cmd, payload, domain=None)
@@ -457,6 +460,7 @@ class DomainService:
             fallback_uid=True,
             need_mdss_for_global=False,
             now_fn=self._now,
+            known_sids=known_sids,
             log=logger,
         )
         res = discovery.res
@@ -472,9 +476,13 @@ class DomainService:
         # If show-domains succeeded with no objects, or failed because server is single-domain SmartCenter,
         # synthesize the default single-domain entry if no user domains were returned.
         if not discovered and not res.success and not is_single_domain:
-            err_summary = redact_sid(res.error_message or f"HTTP {res.status_code}")
+            post_known = await collect_known_sids(self._cache, mgmt_name, api=self._api) or known_sids
+            err_summary = redact_sid(res.error_message or f"HTTP {res.status_code}", known_sids=post_known)
             if fallback_failed_res is not None:
-                fb_summary = redact_sid(fallback_failed_res.error_message or f"HTTP {fallback_failed_res.status_code}")
+                fb_summary = redact_sid(
+                    fallback_failed_res.error_message or f"HTTP {fallback_failed_res.status_code}",
+                    known_sids=post_known,
+                )
                 err_summary = (
                     f"{err_summary} (standard fallback failed: "
                     f"{fallback_failed_res.error_code or fallback_failed_res.status_code} - {fb_summary})"

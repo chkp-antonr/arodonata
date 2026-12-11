@@ -522,3 +522,86 @@ async def test_real_asyncssh_server_enforces_host_key_verification_and_tofu_lock
     finally:
         server2.close()
         await server2.wait_closed()
+
+
+@pytest.mark.spec("SCN-GWEXEC-008-4")
+@pytest.mark.asyncio
+async def test_ssh_adapter_closed_state_trust_store_symlink_and_mode_hygiene(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-GWEXEC-008-4 (DA-022, DA-029): Closed adapter fails closed, key extract raises TrustStoreError, symlink/perms rejected."""
+    import os
+
+    from arodonata.core.errors import TrustStoreError
+
+    # 1. Symlinked known_hosts / lock path and unsafe directory permissions fail closed
+    unsafe_dir = tmp_path / "open_ssh_dir"
+    unsafe_dir.mkdir(mode=0o777)
+    os.chmod(unsafe_dir, 0o777)
+    kh_in_unsafe = unsafe_dir / "known_hosts"
+    adapter_unsafe = AsyncSshGatewayCliAdapter(
+        username="admin",
+        password="secret",
+        host_key_policy="tofu",
+        known_hosts_path=kh_in_unsafe,
+    )
+    target = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="DomA",
+        gateway_uid="u-1",
+        gateway_name="gw-1",
+        gateway_type="simple-gateway",
+        node_uid="u-1",
+        node_name="gw-1",
+        node_ipv4="127.0.0.1",
+        node_ssh_port=2222,
+    )
+    with pytest.raises(TrustStoreError):
+        await adapter_unsafe.execute_command(target, "echo hi")
+    await adapter_unsafe.close()
+
+    # 2. Closed adapter rejects subsequent execute_command fail-closed
+    safe_dir = tmp_path / "safe_ssh"
+    safe_dir.mkdir(mode=0o700)
+    kh_sym = safe_dir / "known_hosts"
+    real_kh = tmp_path / "target_kh"
+    real_kh.write_text("", encoding="utf-8")
+    kh_sym.symlink_to(real_kh)
+    sym_adapter = AsyncSshGatewayCliAdapter(
+        username="admin",
+        password="secret",
+        host_key_policy="strict",
+        known_hosts_path=kh_sym,
+    )
+    with pytest.raises(TrustStoreError):
+        await sym_adapter.execute_command(target, "echo hi")
+
+    await sym_adapter.close()
+    res_closed = await sym_adapter.execute_command(target, "echo hi")
+    assert res_closed.success is False
+    assert "closed" in (res_closed.error_message or "").lower()
+
+    # 3. Corrupted server host key raises TrustStoreError instead of leaking raw parsing error
+    kh_ok = safe_dir / "known_hosts_real"
+    adapter_ok = AsyncSshGatewayCliAdapter(
+        username="admin",
+        password="secret",
+        host_key_policy="tofu",
+        known_hosts_path=kh_ok,
+    )
+
+    class _BadKey:
+        def export_public_key(self, *_a: Any, **_kw: Any) -> bytes:
+            raise ValueError("corrupted key bytes")
+
+    async def _bad_connect(**kwargs: Any) -> Any:
+        factory = kwargs["client_factory"]
+        client = factory()
+        client.validate_host_public_key("127.0.0.1", "127.0.0.1", 22, _BadKey())
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    monkeypatch.setattr(asyncssh, "connect", _bad_connect)
+    with pytest.raises(TrustStoreError):
+        await adapter_ok.execute_command(target, "echo hi")
+    await adapter_ok.close()

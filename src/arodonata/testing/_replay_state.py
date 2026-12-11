@@ -91,6 +91,8 @@ def capture_snapshot(mock: FileReplayApiMock) -> ReplayStateSnapshot:
         },
         cli_overrides=copy.deepcopy(mock._cli_mock._cli_overrides),
         fail_ssh_nodes=set(mock._cli_mock.fail_ssh_nodes),
+        bundle_overrides=copy.deepcopy(mock._cli_mock._bundle_overrides),
+        sgm_command_overrides=copy.deepcopy(mock._cli_mock._sgm_command_overrides),
         call_log=copy.deepcopy(mock.call_log),
         domain_generations=dict(mock._domain_generation),
         allow_one_time_script=mock.allow_one_time_script,
@@ -129,6 +131,8 @@ def apply_snapshot(mock: FileReplayApiMock, snapshot: ReplayStateSnapshot) -> No
 
     mock._cli_mock._cli_overrides = copy.deepcopy(snapshot.cli_overrides)
     mock._cli_mock.fail_ssh_nodes = set(snapshot.fail_ssh_nodes)
+    mock._cli_mock._bundle_overrides = copy.deepcopy(snapshot.bundle_overrides)
+    mock._cli_mock._sgm_command_overrides = copy.deepcopy(snapshot.sgm_command_overrides)
     mock.call_log = copy.deepcopy(snapshot.call_log)
     mock.api_call_counts.clear()
     mock.command_counts.clear()
@@ -167,6 +171,8 @@ def reset_mock_state(mock: FileReplayApiMock) -> None:
     mock._uid_seq = 0
     mock._ts_seq = 1794300000000
     mock._cli_mock._cli_overrides.clear()
+    mock._cli_mock._bundle_overrides.clear()
+    mock._cli_mock._sgm_command_overrides.clear()
     mock._cli_mock.fail_ssh_nodes = set(mock._cli_mock._initial_fail_ssh_nodes)
     mock.allow_one_time_script = bool(getattr(mock, "_initial_allow_one_time_script", True))
     mock.allow_repository_script = bool(getattr(mock, "_initial_allow_repository_script", True))

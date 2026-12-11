@@ -29,6 +29,7 @@ from arodonata.core.errors import (
     TransportError,
     ValidationError,
 )
+from arodonata.core.models.common import ApiCallResult
 from arodonata.core.models.domains import DomainInfo, SIDCacheEntry
 from arodonata.core.models.objects import CPObject
 from arodonata.core.ports import ApiPort
@@ -2553,3 +2554,148 @@ async def test_keepalive_non_eviction_and_redacted_best_effort_warnings_and_clea
         assert await coord.get_cached_sid("mds1", "Branch", auth_identity=identity_branch) is not None
     finally:
         await client.close()
+
+
+@pytest.mark.spec("SCN-SESS-024-1")
+async def test_persist_sid_cache_false_parity_across_eviction_trusted_hosts_and_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-SESS-024-1 (DA-019): persist_sid_cache=False keeps 0 DB rows while preserving eviction, trusted-host, and SID redaction."""
+    from arodonata import ArodonataClient
+    from arodonata.core.errors import InvalidCredentialsError
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.core.services.sync.probe import collect_known_sids as collect_sync_sids
+    from arodonata.cpcrud.planner import Planner
+    from arodonata.mcp.errors import collect_known_sids as collect_mcp_sids
+
+    monkeypatch.setenv("ARODONATA_LAB", "1")
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        tls_trust="lab-memory",
+        persist_sid_cache=False,
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'mem_sid.db'}",
+    )
+    async with ArodonataClient(settings=settings) as client:
+        assert client._amgmt is not None
+        coord = client._amgmt.login_coordinator
+        auth = await coord.resolve_credentials("mds1", "DomA")
+        now = coord.now()
+        await coord.upsert_cached_sid(
+            SIDCacheEntry(
+                mgmt_name="mds1",
+                domain_name="DomA",
+                sid="mem-ro-sid-999",
+                server_ip="10.0.99.9",
+                auth_identity=auth.identity_key,
+                created_at=now,
+                last_used_at=now,
+                expires_at=now + timedelta(minutes=30),
+            )
+        )
+        assert await client.cache.list_sids("mds1") == []
+        assert "mem-ro-sid-999" in await collect_mcp_sids(client, "mds1")
+        assert "mem-ro-sid-999" in await collect_sync_sids(client.cache, "mds1", api=client._amgmt)
+        planner = Planner(api=client._amgmt, cache=client.cache)
+        assert "mem-ro-sid-999" in await planner._collect_known_sids("mds1")
+
+        trusted, _ = await coord._collect_trusted_hosts("mds1", "10.0.0.1")
+        assert "10.0.99.9" in trusted
+
+        with pytest.raises(InvalidCredentialsError):
+            await coord._handle_invalid_credentials(
+                "mds1",
+                "DomA",
+                auth,
+                ApiCallResult(success=False, status_code=401, error_message="bad creds"),
+            )
+        assert await coord.get_cached_sid("mds1", "DomA", auth_identity=auth.identity_key) is None
+
+
+@pytest.mark.spec("SCN-SESS-024-2")
+async def test_session_cleaner_two_phase_pagination_before_discard(tmp_path: Path) -> None:
+    """SCN-SESS-024-2 (DA-025): SessionCleaner finishes show-sessions pagination with deduplication before discarding."""
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    await client._db.initialize()
+    try:
+        server.handlers.extend(
+            [
+                (200, {"sid": "clean-2p-sid", "uid": "clean-uid-self"}),
+                (
+                    200,
+                    {
+                        "total": 101,
+                        "objects": [
+                            {"uid": f"stale-u-{i}", "application": "arodonata", "changes": 0, "locks": 0}
+                            for i in range(1, 101)
+                        ],
+                    },
+                ),
+                (
+                    200,
+                    {
+                        "total": 101,
+                        "objects": [
+                            {"uid": "stale-u-100", "application": "arodonata", "changes": 0, "locks": 0},
+                            {"uid": "stale-u-101", "application": "arodonata", "changes": 0, "locks": 0},
+                        ],
+                    },
+                ),
+            ]
+        )
+        # Allow any number of subsequent discard + logout 200 responses
+        for _ in range(105):
+            server.handlers.append((200, {"message": "ok"}))
+
+        ok = await client.session_cleaner.cleanup_server_sessions("mds1")
+        assert ok is True
+        cmds = [c["command"] for c in server.calls]
+        last_show = max(i for i, cmd in enumerate(cmds) if cmd == "show-sessions")
+        first_discard = min(i for i, cmd in enumerate(cmds) if cmd == "discard")
+        assert last_show < first_discard
+        discard_uids = [c["payload"]["uid"] for c in server.calls if c["command"] == "discard"]
+        assert len(discard_uids) == 101
+        assert len(set(discard_uids)) == 101
+    finally:
+        await client.close()
+
+
+@pytest.mark.spec("SCN-SESS-024-3")
+async def test_write_session_lifecycle_inspects_discard_failure_and_scrubs_logs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-SESS-024-3 (DA-027, DA-040): Failed discard keeps ws.discarded=False and logs SID-redacted warning."""
+    import arodonata.core.context as ctx_mod
+    from arodonata.core.context import WriteSession, run_write_session_lifecycle
+
+    warns: list[str] = []
+    monkeypatch.setattr(ctx_mod.logger, "warning", lambda msg, **_kw: warns.append(str(msg)))
+
+    secret_sid = "ws-secret-sid-777"
+
+    async def _api_call(_m: str, cmd: str, *_a: Any, **_kw: Any) -> ApiCallResult:
+        if cmd == "discard":
+            return ApiCallResult(
+                success=False,
+                status_code=500,
+                error_code="discard_denied",
+                error_message=f"cannot discard sid={secret_sid}",
+            )
+        return ApiCallResult(success=True, data={})
+
+    async def _logout(_m: str, _sid: str, **_kw: Any) -> bool:
+        raise RuntimeError(f"logout boom sid={secret_sid}")
+
+    ws = WriteSession(mgmt_name="mds1", domain_name="DomA", sid=secret_sid, server_ip="10.0.0.1")
+    with pytest.raises(RuntimeError, match="boom"):
+        async with run_write_session_lifecycle(ws, api_call_fn=_api_call, logout_fn=_logout):
+            raise RuntimeError("boom")
+
+    assert ws.discarded is False
+    assert any("discard" in w.lower() for w in warns)
+    assert any("logout" in w.lower() for w in warns)
+    assert all(secret_sid not in w for w in warns)

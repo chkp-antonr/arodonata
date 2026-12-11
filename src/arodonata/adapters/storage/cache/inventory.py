@@ -53,6 +53,7 @@ class InventoryCacheMixin(SqlCacheBase):
         types: Sequence[str] | None = None,
         names: Sequence[str] | None = None,
         uids: Sequence[str] | None = None,
+        exclude_global: bool = False,
         limit: int | None = None,
     ) -> list[CPObject]:
         """Query cached network objects from `arodonata_objects`."""
@@ -63,6 +64,8 @@ class InventoryCacheMixin(SqlCacheBase):
                 stmt = stmt.where(CPObjectRecord.mgmt_name == mgmt_name)  # type: ignore[arg-type]
             if domain_name is not None:
                 stmt = stmt.where(CPObjectRecord.domain_name == domain_name)  # type: ignore[arg-type]
+            elif exclude_global:
+                stmt = stmt.where(CPObjectRecord.domain_name != "Global")  # type: ignore[arg-type]
             if domains is not None:
                 if not domains:
                     return []
@@ -265,6 +268,7 @@ class InventoryCacheMixin(SqlCacheBase):
         types: Sequence[str] | None = None,
         names: Sequence[str] | None = None,
         uids: Sequence[str] | None = None,
+        exclude_global: bool = False,
         limit: int | None = None,
     ) -> list[CPService]:
         """Query cached service objects from `arodonata_services`."""
@@ -275,6 +279,8 @@ class InventoryCacheMixin(SqlCacheBase):
                 stmt = stmt.where(CPServiceRecord.mgmt_name == mgmt_name)  # type: ignore[arg-type]
             if domain_name is not None:
                 stmt = stmt.where(CPServiceRecord.domain_name == domain_name)  # type: ignore[arg-type]
+            elif exclude_global:
+                stmt = stmt.where(CPServiceRecord.domain_name != "Global")  # type: ignore[arg-type]
             if domains is not None:
                 if not domains:
                     return []
@@ -433,6 +439,7 @@ class InventoryCacheMixin(SqlCacheBase):
         platforms: Sequence[str] | None = None,
         is_policy_target: bool | None = None,
         is_execution_target: bool | None = None,
+        exclude_global: bool = False,
         limit: int | None = None,
     ) -> list[Asset]:
         """Query cached gateway/cluster/VSX/server assets from `arodonata_assets`."""
@@ -443,6 +450,8 @@ class InventoryCacheMixin(SqlCacheBase):
                 stmt = stmt.where(AssetRecord.mgmt_name == mgmt_name)  # type: ignore[arg-type]
             if domain_name is not None:
                 stmt = stmt.where(AssetRecord.domain_name == domain_name)  # type: ignore[arg-type]
+            elif exclude_global:
+                stmt = stmt.where(AssetRecord.domain_name != "Global")  # type: ignore[arg-type]
             if domains is not None:
                 if not domains:
                     return []

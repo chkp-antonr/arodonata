@@ -111,6 +111,7 @@ async def collect_trusted_hosts(
     active_dedicated_sids: Mapping[tuple[str, str], str],
     mgmt_name: str,
     endpoint_host: str,
+    list_sid_server_ips_fn: Callable[[str], Awaitable[Sequence[str]]] | None = None,
 ) -> tuple[set[str], list[DomainInfo]]:
     """Collect canonicalized trusted host/IP strings and cached `DomainInfo` rows for `mgmt_name`."""
     trusted_ips: set[str] = {_canonicalize_host(endpoint_host)}
@@ -138,9 +139,18 @@ async def collect_trusted_hosts(
                         val = mds_sub.get(key)
                         if isinstance(val, str) and val.strip():
                             trusted_ips.add(_canonicalize_host(val))
-    for entry in await cache.list_sids(mgmt_name=mgmt_name):
-        if entry.server_ip:
-            trusted_ips.add(_canonicalize_host(entry.server_ip))
+    if list_sid_server_ips_fn is not None:
+        for srv_ip in await list_sid_server_ips_fn(mgmt_name):
+            if srv_ip:
+                trusted_ips.add(_canonicalize_host(srv_ip))
+    elif callable(getattr(cache, "list_sid_server_ips", None)):
+        for srv_ip in await cache.list_sid_server_ips(mgmt_name=mgmt_name):  # type: ignore[attr-defined]
+            if srv_ip:
+                trusted_ips.add(_canonicalize_host(srv_ip))
+    else:
+        for entry in await cache.list_sids(mgmt_name=mgmt_name):
+            if entry.server_ip:
+                trusted_ips.add(_canonicalize_host(entry.server_ip))
     for (m_name, _sid), srv_ip in active_dedicated_sids.items():
         if m_name == mgmt_name and srv_ip:
             trusted_ips.add(_canonicalize_host(srv_ip))
@@ -159,6 +169,7 @@ async def fetch_domain_topology_from_mds(
     known_mds_ips: set[str],
     get_readonly_session_fn: Callable[..., Awaitable[tuple[str, str]]],
     resolve_identity_fn: Callable[[], Awaitable[str | None]],
+    evict_sid_fn: Callable[..., Awaitable[bool]] | None = None,
 ) -> DomainInfo | None:
     """Query the MDS system domain (`show-domains` / `show-global-domain` / `show-mdss`) to update `active_ip`."""
     try:
@@ -190,7 +201,8 @@ async def fetch_domain_topology_from_mds(
             retried_expired = True
             expired_identity = await resolve_identity_fn()
             if expired_identity is not None:
-                await cache.evict_sid(mgmt_name, SYSTEM_DOMAIN_KEY, auth_identity=expired_identity)
+                evictor = evict_sid_fn or cache.evict_sid
+                await evictor(mgmt_name, SYSTEM_DOMAIN_KEY, auth_identity=expired_identity)
             sys_sid, sys_ip = await get_readonly_session_fn(
                 mgmt_name,
                 None,
@@ -217,6 +229,7 @@ async def fetch_domain_topology_from_mds(
         fallback_uid=False,
         need_mdss_for_global=(domain_name == "Global"),
         on_mds_ip=lambda ip: known_mds_ips.add(_canonicalize_host(ip)),
+        known_sids=[sys_sid] if sys_sid else None,
         log=logger,
     )
     if not discovery.res.success or not discovery.saw_objects_list:
@@ -324,15 +337,19 @@ async def validate_explicit_server_ip(
             trusted_ips, cached_domains = await collect_hosts_fn(mgmt_name, endpoint.host)
 
     endpoint_resolved: Collection[str] = ()
-    if not _is_ip_literal(endpoint.host):
-        endpoint_resolved = await _resolve_hostname_ips(endpoint.host)
-        trusted_ips.update(endpoint_resolved)
-
     pinned_target: str | None = None
     if _is_ip_literal(cleaned_ip):
         if canonical_ip in trusted_ips:
             pinned_target = canonical_ip
+        elif not _is_ip_literal(endpoint.host):
+            endpoint_resolved = await _resolve_hostname_ips(endpoint.host)
+            trusted_ips.update(endpoint_resolved)
+            if canonical_ip in trusted_ips:
+                pinned_target = canonical_ip
     else:
+        if not _is_ip_literal(endpoint.host):
+            endpoint_resolved = await _resolve_hostname_ips(endpoint.host)
+            trusted_ips.update(endpoint_resolved)
         # Resolve explicit hostname: accept if the hostname itself is trusted or all resolved IPs are trusted.
         explicit_resolved = await _resolve_hostname_ips(cleaned_ip)
         if explicit_resolved and (canonical_ip in trusted_ips or set(explicit_resolved).issubset(trusted_ips)):
