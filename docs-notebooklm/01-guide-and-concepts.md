@@ -96,7 +96,7 @@ Install `arodonata` using `uv` (recommended) or `pip`:
 # Core SDK (includes SQLite cache via aiosqlite, CPCRUD, rulebase, and change reports)
 uv add arodonata
 
-# Recommended: install with all optional extras (PostgreSQL asyncpg, MCP server, OpenTelemetry)
+# Recommended: install with all optional extras (PostgreSQL asyncpg, MCP server, OpenTelemetry, crypto, SSH)
 uv add "arodonata[all]"
 ```
 
@@ -109,6 +109,8 @@ You can install individual extras depending on your deployment environment:
 | `postgres` | `uv add "arodonata[postgres]"` | `asyncpg>=0.30.0` | PostgreSQL database cache & distributed locks |
 | `mcp` | `uv add "arodonata[mcp]"` | `mcp>=1.2.0`, `starlette`, `uvicorn` | Standalone `arodonata-mcp` CLI and embeddable ASGI MCP server |
 | `otel` | `uv add "arodonata[otel]"` | `arlogi[otel]>=0.1.0` | OpenTelemetry span export and structured trace correlation |
+| `crypto` | `uv add "arodonata[crypto]"` | `cryptography>=44.0.0` | TLS / SSH fingerprint parsing and SID encryption helpers |
+| `ssh` | `uv add "arodonata[ssh]"` | `asyncssh>=2.17.0` | Asynchronous SSH gateway CLI transport (`AsyncSshGatewayCliAdapter`) |
 | `all` | `uv add "arodonata[all]"` | All of the above | Full production feature set |
 
 ## Minimal Environment Configuration
@@ -2146,7 +2148,7 @@ All test execution goes through `./pytest.sh`:
 ./pytest.sh unit tests/unit/test_mcp_server.py
 ```
 
-### Live Check Point MDSM/SMS Integration Buckets (`b1`..`b7`)
+### Live Check Point MDSM/SMS Integration Buckets (`b1`..`b8`)
 
 Live integration tests require `.env.test`, `.env.secrets`, and an optional lab overlay `.env.lab.<ARODONATA_LAB>` (e.g., `ARODONATA_LAB=home`). They acquire a non-blocking process-wide lock (`tests/integration/run_lock.py`), probe server readiness (`lab_ready.py`), and automatically snapshot and restore mutated domains via `revert-to-revision` (`cp_revision.py`).
 
@@ -2159,6 +2161,10 @@ Live integration tests require `.env.test`, `.env.secrets`, and an optional lab 
 | `./pytest.sh int-5` | `bucket_5` | Full rebuilds, 120-rule layer pagination stitching, publish matrix, and session change reports |
 | `./pytest.sh int-6` | `bucket_6` | Bounded soak loop (repeated `publish` → `smart-fast` → `revert` stability cycles) |
 | `./pytest.sh int-7` | `bucket_7` | Live MCP server and consolidated tool surface verification |
+| `./pytest.sh int-8` | `bucket_8` | Read-only inventory, topology, and SSH/CPRID `gwexec` |
+| `./pytest.sh int-inventory` | `bucket_8` | Read-only inventory and policy-tolerant smoke |
+| `./pytest.sh int-ro` | `bucket_8` | All Bucket 8 read-only tests (inventory + topology + `gwexec`) |
+| `./pytest.sh int-smoke-rw` | `smoke` | Fast read-write smoke (`auth` + session + CPCRUD + `publish`/`revert` + throttle retry) |
 | `./pytest.sh int-full` | `b1..b7` | Full sequential integration suite |
 
 ## 2. Mandatory Pre-Commit / Pre-PR Quality Gates
@@ -3129,6 +3135,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Security
+
+- **gateway-exec,ssh,sessions,client** (`DA-001`, `DA-002`, `DA-014`, `DA-018`, `DA-019`, `DA-020`, `DA-026`, `DA-027`, `DA-040`, `DA-041`): Quoted and validated `vs_name`/`vs_scope` values to block shell injection in Gaia bash scripts, enforced `RLock`/POSIX `O_NOFOLLOW`/owner checks and fail-closed `HostKeyNotVerifiable` -> `ServerIdentityError` translation in `AsyncSshGatewayCliAdapter` and `TrustStore`, enabled `persist_sid_cache=False` SID parity via `list_known_sids()`, and redacted `known_sids` across `ApiTransport._parse_cp_json_response()`, domain discovery, `WarmupStatusEntry`, `run_write_session_lifecycle()`, and all `shielded_best_effort()` cleanup paths (`REQ-GWEXEC-008`, `REQ-TRANS-015`, `REQ-SESS-024`, `REQ-CLIENT-025`).
+- **mcp,testing** (`DA-004`, `DA-010`, `DA-047`): Normalized/deduplicated explicit `types`, enforced explicit cap validation, and charged `type_count` proportional live quota in `cache_control(action='refresh')`; preserved `general`/`live` quota in `show_rulebase` when `live_domain_refresh` executed; and enforced SID domain binding on `handle_show_changes()` range queries in `FileReplayApiMock` (`REQ-MCP-024`, `REQ-ITEST-035`).
+
+### Fixed
+
+- **gateway-exec,topology** (`DA-009`, `DA-022`, `DA-023`, `DA-029`, `DA-030`, `DA-033`, `DA-034`, `DA-036`, `DA-045`): Extracted shared `_gaia_snippets.py`, `_cprid_executor.py`, and `VsxNodeCoalescer` (`_coalescer.py`); failed closed on non-zero `gexec`/marker-less bundles, empty `run-script` payloads, VS-wrapped ad-hoc errors, and single-VS slicing; isolated custom `GatewayTransportPort` errors per target; isolated CPRID fallback per domain under VSX/SMO coalescing without wiping cached live routes; and preserved IPv6 `ipv6-nexthop`/`ipv6_nexthop` static routes and inline IPv6 objects (`REQ-GWEXEC-008`, `REQ-TOPO-035`).
+- **transport,tls,sessions** (`DA-008`, `DA-024`, `DA-025`, `DA-042`, `DA-044`): Skipped `TaskWaiter`/detail unpacking for historical `show-tasks`, guaranteed at least one `show-task` poll when `task_timeout > 0`, rejected `3xx` redirects before reading response bodies, reused `PinnedTarget` metadata on internal session calls (`server_ip=None`) without per-page SID decryption or DNS lookups, and switched `SessionCleaner.cleanup_server_sessions()` to two-phase pagination before issuing live `discard` calls (`REQ-TRANS-015`, `REQ-SESS-024`).
+- **cache,storage,cpcrud,rulebase** (`DA-003`, `DA-006`, `DA-007`, `DA-013`, `DA-016`, `DA-021`, `DA-028`, `DA-031`, `DA-032`, `DA-035`, `DA-037`, `DA-039`, `DA-048`): Surfaced failed System Data discovery in `collect_discovery_failures()`, pushed `roles`/`platforms`/`exclude_global` filters into SQL before `LIMIT` and overlay merge, detached SQLite `connect` listeners on `DatabaseManager.close()`, preserved lossless `CPObject` `raw_data` round-trips, hardened CPCRUD `strict_name`/cleanup tuple matching and authoritative `uid`/`entity_type` resolution, classified `https`/`threat` in `check_where_used`, reported single-attempt `discard` warnings in `ApplyReport.warnings` and `CPCRUDEvent`, consolidated bucket exclusivity and `checkpoint_ops_schema.json`, prevented `place-holder` inline expansion when `expand_placeholders=False`, required non-empty layer metadata on non-NAT `rule_to_cpcrud_operation()`, and indexed `original-*`/`translated-*` NAT UIDs without a catalog (`REQ-CACHE-030`, `REQ-CPCRUD-031`, `REQ-RULE-017`).
+- **reports,mcp,testing,docs** (`DA-005`, `DA-011`, `DA-012`, `DA-015`, `DA-017`, `DA-038`, `DA-043`, `DA-046`, `DA-049`): Removed unsafe PDF `NOSPLIT` on `splitInRow=1` rule tables and split warning banners row-by-row with `• -> -` ASCII transliteration, required `len(dts) >= 2 and dts[0] > dts[-1]` for `RangeScope` early-stop, added `'rulebase_refresh_failed'` and `'rulebase_fallback_failed'` to `WarningCode`, consolidated HTML/Markdown/PDF header and rule-row helpers without UID collisions, routed non-UUID `generic-object` lookups via `show-generic-objects(name=...)`, fixed inline bundle `UnboundLocalError` and `_bundle_overrides`/`_sgm_command_overrides` snapshot/reset in `FileReplayApiMock`, and aligned Bucket 8 and canonical port inventories across docs and specs (`REQ-REPORT-014`, `REQ-MCP-024`, `REQ-ITEST-035`, `REQ-CLIENT-025`).
 
 ## v2.9.0 (2026-12-11)
 

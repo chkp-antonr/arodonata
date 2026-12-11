@@ -32,13 +32,23 @@ class CacheWarmupCoordinator:
         settings: ArodonataSettings,
         now_fn: Callable[[], datetime],
         ensure_initialized: Callable[[], Awaitable[None]],
+        collect_known_sids_fn: Callable[[str | None], Awaitable[list[str]]] | None = None,
     ) -> None:
         self._settings = settings
         self._now = now_fn
         self._ensure_initialized = ensure_initialized
+        self._collect_known_sids_fn = collect_known_sids_fn
         self._tasks: set[asyncio.Task[Any]] = set()
         self._flights: dict[_WarmupFlightKey, asyncio.Task[RefreshOutcome]] = {}
         self._status: dict[_WarmupFlightKey, WarmupStatusEntry] = {}
+
+    async def _collect_known_sids(self, mgmt_name: str | None) -> list[str] | None:
+        if self._collect_known_sids_fn is None:
+            return None
+        with suppress(Exception):
+            sids = await self._collect_known_sids_fn(mgmt_name)
+            return list(sids) if sids else None
+        return None
 
     @property
     def warmup_tasks(self) -> set[asyncio.Task[Any]]:
@@ -131,9 +141,12 @@ class CacheWarmupCoordinator:
                     include_global=include_global,
                     mode=mode,
                 )
+                known_sids = await self._collect_known_sids(mgmt_name)
                 merged_refreshed = list(obj_outcome.refreshed_domains)
                 merged_skipped = list(obj_outcome.skipped_domains)
-                merged_failed = {k: redact_sid(str(v)) for k, v in obj_outcome.failed_domains.items()}
+                merged_failed = {
+                    k: redact_sid(str(v), known_sids=known_sids) for k, v in obj_outcome.failed_domains.items()
+                }
                 total_items = obj_outcome.total_items
 
                 if include_services:
@@ -143,6 +156,7 @@ class CacheWarmupCoordinator:
                         include_global=include_global,
                         mode=mode,
                     )
+                    known_sids = (await self._collect_known_sids(mgmt_name)) or known_sids
                     for d in svc_outcome.refreshed_domains:
                         if d not in merged_refreshed:
                             merged_refreshed.append(d)
@@ -150,14 +164,17 @@ class CacheWarmupCoordinator:
                         if d not in merged_skipped and d not in merged_refreshed:
                             merged_skipped.append(d)
                     for k, v in svc_outcome.failed_domains.items():
-                        merged_failed[k] = redact_sid(str(v))
+                        merged_failed[k] = redact_sid(str(v), known_sids=known_sids)
                     total_items += svc_outcome.total_items
 
                 status_entry.refreshed_domains = merged_refreshed
                 status_entry.failed_domains = merged_failed
                 status_entry.completed_at = self._now()
                 if merged_failed:
-                    err_summary = "; ".join(f"{k}: {v}" for k, v in merged_failed.items())
+                    err_summary = redact_sid(
+                        "; ".join(f"{k}: {v}" for k, v in merged_failed.items()),
+                        known_sids=known_sids,
+                    )
                     status_entry.error = err_summary
                     if not merged_refreshed:
                         status_entry.status = "failed"
@@ -184,7 +201,8 @@ class CacheWarmupCoordinator:
                 status_entry.completed_at = self._now()
                 raise
             except Exception as exc:
-                err_msg = redact_sid(str(exc))
+                known_sids = await self._collect_known_sids(mgmt_name)
+                err_msg = redact_sid(str(exc), known_sids=known_sids)
                 failed_map = {f"{eff_mgmt}:{d}": err_msg for d in norm_domains} if norm_domains else {eff_mgmt: err_msg}
                 status_entry.status = "failed"
                 status_entry.error = err_msg

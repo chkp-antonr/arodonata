@@ -7,13 +7,15 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal
+from typing import Literal
 
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import utc_now
-from arodonata.core.models.scripts import decode_base64_task_message
 from arodonata.core.models.topology import GatewayCliResult, GatewayTopologyEntry, TopologySourceType, TopologyZone
 from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT
+from arodonata.core.services.gateway_exec._cprid_executor import (
+    decode_cprid_task_output as decode_cprid_task_output,
+)
 from arodonata.core.services.topology.route_scripts import (
     ROUTE_LIMIT_MARKER,
     VS_END_MARKER,
@@ -299,62 +301,6 @@ def extract_vs_slice_from_bundle(
         exit_code=0,
         executor=executor,
     )
-
-
-def decode_cprid_task_output(data: dict[str, Any]) -> tuple[bool, str, str]:
-    """Extract and Base64-decode `responseMessage` / `responseError` from Check Point `run-script` / `show-task`."""
-    if not isinstance(data, dict):
-        return False, "", "Empty task response payload"
-    if not any(k in data for k in ("tasks", "task-details", "status", "responseMessage", "response-message", "output")):
-        return False, "", "cprid_empty_payload"
-
-    tasks: list[dict[str, Any]] = []
-    if isinstance(data.get("tasks"), list):
-        tasks = [t for t in data["tasks"] if isinstance(t, dict)]
-    elif "task-details" in data or "status" in data:
-        tasks = [data]
-
-    stdout_parts: list[str] = []
-    stderr_parts: list[str] = []
-    any_failed = False
-
-    for task in tasks:
-        st = str(task.get("status") or "").strip().lower()
-        if st and st not in ("succeeded", "ok"):
-            any_failed = True
-        details = task.get("task-details")
-        if isinstance(details, list):
-            for detail in details:
-                if not isinstance(detail, dict):
-                    continue
-                resp_msg = detail.get("responseMessage") or detail.get("response-message")
-                if isinstance(resp_msg, str) and resp_msg.strip():
-                    stdout_parts.append(decode_base64_task_message(resp_msg))
-                resp_err = (
-                    detail.get("responseError")
-                    or detail.get("response-error")
-                    or detail.get("fault-message")
-                    or detail.get("error-message")
-                )
-                if isinstance(resp_err, str) and resp_err.strip():
-                    stderr_parts.append(decode_base64_task_message(resp_err))
-                status_desc = detail.get("statusDescription")
-                if isinstance(status_desc, str) and status_desc.strip() and not resp_msg:
-                    if st and st not in ("succeeded", "ok"):
-                        stderr_parts.append(status_desc.strip())
-                    else:
-                        stdout_parts.append(status_desc.strip())
-
-    # Direct `responseMessage` at top level (some mocks/versions)
-    top_msg = data.get("responseMessage") or data.get("response-message") or data.get("output")
-    if isinstance(top_msg, str) and top_msg.strip() and not stdout_parts:
-        stdout_parts.append(decode_base64_task_message(top_msg))
-
-    stdout_str = "\n".join(stdout_parts).strip()
-    stderr_str = "\n".join(stderr_parts).strip()
-    if "_vs_error=" in stdout_str:
-        return False, stdout_str, stderr_str or stdout_str
-    return not any_failed, stdout_str, stderr_str
 
 
 def _extract_cphaprob_sync_interfaces(output: str) -> set[str]:

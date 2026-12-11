@@ -315,3 +315,36 @@ def _record_batch_uniform_outcome(
         )
         results_by_id[act.action_id] = res_item
         events.append(ev)
+
+
+def _build_discard_failure_details(
+    mgmt_name: str,
+    dom_name: str,
+    ws_sid: str | None,
+    res: Any,
+    *,
+    events: list[CPCRUDEvent] | None,
+    warnings: list[str] | None,
+) -> tuple[str, str]:
+    """Redact SIDs from a failed discard result and append warning string and `CPCRUDEvent` if provided."""
+    known = [ws_sid] if ws_sid else None
+    err_msg = (
+        redact_sid(res.error_message or f"HTTP {res.status_code}", known_sids=known)
+        if res is not None
+        else "discard failed or timed out"
+    )
+    warn_msg = f"Discard failed on '{mgmt_name}:{dom_name}': {err_msg}"
+    if warnings is not None:
+        warnings.append(warn_msg)
+    if events is not None:
+        events.append(
+            CPCRUDEvent(
+                event_type="cpcrud_warning",
+                phase="failed",
+                mgmt_name=mgmt_name,
+                domain=dom_name or None,
+                message=warn_msg,
+                error=err_msg,
+            )
+        )
+    return warn_msg, err_msg

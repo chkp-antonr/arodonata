@@ -951,3 +951,29 @@ async def test_trust_store_bounded_flock_mtime_miss_and_async_offload(
     monkeypatch.setattr(pol, "verify_der", _spy_verify)
     assert await pol.verify_der_async("10.0.0.1", 443, der) == fp
     assert seen_tids and seen_tids[0] != loop_tid
+
+
+@pytest.mark.spec("SCN-TRANS-015-1")
+async def test_trust_store_concurrent_thread_serialization_and_malformed_key_error(tmp_path: Path) -> None:
+    """SCN-TRANS-015-1 (DA-008, DA-036): RLock serializes worker threads and malformed keys raise TrustStoreError."""
+    import asyncio
+    import json
+
+    _, fp = _make_der("concurrent-rlock")
+    kh = tmp_path / "concurrent_kh.json"
+    store = TrustStore(path=kh, trust_mode="tofu")
+
+    async def _worker(idx: int) -> None:
+        await asyncio.to_thread(store.record, f"10.10.0.{idx}", 443, fp, persist=True)
+        assert await asyncio.to_thread(store.has_fingerprint_anywhere, fp) is True
+        assert await asyncio.to_thread(store.get, f"10.10.0.{idx}", 443) is not None
+        _ = await asyncio.to_thread(lambda: store.entries)
+
+    await asyncio.gather(*(_worker(i) for i in range(1, 12)))
+    assert len(store.entries) == 11
+
+    bad_kh = tmp_path / "bad_key_kh.json"
+    bad_kh.write_text(json.dumps({"hosts": {"[::1": fp}}), encoding="utf-8")
+    os.chmod(bad_kh, 0o600)
+    with pytest.raises(TrustStoreError, match="No request was sent"):
+        TrustStore(path=bad_kh, trust_mode="strict").load()

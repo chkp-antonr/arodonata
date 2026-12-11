@@ -37,6 +37,7 @@ from arodonata.core.services._typed_cache_sync import (
     can_try_incremental,
     extract_changes_from_show_changes,
     full_reload_types,
+    has_matching_write_overlay,
     try_incremental_sync,
 )
 from arodonata.core.services._typed_cache_sync import (
@@ -265,18 +266,24 @@ class ObjectService:
                 cache_ttl=cache_ttl,
             )
 
+        defer_limit = limit is not None and has_matching_write_overlay(
+            mgmt_name=mgmt_name,
+            domain_name=domain,
+            include_global=include_global,
+        )
         cached = await self._cache.get_objects(
             mgmt_name=mgmt_name,
             domain_name=domain,
             types=norm_types,
             names=names,
             uids=uids,
-            limit=limit,
+            exclude_global=(not include_global and domain is None),
+            limit=None if defer_limit else limit,
         )
         if not include_global and domain is None:
             cached = [o for o in cached if o.domain_name != "Global"]
 
-        return self.apply_context_overlay(
+        result = self.apply_context_overlay(
             cached,
             mgmt_name=mgmt_name,
             domain_name=domain,
@@ -285,6 +292,9 @@ class ObjectService:
             names=names,
             uids=uids,
         )
+        if limit is not None:
+            return result[: max(0, int(limit))]
+        return result
 
     @traced
     async def get_object_by_uid(

@@ -102,6 +102,7 @@ async def _fetch_candidate_scope(
         mgmt_name=eff_mgmt,
         domain_name=eff_domain,
         types=type_filter,
+        exclude_global=(not eff_include_global and eff_domain is None),
         limit=scan_cap + 1,
     )
     _enforce_scan_cap(rows, scan_cap, entity_label=entity_label)
@@ -364,7 +365,7 @@ async def live_show_object(
     if is_uuid(query_str):
         cmd = "show-object" if use_show_object else f"show-{clean_obj_type}"
         payload: dict[str, Any] = {"uid": query_str, "details-level": details_level}
-    elif is_typed and not use_generic_lookup:
+    elif is_typed and not use_generic_lookup and clean_obj_type != "generic-object":
         cmd = f"show-{clean_obj_type}"
         payload = {"name": query_str, "details-level": details_level}
     else:

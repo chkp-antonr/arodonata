@@ -10,7 +10,7 @@ Install `arodonata` using `uv` (recommended) or `pip`:
 # Core SDK (includes SQLite cache via aiosqlite, CPCRUD, rulebase, and change reports)
 uv add arodonata
 
-# Recommended: install with all optional extras (PostgreSQL asyncpg, MCP server, OpenTelemetry)
+# Recommended: install with all optional extras (PostgreSQL asyncpg, MCP server, OpenTelemetry, crypto, SSH)
 uv add "arodonata[all]"
 ```
 
@@ -23,6 +23,8 @@ You can install individual extras depending on your deployment environment:
 | `postgres` | `uv add "arodonata[postgres]"` | `asyncpg>=0.30.0` | PostgreSQL database cache & distributed locks |
 | `mcp` | `uv add "arodonata[mcp]"` | `mcp>=1.2.0`, `starlette`, `uvicorn` | Standalone `arodonata-mcp` CLI and embeddable ASGI MCP server |
 | `otel` | `uv add "arodonata[otel]"` | `arlogi[otel]>=0.1.0` | OpenTelemetry span export and structured trace correlation |
+| `crypto` | `uv add "arodonata[crypto]"` | `cryptography>=44.0.0` | TLS / SSH fingerprint parsing and SID encryption helpers |
+| `ssh` | `uv add "arodonata[ssh]"` | `asyncssh>=2.17.0` | Asynchronous SSH gateway CLI transport (`AsyncSshGatewayCliAdapter`) |
 | `all` | `uv add "arodonata[all]"` | All of the above | Full production feature set |
 
 ## Minimal Environment Configuration

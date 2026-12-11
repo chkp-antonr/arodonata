@@ -7,12 +7,27 @@ import shlex
 from collections.abc import Sequence
 
 from arodonata.core.errors import ValidationError
-from arodonata.core.models.gateway_exec import GatewayCommand, GatewayCommandBundle, SgmScope, VsScope
+from arodonata.core.models.gateway_exec import (
+    GatewayCommand,
+    GatewayCommandBundle,
+    SgmScope,
+    VsScope,
+    _validate_vs_scope,
+)
+from arodonata.core.services.gateway_exec._gaia_snippets import (
+    profile_source_snippet,
+    validate_vs_token,
+    vs_context_verify_snippet,
+    vsenv_restore_trap_snippet,
+    vsid_lookup_awk_expr,
+    vsx_l3_enum_awk_snippet,
+)
 
 EXEC_BUNDLE_START_MARKER = "===ARODONATA_EXEC_BUNDLE_START==="
 EXEC_BUNDLE_END_MARKER = "===ARODONATA_EXEC_BUNDLE_END==="
 GEXEC_START_MARKER = "===ARODONATA_GEXEC_START==="
 GEXEC_END_MARKER = "===ARODONATA_GEXEC_END==="
+GEXEC_ERROR_PREFIX = "===ARODONATA_GEXEC_ERROR "
 SGM_START_PREFIX = "===ARODONATA_SGM_START "
 SGM_END_MARKER = "===ARODONATA_SGM_END==="
 VS_START_PREFIX = "===ARODONATA_VS_START "
@@ -25,14 +40,11 @@ MAX_GEXEC_INNER_BYTES = 65536
 
 
 def _profile_source_snippet(*, include_vsenv: bool = True, indent: str = "") -> str:
-    lines = [f"{indent}[ -r /etc/profile.d/CP.sh ] && . /etc/profile.d/CP.sh >/dev/null 2>&1 || true\n"]
-    if include_vsenv:
-        lines.append(f"{indent}[ -r /etc/profile.d/vsenv.sh ] && . /etc/profile.d/vsenv.sh >/dev/null 2>&1 || true\n")
-    return "".join(lines)
+    return profile_source_snippet(include_vsenv=include_vsenv, indent=indent)
 
 
 def _vsenv_restore_trap_snippet(*, indent: str = "") -> str:
-    return f"{indent}trap 'vsenv 0 >/dev/null 2>&1 </dev/null || true' EXIT\n"
+    return vsenv_restore_trap_snippet(indent=indent)
 
 
 def _emit_single_command_snippet(
@@ -65,27 +77,7 @@ def _emit_commands_block(commands: Sequence[tuple[str, GatewayCommand]], *, inde
 
 
 def _emit_vsx_enum_snippet(*, indent: str = "") -> str:
-    return (
-        f"{indent}_is_vsx=0\n"
-        f'{indent}_vs_list=""\n'
-        f"{indent}if command -v vsx >/dev/null 2>&1 && command -v vsenv >/dev/null 2>&1; then\n"
-        f"{indent}  _vs_list=$(vsx stat -l </dev/null 2>/dev/null | awk '\n"
-        "function flush() {\n"
-        '  if (vid != "" && (vid + 0) > 0 && (vid + 0) != 500 && index(tolower(vtype), "switch") == 0) {\n'
-        '    if (vname == "") vname = "VS_" vid;\n'
-        '    print vid "\\t" vname;\n'
-        "  }\n"
-        '  vid = ""; vname = ""; vtype = "";\n'
-        "}\n"
-        "/^VSID:[ \\t]*/ { flush(); vid = $2; next }\n"
-        '/^Name:[ \\t]*/ { sub(/^Name:[ \\t]*/, ""); sub(/[ \\t\\r]+$/, ""); vname = $0; next }\n'
-        '/^Type:[ \\t]*/ { sub(/^Type:[ \\t]*/, ""); vtype = $0; next }\n'
-        "END { flush() }')\n"
-        f'{indent}  if [ -n "$_vs_list" ]; then\n'
-        f"{indent}    _is_vsx=1\n"
-        f"{indent}  fi\n"
-        f"{indent}fi\n"
-    )
+    return vsx_l3_enum_awk_snippet(out_var="_vs_list", flag_var="_is_vsx", indent=indent)
 
 
 def _emit_vs_verify_and_run(
@@ -94,23 +86,26 @@ def _emit_vs_verify_and_run(
     vsid_expr: str,
     vsname_expr: str,
     indent: str = "",
+    fail_var: str | None = None,
 ) -> str:
+    fail_assign_vsenv = f"{indent}  {fail_var}=1\n" if fail_var else ""
+    fail_assign_ctx = f"{indent}      {fail_var}=1\n" if fail_var else ""
     return (
         f'{indent}echo "{VS_START_PREFIX}vsid={vsid_expr} name={vsname_expr}==="\n'
-        f'{indent}ctx=$(printf "CTX%05d" "{vsid_expr}")\n'
-        f'{indent}if ! vsenv "{vsid_expr}" >/dev/null 2>&1 </dev/null; then\n'
-        f'{indent}  echo "{VS_ERROR_PREFIX}vsid={vsid_expr} name={vsname_expr} error=vsenv {vsid_expr} failed==="\n'
-        f"{indent}else\n"
-        f'{indent}  case "$FWDIR" in\n'
-        f'{indent}    *"$ctx"*)\n'
-        f"{body_block}"
-        f"{indent}      ;;\n"
-        f"{indent}    *)\n"
-        f'{indent}      echo "{VS_ERROR_PREFIX}vsid={vsid_expr} name={vsname_expr} error=context not switched (FWDIR=$FWDIR)==="\n'
-        f"{indent}      ;;\n"
-        f"{indent}  esac\n"
-        f"{indent}fi\n"
-        f'{indent}echo "{VS_END_MARKER}"\n'
+        + vs_context_verify_snippet(
+            body_block,
+            vsid_expr=vsid_expr,
+            on_vsenv_fail=(
+                f'{indent}  echo "{VS_ERROR_PREFIX}vsid={vsid_expr} name={vsname_expr} error=vsenv {vsid_expr} failed==="\n'
+                + fail_assign_vsenv
+            ),
+            on_ctx_fail=(
+                f'{indent}      echo "{VS_ERROR_PREFIX}vsid={vsid_expr} name={vsname_expr} error=context not switched (FWDIR=$FWDIR)==="\n'
+                + fail_assign_ctx
+            ),
+            indent=indent,
+        )
+        + f'{indent}echo "{VS_END_MARKER}"\n'
     )
 
 
@@ -119,9 +114,11 @@ def _emit_explicit_vs_list_block(
     body_fn: str,
     *,
     indent: str = "",
+    fail_var: str | None = None,
 ) -> str:
     parts: list[str] = [_vsenv_restore_trap_snippet(indent=indent)]
     reindented_body = "\n".join(f"{indent}    {ln}" if ln else "" for ln in body_fn.splitlines()) + "\n"
+    fail_resolve = f"{indent}    {fail_var}=1\n" if fail_var else ""
     for item in items:
         if isinstance(item, int):
             if item == 0:
@@ -143,11 +140,12 @@ def _emit_explicit_vs_list_block(
                         vsid_expr="$_vid",
                         vsname_expr="$_vname",
                         indent=indent,
+                        fail_var=fail_var,
                     )
                 )
             continue
 
-        clean_name = str(item).strip()
+        clean_name = validate_vs_token(str(item), label="vs_scope")
         if clean_name.upper() == "VS0" or clean_name == "0":
             parts.append(
                 f"{indent}if command -v vsenv >/dev/null 2>&1; then vsenv 0 >/dev/null 2>&1 </dev/null || true; fi\n"
@@ -161,12 +159,12 @@ def _emit_explicit_vs_list_block(
         quoted_name = shlex.quote(clean_name)
         parts.append(
             f"{indent}_target_vs={quoted_name}\n"
-            f'{indent}_vid=$(vsx stat -l </dev/null 2>/dev/null | awk -v target="$_target_vs" '
-            '\'/^VSID:/ {id=$2} /^Name:[ \\t]*/ {sub(/^Name:[ \\t]*/, ""); sub(/[ \\t\\r]+$/, ""); if ($0 == target) {print id; exit}}\')\n'
-            f'{indent}case "$_vid" in\n'
+            + vsid_lookup_awk_expr(target_var="_target_vs", out_var="_vid", indent=indent)
+            + f'{indent}case "$_vid" in\n'
             f'{indent}  ""|0|500|*[!0-9]*)\n'
-            f'{indent}    echo "{VS_START_PREFIX}vsid=0 name={clean_name}==="\n'
-            f'{indent}    echo "{VS_ERROR_PREFIX}vsid=0 name={clean_name} error=unable to resolve vsid for {clean_name}==="\n'
+            f'{indent}    echo "{VS_START_PREFIX}vsid=0 name=$_target_vs==="\n'
+            f'{indent}    echo "{VS_ERROR_PREFIX}vsid=0 name=$_target_vs error=unable to resolve vsid for $_target_vs==="\n'
+            f"{fail_resolve}"
             f'{indent}    echo "{VS_END_MARKER}"\n'
             f"{indent}    ;;\n"
             f"{indent}  *)\n"
@@ -175,6 +173,7 @@ def _emit_explicit_vs_list_block(
                 vsid_expr="$_vid",
                 vsname_expr="$_target_vs",
                 indent=f"{indent}    ",
+                fail_var=fail_var,
             )
             + f"{indent}    ;;\n"
             f"{indent}esac\n"
@@ -187,6 +186,7 @@ def _emit_vs_scope_block(
     vs_scope: VsScope | list[int | str],
     *,
     indent: str = "",
+    fail_var: str | None = None,
 ) -> str:
     if vs_scope == "vs0":
         return (
@@ -198,7 +198,7 @@ def _emit_vs_scope_block(
         )
 
     if isinstance(vs_scope, list):
-        return _emit_explicit_vs_list_block(vs_scope, body_block, indent=indent)
+        return _emit_explicit_vs_list_block(vs_scope, body_block, indent=indent, fail_var=fail_var)
 
     vs0_part = (
         f"{indent}  if command -v vsenv >/dev/null 2>&1; then vsenv 0 >/dev/null 2>&1 </dev/null || true; fi\n"
@@ -213,7 +213,9 @@ def _emit_vs_scope_block(
         + (vs0_part if vs_scope == "all" else "")
         + f"{indent}  while IFS=\"$(printf '\\t')\" read -r vid vname; do\n"
         f'{indent}    [ -n "$vid" ] || continue\n'
-        + _emit_vs_verify_and_run(loop_body, vsid_expr="$vid", vsname_expr="$vname", indent=f"{indent}    ")
+        + _emit_vs_verify_and_run(
+            loop_body, vsid_expr="$vid", vsname_expr="$vname", indent=f"{indent}    ", fail_var=fail_var
+        )
         + f"{indent}  done <<__ARODONATA_VS_LIST__\n"
         f"$_vs_list\n"
         f"__ARODONATA_VS_LIST__\n"
@@ -321,11 +323,19 @@ def compile_gateway_command_bundle(
         sections.append(
             "if command -v gexec >/dev/null 2>&1; then\n"
             f'  echo "{GEXEC_START_MARKER}"\n'
-            f'  gexec {flags}-x {eff_tmo} -c "echo {b64_payload} | base64 -d | bash" </dev/null || true\n'
+            "  _gexec_rc=0\n"
+            f'  gexec {flags}-x {eff_tmo} -c "echo {b64_payload} | base64 -d | bash" </dev/null || _gexec_rc=$?\n'
+            '  if [ "$_gexec_rc" -ne 0 ]; then\n'
+            f'    echo "{GEXEC_ERROR_PREFIX}rc=${{_gexec_rc}}==="\n'
+            "  fi\n"
             f'  echo "{GEXEC_END_MARKER}"\n'
             "else\n"
             f'  echo "{SGM_START_PREFIX}id=local==="\n'
-            f"  echo {b64_payload} | base64 -d | bash </dev/null || true\n"
+            "  _local_rc=0\n"
+            f"  echo {b64_payload} | base64 -d | bash </dev/null || _local_rc=$?\n"
+            '  if [ "$_local_rc" -ne 0 ]; then\n'
+            f'    echo "{VS_ERROR_PREFIX}vsid=0 name=local error=local bundle script exited with rc=${{_local_rc}}==="\n'
+            "  fi\n"
             f'  echo "{SGM_END_MARKER}"\n'
             "fi\n"
         )
@@ -346,23 +356,36 @@ def compile_adhoc_vs_wrapped_script(
         raise ValidationError("script must not be blank.")
     if "\x00" in script:
         raise ValidationError("script must not contain NUL bytes.")
+    _validate_vs_scope(vs_scope, label="vs_scope")
 
     quoted_body = shlex.quote(script)
-    run_line = f"bash -c {quoted_body} </dev/null\n"
+    run_line = (
+        "_inner_rc=0\n"
+        f"bash -c {quoted_body} </dev/null || _inner_rc=$?\n"
+        'if [ "$_inner_rc" -ne 0 ]; then\n'
+        '  _adhoc_rc="$_inner_rc"\n'
+        "fi\n"
+    )
+
+    header = _profile_source_snippet(include_vsenv=True) + "_adhoc_rc=0\n"
+    footer = 'exit "${_adhoc_rc:-0}"\n'
 
     if vsid is not None and int(vsid) > 0:
         eff_vsid = int(vsid)
-        return (
-            _profile_source_snippet(include_vsenv=True)
-            + _vsenv_restore_trap_snippet()
+        body = (
+            _vsenv_restore_trap_snippet()
             + f"vsid={eff_vsid}\n"
-            + _emit_vs_verify_and_run(f"    {run_line}", vsid_expr="$vsid", vsname_expr=f"VS_{eff_vsid}")
+            + _emit_vs_verify_and_run(
+                f"    {run_line}", vsid_expr="$vsid", vsname_expr=f"VS_{eff_vsid}", fail_var="_adhoc_rc"
+            )
         )
+        return header + body + footer
 
     if vs_name is not None and vs_name.strip():
-        return _profile_source_snippet(include_vsenv=True) + _emit_explicit_vs_list_block([vs_name.strip()], run_line)
+        safe_name = validate_vs_token(vs_name, label="vs_name")
+        return header + _emit_explicit_vs_list_block([safe_name], run_line, fail_var="_adhoc_rc") + footer
 
-    return _profile_source_snippet(include_vsenv=True) + _emit_vs_scope_block(run_line, vs_scope)
+    return header + _emit_vs_scope_block(run_line, vs_scope, fail_var="_adhoc_rc") + footer
 
 
 __all__ = [
@@ -372,6 +395,7 @@ __all__ = [
     "EXEC_BUNDLE_END_MARKER",
     "EXEC_BUNDLE_START_MARKER",
     "GEXEC_END_MARKER",
+    "GEXEC_ERROR_PREFIX",
     "GEXEC_START_MARKER",
     "MAX_GEXEC_INNER_BYTES",
     "SGM_END_MARKER",

@@ -10,11 +10,12 @@ from datetime import UTC, datetime
 from typing import Any
 from xml.sax.saxutils import escape as _xml_escape
 
+from arodonata.core.errors import redact_sid, sanitize_mapping
 from arodonata.core.primitives import escape_markdown_cell, escape_markdown_code
 from arodonata.reports._object_summary import (
     render_object_details_with_diffs,
 )
-from arodonata.reports.models import FieldDiff, ObjectChangeEntry, RuleChangeEntry
+from arodonata.reports.models import ChangeReport, FieldDiff, ObjectChangeEntry, RenderOptions, RuleChangeEntry
 
 SUPPORTED_REPORT_FORMATS: frozenset[str] = frozenset({"html", "json", "markdown", "pdf"})
 
@@ -367,4 +368,92 @@ def _render_object_details(oc: ObjectChangeEntry, fmt: _CellFormatter) -> str:
         render_scalar=lambda val, diff: _render_scalar_cell(val, diff, fmt)[0],
         render_list=lambda curr, diff: _render_list_cell(curr, diff, fmt, empty_fallback="")[0],
         esc=fmt.esc,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _RenderedRuleRowCells:
+    """Rendered per-column cell fragments and normalized changed-field set for one `RuleChangeEntry`."""
+
+    en_cell: str
+    en_ann: bool
+    src_str: str
+    src_ann: bool
+    dst_str: str
+    dst_ann: bool
+    svc_str: str
+    svc_ann: bool
+    act_str: str
+    act_ann: bool
+    track_str: str
+    track_ann: bool
+    name_str: str
+    name_ann: bool
+    comments_str: str
+    comments_ann: bool
+    changed_f: set[str]
+
+
+def _prepare_report_header(report: ChangeReport, options: RenderOptions) -> tuple[str, dict[str, Any]]:
+    """Resolve and SID-sanitize the effective report title and merged header fields."""
+    eff_title_raw = redact_sid(options.title if options.title else report.title)
+    raw_headers = dict(report.header_fields)
+    raw_headers.update(options.header_fields)
+    return eff_title_raw, sanitize_mapping(raw_headers)
+
+
+def _render_rule_row_cells(
+    rc: RuleChangeEntry,
+    fmt: _CellFormatter,
+    *,
+    nat_arrow: str,
+    render_action: Callable[[Any, FieldDiff | None], tuple[str, bool]],
+) -> _RenderedRuleRowCells:
+    """Render all data columns and compute per-entry `changed_f` without UID collisions."""
+    changed_f = {d.field_name.strip().lower() for d in rc.field_diffs}
+    diffs_map: dict[str, FieldDiff] = (
+        {d.field_name.strip().lower(): d for d in rc.field_diffs} if rc.operation == "modified" else {}
+    )
+    en_cell, en_ann = _render_enabled_cell(rc.enabled, diffs_map.get("enabled"), fmt)
+    if rc.rulebase_type == "nat":
+        src_str, src_ann, dst_str, dst_ann, svc_str, svc_ann, act_str, act_ann = _render_nat_rule_cells(
+            rc, diffs_map, fmt, arrow=nat_arrow
+        )
+    else:
+        src_str, src_ann = _render_list_cell(
+            rc.source, diffs_map.get("source"), fmt, empty_fallback="Any", negate=rc.source_negate
+        )
+        dst_str, dst_ann = _render_list_cell(
+            rc.destination,
+            diffs_map.get("destination"),
+            fmt,
+            empty_fallback="Any",
+            negate=rc.destination_negate,
+        )
+        svc_str, svc_ann = _render_list_cell(
+            rc.service, diffs_map.get("service"), fmt, empty_fallback="Any", negate=rc.service_negate
+        )
+        act_str, act_ann = render_action(rc.action or "", diffs_map.get("action"))
+
+    track_str, track_ann = _render_scalar_cell(rc.track or "", diffs_map.get("track"), fmt)
+    name_str, name_ann = _render_scalar_cell(rc.name, diffs_map.get("name"), fmt)
+    comments_str, comments_ann = _render_scalar_cell(rc.comments, diffs_map.get("comments"), fmt)
+    return _RenderedRuleRowCells(
+        en_cell=en_cell,
+        en_ann=en_ann,
+        src_str=src_str,
+        src_ann=src_ann,
+        dst_str=dst_str,
+        dst_ann=dst_ann,
+        svc_str=svc_str,
+        svc_ann=svc_ann,
+        act_str=act_str,
+        act_ann=act_ann,
+        track_str=track_str,
+        track_ann=track_ann,
+        name_str=name_str,
+        name_ann=name_ann,
+        comments_str=comments_str,
+        comments_ann=comments_ann,
+        changed_f=changed_f,
     )

@@ -303,3 +303,28 @@ def test_compile_mixed_global_and_all_sgms_scopes_in_one_bundle() -> None:
     assert "gclish -c 'show configuration' </dev/null" in script
     assert GEXEC_START_MARKER in script
     assert "gexec -a -x 30 -c " in script
+
+
+@pytest.mark.spec("SCN-GWEXEC-008-1")
+def test_explicit_vs_scope_quotes_variable_and_rejects_shell_metacharacters() -> None:
+    """SCN-GWEXEC-008-1 (DA-001): VS names are quoted via $_target_vs and unsafe tokens fail closed."""
+    from arodonata.core.errors import ValidationError
+
+    # Explicit vs_scope emits $_target_vs instead of raw unquoted interpolation in echo markers
+    safe_script = compile_gateway_command_bundle(
+        GatewayCommandBundle(
+            name="quoted-vs",
+            vs_scope=["VS_Core", 2],
+            commands={"v": "echo ok"},
+        )
+    )
+    assert "vsid=0 name=$_target_vs===" in safe_script
+    assert "_target_vs=VS_Core" in safe_script or "_target_vs='VS_Core'" in safe_script
+
+    for unsafe in ("VS Core", "VS_$(id)", "VS;rm", 'VS"bad', "VS\nnext"):
+        with pytest.raises(ValidationError):
+            compile_adhoc_vs_wrapped_script("echo ok", vs_name=unsafe)
+        with pytest.raises(ValidationError):
+            compile_gateway_command_bundle(
+                GatewayCommandBundle(name="bad-vs", vs_scope=[unsafe], commands={"v": "echo ok"})
+            )

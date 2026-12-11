@@ -611,7 +611,7 @@ async def plan_rule_step(
             rulebase_type=rb_type,
             obj_dict=paged.objects_dictionary,
             name_resolutions=res_map,
-            strict_name=(verb == "set"),
+            strict_name=(verb in ("set", "delete")),
         )
         if verb == "delete":
             return _plan_rule_delete(

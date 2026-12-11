@@ -603,3 +603,44 @@ def test_validate_template_ipv6_objects_icmp6_and_naming_prefixes() -> None:
         "objects": [{"type": "network", "name": "bad-n4", "subnet4": "10.0.0.0", "mask-length": 64}],
     }
     assert any("exceeds 32" in err for err in validate_template(bad_mask4_gen))
+
+
+@pytest.mark.spec("SCN-CPCRUD-031-4")
+@pytest.mark.asyncio
+async def test_validator_planner_bucket_exclusivity_and_group_operation_schema_flags() -> None:
+    """SCN-CPCRUD-031-4 (DA-048): Shared bucket exclusivity and GroupOperation ignore_warnings/set_if_exists work end-to-end."""
+    from unittest.mock import MagicMock
+
+    from arodonata.core.errors import ValidationError
+    from arodonata.cpcrud.planner import Planner
+    from arodonata.cpcrud.validator import load_cpcrud_schema
+
+    schema = load_cpcrud_schema()
+    assert "RuleListCell" in schema["definitions"]
+
+    grp_tpl = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Corp",
+        "groups": [
+            {
+                "type": "group",
+                "name": "G1",
+                "members": ["H1"],
+                "ignore_warnings": True,
+                "set_if_exists": True,
+            }
+        ],
+    }
+    assert validate_template(grp_tpl) == []
+
+    mixed_tpl = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "targets": [{"domain": "Corp"}],
+        "objects": [{"type": "host", "name": "H1", "ip-address": "10.0.0.1"}],
+    }
+    assert validate_template(mixed_tpl)
+    planner = Planner(api=MagicMock(), cache=MagicMock(), default_mgmt_name="mds1")
+    with pytest.raises(ValidationError, match="combine"):
+        await planner.decide(mixed_tpl)

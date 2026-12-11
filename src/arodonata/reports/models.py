@@ -45,6 +45,8 @@ WarningCode = Literal[
     "owned_session_not_used",
     "owned_session_error",
     "rulebase_numbering_warning",
+    "rulebase_refresh_failed",
+    "rulebase_fallback_failed",
     "system_objects_filtered",
     "partial_failure",
 ]

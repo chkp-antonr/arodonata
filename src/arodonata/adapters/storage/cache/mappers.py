@@ -201,6 +201,41 @@ def _record_to_cp_object(rec: CPObjectRecord) -> CPObject:
 
 
 def _cp_object_to_row(obj: CPObject) -> dict[str, Any]:
+    raw = dict(obj.raw_data)
+    raw.pop("primary_category", None)
+    if obj.primary_category is not None:
+        raw["primary-category"] = obj.primary_category
+    else:
+        raw.pop("primary-category", None)
+
+    raw.pop("additional_categories", None)
+    if obj.additional_categories:
+        raw["additional-categories"] = list(obj.additional_categories)
+    else:
+        raw.pop("additional-categories", None)
+
+    raw.pop("url_list", None)
+    if obj.url_list:
+        raw["url-list"] = list(obj.url_list)
+    else:
+        raw.pop("url-list", None)
+
+    raw.pop("urls_defined_as_regular_expression", None)
+    if obj.urls_defined_as_regular_expression is not None:
+        raw["urls-defined-as-regular-expression"] = obj.urls_defined_as_regular_expression
+    else:
+        raw.pop("urls-defined-as-regular-expression", None)
+
+    if obj.description:
+        raw["description"] = obj.description
+    else:
+        raw.pop("description", None)
+
+    if obj.groups:
+        raw["groups"] = list(obj.groups)
+    else:
+        raw.pop("groups", None)
+
     return {
         "id": obj.id or f"{obj.mgmt_name}:{obj.domain_name}:{obj.uid}",
         "object_id": obj.object_id or f"{obj.mgmt_name}:{obj.domain_name}:{obj.name}",
@@ -228,7 +263,7 @@ def _cp_object_to_row(obj: CPObject) -> dict[str, Any]:
         "color": obj.color,
         "tags": list(obj.tags),
         "nat_settings": dict(obj.nat_settings),
-        "raw_data": dict(obj.raw_data),
+        "raw_data": raw,
         "updated_at": _ensure_utc(obj.updated_at) or utc_now(),
     }
 

@@ -31,6 +31,7 @@ from arodonata.core.events import (
 from arodonata.core.models.common import ApiCallResult
 from arodonata.core.ports import ApiPort
 from arodonata.cpcrud._executor_helpers import (
+    _build_discard_failure_details,
     _extract_published_session_uid,
     _is_domain_head_stale,
     _make_action_result_and_event,
@@ -68,33 +69,24 @@ async def _shielded_discard(
     mgmt_name: str,
     dom_name: str,
     ws: WriteSession,
+    *,
+    events: list[CPCRUDEvent] | None = None,
+    warnings: list[str] | None = None,
+    discard_attempted_ref: list[bool] | None = None,
 ) -> bool:
     """Discard an uncommitted `WriteSession` under `asyncio.shield` and mark `ws.discarded` only on success."""
+    if discard_attempted_ref is not None:
+        discard_attempted_ref[0] = True
     res = await shielded_best_effort(
-        api.api_call(
-            mgmt_name,
-            "discard",
-            {},
-            domain=dom_name or None,
-            sid=ws.sid,
-            server_ip=ws.server_ip,
-        ),
+        api.api_call(mgmt_name, "discard", {}, domain=dom_name or None, sid=ws.sid, server_ip=ws.server_ip),
         known_sids=[ws.sid] if ws.sid else None,
         label=f"Discard {mgmt_name}:{dom_name}",
     )
     ok = bool(res is not None and res.success)
     ws.discarded = ok
     if not ok:
-        err_msg = (
-            redact_sid(res.error_message or f"HTTP {res.status_code}", known_sids=[ws.sid] if ws.sid else None)
-            if res is not None
-            else "discard failed or timed out"
-        )
-        logger.warning(
-            f"Discard failed on '{mgmt_name}:{dom_name}': {err_msg}",
-            mgmt_name=mgmt_name,
-            domain=dom_name,
-        )
+        warn_msg, _ = _build_discard_failure_details(mgmt_name, dom_name, ws.sid, res, events=events, warnings=warnings)
+        logger.warning(warn_msg, mgmt_name=mgmt_name, domain=dom_name)
     return ok
 
 
@@ -120,6 +112,8 @@ async def _finalize_domain_session(
     published_domains: list[str],
     published_sessions: dict[str, str],
     stale_domains: list[str],
+    warnings: list[str] | None = None,
+    discard_attempted_ref: list[bool] | None = None,
 ) -> None:
     """Finalize a domain `WriteSession` via staging, discard, pre-publish staleness check, or publish."""
     if no_publish and keep_session:
@@ -137,7 +131,9 @@ async def _finalize_domain_session(
         return
 
     if no_publish:
-        await _shielded_discard(api, mgmt_name, dom_name, ws)
+        await _shielded_discard(
+            api, mgmt_name, dom_name, ws, events=events, warnings=warnings, discard_attempted_ref=discard_attempted_ref
+        )
         ws.overlay.clear()
         return
 
@@ -153,7 +149,15 @@ async def _finalize_domain_session(
                 f"Plan became stale before publish for {dom_label}: expected session head "
                 f"{stamp.last_session_uid!r}, got {pre_pub_uid!r} ({safe_head_err or 'domain published concurrently'})."
             )
-            await _shielded_discard(api, mgmt_name, dom_name, ws)
+            await _shielded_discard(
+                api,
+                mgmt_name,
+                dom_name,
+                ws,
+                events=events,
+                warnings=warnings,
+                discard_attempted_ref=discard_attempted_ref,
+            )
             ws.overlay.clear()
             for act in dom_actions:
                 prev_r = results_by_id.get(act.action_id)
@@ -226,7 +230,15 @@ async def _finalize_domain_session(
         pub_res.error_message or pub_res.error_code or "publish failed",
         known_sids=[ws.sid],
     )
-    await _shielded_discard(api, mgmt_name, dom_name, ws)
+    await _shielded_discard(
+        api,
+        mgmt_name,
+        dom_name,
+        ws,
+        events=events,
+        warnings=warnings,
+        discard_attempted_ref=discard_attempted_ref,
+    )
     for act in dom_actions:
         prev_r = results_by_id.get(act.action_id)
         if prev_r is not None and prev_r.outcome in (Outcome.CREATE, Outcome.UPDATE, Outcome.DELETE):
@@ -399,6 +411,7 @@ async def _execute_domain_batch(
     published_sessions: dict[str, str],
     staged_sessions: list[StagedSessionInfo],
     stale_domains: list[str],
+    warnings: list[str] | None = None,
 ) -> None:
     """Execute planned actions for a single `(mgmt_name, dom_name)` batch."""
     dom_label = f"{mgmt_name}:{dom_name}"
@@ -473,6 +486,8 @@ async def _execute_domain_batch(
 
     registration_ok = not (no_publish and keep_session)
     staged_event_emitted = False
+    discard_attempted_ref = [False]
+    staged_cleanup_done_ref = [False]
     try:
         if no_publish and keep_session:
             session_uid, resolved_sess_name = await _register_staged_session(
@@ -486,6 +501,7 @@ async def _execute_domain_batch(
                 staged_registry,
                 stamp=stamp,
                 owner_key=_resolve_executor_owner_key(resolved_auth, resolved_user),
+                cleaned_up_ref=staged_cleanup_done_ref,
             )
             registration_ok = True
         with write_session_context(ws):
@@ -524,6 +540,8 @@ async def _execute_domain_batch(
                 published_domains=published_domains,
                 published_sessions=published_sessions,
                 stale_domains=stale_domains,
+                warnings=warnings,
+                discard_attempted_ref=discard_attempted_ref,
             )
             if no_publish and keep_session:
                 staged_event_emitted = True
@@ -540,15 +558,25 @@ async def _execute_domain_batch(
                     message=f"Aborted mid-batch with open staged session on {dom_label} (session_uid={session_uid}).",
                 )
             )
-        elif (not registration_ok or not (no_publish and keep_session)) and not ws.published and not ws.discarded:
-            await _shielded_discard(api, mgmt_name, dom_name, ws)
         raise
     finally:
-        if not registration_ok or not (no_publish and keep_session):
+        if not staged_cleanup_done_ref[0] and (not registration_ok or not (no_publish and keep_session)):
             ws.overlay.clear()
-            if not ws.published and not ws.discarded:
-                await _shielded_discard(api, mgmt_name, dom_name, ws)
-            await shielded_best_effort(api.logout_sid(mgmt_name, ws.sid, server_ip=ws.server_ip))
+            if not ws.published and not ws.discarded and not discard_attempted_ref[0]:
+                await _shielded_discard(
+                    api,
+                    mgmt_name,
+                    dom_name,
+                    ws,
+                    events=events,
+                    warnings=warnings,
+                    discard_attempted_ref=discard_attempted_ref,
+                )
+            await shielded_best_effort(
+                api.logout_sid(mgmt_name, ws.sid, server_ip=ws.server_ip),
+                label="cpcrud_pass.logout_sid",
+                known_sids=[ws.sid] if ws.sid else None,
+            )
 
 
 async def execute_single_pass(
@@ -601,6 +629,7 @@ async def execute_single_pass(
     published_sessions: dict[str, str] = {}
     staged_sessions: list[StagedSessionInfo] = []
     stale_domains: list[str] = []
+    report_warnings: list[str] = []
 
     domain_groups: dict[tuple[str, str], list[PlannedAction]] = defaultdict(list)
     domain_order: list[tuple[str, str]] = []
@@ -645,6 +674,7 @@ async def execute_single_pass(
             published_sessions=published_sessions,
             staged_sessions=staged_sessions,
             stale_domains=stale_domains,
+            warnings=report_warnings,
         )
 
     ordered_results = [results_by_id[a.action_id] for a in plan.actions if a.action_id in results_by_id]
@@ -656,5 +686,6 @@ async def execute_single_pass(
         published_sessions=published_sessions,
         staged_sessions=staged_sessions,
         stale_domains=stale_domains,
+        warnings=report_warnings,
     )
     return events, report

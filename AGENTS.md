@@ -67,7 +67,7 @@ arodonata-v2/
 - **Python Runtime**: Python 3.13 (`.python-version` specifies `3.13.5`).
 - **Package Management**: `uv`. Run `uv sync` to install dependencies.
 - **Hexagonal Architecture (Ports & Adapters)**:
-  - Business logic in `core` depends strictly on pure port protocols (`ApiPort`, `LockPort`, `AuthProvider`, `GatewayCliPort`, `RulebaseRefreshPort`, and `CachePort` / its eight ISP sub-protocols: `DomainCachePort`, `SidCachePort`, `SyncStatePort`, `ObjectCachePort`, `ServiceCachePort`, `AssetCachePort`, `TopologyCachePort`, `RulebaseCachePort`), never directly on HTTP transport (`aiohttp`/`cpapi`) or database drivers (`asyncpg`/`aiosqlite`).
+  - Business logic in `core` depends strictly on pure port protocols (`ApiPort`, `LockPort`, `AuthProvider`, `GatewayCliPort`, `GatewayTransportPort`, `SshHostKeyVerifier`, `RulebaseRefreshPort`, and `CachePort` / its eight ISP sub-protocols: `DomainCachePort`, `SidCachePort`, `SyncStatePort`, `ObjectCachePort`, `ServiceCachePort`, `AssetCachePort`, `TopologyCachePort`, `RulebaseCachePort`), never directly on HTTP transport (`aiohttp`/`cpapi`) or database drivers (`asyncpg`/`aiosqlite`).
 - **Database-Backed Cache**:
   - SQLAlchemy 2.0+ async + SQLModel on PostgreSQL or SQLite with schema hash auto-migration (`arodonata_schema_version`) and distributed locks (`arodonata_distributed_locks`).
 - **Security Hygiene**:

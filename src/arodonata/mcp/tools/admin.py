@@ -115,8 +115,18 @@ async def _cache_control_impl(
             known_sids=known_sids,
         )
 
-    pre_domains, _ = _validate_explicit_fanout_caps(
+    raw_clean_types: list[str] | None = None
+    if types:
+        if target_scope == "objects":
+            raw_clean_types = [normalize_object_type(t) for t in types if t and t.strip()]
+        elif target_scope == "services":
+            raw_clean_types = [normalize_service_type(t) for t in types if t and t.strip()]
+        else:
+            raw_clean_types = [t.strip() for t in types if t and t.strip()]
+
+    pre_domains, normalized_types = _validate_explicit_fanout_caps(
         domains=domains,
+        types=raw_clean_types,
         tool_name="cache_control(action='refresh')",
         mgmt_name=eff_mgmt,
         domain=domain,
@@ -127,6 +137,7 @@ async def _cache_control_impl(
             mgmt_name=eff_mgmt,
             domain=domain,
             domains=pre_domains,
+            type_count=len(normalized_types) if normalized_types else 1,
             include_global=include_global,
         )
 
@@ -139,20 +150,18 @@ async def _cache_control_impl(
     )
     target_domains = clean_domains if domains is not None else ([eff_domain] if eff_domain else None)
     if target_scope == "objects":
-        normalized_obj_types = [normalize_object_type(t) for t in types if t and t.strip()] if types else None
         outcome = await client.refresh_objects(
             mgmt_name=eff_mgmt,
             domains=target_domains,
-            types=normalized_obj_types,
+            types=normalized_types or None,
             include_global=include_global,
             mode=mode,
         )
     elif target_scope == "services":
-        normalized_svc_types = [normalize_service_type(t) for t in types if t and t.strip()] if types else None
         outcome = await client.refresh_services(
             mgmt_name=eff_mgmt,
             domains=target_domains,
-            types=normalized_svc_types,
+            types=normalized_types or None,
             include_global=include_global,
             mode=mode,
         )

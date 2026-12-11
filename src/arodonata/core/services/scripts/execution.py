@@ -92,7 +92,11 @@ async def _invoke_run_script_with_session(
         try:
             res = await _call_run_script(ded_sid, ded_ip)
         finally:
-            await shielded_best_effort(api.logout_sid(mgmt_name, ded_sid, server_ip=ded_ip))
+            await shielded_best_effort(
+                api.logout_sid(mgmt_name, ded_sid, server_ip=ded_ip),
+                label="script_repository.logout_dedicated_sid",
+                known_sids=[ded_sid] if ded_sid else None,
+            )
 
     return res, (used_sids or None)
 
@@ -275,12 +279,30 @@ def _decode_run_script_tasks(
     combined_stderr = "\n".join(r.stderr for r in target_results if r.stderr)
     if combined_stderr and known_sids:
         combined_stderr = redact_sid(combined_stderr, known_sids=known_sids)
-    overall_ok = bool(res.success) and (all(r.success for r in target_results) if target_results else True)
-    err_msg: str | None = None
-    if not overall_ok:
-        err_msg = res.error_message or combined_stderr or "Repository script execution failed."
+    if not target_results:
+        err_msg = res.error_message or "Repository script execution returned an empty task payload."
         if known_sids:
             err_msg = redact_sid(err_msg, known_sids=known_sids)
+        return RepositoryScriptExecutionOutcome(
+            mgmt_name=mgmt_name,
+            domain_name=dom_key,
+            script_ref=ref,
+            args=args_str,
+            success=False,
+            task_ids=task_ids,
+            targets=[],
+            stdout="",
+            stderr="",
+            error_code=res.error_code or "cprid_empty_payload",
+            error_message=err_msg,
+        )
+
+    overall_ok = bool(res.success) and all(r.success for r in target_results)
+    final_err_msg: str | None = None
+    if not overall_ok:
+        final_err_msg = res.error_message or combined_stderr or "Repository script execution failed."
+        if known_sids:
+            final_err_msg = redact_sid(final_err_msg, known_sids=known_sids)
 
     return RepositoryScriptExecutionOutcome(
         mgmt_name=mgmt_name,
@@ -293,7 +315,7 @@ def _decode_run_script_tasks(
         stdout=combined_stdout,
         stderr=combined_stderr,
         error_code=None if overall_ok else (res.error_code or "task_failed"),
-        error_message=err_msg,
+        error_message=final_err_msg,
     )
 
 

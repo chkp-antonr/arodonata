@@ -1285,3 +1285,48 @@ async def test_replay_show_session_and_show_changes_enforce_domain_binding() -> 
             wait_for_task=True,
         )
     ).success
+
+
+@pytest.mark.spec("SCN-ITEST-035-2")
+@pytest.mark.asyncio
+async def test_replay_range_show_changes_domain_binding_and_bucket8_docs_alignment() -> None:
+    """SCN-ITEST-035-2 (DA-046, DA-047): Range show-changes rejects cross-domain SIDs; Bucket 8 docs align with pytest.sh."""
+    from pathlib import Path
+
+    api = FileReplayApiMock()
+    other_dom = next(d for d in api._domain_data if d not in ("Branch", "Global"))
+    branch_login = await api.api_call("mds", "login", {"user": "admin", "password": "pw", "domain": "Branch"})
+    sys_login = await api.api_call("mds", "login", {"user": "admin", "password": "pw", "domain": "System Data"})
+    assert branch_login.success and sys_login.success
+    sid_branch = str(branch_login.data["sid"])
+    sid_sys = str(sys_login.data["sid"])
+
+    # Range query (else branch: no to-session) from Branch SID targeting other_dom MUST fail with 404
+    cross_range = await api.api_call(
+        "mds",
+        "show-changes",
+        {"details-level": "full"},
+        domain=other_dom,
+        sid=sid_branch,
+        wait_for_task=True,
+    )
+    assert not cross_range.success
+    assert cross_range.status_code == 404
+    assert cross_range.error_code == "generic_err_object_not_found"
+
+    # System Data SID is allowed
+    sys_range = await api.api_call(
+        "mds",
+        "show-changes",
+        {"details-level": "full"},
+        domain=other_dom,
+        sid=sid_sys,
+        wait_for_task=True,
+    )
+    assert sys_range.success
+
+    repo_root = Path(__file__).resolve().parents[2]
+    for rel_path in ("README.md", "docs/development/testing.md"):
+        content = (repo_root / rel_path).read_text(encoding="utf-8")
+        for target in ("int-8", "int-inventory", "int-ro", "int-smoke-rw"):
+            assert target in content, f"{target} missing from {rel_path}"

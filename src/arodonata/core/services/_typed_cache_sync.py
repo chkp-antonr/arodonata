@@ -430,6 +430,26 @@ async def full_reload_types[TEntity: _ScopedEntity](
     return len(all_collected)
 
 
+def has_matching_write_overlay(
+    *,
+    mgmt_name: str | None = None,
+    domain_name: str | None = None,
+    allowed_domains: Collection[str] | None = None,
+    include_global: bool = True,
+) -> bool:
+    """Return `True` when an active `WriteSession` matches the requested cache query scope."""
+    ws = get_write_session()
+    if ws is None:
+        return False
+    if mgmt_name is not None and ws.mgmt_name != mgmt_name:
+        return False
+    if allowed_domains is not None:
+        return ws.domain_name in allowed_domains
+    if domain_name is not None:
+        return ws.domain_name == domain_name
+    return include_global or ws.domain_name != "Global"
+
+
 def apply_typed_context_overlay[TEntity: _ScopedEntity](
     cached_items: Sequence[TEntity],
     *,

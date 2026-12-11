@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
@@ -14,17 +14,8 @@ from weakref import WeakKeyDictionary
 from arodonata.core.config import ArodonataSettings
 from arodonata.core.context import normalize_domain_key, shielded_best_effort
 from arodonata.core.errors import (
-    AuthenticationError,
-    RepositoryScriptError,
-    RepositoryScriptNotFoundError,
-    RepositoryScriptPermissionError,
-    RepositoryScriptUnsupportedError,
     ServerIdentityError,
-    SessionError,
-    SessionStateError,
     ValidationError,
-    is_script_permission_error,
-    is_unsupported_script_command_error,
 )
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import to_naive_utc, utc_now
@@ -35,6 +26,7 @@ from arodonata.core.models.gateway_exec import (
     RawSshTarget,
     SgmExecutionResult,
     VsScope,
+    _validate_vs_scope,
 )
 from arodonata.core.models.scripts import CpridScriptMode
 from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
@@ -48,12 +40,25 @@ from arodonata.core.ports import (
 )
 from arodonata.core.primitives import normalize_str_sequence
 from arodonata.core.services.asset_service import AssetRefreshService
+from arodonata.core.services.gateway_exec._coalescer import (
+    CoalescedFlightPayload,
+    VsxNodeCoalescer,
+    is_vs_target,
+    target_node_key,
+)
+from arodonata.core.services.gateway_exec._cprid_executor import (
+    CpridExecutor,
+    logout_cprid_sessions,
+    scrub_known_sids,
+)
+from arodonata.core.services.gateway_exec._gaia_snippets import validate_vs_token
 from arodonata.core.services.gateway_exec.compiler import (
     compile_adhoc_vs_wrapped_script,
     compile_gateway_command_bundle,
 )
 from arodonata.core.services.gateway_exec.parser import (
     dedupe_sgm_results,
+    extract_gexec_error_rc,
     parse_bundle_stdout,
     scrub_node_result,
     slice_sgms_for_vs,
@@ -71,7 +76,6 @@ from arodonata.core.services.topology._shared import (
     _normalize_gateway_filter_tokens,
     is_policy_enforcing_gateway,
 )
-from arodonata.core.services.topology.route_parsers import decode_cprid_task_output
 from arodonata.core.services.topology.route_scripts import AutoScriptModeResolver
 from arodonata.core.telemetry import span_attrs, traced
 
@@ -160,6 +164,12 @@ class CpridGatewayTransport:
         self._session_getter = session_getter
         self._auto_mode_resolver = auto_mode_resolver or AutoScriptModeResolver()
 
+        self._cprid_executor = CpridExecutor(
+            api=api,
+            script_service=script_service,
+            session_name="arodonata-gateway-exec",
+        )
+
     @property
     def name(self) -> str:
         return "cprid"
@@ -175,91 +185,14 @@ class CpridGatewayTransport:
         timeout: float,
         script_label: str,
     ) -> GatewayCliResult:
-        payload = {
-            "script-name": script_label,
-            "script": script,
-            "targets": [target.node_uid or target.node_name],
-        }
-        try:
-            try:
-                res = await self._api.api_call(
-                    target.mgmt_name,
-                    "run-script",
-                    payload,
-                    domain=target.domain_name,
-                    wait_for_task=True,
-                    timeout=timeout,
-                )
-            except SessionStateError:
-                if self._session_getter is not None:
-                    ded_sid, ded_ip = await self._session_getter(target.mgmt_name, target.domain_name)
-                    res = await self._api.api_call(
-                        target.mgmt_name,
-                        "run-script",
-                        payload,
-                        domain=target.domain_name,
-                        sid=ded_sid,
-                        server_ip=ded_ip,
-                        wait_for_task=True,
-                        timeout=timeout,
-                    )
-                else:
-                    ded_sid, ded_ip = await self._api.create_dedicated_session(
-                        target.mgmt_name,
-                        domain=target.domain_name,
-                        session_name="arodonata-gateway-exec",
-                    )
-                    try:
-                        res = await self._api.api_call(
-                            target.mgmt_name,
-                            "run-script",
-                            payload,
-                            domain=target.domain_name,
-                            sid=ded_sid,
-                            server_ip=ded_ip,
-                            wait_for_task=True,
-                            timeout=timeout,
-                        )
-                    finally:
-                        await shielded_best_effort(self._api.logout_sid(target.mgmt_name, ded_sid, server_ip=ded_ip))
-        except ServerIdentityError:
-            raise
-        except (SessionError, AuthenticationError) as exc:
-            err_code = "repository_script_permission_denied" if is_script_permission_error(None, str(exc)) else None
-            return GatewayCliResult(
-                success=False,
-                stderr=str(exc),
-                exit_code=1,
-                executor="cprid",
-                error_code=err_code,
-                error_message=f"run-script failed: {exc}",
-            )
-        except Exception as exc:
-            return GatewayCliResult(
-                success=False,
-                stderr=str(exc),
-                exit_code=1,
-                executor="cprid",
-                error_message=f"run-script failed: {exc}",
-            )
-
-        ok_decode, stdout_str, stderr_str = decode_cprid_task_output(res.data)
-        overall_ok = res.success and ok_decode
-        res_err_code: str | None = None
-        err_msg: str | None = None
-        if not overall_ok:
-            if not res.success and is_script_permission_error(res.error_code, res.error_message):
-                res_err_code = "repository_script_permission_denied"
-            err_msg = stderr_str or res.error_message or "run-script task did not succeed"
-        return GatewayCliResult(
-            success=overall_ok,
-            stdout=stdout_str,
-            stderr=stderr_str,
-            exit_code=0 if overall_ok else 1,
-            executor="cprid",
-            error_code=res_err_code,
-            error_message=err_msg,
+        res, _ = await self._cprid_executor.run_inline(
+            target,
+            script,
+            script_label=script_label,
+            timeout=timeout,
+            session_getter=self._session_getter,
         )
+        return res
 
     async def _run_repository(
         self,
@@ -268,82 +201,27 @@ class CpridGatewayTransport:
         script_name: str,
         timeout: float,
     ) -> GatewayCliResult:
-        wrapped_getter: Callable[[str, str | None], Awaitable[tuple[str, str]]] | None = None
-        if self._session_getter is not None:
-            getter = self._session_getter
-
-            async def _wrapped(m_name: str, d_name: str | None) -> tuple[str, str]:
-                return await getter(m_name, d_name or target.domain_name)
-
-            wrapped_getter = _wrapped
-
-        try:
-            outcome = await self._script_service.run_repository_script(
-                target.mgmt_name,
-                script_name,
-                [target.node_uid or target.node_name],
-                domain=target.domain_name,
-                args=None,
-                timeout=timeout,
-                session_getter=wrapped_getter,
-            )
-        except ServerIdentityError:
-            raise
-        except RepositoryScriptNotFoundError as exc:
-            return GatewayCliResult(
-                success=False,
-                stderr=exc.message,
-                exit_code=1,
-                executor="cprid",
-                error_code="repository_script_not_found",
-                error_message=exc.message,
-            )
-        except RepositoryScriptPermissionError as exc:
-            return GatewayCliResult(
-                success=False,
-                stderr=exc.message,
-                exit_code=1,
-                executor="cprid",
-                error_code="repository_script_permission_denied",
-                error_message=exc.message,
-            )
-        except RepositoryScriptUnsupportedError as exc:
-            return GatewayCliResult(
-                success=False,
-                stderr=exc.message,
-                exit_code=1,
-                executor="cprid",
-                error_code="repository_script_unsupported",
-                error_message=exc.message,
-            )
-        except RepositoryScriptError as exc:
-            err_code = (
-                "repository_script_unsupported" if is_unsupported_script_command_error(None, exc.message) else None
-            )
-            return GatewayCliResult(
-                success=False,
-                stderr=exc.message,
-                exit_code=1,
-                executor="cprid",
-                error_code=err_code,
-                error_message=exc.message,
-            )
-        except Exception as exc:
-            return GatewayCliResult(
-                success=False,
-                stderr=str(exc),
-                exit_code=1,
-                executor="cprid",
-                error_message=f"run-script failed: {exc}",
-            )
-
+        outcome, err_res, used_sids = await self._cprid_executor.run_repository(
+            target,
+            script_name=script_name,
+            timeout=timeout,
+            session_getter=self._session_getter,
+        )
+        if err_res is not None:
+            return err_res
+        assert outcome is not None
+        known = used_sids or None
+        stdout_str = scrub_known_sids(outcome.stdout, known)
+        stderr_str = scrub_known_sids(outcome.stderr, known)
         err_msg: str | None = None
         if not outcome.success:
-            err_msg = outcome.stderr or outcome.error_message or "run-script task did not succeed"
+            err_msg = (
+                stderr_str or scrub_known_sids(outcome.error_message or "", known) or "run-script task did not succeed"
+            )
         return GatewayCliResult(
             success=outcome.success,
-            stdout=outcome.stdout,
-            stderr=outcome.stderr,
+            stdout=stdout_str,
+            stderr=stderr_str,
             exit_code=0 if outcome.success else 1,
             executor="cprid",
             error_code=None if outcome.success else outcome.error_code,
@@ -430,6 +308,17 @@ class _LoopExecState:
     ssh_sems: dict[int, asyncio.Semaphore] = field(default_factory=dict)
     cprid_sems: dict[tuple[str, int], asyncio.Semaphore] = field(default_factory=dict)
     node_locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict)
+
+
+def _bundle_is_vs0_only(bundle: GatewayCommandBundle) -> bool:
+    return all(
+        (cmd.vs_scope if "vs_scope" in cmd.model_fields_set else bundle.vs_scope) == "vs0"
+        for cmd in bundle.commands.values()
+    )
+
+
+def _has_valid_bundle_payload(sgms: Mapping[str, SgmExecutionResult]) -> bool:
+    return any(bool(s.commands or s.vs_results or s.error) for s in sgms.values())
 
 
 class GatewayExecutionService:
@@ -535,13 +424,13 @@ class GatewayExecutionService:
         for tr in self._transports.values():
             if id(tr) not in seen:
                 seen.add(id(tr))
-                await shielded_best_effort(tr.close())
+                await shielded_best_effort(tr.close(), label="gateway_exec.close_transport")
         if self._gateway_cli is not None and id(self._gateway_cli) not in seen:
             close_fn = getattr(self._gateway_cli, "close", None)
             if callable(close_fn):
                 res = close_fn()
                 if inspect.isawaitable(res):
-                    await shielded_best_effort(res)
+                    await shielded_best_effort(res, label="gateway_exec.close_gateway_cli")
 
     async def _collect_known_secrets(
         self,
@@ -718,12 +607,15 @@ class GatewayExecutionService:
         repository_script_name: str | None,
         ssh_concurrency: int,
         cprid_concurrency: int,
+        skip_transports: Collection[str] | None = None,
     ) -> GatewayCliResult:
         errors: list[str] = []
         last_res: GatewayCliResult | None = None
         skipped_non_sic_cprid = False
 
         for idx, t_name in enumerate(transport_order):
+            if skip_transports and t_name in skip_transports:
+                continue
             tr = registry.get(t_name)
             if tr is None:
                 continue
@@ -732,9 +624,28 @@ class GatewayExecutionService:
                     skipped_non_sic_cprid = True
                 continue
 
-            if t_name == "ssh":
-                sem = self._get_ssh_semaphore(ssh_concurrency)
-                async with sem:
+            try:
+                if t_name == "ssh":
+                    sem = self._get_ssh_semaphore(ssh_concurrency)
+                    async with sem:
+                        res = await tr.execute(
+                            target,
+                            script,
+                            timeout=timeout,
+                            bundle=bundle,
+                            repository_script_name=repository_script_name,
+                        )
+                elif t_name == "cprid":
+                    sem = self._get_cprid_semaphore(target.mgmt_name, cprid_concurrency)
+                    async with sem:
+                        res = await tr.execute(
+                            target,
+                            script,
+                            timeout=timeout,
+                            bundle=bundle,
+                            repository_script_name=repository_script_name,
+                        )
+                else:
                     res = await tr.execute(
                         target,
                         script,
@@ -742,24 +653,32 @@ class GatewayExecutionService:
                         bundle=bundle,
                         repository_script_name=repository_script_name,
                     )
-            elif t_name == "cprid":
-                sem = self._get_cprid_semaphore(target.mgmt_name, cprid_concurrency)
-                async with sem:
-                    res = await tr.execute(
-                        target,
-                        script,
-                        timeout=timeout,
-                        bundle=bundle,
-                        repository_script_name=repository_script_name,
-                    )
-            else:
-                res = await tr.execute(
-                    target,
-                    script,
-                    timeout=timeout,
-                    bundle=bundle,
-                    repository_script_name=repository_script_name,
+            except ServerIdentityError:
+                raise
+            except Exception as exc:
+                res = GatewayCliResult(
+                    success=False,
+                    stdout="",
+                    stderr=str(exc),
+                    exit_code=1,
+                    executor=t_name,
+                    error_message=str(exc),
                 )
+
+            if bundle is not None and res.success:
+                parsed_check = parse_bundle_stdout(res.stdout, dedupe_sgms=False) if res.stdout else {}
+                if not _has_valid_bundle_payload(parsed_check):
+                    res = GatewayCliResult(
+                        success=False,
+                        stdout=res.stdout,
+                        stderr=res.stderr,
+                        exit_code=res.exit_code if res.exit_code != 0 else 1,
+                        executor=res.executor or t_name,
+                        error_code="bundle_output_malformed",
+                        error_message=(
+                            f"{t_name} returned empty or malformed bundle output without command/VS execution markers."
+                        ),
+                    )
 
             last_res = res
             if res.success:
@@ -832,6 +751,7 @@ class GatewayExecutionService:
         """Compile `bundle` into a zero-arg script and execute concurrently across resolved targets."""
         eff_gexec_tmo = int(gexec_timeout) if gexec_timeout is not None else int(self._settings.gateway_gexec_timeout)
         compiled_script = compile_gateway_command_bundle(bundle, gexec_timeout=eff_gexec_tmo)
+        bundle_vs0_only = _bundle_is_vs0_only(bundle)
 
         eff_ssh_conc = (
             max(1, int(ssh_concurrency))
@@ -901,93 +821,11 @@ class GatewayExecutionService:
             transports_arg=transports,
         )
 
-        def _node_key(t: GatewayCliTarget) -> str:
-            return str(t.node_uid or t.node_ipv4 or t.node_name or t.gateway_uid)
-
         use_cross_domain_coalesce = bool(transport_order) and transport_order[0] != "cprid"
-        targets_per_node: Counter[tuple[str, ...]] = Counter(
-            ((t.mgmt_name, _node_key(t)) if use_cross_domain_coalesce else (t.mgmt_name, t.domain_name, _node_key(t)))
-            for t in targets
+        coalescer = VsxNodeCoalescer[tuple[GatewayCliResult, dict[str, SgmExecutionResult]]](
+            targets,
+            cross_domain_ssh=use_cross_domain_coalesce,
         )
-        flight_locks: dict[tuple[str, ...], asyncio.Lock] = defaultdict(asyncio.Lock)
-        flights: dict[tuple[str, ...], asyncio.Future[tuple[GatewayCliResult, dict[str, SgmExecutionResult]]]] = {}
-
-        async def _run_target(target: GatewayCliTarget) -> NodeExecutionResult:
-            nk = _node_key(target)
-            coalesce_key: tuple[str, ...] = (
-                (target.mgmt_name, nk) if use_cross_domain_coalesce else (target.mgmt_name, target.domain_name, nk)
-            )
-            is_vs_target = (target.vsid is not None and int(target.vsid) > 0) or bool(
-                target.vs_name and target.vs_name.strip()
-            )
-            should_coalesce = is_vs_target and targets_per_node[coalesce_key] > 1
-
-            flight_fut: asyncio.Future[tuple[GatewayCliResult, dict[str, SgmExecutionResult]]] | None = None
-            is_leader = False
-            if should_coalesce:
-                async with flight_locks[coalesce_key]:
-                    existing = flights.get(coalesce_key)
-                    if existing is None:
-                        flight_fut = asyncio.get_running_loop().create_future()
-                        flights[coalesce_key] = flight_fut
-                        is_leader = True
-                    else:
-                        flight_fut = existing
-                        is_leader = False
-
-                if not is_leader:
-                    try:
-                        cli_res, full_sgms = await asyncio.shield(flight_fut)
-                    except ServerIdentityError:
-                        raise
-                    except Exception as exc:
-                        return NodeExecutionResult(
-                            mgmt_name=target.mgmt_name,
-                            domain_name=target.domain_name,
-                            gateway_id=target.gateway_id,
-                            gateway_asset_id=target.gateway_asset_id,
-                            gateway_uid=target.gateway_uid,
-                            gateway_name=target.gateway_name,
-                            gateway_type=target.gateway_type,
-                            node_uid=target.node_uid,
-                            node_name=target.node_name,
-                            node_ipv4=target.node_ipv4,
-                            vsid=target.vsid,
-                            vs_name=target.vs_name,
-                            success=False,
-                            executor="cprid",
-                            exit_code=1,
-                            error_code="coalesce_leader_failed",
-                            error_message=f"Coalescing leader flight failed: {exc}",
-                        )
-                    return _build_node_result(target, cli_res, full_sgms, slice_vs=True)
-
-            try:
-                node_lock = self._get_node_lock(target.mgmt_name, nk)
-                async with node_lock:
-                    cli_res = await self._execute_over_chain(
-                        target,
-                        compiled_script,
-                        transport_order=transport_order,
-                        registry=registry,
-                        fallback=fallback,
-                        timeout=timeout,
-                        bundle=bundle,
-                        repository_script_name=eff_repo_name,
-                        ssh_concurrency=eff_ssh_conc,
-                        cprid_concurrency=eff_cprid_conc,
-                    )
-                    full_sgms = parse_bundle_stdout(cli_res.stdout, dedupe_sgms=False) if cli_res.stdout else {}
-                if should_coalesce and is_leader and flight_fut is not None and not flight_fut.done():
-                    flight_fut.set_result((cli_res, full_sgms))
-                return _build_node_result(target, cli_res, full_sgms, slice_vs=should_coalesce)
-            except BaseException as exc:
-                if should_coalesce and is_leader and flight_fut is not None and not flight_fut.done():
-                    if isinstance(exc, asyncio.CancelledError):
-                        flight_fut.set_exception(RuntimeError("Coalescing leader flight was cancelled"))
-                    else:
-                        flight_fut.set_exception(exc)
-                raise
 
         def _build_node_result(
             target: GatewayCliTarget,
@@ -1000,12 +838,19 @@ class GatewayExecutionService:
             eff_ok = cli_res.success
             eff_err_code = cli_res.error_code
             eff_err_msg = cli_res.error_message
+            gexec_rc = extract_gexec_error_rc(cli_res.stdout)
 
-            if (
-                sgms
-                and slice_vs
-                and ((target.vsid is not None and int(target.vsid) > 0) or (target.vs_name and target.vs_name.strip()))
-            ):
+            if eff_ok and not _has_valid_bundle_payload(sgms):
+                eff_ok = False
+                eff_err_code = eff_err_code or "bundle_output_malformed"
+                eff_err_msg = eff_err_msg or "Bundle execution returned no parsed command or VS output."
+
+            if gexec_rc is not None and eff_ok:
+                eff_ok = False
+                eff_err_code = eff_err_code or "gexec_failed"
+                eff_err_msg = eff_err_msg or f"gexec exited with code {gexec_rc}."
+
+            if sgms and slice_vs and is_vs_target(target):
                 sgms, slice_ok, slice_code, slice_msg = slice_sgms_for_vs(
                     sgms,
                     vsid=target.vsid,
@@ -1013,14 +858,15 @@ class GatewayExecutionService:
                 )
                 if eff_ok and not slice_ok:
                     eff_ok = False
-                    eff_err_code = slice_code
-                    eff_err_msg = slice_msg
+                    eff_err_code = slice_code or eff_err_code
+                    eff_err_msg = slice_msg or eff_err_msg
             elif sgms and eff_ok:
                 eff_ok = all(s.success for s in sgms.values())
 
             if dedupe_sgms and sgms:
                 sgms = dedupe_sgm_results(sgms, normalize_headers=normalize_dedupe_headers)
 
+            eff_exit = 0 if eff_ok else (gexec_rc if gexec_rc is not None else (cli_res.exit_code or 1))
             return NodeExecutionResult(
                 mgmt_name=target.mgmt_name,
                 domain_name=target.domain_name,
@@ -1036,13 +882,122 @@ class GatewayExecutionService:
                 vs_name=target.vs_name,
                 success=eff_ok,
                 executor=cli_res.executor,
-                exit_code=cli_res.exit_code if not eff_ok or cli_res.exit_code == 0 else 1,
+                exit_code=eff_exit,
                 error_code=eff_err_code,
                 error_message=eff_err_msg,
                 stderr=cli_res.stderr,
                 raw_stdout=cli_res.stdout,
                 sgms=sgms,
             )
+
+        async def _execute_node(
+            target: GatewayCliTarget,
+            *,
+            skip_transports: Collection[str] | None = None,
+        ) -> tuple[GatewayCliResult, dict[str, SgmExecutionResult]]:
+            nk = target_node_key(target)
+            node_lock = self._get_node_lock(target.mgmt_name, nk)
+            async with node_lock:
+                cli_res = await self._execute_over_chain(
+                    target,
+                    compiled_script,
+                    transport_order=transport_order,
+                    registry=registry,
+                    fallback=fallback,
+                    timeout=timeout,
+                    bundle=bundle,
+                    repository_script_name=eff_repo_name,
+                    ssh_concurrency=eff_ssh_conc,
+                    cprid_concurrency=eff_cprid_conc,
+                    skip_transports=skip_transports,
+                )
+                full_sgms = parse_bundle_stdout(cli_res.stdout, dedupe_sgms=False) if cli_res.stdout else {}
+            return cli_res, full_sgms
+
+        async def _run_domain_cprid_raw(
+            target: GatewayCliTarget,
+            *,
+            skip_ssh: bool,
+        ) -> tuple[GatewayCliResult, dict[str, SgmExecutionResult]]:
+            skip_set = {"ssh"} if skip_ssh else None
+            if is_vs_target(target) and coalescer.domain_target_count(target) > 1:
+
+                async def _cprid_leader() -> CoalescedFlightPayload[
+                    tuple[GatewayCliResult, dict[str, SgmExecutionResult]]
+                ]:
+                    cli_res, full_sgms = await _execute_node(target, skip_transports=skip_set)
+                    return CoalescedFlightPayload(
+                        value=(cli_res, full_sgms),
+                        leader_domain_key=normalize_domain_key(target.domain_name),
+                        used_cprid=(cli_res.executor == "cprid"),
+                    )
+
+                async def _cprid_follower(
+                    payload: CoalescedFlightPayload[tuple[GatewayCliResult, dict[str, SgmExecutionResult]]],
+                ) -> tuple[GatewayCliResult, dict[str, SgmExecutionResult]]:
+                    return payload.value
+
+                return await coalescer.run_domain_cprid_flight(
+                    target,
+                    leader_fn=_cprid_leader,
+                    follower_fn=_cprid_follower,
+                    on_leader_error=lambda exc: (
+                        GatewayCliResult(
+                            success=False,
+                            exit_code=1,
+                            executor="cprid",
+                            error_code="leader_cancelled"
+                            if isinstance(exc, asyncio.CancelledError)
+                            else "coalesce_leader_failed",
+                            error_message=f"Coalescing leader flight failed: {exc}",
+                        ),
+                        {},
+                    ),
+                )
+
+            return await _execute_node(target, skip_transports=skip_set)
+
+        async def _run_target(target: GatewayCliTarget) -> NodeExecutionResult:
+            slice_vs = (not bundle_vs0_only) and is_vs_target(target)
+            if coalescer.should_coalesce_ssh(target):
+
+                async def _ssh_leader() -> CoalescedFlightPayload[
+                    tuple[GatewayCliResult, dict[str, SgmExecutionResult]]
+                ]:
+                    cli_res, full_sgms = await _execute_node(target)
+                    return CoalescedFlightPayload(
+                        value=(cli_res, full_sgms),
+                        leader_domain_key=normalize_domain_key(target.domain_name),
+                        used_cprid=(cli_res.executor == "cprid"),
+                    )
+
+                async def _ssh_follower(
+                    payload: CoalescedFlightPayload[tuple[GatewayCliResult, dict[str, SgmExecutionResult]]],
+                ) -> tuple[GatewayCliResult, dict[str, SgmExecutionResult]]:
+                    return payload.value
+
+                res_pair = await coalescer.run_ssh_flight(
+                    target,
+                    leader_fn=_ssh_leader,
+                    follower_fn=_ssh_follower,
+                    cprid_fallback_fn=lambda: _run_domain_cprid_raw(target, skip_ssh=True),
+                    on_leader_error=lambda exc: (
+                        GatewayCliResult(
+                            success=False,
+                            exit_code=1,
+                            executor="cprid",
+                            error_code="leader_cancelled"
+                            if isinstance(exc, asyncio.CancelledError)
+                            else "coalesce_leader_failed",
+                            error_message=f"Coalescing leader flight failed: {exc}",
+                        ),
+                        {},
+                    ),
+                )
+                return _build_node_result(target, res_pair[0], res_pair[1], slice_vs=slice_vs)
+
+            res_pair = await _run_domain_cprid_raw(target, skip_ssh=False)
+            return _build_node_result(target, res_pair[0], res_pair[1], slice_vs=slice_vs)
 
         try:
             try:
@@ -1054,8 +1009,7 @@ class GatewayExecutionService:
             except* Exception as eg:
                 raise eg.exceptions[0] from None
         finally:
-            for (m_name, _d_name), (ded_sid, ded_ip) in list(cprid_sessions.items()):
-                await shielded_best_effort(self._api.logout_sid(m_name, ded_sid, server_ip=ded_ip))
+            await logout_cprid_sessions(self._api, cprid_sessions)
 
         known_secrets = await self._collect_known_secrets(
             [t.mgmt_name for t in targets],
@@ -1098,6 +1052,8 @@ class GatewayExecutionService:
             raise ValidationError("script must not be blank.")
         if "\x00" in script:
             raise ValidationError("script must not contain NUL bytes.")
+        if wrap_vs_context:
+            _validate_vs_scope(vs_scope, label="vs_scope")
 
         eff_ssh_conc = (
             max(1, int(ssh_concurrency))
@@ -1128,6 +1084,10 @@ class GatewayExecutionService:
                 failed_targets=0,
                 nodes=[],
             )
+        if wrap_vs_context:
+            for t in targets:
+                if t.vs_name and t.vs_name.strip():
+                    validate_vs_token(t.vs_name, label="vs_name")
 
         cprid_sessions: dict[tuple[str, str], tuple[str, str]] = {}
         cprid_session_locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -1163,7 +1123,7 @@ class GatewayExecutionService:
                 if wrap_vs_context
                 else script
             )
-            nk = str(target.node_uid or target.node_ipv4 or target.node_name or target.gateway_uid)
+            nk = target_node_key(target)
             node_lock = self._get_node_lock(target.mgmt_name, nk)
             async with node_lock:
                 cli_res = await self._execute_over_chain(
@@ -1179,6 +1139,16 @@ class GatewayExecutionService:
                     cprid_concurrency=eff_cprid_conc,
                 )
             sgms = parse_bundle_stdout(cli_res.stdout) if cli_res.stdout else {}
+            eff_ok = cli_res.success
+            eff_err_code = cli_res.error_code
+            eff_err_msg = cli_res.error_message
+            if sgms and eff_ok:
+                eff_ok = all(s.success for s in sgms.values())
+                if not eff_ok and not eff_err_msg:
+                    vs_errs = [s.error for s in sgms.values() if s.error]
+                    eff_err_msg = "; ".join(vs_errs) if vs_errs else "VS-wrapped ad-hoc script failed"
+                    eff_err_code = eff_err_code or "vs_context_error"
+            eff_exit = 0 if eff_ok else (cli_res.exit_code if cli_res.exit_code != 0 else 1)
             return NodeExecutionResult(
                 mgmt_name=target.mgmt_name,
                 domain_name=target.domain_name,
@@ -1192,11 +1162,11 @@ class GatewayExecutionService:
                 node_ipv4=target.node_ipv4,
                 vsid=target.vsid,
                 vs_name=target.vs_name,
-                success=cli_res.success,
+                success=eff_ok,
                 executor=cli_res.executor,
-                exit_code=cli_res.exit_code,
-                error_code=cli_res.error_code,
-                error_message=cli_res.error_message,
+                exit_code=eff_exit,
+                error_code=eff_err_code,
+                error_message=eff_err_msg,
                 stderr=cli_res.stderr,
                 raw_stdout=cli_res.stdout,
                 sgms=sgms,
@@ -1212,8 +1182,7 @@ class GatewayExecutionService:
             except* Exception as eg:
                 raise eg.exceptions[0] from None
         finally:
-            for (m_name, _d_name), (ded_sid, ded_ip) in list(cprid_sessions.items()):
-                await shielded_best_effort(self._api.logout_sid(m_name, ded_sid, server_ip=ded_ip))
+            await logout_cprid_sessions(self._api, cprid_sessions)
 
         known_secrets = await self._collect_known_secrets(
             [t.mgmt_name for t in targets],

@@ -52,6 +52,14 @@ async def collect_known_sids(
     """Collect active session tokens from the SID cache, public dedicated-SID registry, and active MCP context."""
     sids: list[str] = []
     if client is not None:
+        list_known = getattr(client, "list_known_sids", None)
+        if callable(list_known):
+            try:
+                for sid_val in await list_known(mgmt_name=mgmt_name):
+                    if isinstance(sid_val, str) and sid_val and sid_val not in sids:
+                        sids.append(sid_val)
+            except Exception:
+                pass
         try:
             cached = await client.cache.list_sids(mgmt_name=mgmt_name)
             for entry in cached:

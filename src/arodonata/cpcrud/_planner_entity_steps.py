@@ -148,7 +148,30 @@ async def _find_active_where_used_refs(
                     )
                     rb_type_raw = str(item.get("rulebase-type") or item.get("rulebase_type") or "").strip().lower()
                     if not rb_type_raw:
-                        rb_type_raw = "nat" if pkg_name and not layer_name else "access"
+                        rule_type_hint = str(rule_obj.get("type") or "").strip().lower()
+                        layer_type_hint = (
+                            str(layer_val.get("type") or "").strip().lower() if isinstance(layer_val, Mapping) else ""
+                        )
+                        if "https" in rule_type_hint or "https" in layer_type_hint:
+                            rb_type_raw = "https"
+                        elif "threat" in rule_type_hint or "threat" in layer_type_hint:
+                            rb_type_raw = "threat"
+                        elif "nat" in rule_type_hint:
+                            rb_type_raw = "nat"
+                        elif "access" in rule_type_hint or "access" in layer_type_hint:
+                            rb_type_raw = "access"
+                    if not rb_type_raw:
+                        cat_low = str(category).strip().lower()
+                        if "https" in cat_low:
+                            rb_type_raw = "https"
+                        elif "threat" in cat_low:
+                            rb_type_raw = "threat"
+                        elif "nat" in cat_low:
+                            rb_type_raw = "nat"
+                        elif "access" in cat_low:
+                            rb_type_raw = "access"
+                        else:
+                            rb_type_raw = "nat" if pkg_name and not layer_name else "access"
                     target_key = layer_name or pkg_name
                     if target_key:
                         rulebase_key = (rb_type_raw, target_key)
@@ -249,7 +272,7 @@ async def plan_object_step(
         existing: CPObject | None = None
         if req_uid:
             existing = await reader.get_object_by_uid(mgmt_name, domain_name, obj_type, req_uid)
-        if existing is None and req_name:
+        elif req_name:
             existing = await reader.get_object_by_name(mgmt_name, domain_name, obj_type, req_name)
 
         if verb == "delete":
@@ -412,7 +435,7 @@ async def plan_service_step(
         existing: CPService | None = None
         if req_uid:
             existing = await reader.get_service_by_uid(mgmt_name, domain_name, svc_type, req_uid)
-        if existing is None and req_name:
+        elif req_name:
             existing = await reader.get_service_by_name(mgmt_name, domain_name, svc_type, req_name)
 
         if verb == "delete":
@@ -566,12 +589,12 @@ async def plan_group_step(
         if is_service_group:
             if req_uid:
                 existing = await reader.get_service_by_uid(mgmt_name, domain_name, "service-group", req_uid)
-            if existing is None and req_name:
+            elif req_name:
                 existing = await reader.get_service_by_name(mgmt_name, domain_name, "service-group", req_name)
         else:
             if req_uid:
                 existing = await reader.get_object_by_uid(mgmt_name, domain_name, "group", req_uid)
-            if existing is None and req_name:
+            elif req_name:
                 existing = await reader.get_object_by_name(mgmt_name, domain_name, "group", req_name)
 
         if verb == "delete":

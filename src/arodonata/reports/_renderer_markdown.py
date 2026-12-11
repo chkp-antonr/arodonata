@@ -4,16 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from arodonata.core.errors import redact_sid, sanitize_mapping
+from arodonata.core.errors import redact_sid
 from arodonata.reports._renderer_formatting import (
     _MD_FMT,
     _esc_md,
     _esc_md_code,
     _format_dt_utc,
-    _render_enabled_cell,
-    _render_list_cell,
-    _render_nat_rule_cells,
+    _prepare_report_header,
     _render_object_details,
+    _render_rule_row_cells,
     _render_scalar_cell,
     render_safe_inline_markdown_md,
 )
@@ -54,10 +53,7 @@ def _render_markdown_document(
     options: RenderOptions,
 ) -> str:
     """Render `report` into a standalone Markdown document (`str`)."""
-    eff_title_raw = redact_sid(options.title if options.title else report.title)
-    raw_headers = dict(report.header_fields)
-    raw_headers.update(options.header_fields)
-    eff_headers = sanitize_mapping(raw_headers)
+    eff_title_raw, eff_headers = _prepare_report_header(report, options)
 
     lines: list[str] = [
         f"# {render_safe_inline_markdown_md(eff_title_raw)}",
@@ -105,34 +101,19 @@ def _render_markdown_document(
             )
             lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
             for rc in s.rule_changes:
-                diffs_map_md: dict[str, FieldDiff] = (
-                    {d.field_name.strip().lower(): d for d in rc.field_diffs} if rc.operation == "modified" else {}
+                cells = _render_rule_row_cells(
+                    rc,
+                    _MD_FMT,
+                    nat_arrow="->",
+                    render_action=lambda val, diff: _render_scalar_cell(val, diff, _MD_FMT),
                 )
-                en_mark, _ = _render_enabled_cell(rc.enabled, diffs_map_md.get("enabled"), _MD_FMT)
                 layer_sec = _esc_md(rc.layer_name or rc.package_name or rc.layer_uid)
                 if rc.section_name:
                     sec_r = f" ({_esc_md(rc.section_range)})" if rc.section_range else ""
                     layer_sec = f"{layer_sec} / {_esc_md(rc.section_name)}{sec_r}"
-                if rc.rulebase_type == "nat":
-                    src, _, dst, _, svc, _, act, _ = _render_nat_rule_cells(rc, diffs_map_md, _MD_FMT, arrow="->")
-                else:
-                    src, _ = _render_list_cell(
-                        rc.source, diffs_map_md.get("source"), _MD_FMT, empty_fallback="Any", negate=rc.source_negate
-                    )
-                    dst, _ = _render_list_cell(
-                        rc.destination,
-                        diffs_map_md.get("destination"),
-                        _MD_FMT,
-                        empty_fallback="Any",
-                        negate=rc.destination_negate,
-                    )
-                    svc, _ = _render_list_cell(
-                        rc.service, diffs_map_md.get("service"), _MD_FMT, empty_fallback="Any", negate=rc.service_negate
-                    )
-                    act, _ = _render_scalar_cell(rc.action or "", diffs_map_md.get("action"), _MD_FMT)
-                track_md, _ = _render_scalar_cell(rc.track or "", diffs_map_md.get("track"), _MD_FMT)
-                name_md, _ = _render_scalar_cell(rc.name, diffs_map_md.get("name"), _MD_FMT)
-                comments_md, _ = _render_scalar_cell(rc.comments, diffs_map_md.get("comments"), _MD_FMT)
+                en_mark = cells.en_cell
+                src, dst, svc, act = cells.src_str, cells.dst_str, cells.svc_str, cells.act_str
+                track_md, name_md, comments_md = cells.track_str, cells.name_str, cells.comments_str
                 lines.append(
                     f"| {_esc_md(rc.rule_number or '—')} | {_operation_label_md(rc)} | {en_mark} | "
                     f"{layer_sec} | {name_md} | {src} | {dst} | {svc} | {act} | {track_md} | {comments_md} |"

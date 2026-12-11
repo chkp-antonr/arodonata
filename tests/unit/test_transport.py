@@ -1488,3 +1488,143 @@ async def test_custom_sender_shares_exception_and_redirect_mapping_with_aiohttp(
         await transport.execute("10.0.0.1", "show-hosts")
     assert exc_redir.value.request_sent is True
     assert exc_redir.value.retryable_readonly_read is False
+
+
+@pytest.mark.spec("SCN-TRANS-015-3")
+async def test_3xx_redirect_aborts_before_body_read_and_internal_session_skips_list_sids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-TRANS-015-3 (DA-026, DA-033): 3xx aborts before body bytes; internal session skips list_sids & getaddrinfo."""
+    import socket
+    from unittest.mock import MagicMock
+
+    from arodonata.adapters.checkpoint.client import AMgmtClient
+
+    # 1. Pre-body 302 rejection in ApiTransport._execute_with_aiohttp
+    der, fp = _make_der("redir-pre-body")
+    policy = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "known-redir.json",
+        pinned_fingerprints=f"10.0.0.1:443={fp}",
+    )
+    transport = ApiTransport(
+        settings=ArodonataSettings(tls_trust="pinned"),
+        trust_policy=policy,
+        peer_cert_getter=lambda _h, _p: der,
+    )
+    body_read_called = False
+    closed_resp = False
+
+    class _NoReadStream:
+        async def read(self, _n: int = -1) -> bytes:
+            nonlocal body_read_called
+            body_read_called = True
+            raise AssertionError("Response body must NOT be read on 3xx redirect")  # pragma: no cover
+
+    class _RedirectRespCtx:
+        status = 302
+        headers: dict[str, str] = {"Location": "https://evil.example/", "Content-Length": "10485760"}
+        content_length = 10485760
+        content = _NoReadStream()
+
+        def close(self) -> None:
+            nonlocal closed_resp
+            closed_resp = True
+
+        async def __aenter__(self) -> _RedirectRespCtx:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    fake_sess = MagicMock()
+    fake_sess.closed = False
+    fake_sess.post = MagicMock(return_value=_RedirectRespCtx())
+    transport._session = fake_sess
+
+    with pytest.raises(TransportError, match="redirect") as exc_302:
+        await transport.execute("10.0.0.1", "show-hosts")
+    assert exc_302.value.phase == "post-send"
+    assert exc_302.value.retryable_readonly_read is False
+    assert body_read_called is False
+    assert closed_resp is True
+
+    # 2. Internal session api_query avoids per-page list_sids() decryption and getaddrinfo()
+    monkeypatch.setenv("ARODONATA_LAB", "1")
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        tls_trust="lab-memory",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'fast_path.db'}",
+    )
+    client = AMgmtClient(settings=settings)
+    await client._db.initialize()
+    try:
+        from arodonata.core.models.domains import DomainInfo
+
+        await client._cache.upsert_domains(
+            [
+                DomainInfo(
+                    mgmt_name="mds1",
+                    uid="u-dom",
+                    name="DomA",
+                    domain_type="domain",
+                    active_ip="10.0.0.2",
+                    active_mds_ip="10.0.0.1",
+                )
+            ]
+        )
+        list_sids_calls = 0
+        dns_calls = 0
+        orig_list_sids = client._cache.list_sids
+        orig_getaddrinfo = socket.getaddrinfo
+
+        async def _spy_list_sids(*a: Any, **kw: Any) -> Any:
+            nonlocal list_sids_calls
+            list_sids_calls += 1
+            return await orig_list_sids(*a, **kw)
+
+        def _spy_dns(*a: Any, **kw: Any) -> Any:
+            nonlocal dns_calls
+            dns_calls += 1
+            return orig_getaddrinfo(*a, **kw)
+
+        monkeypatch.setattr(client._cache, "list_sids", _spy_list_sids)
+        monkeypatch.setattr(socket, "getaddrinfo", _spy_dns)
+
+        host_pages = 0
+
+        async def _ok_sender(
+            *,
+            host: str,
+            port: int,
+            command: str,
+            **_kw: Any,
+        ) -> tuple[RawHttpResponse, None]:
+            nonlocal host_pages
+            _ = (host, port)
+            if command == "login":
+                return RawHttpResponse(status=200, body=b'{"sid": "fast-sid-1", "uid": "u1"}'), None
+            if command == "show-hosts":
+                host_pages += 1
+                if host_pages == 1:
+                    return RawHttpResponse(
+                        status=200,
+                        body=b'{"objects": [{"uid": "h1", "name": "h1", "type": "host"}], "from": 1, "to": 1, "total": 2}',
+                    ), None
+                return RawHttpResponse(
+                    status=200,
+                    body=b'{"objects": [{"uid": "h2", "name": "h2", "type": "host"}], "from": 2, "to": 2, "total": 2}',
+                ), None
+            return RawHttpResponse(status=200, body=b"{}"), None
+
+        client._transport._peer_cert_getter = lambda _h, _p: der
+        client._transport._request_sender = _ok_sender
+        res = await client.api_query("mds1", "show-hosts", domain="DomA")
+        assert res.success is True
+        assert list_sids_calls == 0
+        assert dns_calls == 0
+    finally:
+        await client.close(logout=False)

@@ -252,8 +252,8 @@ def parse_access_rule_entry(
     action = _resolve_ref_name(raw_rule.get("action"), od)
 
     inline_raw = raw_rule.get("inline-layer")
-    inline_uid = _resolve_ref_uid(inline_raw, od)
-    inline_name = _resolve_ref_name(inline_raw, od)
+    inline_uid = None if rule_type == "place-holder" else _resolve_ref_uid(inline_raw, od)
+    inline_name = None if rule_type == "place-holder" else _resolve_ref_name(inline_raw, od)
 
     # Check Point Global placeholder rules can expose domain sub-layer under `domain-layer`,
     # `placeholder-domain-layer`, or inline/sub-layer keys when queried with `package` context.

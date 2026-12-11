@@ -15,7 +15,7 @@ All test execution goes through `./pytest.sh`:
 ./pytest.sh unit tests/unit/test_mcp_server.py
 ```
 
-### Live Check Point MDSM/SMS Integration Buckets (`b1`..`b7`)
+### Live Check Point MDSM/SMS Integration Buckets (`b1`..`b8`)
 
 Live integration tests require `.env.test`, `.env.secrets`, and an optional lab overlay `.env.lab.<ARODONATA_LAB>` (e.g., `ARODONATA_LAB=home`). They acquire a non-blocking process-wide lock (`tests/integration/run_lock.py`), probe server readiness (`lab_ready.py`), and automatically snapshot and restore mutated domains via `revert-to-revision` (`cp_revision.py`).
 
@@ -28,6 +28,10 @@ Live integration tests require `.env.test`, `.env.secrets`, and an optional lab 
 | `./pytest.sh int-5` | `bucket_5` | Full rebuilds, 120-rule layer pagination stitching, publish matrix, and session change reports |
 | `./pytest.sh int-6` | `bucket_6` | Bounded soak loop (repeated `publish` → `smart-fast` → `revert` stability cycles) |
 | `./pytest.sh int-7` | `bucket_7` | Live MCP server and consolidated tool surface verification |
+| `./pytest.sh int-8` | `bucket_8` | Read-only inventory, topology, and SSH/CPRID `gwexec` |
+| `./pytest.sh int-inventory` | `bucket_8` | Read-only inventory and policy-tolerant smoke |
+| `./pytest.sh int-ro` | `bucket_8` | All Bucket 8 read-only tests (inventory + topology + `gwexec`) |
+| `./pytest.sh int-smoke-rw` | `smoke` | Fast read-write smoke (`auth` + session + CPCRUD + `publish`/`revert` + throttle retry) |
 | `./pytest.sh int-full` | `b1..b7` | Full sequential integration suite |
 
 ## 2. Mandatory Pre-Commit / Pre-PR Quality Gates

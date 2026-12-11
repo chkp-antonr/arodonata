@@ -359,3 +359,53 @@ async def test_replay_mock_r82_parity_base64_and_zero_arg_bundle_and_args_reject
         assert "===ARODONATA_VS_START vsid=1 name=dc-vsx-spine-vs01===" in bundle_out
         assert "===ARODONATA_IP_ROUTE_START===" in bundle_out
         assert "===ARODONATA_VSX_BUNDLE_END===" in bundle_out
+
+
+@pytest.mark.spec("SCN-ITEST-035-1")
+@pytest.mark.asyncio
+async def test_replay_inline_exec_bundle_no_unbound_local_and_snapshot_restores_overrides() -> None:
+    """SCN-ITEST-035-1 (DA-012, DA-017): One-time bundle replay never hits UnboundLocalError; snapshot/reset handle bundle & SGM overrides."""
+    from arodonata.testing.replay_mock import FileReplayCliMock
+
+    cli = FileReplayCliMock()
+    mock = FileReplayApiMock(cli_mock=cli)
+
+    # 1. Baseline snapshot before adding overrides
+    baseline_snap = mock.snapshot_state()
+
+    cli.set_bundle_stdout("br-spb-gw-01", "CUSTOM_BUNDLE_OUT\n")
+    cli.set_sgm_command_output("br-spb-gw-01", "1_01", "show route", "S_OUT\n")
+
+    # 2. One-time script containing ===ARODONATA_EXEC_BUNDLE_START=== succeeds cleanly (no UnboundLocalError on m_vsid/m_vs_name)
+    inline_bundle_res = await mock.api_call(
+        "mds",
+        "run-script",
+        {
+            "script-name": "inline-bundle",
+            "script-type": "one time",
+            "script": "#!/bin/sh\necho '===ARODONATA_EXEC_BUNDLE_START==='\necho done\n",
+            "targets": ["br-spb-gw-01"],
+        },
+        domain="Branch",
+    )
+    assert inline_bundle_res.success is True
+    task_detail = inline_bundle_res.data["tasks"][0]["task-details"][0]
+    assert decode_base64_task_message(task_detail["responseMessage"]) == "CUSTOM_BUNDLE_OUT\n"
+
+    # 3. snapshot/restore restores previous _bundle_overrides and _sgm_command_overrides
+    mid_snap = mock.snapshot_state()
+    cli.set_bundle_stdout("br-spb-gw-01", "MUTATED_BUNDLE\n")
+    mock.restore_state(mid_snap)
+    assert cli._bundle_overrides == {"br-spb-gw-01": "CUSTOM_BUNDLE_OUT\n"}
+    assert "1_01" in cli._sgm_command_overrides["br-spb-gw-01"]
+
+    mock.restore_state(baseline_snap)
+    assert cli._bundle_overrides == {}
+    assert cli._sgm_command_overrides == {}
+
+    # 4. reset() also clears _bundle_overrides and _sgm_command_overrides
+    cli.set_bundle_stdout("br-spb-gw-01", "TEMP\n")
+    cli.set_sgm_command_output("br-spb-gw-01", "1_01", "show route", "X\n")
+    mock.reset()
+    assert cli._bundle_overrides == {}
+    assert cli._sgm_command_overrides == {}

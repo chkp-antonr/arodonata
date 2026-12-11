@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections import Counter, defaultdict
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Collection, Sequence
 from datetime import datetime
 from typing import Any
 
 from arodonata.core.config import ArodonataSettings
-from arodonata.core.context import get_write_session
+from arodonata.core.context import get_write_session, normalize_domain_key
 from arodonata.core.errors import ServerIdentityError, redact_sid
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.domains import DomainSyncState
@@ -25,6 +25,12 @@ from arodonata.core.models.topology import (
 from arodonata.core.ports import ApiPort, GatewayCliCallable, GatewayCliPort, RulebaseRefreshPort
 from arodonata.core.primitives import normalize_str_sequence
 from arodonata.core.services.asset_service import AssetRefreshService
+from arodonata.core.services.gateway_exec._coalescer import (
+    CoalescedFlightPayload,
+    VsxNodeCoalescer,
+    target_node_key,
+)
+from arodonata.core.services.gateway_exec._cprid_executor import logout_cprid_sessions
 from arodonata.core.services.script_service import ScriptRepositoryService
 from arodonata.core.services.sync.probe import collect_known_sids
 from arodonata.core.services.topology._shared import (
@@ -76,112 +82,27 @@ async def _execute_coalesced_target(
     script_service: ScriptRepositoryService,
     cprid_session_getter: Callable[[str, str], Any],
     auto_mode_resolver: AutoScriptModeResolver,
-    repo_node_flights: dict[tuple[str, ...], asyncio.Future[GatewayCliResult]],
-    repo_node_locks: dict[tuple[str, ...], asyncio.Lock],
-    targets_per_node: Mapping[tuple[str, ...], int],
+    coalescer: VsxNodeCoalescer[GatewayCliResult],
     get_node_lock: Callable[[str, str], Any],
     get_semaphore: Callable[[str, int], Any],
     get_ssh_semaphore: Callable[[int], asyncio.Semaphore],
     known_sids: Sequence[str] | None = None,
 ) -> tuple[GatewayCliTarget, GatewayCliResult]:
     """Execute or coalesce a single target's CLI route collection across concurrent VSX/SMO targets."""
-    preclaimed = False
-    if eff_script_mode == "auto" and eff_cli is None:
-        preclaimed = await auto_mode_resolver.acquire_probe_turn(target.mgmt_name, target.domain_name)
+    node_key = target_node_key(target)
 
-    probe_exc: BaseException | None = None
-    node_key = str(target.node_uid or target.node_ipv4 or target.node_name or target.gateway_uid)
-    coalesce_key: tuple[str, ...] = (
-        (target.mgmt_name, node_key)
-        if eff_cli is not None and repository_script_args_fn is None
-        else (target.mgmt_name, target.domain_name, node_key)
-    )
-    is_vs_target = (target.vsid is not None and int(target.vsid) > 0) or bool(target.vs_name and target.vs_name.strip())
-
-    should_ssh_coalesce = (
-        eff_cli is not None
-        and repository_script_args_fn is None
-        and is_vs_target
-        and targets_per_node.get(coalesce_key, 0) > 1
-    )
-    should_cprid_coalesce = (
-        eff_cli is None
-        and repository_script_args_fn is None
-        and (
-            eff_script_mode == "repository"
-            or (
-                eff_script_mode == "auto"
-                and (
-                    preclaimed or auto_mode_resolver.get_resolved(target.mgmt_name, target.domain_name) == "repository"
-                )
-            )
-        )
-    )
-    should_coalesce = should_ssh_coalesce or should_cprid_coalesce
-
-    flight_fut: asyncio.Future[GatewayCliResult] | None = None
-    is_leader = False
-    if should_coalesce:
-        async with repo_node_locks[coalesce_key]:
-            existing_fut = repo_node_flights.get(coalesce_key)
-            if existing_fut is None or (preclaimed and existing_fut.done() and existing_fut.exception() is not None):
-                flight_fut = asyncio.get_running_loop().create_future()
-                repo_node_flights[coalesce_key] = flight_fut
-                is_leader = True
-            else:
-                flight_fut = existing_fut
-                is_leader = False
-
-        if not is_leader:
-            try:
-                bundle_res = await asyncio.shield(flight_fut)
-            except ServerIdentityError:
-                raise
-            except asyncio.CancelledError:
-                cur_task = asyncio.current_task()
-                if cur_task is not None and cur_task.cancelling() > 0:
-                    raise
-                bundle_res = GatewayCliResult(
-                    success=False,
-                    error_code="leader_cancelled",
-                    error_message="Coalescing leader flight was cancelled",
-                    executor="cprid",
-                )
-            except Exception as exc:
-                raw_leader_err = f"Coalescing leader flight failed: {exc}"
-                bundle_res = GatewayCliResult(
-                    success=False,
-                    error_code="coalesce_leader_failed",
-                    error_message=redact_sid(raw_leader_err, known_sids=known_sids) if known_sids else raw_leader_err,
-                    executor="cprid",
-                )
-
-            if should_ssh_coalesce and not bundle_res.bundle_stdout:
-                if bundle_res.success:
-                    # Legacy SSH test double or inline CPRID fallback returned single-VS output
-                    # without VSX bundle markers: fall through to per-VS execution serialized under `node_lock`.
-                    should_coalesce = False
-                else:
-                    return target, bundle_res
-            else:
-                raw_bundle = bundle_res.bundle_stdout or bundle_res.stdout
-                res = extract_vs_slice_from_bundle(
-                    raw_bundle,
-                    vsid=target.vsid,
-                    vs_name=target.vs_name,
-                    executor=bundle_res.executor,
-                    base_result=bundle_res,
-                )
-                return target, res
-
-    try:
+    async def _run_single_node(
+        *,
+        cli_override: GatewayCliPort | GatewayCliCallable | None,
+        use_bundle_script: bool,
+        preclaimed: bool,
+    ) -> GatewayCliResult:
         node_lock = get_node_lock(target.mgmt_name, node_key)
         mgmt_sem = get_semaphore(target.mgmt_name, eff_cprid_concurrency)
         ssh_sem = get_ssh_semaphore(eff_ssh_concurrency)
         # Acquire per-node lock BEFORE transport semaphores so multiple VSX Virtual Systems
         # hosted on the same physical VSX chassis serialize cleanly without starving other gateways.
         async with node_lock:
-            use_bundle_script = should_ssh_coalesce and is_leader
             script = (
                 build_route_collection_repository_script(default_max_routes=max_routes)
                 if use_bundle_script
@@ -191,11 +112,11 @@ async def _execute_coalesced_target(
                     max_routes=max_routes,
                 )
             )
-            res = await execute_gateway_cli(
+            return await execute_gateway_cli(
                 target,
                 script,
                 api=api,
-                gateway_cli=eff_cli,
+                gateway_cli=cli_override,
                 fallback_to_cprid=fallback_to_cprid,
                 timeout=timeout,
                 cprid_session_getter=cprid_session_getter,
@@ -210,59 +131,165 @@ async def _execute_coalesced_target(
                 ssh_semaphore=ssh_sem,
                 cprid_semaphore=mgmt_sem,
             )
-            if use_bundle_script:
-                raw_bundle = res.bundle_stdout or res.stdout
-                if VSX_BUNDLE_START_MARKER in raw_bundle:
-                    sliced_res = extract_vs_slice_from_bundle(
+
+    def _make_leader_error(exc: BaseException) -> GatewayCliResult:
+        if isinstance(exc, asyncio.CancelledError):
+            return GatewayCliResult(
+                success=False,
+                error_code="leader_cancelled",
+                error_message="Coalescing leader flight was cancelled",
+                executor="cprid",
+            )
+        raw_leader_err = f"Coalescing leader flight failed: {exc}"
+        return GatewayCliResult(
+            success=False,
+            error_code="coalesce_leader_failed",
+            error_message=redact_sid(raw_leader_err, known_sids=known_sids) if known_sids else raw_leader_err,
+            executor="cprid",
+        )
+
+    def _bundle_payload_for_followers(res: GatewayCliResult, raw_bundle: str | None) -> GatewayCliResult:
+        if raw_bundle and (res.error_code in ("vs_context_error", "vs_not_found_in_bundle") or res.success):
+            return res.model_copy(
+                update={
+                    "success": True,
+                    "error_code": None,
+                    "error_message": None,
+                    "exit_code": 0,
+                    "bundle_stdout": raw_bundle,
+                }
+            )
+        return res.model_copy(update={"bundle_stdout": raw_bundle})
+
+    async def _run_domain_cprid_or_direct(
+        *, cli_override: GatewayCliPort | GatewayCliCallable | None
+    ) -> GatewayCliResult:
+        preclaimed = False
+        if eff_script_mode == "auto" and cli_override is None:
+            preclaimed = await auto_mode_resolver.acquire_probe_turn(target.mgmt_name, target.domain_name)
+
+        should_cprid_coalesce = (
+            cli_override is None
+            and repository_script_args_fn is None
+            and (
+                eff_script_mode == "repository"
+                or (
+                    eff_script_mode == "auto"
+                    and (
+                        preclaimed
+                        or auto_mode_resolver.get_resolved(target.mgmt_name, target.domain_name) == "repository"
+                    )
+                )
+            )
+        )
+        probe_exc: BaseException | None = None
+        try:
+            if should_cprid_coalesce:
+                leader_result: list[GatewayCliResult] = []
+
+                async def _cprid_leader() -> CoalescedFlightPayload[GatewayCliResult]:
+                    res = await _run_single_node(cli_override=None, use_bundle_script=False, preclaimed=preclaimed)
+                    leader_result.append(res)
+                    return CoalescedFlightPayload(
+                        value=_bundle_payload_for_followers(res, res.bundle_stdout),
+                        leader_domain_key=normalize_domain_key(target.domain_name),
+                        used_cprid=True,
+                    )
+
+                async def _cprid_follower(payload: CoalescedFlightPayload[GatewayCliResult]) -> GatewayCliResult:
+                    bundle_res = payload.value
+                    raw_bundle = bundle_res.bundle_stdout or ""
+                    if not raw_bundle:
+                        if not bundle_res.success:
+                            return bundle_res
+                        return await _run_single_node(
+                            cli_override=None,
+                            use_bundle_script=False,
+                            preclaimed=False,
+                        )
+                    return extract_vs_slice_from_bundle(
                         raw_bundle,
                         vsid=target.vsid,
                         vs_name=target.vs_name,
-                        executor=res.executor,
-                        base_result=res,
-                    ).model_copy(update={"bundle_stdout": raw_bundle})
-                    if flight_fut is not None and not flight_fut.done():
-                        bundle_for_followers = (
-                            res.model_copy(
-                                update={
-                                    "success": True,
-                                    "error_code": None,
-                                    "error_message": None,
-                                    "exit_code": 0,
-                                    "bundle_stdout": raw_bundle,
-                                }
-                            )
-                            if (res.error_code in ("vs_context_error", "vs_not_found_in_bundle") or res.success)
-                            else res.model_copy(update={"bundle_stdout": raw_bundle})
-                        )
-                        flight_fut.set_result(bundle_for_followers)
-                    return target, sliced_res
-                if flight_fut is not None and not flight_fut.done():
-                    flight_fut.set_result(res.model_copy(update={"bundle_stdout": None}))
-                return target, res
+                        executor=bundle_res.executor,
+                        base_result=bundle_res,
+                    )
 
-            if should_coalesce and is_leader and flight_fut is not None and not flight_fut.done():
-                bundle_for_followers = (
-                    res.model_copy(update={"success": True, "error_code": None, "error_message": None, "exit_code": 0})
-                    if (res.bundle_stdout and res.error_code in ("vs_context_error", "vs_not_found_in_bundle"))
-                    else res
+                res = await coalescer.run_domain_cprid_flight(
+                    target,
+                    leader_fn=_cprid_leader,
+                    follower_fn=_cprid_follower,
+                    on_leader_error=_make_leader_error,
+                    reclaim_on_failed_future=preclaimed,
                 )
-                flight_fut.set_result(bundle_for_followers)
-            return target, res
-    except BaseException as exc:
-        probe_exc = exc
-        if should_coalesce and is_leader and flight_fut is not None and not flight_fut.done():
-            if isinstance(exc, asyncio.CancelledError):
-                flight_fut.set_exception(RuntimeError("Coalescing leader flight was cancelled"))
-            else:
-                flight_fut.set_exception(exc)
-        raise
-    finally:
-        if preclaimed:
-            auto_mode_resolver.abort_probe_if_unresolved(
-                target.mgmt_name,
-                target.domain_name,
-                exc=probe_exc,
+                return leader_result[0] if leader_result else res
+
+            return await _run_single_node(cli_override=cli_override, use_bundle_script=False, preclaimed=preclaimed)
+        except BaseException as exc:
+            probe_exc = exc
+            raise
+        finally:
+            if preclaimed:
+                auto_mode_resolver.abort_probe_if_unresolved(
+                    target.mgmt_name,
+                    target.domain_name,
+                    exc=probe_exc,
+                )
+
+    if coalescer.should_coalesce_ssh(target):
+        ssh_leader_result: list[GatewayCliResult] = []
+
+        async def _ssh_leader() -> CoalescedFlightPayload[GatewayCliResult]:
+            res = await _run_single_node(cli_override=eff_cli, use_bundle_script=True, preclaimed=False)
+            raw_bundle = res.bundle_stdout or res.stdout
+            used_cprid = res.executor == "cprid"
+            if VSX_BUNDLE_START_MARKER in raw_bundle:
+                sliced_res = extract_vs_slice_from_bundle(
+                    raw_bundle,
+                    vsid=target.vsid,
+                    vs_name=target.vs_name,
+                    executor=res.executor,
+                    base_result=res,
+                ).model_copy(update={"bundle_stdout": raw_bundle})
+                ssh_leader_result.append(sliced_res)
+                return CoalescedFlightPayload(
+                    value=_bundle_payload_for_followers(res, raw_bundle),
+                    leader_domain_key=normalize_domain_key(target.domain_name),
+                    used_cprid=used_cprid,
+                )
+            return CoalescedFlightPayload(
+                value=res.model_copy(update={"bundle_stdout": None}),
+                leader_domain_key=normalize_domain_key(target.domain_name),
+                used_cprid=used_cprid,
             )
+
+        async def _ssh_follower(payload: CoalescedFlightPayload[GatewayCliResult]) -> GatewayCliResult:
+            bundle_res = payload.value
+            if not bundle_res.bundle_stdout:
+                if bundle_res.success:
+                    # Legacy SSH test double or inline CPRID fallback returned single-VS output
+                    # without VSX bundle markers: fall through to per-VS execution serialized under `node_lock`.
+                    return await _run_single_node(cli_override=eff_cli, use_bundle_script=False, preclaimed=False)
+                return bundle_res
+            raw_bundle = bundle_res.bundle_stdout or bundle_res.stdout
+            return extract_vs_slice_from_bundle(
+                raw_bundle,
+                vsid=target.vsid,
+                vs_name=target.vs_name,
+                executor=bundle_res.executor,
+                base_result=bundle_res,
+            )
+
+        ssh_res = await coalescer.run_ssh_flight(
+            target,
+            leader_fn=_ssh_leader,
+            follower_fn=_ssh_follower,
+            cprid_fallback_fn=lambda: _run_domain_cprid_or_direct(cli_override=None),
+            on_leader_error=_make_leader_error,
+        )
+        return target, (ssh_leader_result[0] if ssh_leader_result else ssh_res)
+
+    return target, await _run_domain_cprid_or_direct(cli_override=eff_cli)
 
 
 async def _persist_gateway_routes(
@@ -626,21 +653,14 @@ async def _collect_gateway_routes_impl(
             return cprid_sessions[key]
 
     auto_mode_resolver = AutoScriptModeResolver()
-    repo_node_flights: dict[tuple[str, ...], asyncio.Future[GatewayCliResult]] = {}
-    repo_node_locks: dict[tuple[str, ...], asyncio.Lock] = defaultdict(asyncio.Lock)
     gw_targets_map: dict[str, list[GatewayCliTarget]] = {
         gw.uid: resolve_gateway_cli_targets(gw, all_mgmt_assets, smo_mapping=settings.vsnext_smo_map or None)
         for gw in sorted_gateways
     }
     use_cross_domain_ssh_coalesce = eff_cli is not None and repository_script_args_fn is None
-    targets_per_node: Counter[tuple[str, ...]] = Counter(
-        (
-            (t.mgmt_name, str(t.node_uid or t.node_ipv4 or t.node_name or t.gateway_uid))
-            if use_cross_domain_ssh_coalesce
-            else (t.mgmt_name, t.domain_name, str(t.node_uid or t.node_ipv4 or t.node_name or t.gateway_uid))
-        )
-        for ts in gw_targets_map.values()
-        for t in ts
+    coalescer = VsxNodeCoalescer[GatewayCliResult](
+        [t for ts in gw_targets_map.values() for t in ts],
+        cross_domain_ssh=use_cross_domain_ssh_coalesce,
     )
 
     async def _run_target(
@@ -663,9 +683,7 @@ async def _collect_gateway_routes_impl(
             script_service=script_service,
             cprid_session_getter=_get_cprid_session,
             auto_mode_resolver=auto_mode_resolver,
-            repo_node_flights=repo_node_flights,
-            repo_node_locks=repo_node_locks,
-            targets_per_node=targets_per_node,
+            coalescer=coalescer,
             get_node_lock=get_node_lock,
             get_semaphore=get_semaphore,
             get_ssh_semaphore=get_ssh_semaphore,
@@ -746,7 +764,7 @@ async def _collect_gateway_routes_impl(
                 node_errors.append(redact_sid(raw_node_err, known_sids=known_sids))
                 continue
             raw_stdout = cli_res.stdout
-            if not target.vs_name and "===ARODONATA_IP_ROUTE_START===" not in raw_stdout:
+            if not raw_stdout.strip() or "===ARODONATA_IP_ROUTE_START===" not in raw_stdout:
                 node_error_codes.append("route_output_malformed")
                 node_errors.append(
                     f"{target.node_name}: route_output_malformed (missing ===ARODONATA_IP_ROUTE_START=== marker)"
@@ -755,7 +773,7 @@ async def _collect_gateway_routes_impl(
             parsed_routes, was_truncated = parse_combined_cli_routes_with_status(
                 raw_stdout,
                 max_routes=max_routes,
-                require_markers=not target.vs_name,
+                require_markers=True,
             )
             if was_truncated:
                 truncation_warnings.append(
@@ -813,17 +831,7 @@ async def _collect_gateway_routes_impl(
         except* Exception as eg:
             raise eg.exceptions[0] from None
     finally:
-        pending_cancel: asyncio.CancelledError | None = None
-        for (m_name, _d_name), (ded_sid, ded_ip) in list(cprid_sessions.items()):
-            try:
-                await asyncio.shield(api.logout_sid(m_name, ded_sid, server_ip=ded_ip))
-            except asyncio.CancelledError as exc:
-                if pending_cancel is None:
-                    pending_cancel = exc
-            except Exception:
-                pass
-        if pending_cancel is not None:
-            raise pending_cancel
+        await logout_cprid_sessions(api, cprid_sessions)
 
     return await _finalize_domain_route_sync_states(
         results,

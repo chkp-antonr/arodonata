@@ -12,6 +12,13 @@ from typing import Literal
 from arodonata.core.context import normalize_domain_key
 from arodonata.core.errors import ServerIdentityError, ValidationError
 from arodonata.core.models.topology import GatewayCliTarget, TopologySourceType
+from arodonata.core.services.gateway_exec._gaia_snippets import (
+    profile_source_snippet,
+    vs_context_verify_snippet,
+    vsenv_restore_trap_snippet,
+    vsid_lookup_awk_expr,
+    vsx_l3_enum_awk_snippet,
+)
 from arodonata.core.services.gateway_exec.resolver import (
     _extract_raw_vsid as _extract_raw_vsid,
 )
@@ -117,23 +124,18 @@ class ParsedCliRoute:
 
 def _profile_source_snippet(*, include_vsenv: bool = True) -> str:
     """Source Gaia profile scripts when readable so non-login SSH shells initialize Check Point tooling."""
-    lines = ["[ -r /etc/profile.d/CP.sh ] && . /etc/profile.d/CP.sh >/dev/null 2>&1 || true\n"]
-    if include_vsenv:
-        lines.append("[ -r /etc/profile.d/vsenv.sh ] && . /etc/profile.d/vsenv.sh >/dev/null 2>&1 || true\n")
-    return "".join(lines)
+    return profile_source_snippet(include_vsenv=include_vsenv)
 
 
 def _vsenv_restore_trap_snippet(*, indent: str = "") -> str:
     """Restore VS 0 network namespace on script exit."""
-    return f"{indent}trap 'vsenv 0 >/dev/null 2>&1 </dev/null || true' EXIT\n"
+    return vsenv_restore_trap_snippet(indent=indent)
 
 
 def _vsid_lookup_awk_snippet(*, indent: str = "") -> str:
     """Return the `vsx stat -l` VSID-by-name lookup command fragment."""
     return (
-        f'{indent}vsid=$(vsx stat -l 2>/dev/null </dev/null | awk -v target="$vs_name" '
-        '\'/^VSID:/ {id=$2} /^Name:[ \\t]*/ {sub(/^Name:[ \\t]*/, ""); sub(/[ \\t\\r]+$/, ""); if ($0 == target) {print id; exit}}\')\n'
-        f'{indent}case "$vsid" in\n'
+        vsid_lookup_awk_expr(target_var="vs_name", out_var="vsid", indent=indent) + f'{indent}case "$vsid" in\n'
         f'{indent}  ""|0|*[!0-9]*) echo "_vs_error=unable to resolve vsid for $vs_name"; exit 1 ;;\n'
         f"{indent}esac\n"
     )
@@ -141,16 +143,27 @@ def _vsid_lookup_awk_snippet(*, indent: str = "") -> str:
 
 def _vsenv_verify_snippet(*, indent: str = "") -> str:
     """Return the `vsenv "$vsid"` + `CTX%05d` `$FWDIR` verification fragment."""
-    return (
-        f'{indent}ctx=$(printf "CTX%05d" "$vsid")\n'
-        f'{indent}if ! vsenv "$vsid" >/dev/null 2>&1 </dev/null; then\n'
-        f'{indent}  echo "_vs_error=vsenv $vsid failed"\n'
-        f"{indent}  exit 1\n"
+    return vs_context_verify_snippet(
+        "",
+        vsid_expr="$vsid",
+        on_vsenv_fail=f'{indent}  echo "_vs_error=vsenv $vsid failed"\n{indent}  exit 1\n',
+        on_ctx_fail=f'{indent}      echo "_vs_error=context not switched (FWDIR=$FWDIR)"; exit 1\n',
+        indent=indent,
+    ).replace(
+        f"{indent}else\n"
+        f'{indent}  case "$FWDIR" in\n'
+        f'{indent}    *"$ctx"*)\n'
+        f"{indent}      ;;\n"
+        f"{indent}    *)\n"
+        f'{indent}      echo "_vs_error=context not switched (FWDIR=$FWDIR)"; exit 1\n'
+        f"{indent}      ;;\n"
+        f"{indent}  esac\n"
+        f"{indent}fi\n",
         f"{indent}fi\n"
         f'{indent}case "$FWDIR" in\n'
         f'{indent}  *"$ctx"*) ;;\n'
         f'{indent}  *) echo "_vs_error=context not switched (FWDIR=$FWDIR)"; exit 1 ;;\n'
-        f"{indent}esac\n"
+        f"{indent}esac\n",
     )
 
 
@@ -261,27 +274,10 @@ def build_route_collection_repository_script(
     """
     eff_skip_thr = min(default_skip_threshold, default_max_routes) if default_max_routes > 0 else default_skip_threshold
     return (
-        _profile_source_snippet(include_vsenv=True) + 'if [ "$#" -eq 0 ]; then\n'
-        "  _is_vsx=0\n"
-        '  _vs_list=""\n'
-        "  if command -v vsx >/dev/null 2>&1 && command -v vsenv >/dev/null 2>&1; then\n"
-        "    _vs_list=$(vsx stat -l </dev/null 2>/dev/null | awk '\n"
-        "function flush() {\n"
-        '  if (vid != "" && (vid + 0) > 0 && (vid + 0) != 500 && index(tolower(vtype), "switch") == 0) {\n'
-        '    if (vname == "") vname = "VS_" vid;\n'
-        '    print vid "\\t" vname;\n'
-        "  }\n"
-        '  vid = ""; vname = ""; vtype = "";\n'
-        "}\n"
-        "/^VSID:[ \\t]*/ { flush(); vid = $2; next }\n"
-        '/^Name:[ \\t]*/ { sub(/^Name:[ \\t]*/, ""); sub(/[ \\t\\r]+$/, ""); vname = $0; next }\n'
-        '/^Type:[ \\t]*/ { sub(/^Type:[ \\t]*/, ""); vtype = $0; next }\n'
-        "END { flush() }')\n"
-        '    if [ -n "$_vs_list" ]; then\n'
-        "      _is_vsx=1\n"
-        "    fi\n"
-        "  fi\n"
-        '  if [ "$_is_vsx" -eq 1 ]; then\n'
+        _profile_source_snippet(include_vsenv=True)
+        + 'if [ "$#" -eq 0 ]; then\n'
+        + vsx_l3_enum_awk_snippet(out_var="_vs_list", flag_var="_is_vsx", indent="  ")
+        + '  if [ "$_is_vsx" -eq 1 ]; then\n'
         + _vsenv_restore_trap_snippet(indent="    ")
         + f'    echo "{VSX_BUNDLE_START_MARKER}"\n'
         "    while IFS=\"$(printf '\\t')\" read -r vid vname; do\n"

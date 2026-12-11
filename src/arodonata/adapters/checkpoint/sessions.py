@@ -128,6 +128,8 @@ class LoginCoordinator:
         self._known_mds_ips: dict[str, set[str]] = defaultdict(set)
         self._cleaning_max_sessions: set[str] = set()
         self._memory_sids: dict[str, SIDCacheEntry] = {}
+        self._pinned_targets_by_sid: dict[tuple[str, str], PinnedTarget] = {}
+        self._prevalidated_ro_targets: dict[tuple[str, str, str], PinnedTarget] = {}
 
     async def get_cached_sid(
         self,
@@ -197,6 +199,17 @@ class LoginCoordinator:
             return [e for e in self._memory_sids.values() if e.mgmt_name == mgmt_name]
         return await self._cache.list_sids(mgmt_name=mgmt_name)
 
+    async def list_known_sids(self, mgmt_name: str | None = None) -> list[str]:
+        """Return deduplicated active read-only (DB or in-memory) and dedicated SIDs for redaction."""
+        sids: list[str] = []
+        for entry in await self.list_cached_sids(mgmt_name=mgmt_name):
+            if entry.sid and entry.sid not in sids:
+                sids.append(entry.sid)
+        for m_name, sid_val in self._active_dedicated_sids:
+            if (mgmt_name is None or m_name == mgmt_name) and sid_val and sid_val not in sids:
+                sids.append(sid_val)
+        return sids
+
     @staticmethod
     def _nonsecret_auth_fallback(auth: AuthContext) -> str:
         """Return non-secret fallback label when no username has been resolved yet."""
@@ -241,6 +254,15 @@ class LoginCoordinator:
             f"Unknown management server {mgmt_name!r}. Configured servers: {sorted(servers.keys())}."
         )
 
+    async def _list_known_sid_server_ips(self, mgmt_name: str) -> list[str]:
+        """List known `server_ip` endpoints for `mgmt_name` without decrypting persisted SID tokens."""
+        if not self._settings.persist_sid_cache:
+            return [e.server_ip for e in self._memory_sids.values() if e.mgmt_name == mgmt_name and e.server_ip]
+        list_ips = getattr(self._cache, "list_sid_server_ips", None)
+        if callable(list_ips):
+            return list(await list_ips(mgmt_name=mgmt_name))
+        return [e.server_ip for e in await self._cache.list_sids(mgmt_name=mgmt_name) if e.server_ip]
+
     async def _collect_trusted_hosts(
         self,
         mgmt_name: str,
@@ -253,6 +275,7 @@ class LoginCoordinator:
             active_dedicated_sids=self._active_dedicated_sids,
             mgmt_name=mgmt_name,
             endpoint_host=endpoint_host,
+            list_sid_server_ips_fn=self._list_known_sid_server_ips,
         )
 
     async def resolve_target_ips(
@@ -358,6 +381,83 @@ class LoginCoordinator:
             used_default_endpoint=used_default_endpoint,
         )
 
+    def get_pinned_target_for_sid(self, mgmt_name: str, sid: str) -> PinnedTarget | None:
+        """Return retained `PinnedTarget` metadata for `(mgmt_name, sid)` if cached in memory."""
+        return self._pinned_targets_by_sid.get((mgmt_name, sid))
+
+    async def resolve_internal_session_target(
+        self,
+        mgmt_name: str,
+        domain: str | None = None,
+        *,
+        session_ip: str | None = None,
+        sid: str | None = None,
+        explicit_server_ip: str | None = None,
+    ) -> PinnedTarget:
+        """Resolve pinned endpoint for an internal session without redundant `list_sids()` or DNS checks.
+
+        Caller-supplied `explicit_server_ip` values always run `REQ-SESS-008` validation (reusing
+        a `PinnedTarget` validated in `get_readonly_session()` for the same call when present).
+        """
+        if explicit_server_ip is not None:
+            if sid:
+                pre = self._prevalidated_ro_targets.pop((mgmt_name, sid, explicit_server_ip), None)
+                if pre is not None:
+                    return pre
+            return await self.resolve_pinned_target(
+                mgmt_name,
+                domain,
+                explicit_server_ip=explicit_server_ip,
+                sid=sid,
+            )
+
+        endpoint = self.get_server_endpoint(mgmt_name)
+        dom_key = normalize_domain_key(domain)
+        cached_pinned = self._pinned_targets_by_sid.get((mgmt_name, sid)) if sid else None
+
+        raw_target = session_ip or (cached_pinned.target_ip if cached_pinned is not None else endpoint.host)
+        raw_mds = endpoint.host
+        if dom_key != SYSTEM_DOMAIN_SENTINEL:
+            cached_dom = await self._cache.get_domain(mgmt_name, dom_key)
+            if cached_dom is not None:
+                raw_mds = resolve_domain_mds_host(cached_dom, endpoint.host)
+
+        if _is_ip_literal(raw_target):
+            target_ip = canonicalize_host(raw_target)
+            cleaned_mds = raw_mds.strip()
+            canon_mds = canonicalize_host(cleaned_mds)
+            if _is_ip_literal(cleaned_mds):
+                mds_ip = canon_mds
+            elif canon_mds == target_ip:
+                mds_ip = target_ip
+            elif (
+                cached_pinned is not None
+                and canonicalize_host(endpoint.host) == canon_mds
+                and _is_ip_literal(cached_pinned.mds_ip)
+            ):
+                mds_ip = cached_pinned.mds_ip
+            else:
+                _, mds_ip, _ = await resolve_default_target_ips(target_ip, raw_mds, endpoint.port)
+            port = endpoint.port
+        else:
+            target_ip, mds_ip, port = await resolve_default_target_ips(raw_target, raw_mds, endpoint.port)
+
+        tls_identity_host = self.get_tls_identity_host(mgmt_name, sid) if sid else None
+        if tls_identity_host is not None:
+            tls_identity_host = resolve_tls_identity_host(tls_identity_host, target_ip)
+        elif cached_pinned is not None and canonicalize_host(cached_pinned.target_ip) == canonicalize_host(target_ip):
+            tls_identity_host = cached_pinned.tls_identity_host
+        elif not _is_ip_literal(raw_target):
+            tls_identity_host = resolve_tls_identity_host(raw_target, target_ip)
+
+        return PinnedTarget(
+            target_ip=target_ip,
+            mds_ip=mds_ip,
+            port=port,
+            tls_identity_host=tls_identity_host,
+            used_default_endpoint=canonicalize_host(raw_target) == canonicalize_host(endpoint.host),
+        )
+
     async def resolve_credentials(
         self,
         mgmt_name: str,
@@ -447,6 +547,8 @@ class LoginCoordinator:
             if cached is not None and self._is_sid_entry_usable(cached, auth):
                 if cached.tls_identity_host:
                     self._readonly_tls_identity_hosts[(mgmt_name, cached.sid)] = cached.tls_identity_host
+                if prevalidated_target is not None:
+                    self._prevalidated_ro_targets[(mgmt_name, cached.sid, server_ip or "")] = prevalidated_target
                 span_attrs(sid_reused=True)
                 return cached.sid, (validated_ip or cached.server_ip)
 
@@ -456,6 +558,8 @@ class LoginCoordinator:
                 if cached is not None and self._is_sid_entry_usable(cached, auth):
                     if cached.tls_identity_host:
                         self._readonly_tls_identity_hosts[(mgmt_name, cached.sid)] = cached.tls_identity_host
+                    if prevalidated_target is not None:
+                        self._prevalidated_ro_targets[(mgmt_name, cached.sid, server_ip or "")] = prevalidated_target
                     span_attrs(sid_reused=True)
                     return cached.sid, (validated_ip or cached.server_ip)
 
@@ -469,6 +573,8 @@ class LoginCoordinator:
             )
             if tls_identity_host:
                 self._readonly_tls_identity_hosts[(mgmt_name, sid)] = tls_identity_host
+            if prevalidated_target is not None and server_ip:
+                self._prevalidated_ro_targets[(mgmt_name, sid, server_ip)] = prevalidated_target
             now = self._now()
             entry = SIDCacheEntry(
                 id=f"{mgmt_name}:{dom_key}:{identity}",
@@ -703,6 +809,13 @@ class LoginCoordinator:
                     self._resolved_principals[(mgmt_name, auth.identity_key)] = resolved_user.strip()
                 session_uid = res.data.get("uid")
                 self._evicted_auth_identities.discard((mgmt_name, auth.identity_key))
+                self._pinned_targets_by_sid[(mgmt_name, sid)] = PinnedTarget(
+                    target_ip=target_ip,
+                    mds_ip=mds_ip,
+                    port=port,
+                    tls_identity_host=tls_identity_host,
+                    used_default_endpoint=used_default_endpoint,
+                )
                 return sid, target_ip, (str(session_uid) if session_uid else None), tls_identity_host
 
             # 1. Fast-fail on invalid credentials (never retry)
@@ -821,6 +934,7 @@ class LoginCoordinator:
             settings=self._settings,
             auth_provider=self._auth_provider,
             evicted_identities=self._evicted_auth_identities,
+            evict_sid_fn=self.evict_cached_sid,
         )
 
     @traced
@@ -845,6 +959,7 @@ class LoginCoordinator:
             known_mds_ips=self._known_mds_ips[mgmt_name],
             get_readonly_session_fn=self.get_readonly_session,
             resolve_identity_fn=_resolve_sys_identity,
+            evict_sid_fn=self.evict_cached_sid,
         )
 
     @traced
@@ -1019,6 +1134,7 @@ class LoginCoordinator:
                 self._active_dedicated_sids.pop((mgmt_name, sid), None)
                 self._dedicated_tls_identity_hosts.pop((mgmt_name, sid), None)
                 self._readonly_tls_identity_hosts.pop((mgmt_name, sid), None)
+                self._pinned_targets_by_sid.pop((mgmt_name, sid), None)
             else:
                 logger.warning(
                     f"Logout failed on '{mgmt_name}': {redact_sid(res.error_message or f'HTTP {res.status_code}', (sid,))}",

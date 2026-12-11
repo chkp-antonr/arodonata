@@ -166,11 +166,15 @@ class TaskWaiter:
                     known_sids=known_sids,
                 )
 
-            sleep_duration = min(delay, remaining)
+            sleep_duration = (
+                min(delay, remaining * 0.5) if (polls == 0 and delay >= remaining) else min(delay, remaining)
+            )
             if sleep_duration > 0:
                 await self._sleep(sleep_duration)
 
-            if self._monotonic() >= deadline:
+            woke_at = self._monotonic()
+            stall_overshoot = woke_at - (now + sleep_duration)
+            if woke_at >= deadline and (stall_overshoot > 0.5 or (polls > 0 and woke_at > deadline)):
                 raise TaskTimeoutError(
                     f"Server task(s) {ids} did not complete within task_timeout={budget}s (polls={polls}).",
                     known_sids=known_sids,

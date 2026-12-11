@@ -327,6 +327,7 @@ async def test_cache_port_subprotocols_narrowed_consumers_and_rulebase_refresh_p
             types: Any = None,
             roles: Any = None,
             platforms: Any = None,
+            exclude_global: bool = False,
             is_policy_target: bool | None = None,
             is_execution_target: bool | None = None,
             limit: int | None = None,

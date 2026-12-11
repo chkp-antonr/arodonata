@@ -231,7 +231,9 @@ async def _run_single_pagination_pass(
             )
 
         page_data = (
-            _unpack_task_details_page(call_res.data) if (is_task_query or "tasks" in call_res.data) else call_res.data
+            _unpack_task_details_page(call_res.data)
+            if command != "show-tasks" and (is_task_query or "tasks" in call_res.data)
+            else call_res.data
         )
         items = _extract_page_items(page_data, collection_key=collection_key)
 
@@ -317,7 +319,9 @@ async def _run_single_pagination_pass(
                     code=win_res.error_code or f"http_{win_res.status_code}",
                 )
             win_data = (
-                _unpack_task_details_page(win_res.data) if (is_task_query or "tasks" in win_res.data) else win_res.data
+                _unpack_task_details_page(win_res.data)
+                if command != "show-tasks" and (is_task_query or "tasks" in win_res.data)
+                else win_res.data
             )
             win_total = win_data.get("total")
             if win_total is not None and int(win_total) != expected_total:

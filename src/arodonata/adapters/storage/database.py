@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -306,10 +306,10 @@ def compute_schema_hash(metadata: MetaData | None = None) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _attach_sqlite_busy_timeout(engine: AsyncEngine, busy_timeout_ms: int) -> None:
+def _attach_sqlite_busy_timeout(engine: AsyncEngine, busy_timeout_ms: int) -> Callable[[Any, Any], None] | None:
     """Configure SQLite connections to enforce a busy timeout (`PRAGMA busy_timeout`)."""
     if engine.dialect.name != "sqlite":
-        return
+        return None
 
     def _on_connect(dbapi_connection: Any, _connection_record: Any) -> None:
         cursor = dbapi_connection.cursor()
@@ -319,6 +319,7 @@ def _attach_sqlite_busy_timeout(engine: AsyncEngine, busy_timeout_ms: int) -> No
             cursor.close()
 
     event.listen(engine.sync_engine, "connect", _on_connect)
+    return _on_connect
 
 
 class DatabaseManager:
@@ -339,6 +340,7 @@ class DatabaseManager:
         self._init_lock = asyncio.Lock()
         self._session_lock = asyncio.Lock()
 
+        self._sqlite_connect_listener: Callable[[Any, Any], None] | None = None
         if engine is None:
             self._engine = self._create_engine(DEFAULT_MEMORY_SQLITE_URL, busy_timeout_ms=busy_timeout_ms)
             self._owns_engine = True
@@ -348,7 +350,7 @@ class DatabaseManager:
         else:
             self._engine = engine
             self._owns_engine = False
-            _attach_sqlite_busy_timeout(self._engine, busy_timeout_ms)
+            self._sqlite_connect_listener = _attach_sqlite_busy_timeout(self._engine, busy_timeout_ms)
 
         self._serialize_sessions = self._engine.dialect.name == "sqlite"
 
@@ -640,6 +642,10 @@ class DatabaseManager:
 
     @traced
     async def close(self) -> None:
-        """Dispose of the underlying `AsyncEngine` if owned by this `DatabaseManager`."""
+        """Detach any external SQLite listener and dispose owned `AsyncEngine`."""
+        if self._sqlite_connect_listener is not None:
+            if event.contains(self._engine.sync_engine, "connect", self._sqlite_connect_listener):
+                event.remove(self._engine.sync_engine, "connect", self._sqlite_connect_listener)
+            self._sqlite_connect_listener = None
         if self._owns_engine:
             await self._engine.dispose()

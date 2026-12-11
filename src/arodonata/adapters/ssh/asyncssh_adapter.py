@@ -7,6 +7,7 @@ import base64
 import hashlib
 import importlib
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -90,11 +91,84 @@ def _primary_host_token(host: str, port: int) -> str:
     return clean_host if port == 22 else f"[{clean_host}]:{port}"
 
 
+def _validate_ssh_parent_dir_security(parent: Path) -> None:
+    """Verify SSH trust-store parent directory is not a symlink, owned safely, and not non-sticky writable."""
+    if not os.path.lexists(parent):
+        return
+    try:
+        st = os.lstat(parent)
+    except OSError as exc:
+        raise TrustStoreError(f"Failed to stat SSH known_hosts directory {str(parent)!r}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise TrustStoreError(f"Unsafe symlink SSH known_hosts directory {str(parent)!r}: symlinks are forbidden.")
+    if not stat.S_ISDIR(st.st_mode):
+        raise TrustStoreError(f"Unsafe SSH known_hosts directory {str(parent)!r}: expected directory.")
+    if hasattr(os, "geteuid"):
+        euid = os.geteuid()
+        if st.st_uid not in (euid, 0):
+            raise TrustStoreError(
+                f"Unsafe ownership on SSH known_hosts directory {str(parent)!r}: owned by uid {st.st_uid}, expected {euid}."
+            )
+    if os.name != "nt":
+        mode = stat.S_IMODE(st.st_mode)
+        is_sticky = bool(mode & stat.S_ISVTX)
+        if (mode & (stat.S_IWGRP | stat.S_IWOTH)) and not is_sticky:
+            raise TrustStoreError(
+                f"Unsafe permissions {oct(mode)} on SSH known_hosts directory {str(parent)!r}: "
+                "non-sticky group or world write permissions are forbidden (expected 0700)."
+            )
+
+
+def _ensure_ssh_parent_dir(parent: Path) -> None:
+    """Create missing SSH trust-store directories with `0700` after validating the nearest existing ancestor."""
+    _validate_ssh_parent_dir_security(parent)
+    if not os.path.lexists(parent):
+        missing_parents: list[Path] = []
+        cur = parent
+        while not os.path.lexists(cur) and cur != cur.parent:
+            missing_parents.append(cur)
+            cur = cur.parent
+        _validate_ssh_parent_dir_security(cur)
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name != "nt" and hasattr(os, "chmod"):
+            for created_dir in missing_parents:
+                os.chmod(created_dir, 0o700)
+    _validate_ssh_parent_dir_security(parent)
+
+
+def _validate_ssh_file_security(path: Path, *, label: str = "SSH known_hosts file") -> None:
+    """Verify symlink refusal, ownership, and safe permissions on `path` and its parent directory."""
+    _validate_ssh_parent_dir_security(path.parent)
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise TrustStoreError(f"Failed to stat {label} at {str(path)!r}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise TrustStoreError(f"Unsafe symlink {label} at {str(path)!r}: symlinks are forbidden.")
+    if not stat.S_ISREG(st.st_mode):
+        raise TrustStoreError(f"Unsafe {label} at {str(path)!r}: expected regular file.")
+    if hasattr(os, "geteuid"):
+        euid = os.geteuid()
+        if st.st_uid not in (euid, 0):
+            raise TrustStoreError(
+                f"Unsafe ownership on {label} {str(path)!r}: owned by uid {st.st_uid}, expected {euid}."
+            )
+    if os.name != "nt":
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise TrustStoreError(
+                f"Unsafe permissions {oct(mode)} on {label} {str(path)!r}: "
+                "group or world write permissions are forbidden (expected 0600)."
+            )
+
+
 def _parse_known_hosts_entries(path: Path) -> dict[str, list[tuple[str, str]]]:
     """Parse an OpenSSH `known_hosts` file into `host_token -> [(key_type, sha256_fingerprint)]`."""
     entries: dict[str, list[tuple[str, str]]] = {}
-    if not path.is_file():
+    _validate_ssh_parent_dir_security(path.parent)
+    if not os.path.lexists(path):
         return entries
+    _validate_ssh_file_security(path)
     try:
         content = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -144,8 +218,12 @@ def _append_known_host_atomic(path: Path, host: str, port: int, key_type: str, r
     entry_line = f"{_primary_host_token(host, port)} {key_type} {b64_key}\n"
 
     try:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        existing = path.read_text(encoding="utf-8") if path.is_file() else ""
+        _ensure_ssh_parent_dir(path.parent)
+        if os.path.lexists(path):
+            _validate_ssh_file_security(path)
+            existing = path.read_text(encoding="utf-8")
+        else:
+            existing = ""
         if existing and not existing.endswith("\n"):
             existing += "\n"
         new_content = existing + entry_line
@@ -212,12 +290,16 @@ class TofuSshHostKeyVerifier:
             return
 
         lock_path = self._path.parent / f".{self._path.name}.lock"
-        self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _ensure_ssh_parent_dir(self._path.parent)
 
         lock_fh = None
         try:
+            if os.path.lexists(lock_path):
+                _validate_ssh_file_security(lock_path, label="SSH known_hosts lock")
             if sys.platform != "win32":
-                lock_fh = lock_path.open("a+", encoding="utf-8")
+                open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                lock_fd = os.open(str(lock_path), open_flags, 0o600)
+                lock_fh = os.fdopen(lock_fd, "r+", encoding="utf-8")
                 deadline = time.monotonic() + self._lock_timeout
                 while True:
                     try:
@@ -404,6 +486,7 @@ class AsyncSshGatewayCliAdapter:
         self._monotonic = monotonic_fn
         self._pool: dict[tuple[str, int, str], _PooledSshEntry] = {}
         self._connect_locks: dict[tuple[str, int, str], asyncio.Lock] = {}
+        self._closed = False
 
     @property
     def name(self) -> str:
@@ -462,11 +545,14 @@ class AsyncSshGatewayCliAdapter:
         class _VerifyingSshClient(base_client_cls):  # type: ignore[valid-type, misc]
             def validate_host_public_key(self, c_host: str, addr: str, c_port: int, key: Any) -> bool:
                 _ = (c_host, addr, c_port)
-                key_type, fp, raw_bytes = _extract_key_material(key)
                 try:
+                    key_type, fp, raw_bytes = _extract_key_material(key)
                     verifier.verify(host, port, key_type, fp, raw_bytes)
                 except ServerIdentityError as exc:
                     identity_error.append(exc)
+                    return False
+                except Exception as exc:
+                    identity_error.append(TrustStoreError(f"SSH host-key extraction failed for {host}:{port}: {exc}"))
                     return False
                 return True
 
@@ -492,11 +578,18 @@ class AsyncSshGatewayCliAdapter:
         except Exception as exc:
             if identity_error:
                 raise identity_error[0] from exc
+            host_key_verif_cls = getattr(ssh_mod, "HostKeyNotVerifiable", None)
+            if isinstance(host_key_verif_cls, type) and isinstance(exc, host_key_verif_cls):
+                raise ServerIdentityError(f"SSH host key could not be verified for {host}:{port}: {exc}") from exc
             raise
 
     async def _acquire_entry(self, key: tuple[str, int, str]) -> tuple[_PooledSshEntry, bool]:
+        if self._closed:
+            raise RuntimeError("AsyncSshGatewayCliAdapter is closed.")
         lock = self._connect_locks.setdefault(key, asyncio.Lock())
         async with lock:
+            if self._closed:
+                raise RuntimeError("AsyncSshGatewayCliAdapter is closed.")
             entry = self._pool.get(key)
             now = self._monotonic()
             if entry is not None:
@@ -509,6 +602,9 @@ class AsyncSshGatewayCliAdapter:
                 await self._close_conn(entry.conn)
 
             conn = await self._open_connection(key[0], key[1], key[2])
+            if self._closed:
+                await self._close_conn(conn)
+                raise RuntimeError("AsyncSshGatewayCliAdapter closed during connect.")
             new_entry = _PooledSshEntry(conn=conn, last_used=self._monotonic())
             self._pool[key] = new_entry
             return new_entry, False
@@ -583,12 +679,17 @@ class AsyncSshGatewayCliAdapter:
         except Exception as exc:
             if is_reused and _is_stale_connection_error(exc, self._ssh_mod):
                 await self._evict_entry(key, entry)
+                fresh_entry: _PooledSshEntry | None = None
                 try:
                     fresh_entry, _ = await self._acquire_entry(key)
                     return await self._run_on_entry(fresh_entry, script, timeout)
                 except ServerIdentityError:
+                    if fresh_entry is not None:
+                        await self._evict_entry(key, fresh_entry)
                     raise
                 except Exception as retry_exc:
+                    if fresh_entry is not None and _is_stale_connection_error(retry_exc, self._ssh_mod):
+                        await self._evict_entry(key, fresh_entry)
                     msg = self._scrub_text(str(retry_exc))
                     return GatewayCliResult(
                         success=False,
@@ -620,10 +721,16 @@ class AsyncSshGatewayCliAdapter:
         return await self.execute(target, command, timeout=timeout)
 
     async def close(self) -> None:
-        """Close all pooled SSH connections deterministically."""
-        entries = list(self._pool.values())
+        """Close all pooled SSH connections deterministically, synchronizing with in-flight connects."""
+        self._closed = True
+        for key, lock in list(self._connect_locks.items()):
+            async with lock:
+                entry = self._pool.pop(key, None)
+                if entry is not None:
+                    await self._close_conn(entry.conn)
+        remaining = list(self._pool.values())
         self._pool.clear()
-        for entry in entries:
+        for entry in remaining:
             await self._close_conn(entry.conn)
 
 

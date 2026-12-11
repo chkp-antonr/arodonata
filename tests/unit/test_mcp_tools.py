@@ -4211,3 +4211,200 @@ async def test_staged_registry_lock_cancellation_and_eviction_loop_shielded(tmp_
         await task_lock
     assert discarded_uids == ["c-1"]
     assert isinstance(PlanStore(), PlanStore)
+
+
+@pytest.mark.spec("SCN-MCP-024-1")
+@pytest.mark.asyncio
+async def test_cache_control_refresh_enforces_explicit_type_caps_and_charges_per_type_quota() -> None:
+    """SCN-MCP-024-1 (DA-004): cache_control(action='refresh') caps explicit unique types at 20 and charges type_count quota."""
+    from arodonata.mcp.quota import MCPToolQuotaManager
+
+    fake_api = MCPFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    async with ArodonataClient(settings, api=fake_api) as client:
+        quota = MCPToolQuotaManager(live_rate_limit_per_minute=2)
+        server = create_mcp_server(client, auth_mode="host", quota_manager=quota)
+
+        # 1. >20 explicit object types rejected before any live call or quota exhaustion
+        many_types = [
+            "host",
+            "network",
+            "address-range",
+            "group",
+            "multicast-address-range",
+            "group-with-exclusion",
+            "security-zone",
+            "time",
+            "time-group",
+            "dynamic-object",
+            "dns-domain",
+            "application-site",
+            "application-site-category",
+            "application-site-group",
+            "simple-gateway",
+            "simple-cluster",
+            "checkpoint-host",
+            "cluster-member",
+            "vsx-gateway",
+            "vsx-cluster",
+            "access-role",
+        ]
+        cap_res = await server.call_tool(
+            "cache_control",
+            {
+                "action": "refresh",
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "scope": "objects",
+                "types": many_types,
+                "mode": "force",
+            },
+        )
+        assert cap_res.is_error is True
+
+        # 2. Alias deduplication ("range" + "address-range" -> "address-range") charges len(["address-range", "host"]) == 2
+        ok_res = await server.call_tool(
+            "cache_control",
+            {
+                "action": "refresh",
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "scope": "objects",
+                "types": ["range", "address-range", "host"],
+                "mode": "force",
+            },
+        )
+        assert ok_res.is_error is False
+
+        # Bucket (limit=2) is now exhausted -> another live call fails with quota error
+        exhausted_res = await server.call_tool(
+            "cache_control",
+            {"action": "refresh", "mgmt_name": "mds1", "scope": "domains", "mode": "force"},
+        )
+        assert exhausted_res.is_error is True
+
+
+@pytest.mark.spec("SCN-MCP-024-2")
+@pytest.mark.asyncio
+async def test_show_rulebase_multi_or_zero_domain_error_preserves_live_domain_refresh_quota() -> None:
+    """SCN-MCP-024-2 (DA-010): show_rulebase preserves live quota charge when domain discovery hit live show-domains."""
+    from arodonata.core.context import user_context
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.mcp.config import ArodonataMCPSettings
+    from arodonata.mcp.quota import MCPToolQuotaManager
+
+    fake_api = MCPFakeApi()
+
+    async def _multi_dom_api_call(
+        mgmt: str,
+        cmd: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        domain: str | None = None,
+        **_kw: Any,
+    ) -> ApiCallResult:
+        if cmd == "show-domains":
+            return ApiCallResult(
+                success=True,
+                data={
+                    "objects": [
+                        {"uid": "d1", "name": "Corp", "type": "domain"},
+                        {"uid": "d2", "name": "Branch", "type": "domain"},
+                    ],
+                    "total": 2,
+                },
+            )
+        return await MCPFakeApi.api_call(fake_api, mgmt, cmd, payload, domain=domain, **_kw)
+
+    fake_api.api_call = _multi_dom_api_call  # type: ignore[method-assign]
+    mcp_cfg = ArodonataMCPSettings(auth_mode="host", tool_rate_limit_per_minute=20, live_tool_rate_limit_per_minute=1)
+    qm = MCPToolQuotaManager.from_settings(mcp_cfg)
+
+    async with ArodonataClient(
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1"), api=fake_api
+    ) as client:
+        server = create_mcp_server(client, mcp_settings=mcp_cfg, quota_manager=qm)
+        with user_context(user_id="u1", client_id="RB_DOM_QUOTA"):
+            err_res = await server.call_tool("show_rulebase", {"mgmt_name": "mds1", "cache_mode": "smart"})
+            assert err_res.is_error is True
+
+            # Because live show-domains ran (live_domain_refresh=True), quota=1 MUST stay charged
+            next_live = await server.call_tool(
+                "cache_control",
+                {"action": "refresh", "mgmt_name": "mds1", "scope": "domains", "mode": "force"},
+            )
+            assert next_live.is_error is True
+            assert _parse_tool_json(next_live)["error_code"] == "rate_limit_exceeded"
+            assert "rate limit" in _parse_tool_json(next_live)["message"].lower()
+
+
+@pytest.mark.spec("SCN-MCP-024-3")
+@pytest.mark.asyncio
+async def test_show_object_generic_object_routes_non_uuid_to_plural_and_uuid_to_singular() -> None:
+    """SCN-MCP-024-3 (DA-015): generic-object uses show-generic-objects(name=...) for names and show-generic-object(uid=...) for UUIDs."""
+    from arodonata.core.models.common import ApiCallResult
+
+    fake_api = MCPFakeApi()
+    seen_calls: list[tuple[str, dict[str, Any] | None]] = []
+    orig_api_call = fake_api.api_call
+
+    async def _recording_api_call(
+        mgmt: str,
+        cmd: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        domain: str | None = None,
+        **kw: Any,
+    ) -> ApiCallResult:
+        seen_calls.append((cmd, payload))
+        if cmd == "show-generic-objects":
+            return ApiCallResult(
+                success=True,
+                data={"objects": [{"uid": "11111111-2222-3333-4444-555555555555", "name": "MyGenObj", "type": "host"}]},
+            )
+        if cmd == "show-generic-object":
+            return ApiCallResult(
+                success=True,
+                data={"uid": "11111111-2222-3333-4444-555555555555", "name": "MyGenObj", "type": "host"},
+            )
+        return await orig_api_call(mgmt, cmd, payload, domain=domain, **kw)
+
+    fake_api.api_call = _recording_api_call  # type: ignore[method-assign]
+    async with ArodonataClient(
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1"), api=fake_api
+    ) as client:
+        server = create_mcp_server(client, auth_mode="host")
+        res_name = _parse_tool_json(
+            await server.call_tool(
+                "show_object",
+                {
+                    "uid_or_name": "MyGenObj",
+                    "obj_type": "generic-object",
+                    "mgmt_name": "mds1",
+                    "domain": "Corp",
+                    "cache_mode": "live",
+                },
+            )
+        )
+        assert res_name["object"]["uid"] == "11111111-2222-3333-4444-555555555555"
+        assert any(cmd == "show-generic-objects" and (pl or {}).get("name") == "MyGenObj" for cmd, pl in seen_calls)
+        assert not any(cmd == "show-generic-object" and (pl or {}).get("name") == "MyGenObj" for cmd, pl in seen_calls)
+
+        seen_calls.clear()
+        res_uid = _parse_tool_json(
+            await server.call_tool(
+                "show_object",
+                {
+                    "uid_or_name": "11111111-2222-3333-4444-555555555555",
+                    "obj_type": "generic-object",
+                    "mgmt_name": "mds1",
+                    "domain": "Corp",
+                    "cache_mode": "live",
+                },
+            )
+        )
+        assert res_uid["object"]["name"] == "MyGenObj"
+        assert any(
+            cmd == "show-generic-object" and (pl or {}).get("uid") == "11111111-2222-3333-4444-555555555555"
+            for cmd, pl in seen_calls
+        )

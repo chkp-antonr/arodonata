@@ -1,0 +1,450 @@
+"""Shared CPRID inline/repository `run-script` executor, SID scrubbing, and session cleanup."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Any
+
+from arodonata.core.context import shielded_best_effort
+from arodonata.core.errors import (
+    AuthenticationError,
+    RepositoryScriptError,
+    RepositoryScriptNotFoundError,
+    RepositoryScriptPermissionError,
+    RepositoryScriptUnsupportedError,
+    ServerIdentityError,
+    SessionError,
+    SessionStateError,
+    is_script_permission_error,
+    is_unsupported_script_command_error,
+    redact_sid,
+)
+from arodonata.core.models.scripts import RepositoryScriptExecutionOutcome, decode_base64_task_message
+from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
+from arodonata.core.ports import ApiPort
+from arodonata.core.services.script_service import ScriptRepositoryService
+from arodonata.core.services.sync.probe import collect_active_write_sids
+
+
+def decode_cprid_task_output(data: dict[str, Any]) -> tuple[bool, str, str]:
+    """Extract and Base64-decode `responseMessage` / `responseError` from Check Point `run-script` / `show-task`."""
+    if not isinstance(data, dict):
+        return False, "", "Empty task response payload"
+    if not any(k in data for k in ("tasks", "task-details", "status", "responseMessage", "response-message", "output")):
+        return False, "", "cprid_empty_payload"
+
+    tasks: list[dict[str, Any]] = []
+    if isinstance(data.get("tasks"), list):
+        tasks = [t for t in data["tasks"] if isinstance(t, dict)]
+    elif "task-details" in data or "status" in data:
+        tasks = [data]
+
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    any_failed = False
+
+    for task in tasks:
+        st = str(task.get("status") or "").strip().lower()
+        if st and st not in ("succeeded", "ok"):
+            any_failed = True
+        details = task.get("task-details")
+        if isinstance(details, list):
+            for detail in details:
+                if not isinstance(detail, dict):
+                    continue
+                resp_msg = detail.get("responseMessage") or detail.get("response-message")
+                if isinstance(resp_msg, str) and resp_msg.strip():
+                    stdout_parts.append(decode_base64_task_message(resp_msg))
+                resp_err = (
+                    detail.get("responseError")
+                    or detail.get("response-error")
+                    or detail.get("fault-message")
+                    or detail.get("error-message")
+                )
+                if isinstance(resp_err, str) and resp_err.strip():
+                    stderr_parts.append(decode_base64_task_message(resp_err))
+                status_desc = detail.get("statusDescription")
+                if isinstance(status_desc, str) and status_desc.strip() and not resp_msg:
+                    if st and st not in ("succeeded", "ok"):
+                        stderr_parts.append(status_desc.strip())
+                    else:
+                        stdout_parts.append(status_desc.strip())
+
+    # Direct `responseMessage` at top level (some mocks/versions)
+    top_msg = data.get("responseMessage") or data.get("response-message") or data.get("output")
+    if isinstance(top_msg, str) and top_msg.strip() and not stdout_parts:
+        stdout_parts.append(decode_base64_task_message(top_msg))
+
+    stdout_str = "\n".join(stdout_parts).strip()
+    stderr_str = "\n".join(stderr_parts).strip()
+    if "_vs_error=" in stdout_str:
+        return False, stdout_str, stderr_str or stdout_str
+    return not any_failed, stdout_str, stderr_str
+
+
+def merge_known_sids(
+    mgmt_name: str,
+    extra_sids: Sequence[str] | None = None,
+    *more_sids: str | None,
+) -> list[str] | None:
+    """Collect active write SIDs for `mgmt_name` merged with explicit extra SIDs."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for sid in collect_active_write_sids(mgmt_name):
+        if sid and sid not in seen:
+            seen.add(sid)
+            merged.append(sid)
+    for group in (extra_sids, more_sids):
+        if not group:
+            continue
+        for raw_sid in group:
+            if raw_sid and raw_sid not in seen:
+                seen.add(raw_sid)
+                merged.append(raw_sid)
+    return merged or None
+
+
+def scrub_known_sids(text: str, known_sids: Sequence[str] | None) -> str:
+    """Redact explicit session identifiers when bare `known_sids` are present."""
+    if not text or not known_sids:
+        return text
+    return redact_sid(text, known_sids=known_sids)
+
+
+def format_cli_error(
+    ssh_error: str | None,
+    cprid_detail: str,
+    *,
+    cprid_prefix: str = "",
+    known_sids: Sequence[str] | None = None,
+) -> str:
+    """Format an SSH/cprid failure message with bare-SID scrubbing."""
+    msg = (
+        f"SSH failed ({ssh_error}); cprid fallback failed ({cprid_detail})"
+        if ssh_error
+        else (f"{cprid_prefix}{cprid_detail}" if cprid_prefix else cprid_detail)
+    )
+    return scrub_known_sids(msg, known_sids)
+
+
+def finalize_cli_result(
+    result: GatewayCliResult,
+    *,
+    known_sids: Sequence[str] | None,
+) -> GatewayCliResult:
+    """Scrub bare `known_sids` across all text fields of `result` before returning."""
+    if not known_sids:
+        return result
+    updates: dict[str, str | None] = {}
+    if result.stdout:
+        scrubbed_stdout = scrub_known_sids(result.stdout, known_sids)
+        if scrubbed_stdout != result.stdout:
+            updates["stdout"] = scrubbed_stdout
+    if result.stderr:
+        scrubbed_stderr = scrub_known_sids(result.stderr, known_sids)
+        if scrubbed_stderr != result.stderr:
+            updates["stderr"] = scrubbed_stderr
+    if result.error_message:
+        scrubbed_err = scrub_known_sids(result.error_message, known_sids)
+        if scrubbed_err != result.error_message:
+            updates["error_message"] = scrubbed_err
+    if result.bundle_stdout:
+        scrubbed_bundle = scrub_known_sids(result.bundle_stdout, known_sids)
+        if scrubbed_bundle != result.bundle_stdout:
+            updates["bundle_stdout"] = scrubbed_bundle
+    return result.model_copy(update=updates) if updates else result
+
+
+def make_cprid_error_result(
+    exc: BaseException | str,
+    *,
+    ssh_error: str | None,
+    known_sids: Sequence[str] | None,
+    error_code: str | None = None,
+    cprid_prefix: str = "",
+    scrub_exc_for_stderr: bool = False,
+) -> GatewayCliResult:
+    """Build a scrubbed failure `GatewayCliResult` for a `cprid` execution exception."""
+    known = list(known_sids) if known_sids else None
+    raw_msg = str(exc)
+    detail = scrub_known_sids(raw_msg, known) if scrub_exc_for_stderr or cprid_prefix else raw_msg
+    err_msg = format_cli_error(ssh_error, detail, cprid_prefix=cprid_prefix, known_sids=known)
+    return GatewayCliResult(
+        success=False,
+        stdout="",
+        stderr=detail if scrub_exc_for_stderr else err_msg,
+        exit_code=1,
+        executor="cprid",
+        error_code=error_code,
+        error_message=err_msg,
+    )
+
+
+async def logout_cprid_sessions(
+    api: ApiPort,
+    cprid_sessions: Mapping[tuple[str, str], tuple[str, str]],
+) -> None:
+    """Log out cached dedicated CPRID sessions in a cancellation-safe loop."""
+    pending_cancel: asyncio.CancelledError | None = None
+    for (m_name, _d_name), (ded_sid, ded_ip) in list(cprid_sessions.items()):
+        try:
+            await shielded_best_effort(
+                api.logout_sid(m_name, ded_sid, server_ip=ded_ip),
+                known_sids=[ded_sid] if ded_sid else None,
+                label="logout_cprid_session",
+            )
+        except asyncio.CancelledError as exc:
+            if pending_cancel is None:
+                pending_cancel = exc
+    if pending_cancel is not None:
+        raise pending_cancel
+
+
+class CpridExecutor:
+    """Shared CPRID inline and repository `run-script` executor used by `gateway_exec` and `topology`."""
+
+    def __init__(
+        self,
+        *,
+        api: ApiPort,
+        script_service: ScriptRepositoryService | None = None,
+        session_name: str = "arodonata-gateway-exec",
+    ) -> None:
+        self._api = api
+        self._script_service = script_service or ScriptRepositoryService(api=api)
+        self._session_name = session_name
+
+    async def run_inline(
+        self,
+        target: GatewayCliTarget,
+        script: str,
+        *,
+        script_label: str,
+        timeout: float,
+        session_getter: Callable[[str, str], Awaitable[tuple[str, str]]] | None = None,
+        ssh_error: str | None = None,
+        known_sids: Sequence[str] | None = None,
+    ) -> tuple[GatewayCliResult, list[str]]:
+        """Execute an inline `run-script` command with dedicated-session fallback and bare-SID scrubbing."""
+        payload = {
+            "script-name": script_label,
+            "script": script,
+            "targets": [target.node_uid or target.node_name],
+        }
+        used_sids = merge_known_sids(target.mgmt_name, known_sids) or []
+        try:
+            try:
+                res = await self._api.api_call(
+                    target.mgmt_name,
+                    "run-script",
+                    payload,
+                    domain=target.domain_name,
+                    wait_for_task=True,
+                    timeout=timeout,
+                )
+            except SessionStateError:
+                if session_getter is not None:
+                    ded_sid, ded_ip = await session_getter(target.mgmt_name, target.domain_name)
+                    if ded_sid and ded_sid not in used_sids:
+                        used_sids.append(ded_sid)
+                    res = await self._api.api_call(
+                        target.mgmt_name,
+                        "run-script",
+                        payload,
+                        domain=target.domain_name,
+                        sid=ded_sid,
+                        server_ip=ded_ip,
+                        wait_for_task=True,
+                        timeout=timeout,
+                    )
+                else:
+                    ded_sid, ded_ip = await self._api.create_dedicated_session(
+                        target.mgmt_name,
+                        domain=target.domain_name,
+                        session_name=self._session_name,
+                    )
+                    if ded_sid and ded_sid not in used_sids:
+                        used_sids.append(ded_sid)
+                    try:
+                        res = await self._api.api_call(
+                            target.mgmt_name,
+                            "run-script",
+                            payload,
+                            domain=target.domain_name,
+                            sid=ded_sid,
+                            server_ip=ded_ip,
+                            wait_for_task=True,
+                            timeout=timeout,
+                        )
+                    finally:
+                        await shielded_best_effort(
+                            self._api.logout_sid(target.mgmt_name, ded_sid, server_ip=ded_ip),
+                            known_sids=used_sids or None,
+                            label="cprid_inline_logout_sid",
+                        )
+        except ServerIdentityError:
+            raise
+        except (SessionError, AuthenticationError) as exc:
+            known = used_sids or None
+            exc_msg = scrub_known_sids(str(exc), known)
+            err_code = "repository_script_permission_denied" if is_script_permission_error(None, exc_msg) else None
+            return (
+                make_cprid_error_result(
+                    exc_msg,
+                    ssh_error=ssh_error,
+                    known_sids=known,
+                    error_code=err_code,
+                    cprid_prefix="run-script failed: ",
+                ),
+                used_sids,
+            )
+        except Exception as exc:
+            return (
+                make_cprid_error_result(
+                    exc,
+                    ssh_error=ssh_error,
+                    known_sids=used_sids or None,
+                    cprid_prefix="run-script failed: ",
+                ),
+                used_sids,
+            )
+
+        ok_decode, stdout_str, stderr_str = decode_cprid_task_output(res.data)
+        known = used_sids or None
+        clean_stdout = scrub_known_sids(stdout_str, known)
+        clean_stderr = scrub_known_sids(stderr_str, known)
+        overall_ok = res.success and ok_decode
+        err_code_out: str | None = None
+        err_msg: str | None = None
+        if not overall_ok:
+            if not res.success and is_script_permission_error(res.error_code, res.error_message):
+                err_code_out = "repository_script_permission_denied"
+            raw_err = (
+                clean_stderr or scrub_known_sids(res.error_message or "", known) or "run-script task did not succeed"
+            )
+            err_msg = format_cli_error(ssh_error, raw_err, known_sids=known) if ssh_error else raw_err
+        return (
+            GatewayCliResult(
+                success=overall_ok,
+                stdout=clean_stdout,
+                stderr=clean_stderr,
+                exit_code=0 if overall_ok else 1,
+                executor="cprid",
+                error_code=err_code_out,
+                error_message=err_msg,
+            ),
+            used_sids,
+        )
+
+    async def run_repository(
+        self,
+        target: GatewayCliTarget,
+        *,
+        script_name: str,
+        args: str | Sequence[str] | None = None,
+        timeout: float,
+        session_getter: Callable[[str, str], Awaitable[tuple[str, str]]] | None = None,
+        ssh_error: str | None = None,
+        known_sids: Sequence[str] | None = None,
+    ) -> tuple[RepositoryScriptExecutionOutcome | None, GatewayCliResult | None, list[str]]:
+        """Execute a repository `run-script`, returning `(outcome, error_result, used_sids)`."""
+        used_sids = merge_known_sids(target.mgmt_name, known_sids) or []
+        wrapped_getter: Callable[[str, str | None], Awaitable[tuple[str, str]]] | None = None
+        if session_getter is not None:
+
+            async def _wrapped(m_name: str, d_name: str | None) -> tuple[str, str]:
+                sid_val, ip_val = await session_getter(m_name, d_name or target.domain_name)
+                if sid_val and sid_val not in used_sids:
+                    used_sids.append(sid_val)
+                return sid_val, ip_val
+
+            wrapped_getter = _wrapped
+
+        try:
+            outcome = await self._script_service.run_repository_script(
+                target.mgmt_name,
+                script_name,
+                [target.node_uid or target.node_name],
+                domain=target.domain_name,
+                args=args,
+                timeout=timeout,
+                session_getter=wrapped_getter,
+            )
+            return outcome, None, used_sids
+        except ServerIdentityError:
+            raise
+        except RepositoryScriptNotFoundError as exc:
+            return (
+                None,
+                make_cprid_error_result(
+                    exc,
+                    ssh_error=ssh_error,
+                    known_sids=used_sids or None,
+                    error_code="repository_script_not_found",
+                    scrub_exc_for_stderr=True,
+                ),
+                used_sids,
+            )
+        except RepositoryScriptPermissionError as exc:
+            return (
+                None,
+                make_cprid_error_result(
+                    exc,
+                    ssh_error=ssh_error,
+                    known_sids=used_sids or None,
+                    error_code="repository_script_permission_denied",
+                    scrub_exc_for_stderr=True,
+                ),
+                used_sids,
+            )
+        except RepositoryScriptUnsupportedError as exc:
+            return (
+                None,
+                make_cprid_error_result(
+                    exc,
+                    ssh_error=ssh_error,
+                    known_sids=used_sids or None,
+                    error_code="repository_script_unsupported",
+                    scrub_exc_for_stderr=True,
+                ),
+                used_sids,
+            )
+        except RepositoryScriptError as exc:
+            known = used_sids or None
+            exc_msg = scrub_known_sids(str(exc), known)
+            err_code = "repository_script_unsupported" if is_unsupported_script_command_error(None, exc_msg) else None
+            return (
+                None,
+                make_cprid_error_result(
+                    exc,
+                    ssh_error=ssh_error,
+                    known_sids=known,
+                    error_code=err_code,
+                    scrub_exc_for_stderr=True,
+                ),
+                used_sids,
+            )
+        except Exception as exc:
+            return (
+                None,
+                make_cprid_error_result(
+                    exc,
+                    ssh_error=ssh_error,
+                    known_sids=used_sids or None,
+                    cprid_prefix="run-script failed: ",
+                ),
+                used_sids,
+            )
+
+
+__all__ = [
+    "CpridExecutor",
+    "decode_cprid_task_output",
+    "finalize_cli_result",
+    "format_cli_error",
+    "logout_cprid_sessions",
+    "make_cprid_error_result",
+    "merge_known_sids",
+    "scrub_known_sids",
+]

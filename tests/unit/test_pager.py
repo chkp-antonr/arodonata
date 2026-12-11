@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -268,3 +269,89 @@ async def test_paginate_objects_stop_when_halts_early_without_count_mismatch() -
     )
     assert res_drift.success is False
     assert res_drift.code == "paging_inconsistent"
+
+
+@pytest.mark.spec("SCN-TRANS-015-2")
+@pytest.mark.asyncio
+async def test_show_tasks_skips_task_unpacking_and_positive_short_timeout_polls_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-TRANS-015-2 (DA-018, DA-020): show-tasks bypasses unpacking/polling; TaskWaiter polls once for timeout > 0."""
+    from arodonata.adapters.checkpoint.client import AMgmtClient
+    from arodonata.adapters.checkpoint.pager import paginate_objects
+    from arodonata.adapters.checkpoint.task_waiter import TaskTimeoutError, TaskWaiter
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.models.common import ApiCallResult
+
+    # 1. paginate_objects("show-tasks") returns top-level tasks without unpacking task-details
+    tasks_page = {
+        "tasks": [
+            {"task-id": "t-1", "task-name": "Install Policy", "status": "succeeded"},
+            {"task-id": "t-2", "task-name": "Publish", "status": "succeeded"},
+        ],
+        "from": 1,
+        "to": 2,
+        "total": 2,
+    }
+
+    async def _page_caller(payload: dict[str, Any]) -> ApiCallResult:
+        _ = payload
+        return ApiCallResult(success=True, data=tasks_page)
+
+    paged = await paginate_objects("show-tasks", _page_caller)
+    assert paged.success is True
+    assert [t["task-id"] for t in paged.objects] == ["t-1", "t-2"]
+
+    # 2. AMgmtClient._poll_task_if_needed skips show-tasks even when wait_for_task=True
+    monkeypatch.setenv("ARODONATA_LAB", "1")
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="127.0.0.1",
+        api_key="k",
+        tls_trust="lab-memory",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'show_tasks.db'}",
+    )
+    client = AMgmtClient(settings=settings)
+    try:
+        from arodonata.adapters.checkpoint.client import _ResolvedCallSession
+
+        dummy_ctx = _ResolvedCallSession(
+            active_sid="sid-1",
+            target_ip="127.0.0.1",
+            mds_ip="127.0.0.1",
+            port=443,
+            raw_target_ip="127.0.0.1",
+            tls_identity_host=None,
+            using_cached_sid=True,
+            active_auth_identity="k",
+            active_ws=None,
+            session_scope=None,
+        )
+        raw_res = ApiCallResult(success=True, data=tasks_page)
+        out = await client._poll_task_if_needed(raw_res, "show-tasks", True, 5.0, dummy_ctx)
+        assert out is raw_res
+    finally:
+        await client.close(logout=False)
+
+    # 3. Positive short task_timeout <= initial_delay still executes at least one poll before timing out
+    now_t = [0.0]
+    polls = 0
+
+    async def _advance_sleep(sec: float) -> None:
+        now_t[0] += sec
+
+    async def _poll_pending(_p: dict[str, Any]) -> ApiCallResult:
+        nonlocal polls
+        polls += 1
+        return ApiCallResult(success=True, data={"tasks": [{"task-id": "t-short", "status": "in progress"}]})
+
+    waiter = TaskWaiter(
+        task_timeout=0.5,
+        initial_delay=2.0,
+        monotonic_fn=lambda: now_t[0],
+        sleep_fn=_advance_sleep,
+    )
+    with pytest.raises(TaskTimeoutError):
+        await waiter.wait_for_tasks("t-short", _poll_pending)
+    assert polls >= 1

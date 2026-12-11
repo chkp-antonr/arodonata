@@ -1893,3 +1893,97 @@ async def test_no_publish_retry_rejected_and_discard_failure_keeps_ws_not_discar
     await _discard_and_logout_staged_info(_FailDiscardApi(), info)  # type: ignore[arg-type]
     assert any("discard failed" in w.lower() and "sec-disc-1" not in w for w in eh_warns)
     await asyncio.sleep(0)
+
+
+@pytest.mark.spec("SCN-CPCRUD-031-3")
+@pytest.mark.asyncio
+async def test_where_used_https_threat_classification_and_single_discard_warning_reporting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-CPCRUD-031-3 (DA-031, DA-032): HTTPS/Threat where-used rules classify accurately; single discard emits warning."""
+    from collections import OrderedDict
+    from datetime import UTC, datetime
+
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.cpcrud._executor_pass import execute_single_pass
+    from arodonata.cpcrud._planner_entity_steps import _find_active_where_used_refs
+    from arodonata.cpcrud.models import Plan, PlannedAction
+
+    seen_rb_keys: list[tuple[str, str] | None] = []
+
+    class _FakeReader:
+        def is_entity_virtually_deleted(self, _m: str, _d: str, **kw: Any) -> bool:
+            seen_rb_keys.append(kw.get("rulebase_key"))
+            return True
+
+    refs = await _find_active_where_used_refs(
+        {
+            "used-directly": {
+                "https-rules": [
+                    {"layer": {"name": "HTTPS_Layer", "type": "https-layer"}, "rule": {"uid": "hr1", "name": "R_HTTPS"}}
+                ],
+                "threat-prevention-rules": [
+                    {
+                        "layer": {"name": "Threat_Layer", "type": "threat-layer"},
+                        "rule": {"uid": "tr1", "name": "R_THREAT"},
+                    }
+                ],
+            }
+        },
+        mgmt_name="mds1",
+        domain_name="Corp",
+        reader=_FakeReader(),  # type: ignore[arg-type]
+    )
+    assert refs == []
+    assert ("https", "HTTPS_Layer") in seen_rb_keys
+    assert ("threat", "Threat_Layer") in seen_rb_keys
+
+    # Single discard + ApplyReport warning + CPCRUDEvent on failed discard
+    discard_calls = 0
+
+    class _FailDiscardApi:
+        async def create_dedicated_session(self, *_a: Any, **_kw: Any) -> tuple[str, str]:
+            return "sid-disc-once", "10.0.0.1"
+
+        async def api_call(self, _m: str, cmd: str, *_a: Any, **_kw: Any) -> ApiCallResult:
+            nonlocal discard_calls
+            if cmd == "add-host":
+                return ApiCallResult(success=False, status_code=400, error_message="boom add")
+            if cmd == "discard":
+                discard_calls += 1
+                return ApiCallResult(success=False, status_code=500, error_message="discard error sid=sid-disc-once")
+            return ApiCallResult(success=True, data={"uid": "u1"})
+
+        async def logout_sid(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+    _ = monkeypatch
+    plan = Plan(
+        actions=[
+            PlannedAction(
+                action_id="a1",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                operation="create",
+                object_type="host",
+                name="h1",
+                outcome=Outcome.CREATE,
+                command="add-host",
+                payload={"name": "h1", "ip-address": "10.0.0.99"},
+            )
+        ]
+    )
+    events, report = await execute_single_pass(
+        api=_FailDiscardApi(),  # type: ignore[arg-type]
+        now_fn=lambda: datetime.now(UTC),
+        on_domain_invalidated=None,
+        staged_registry=OrderedDict(),
+        plan=plan,
+        check_domain_head=lambda _m, _d: __import__("asyncio").sleep(0, result=(True, None, None, None)),
+        force=True,
+        no_publish=True,
+    )
+    assert discard_calls == 1
+    assert len(report.warnings) == 1
+    assert "sid-disc-once" not in report.warnings[0]
+    assert any(e.event_type == "cpcrud_warning" and "sid-disc-once" not in e.message for e in events)

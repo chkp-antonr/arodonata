@@ -343,3 +343,67 @@ def test_cpcrud_export_rejects_missing_nat_package_and_skips_or_rejects_placehol
     filtered = filter_numbered_rulebase(rb, output_format="cpcrud")
     assert len(filtered.raw_items) == 1
     assert filtered.raw_items[0]["uid"] == "r-real"
+
+
+@pytest.mark.spec("SCN-RULE-017-2")
+def test_non_nat_cpcrud_export_requires_non_empty_layer_metadata() -> None:
+    """SCN-RULE-017-2 (DA-028): rule_to_cpcrud_operation rejects non-NAT rules with blank/missing layer instead of defaulting to Network."""
+    from arodonata.core.errors import ValidationError
+    from arodonata.core.models.rulebase import AccessRuleEntry
+    from arodonata.rulebase.filter import rule_to_cpcrud_operation
+
+    blank_layer_rule = AccessRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layer_uid="   ",
+        layer_name="",
+        uid="r-no-layer",
+        name="OrphanAccessRule",
+        position=1,
+    )
+    with pytest.raises(ValidationError, match="layer metadata"):
+        rule_to_cpcrud_operation(blank_layer_rule, layer="  ")
+
+    op = rule_to_cpcrud_operation(blank_layer_rule, layer="  DMZ_Layer  ")
+    assert op["layer"] == "DMZ_Layer"
+
+
+@pytest.mark.spec("SCN-RULE-017-3")
+def test_nat_uid_filtering_without_catalog_matches_original_and_translated_raw_fields() -> None:
+    """SCN-RULE-017-3 (DA-039): _rule_ref_values inspects original-* and translated-* strings & dicts on NAT raw_data."""
+    from arodonata.rulebase.filter import _parse_filter_tokens, filter_numbered_rulebase, rule_matches_filter
+    from arodonata.rulebase.models import NumberedRule, PackageRulebase
+
+    nat_rule = NumberedRule(
+        uid="nat-uid-1",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        package_uid="pkg-1",
+        package_name="Std",
+        rulebase_type="nat",
+        rule_number="1",
+        position=1,
+        method="hide",
+        raw_data={
+            "uid": "nat-uid-1",
+            "original-source": {"uid": "uid-orig-src-999", "name": "Net_Internal"},
+            "translated-source": "uid-xlate-src-777",
+            "original-destination": "Any",
+            "translated-destination": [{"uid": "uid-xlate-dst-888", "name": "Host_DMZ"}],
+            "original-service": {"uid": "uid-orig-svc-555", "name": "HTTPS"},
+            "translated-service": "Original",
+        },
+    )
+    pkg = PackageRulebase(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        package_uid="pkg-1",
+        package_name="Std",
+        rulebase_type="nat",
+        flat_rules=[nat_rule],
+    )
+    # Without object/service catalogs (objects=[], services=[]), UID tokens must match original-* and translated-*
+    for q in ("src:uid-orig-src-999", "src:uid-xlate-src-777", "dst:uid-xlate-dst-888", "svc:uid-orig-svc-555"):
+        res = filter_numbered_rulebase(pkg, filter_query=q)
+        assert [r.uid for r in res.rules] == ["nat-uid-1"], f"failed for {q}"
+        assert rule_matches_filter(nat_rule, _parse_filter_tokens(q)) is True
