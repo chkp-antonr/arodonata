@@ -372,7 +372,7 @@ In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, 
 | **Sync, Search & Query** | `arodonata.core.services` | `DomainSyncCoordinator`, `ObjectService`, `ServiceCacheService`, `AssetRefreshService`, `SearchService` | `CacheMode` (`cache`, `smart`, `smart-fast`, `force`) |
 | **Rulebase & Numbering** | `arodonata.rulebase` | `CachedRulebaseSource`, `RulebaseRefreshService`, `fetch_paged_rulebase`, `rule_to_cpcrud_operation` | `RuleFormat` (`markdown`, `model_friendly`, `raw`, `cpcrud`) |
 | **Declarative CPCRUD** | `arodonata.cpcrud` | `CPCRUDService`, `Plan`, `ApplyReport`, `NamingPrefixes`, `StagedSessionInfo` | `checkpoint_ops_schema.json` |
-| **Evidence & Reports** | `arodonata.reports` | `collect_change_report`, `render_change_report`, `build_change_report` | `SessionScope`, `RangeScope`, `RenderOptions` |
+| **Evidence & Reports** | `arodonata.reports` | `collect_change_report`, `render_change_report`, `build_change_report` | `SessionScope`, `RangeScope`, `RenderOptions` (`html`, `markdown`, `json`, `pdf`) |
 | **MCP Integration** | `arodonata.mcp` | `create_mcp_server`, `create_asgi_app`, `ArodonataMCPSettings` | `ARODONATA_MCP_*` env vars |
 | **Unified Gateway Exec & SSH** | `arodonata.core.services.gateway_exec`, `arodonata.adapters.ssh` | `GatewayExecutionService`, `GatewayCommandBundle`, `GatewayExecutionOutcome`, `AsyncSshGatewayCliAdapter` | `ARODONATA_GATEWAY_SSH_*`, `ARODONATA_GATEWAY_GEXEC_TIMEOUT` |
 
@@ -435,10 +435,10 @@ plan = await client.cpcrud.plan(template)
 report = await client.cpcrud.apply(plan, no_publish=True, keep_session=True)
 staged_uid = report.staged_sessions[0].session_uid
 
-# Phase 2a: Collect a rich HTML/Markdown ChangeReport from the unpublished session!
+# Phase 2a: Collect a rich HTML/Markdown/PDF ChangeReport from the unpublished session!
 evidence = await client.build_change_report(
     [{"mgmt_name": mgmt, "domain": "Domain4", "session_uids": [staged_uid]}],
-    formats=["html", "markdown"],
+    formats=["html", "markdown", "pdf"],
 )
 
 # Phase 2b: After human approval, adopt via take-over-session and publish (or discard)
@@ -1759,7 +1759,7 @@ inv_report = await client.cpcrud.apply(inv_plan)
 
 # Auditable Change Reports (`arodonata.reports`)
 
-Arodonata v2 provides a read-only change evidence collector and offline multi-format renderer (`HTML`, `Markdown`, `JSON`) in `src/arodonata/reports/` and on `ArodonataClient`.
+Arodonata v2 provides a read-only change evidence collector and offline multi-format renderer (`HTML`, `Markdown`, `JSON`, `PDF`) in `src/arodonata/reports/` and on `ArodonataClient`.
 
 It is designed for change-management tickets, compliance audits, and human-in-the-loop review of both **unpublished staged sessions** and **historical published sessions**.
 
@@ -1789,7 +1789,7 @@ async with ArodonataClient() as client:
 
     bundle = await client.build_change_report(
         [scope_sessions, scope_range],
-        formats=["html", "markdown", "json"],
+        formats=["html", "markdown", "json", "pdf"],
         options=RenderOptions(
             title="Firewall Change Evidence — Ticket CHG-10492",
             include_object_changes=True,
@@ -1802,7 +1802,10 @@ async with ArodonataClient() as client:
     Path("report.html").write_bytes(bundle.html)
     Path("report.md").write_text(bundle.markdown, encoding="utf-8")
     Path("report.json").write_text(bundle.json_text, encoding="utf-8")
+    Path("report.pdf").write_bytes(bundle.pdf)
 ```
+
+> **Note:** `formats` defaults to `("html", "markdown", "json")` so callers who do not request `"pdf"` incur zero extra rendering overhead. When `"pdf"` is requested, Arodonata renders a self-contained **Landscape A4** PDF offline (via ReportLab), starting each subsequent session/domain on a new page and repeating table headers across page breaks.
 
 ## 2. Unpublished Live Numbering vs Published Cached Numbering
 
@@ -3130,6 +3133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **reports**: Added offline Landscape A4 PDF evidence rendering via ReportLab (`reportlab>=4.0.0`, BSD license) in `render_change_report()` and `build_change_report()` (`formats=("pdf",)` -> `RenderedReportBundle.pdf`, keeping default `formats=("html", "markdown", "json")` unchanged) with per-session page breaks, repeated SmartConsole table headers, large-row split resilience, strict XML escaping, SID redaction, `Page X of Y` footers, and Unicode TrueType discovery with Helvetica fallback (`REQ-REPORT-005`, `REQ-REPORT-013`).
 - **testing,runner**: Added read-only lab mode (`ARODONATA_LAB_READ_ONLY`, per-lab lock isolation, `ReadOnlyTransportGuard` allowlist) and Bucket 8 (`int-8`, `int-inventory`, `int-ro`) read-only inventory, dual-stack topology, and SSH/CPRID gateway execution suites; added `--lab <profile>`, full `--help`/invalid-arg usage with discovered `.env.lab.*` profiles, and fast `int-smoke-rw` mode to `./pytest.sh`; and expanded live `home` RW tests for invalid `api_key`, mismatched pinned TLS, non-existent domain login, IPv6/dual-stack CPCRUD (`service-icmp6`, RFC-5952 reuse, upgrade, `inverse()`), `dns-domain` reuse + `CustomName:Value`, `application-site` opt-in, and HA Multi-MDS peer domain deduplication (`REQ-ITEST-029`..`REQ-ITEST-034`).
 - **config,sessions**: Added `ArodonataSettings.deduplicate_ha_mds_domains` (`ARODONATA_DEDUPLICATE_HA_MDS_DOMAINS`, default `True`) to deduplicate shared domains across HA MDS cluster peers to active MDS owners during unscoped discovery/sync while preserving isolated independent MDS servers and explicit `mgmt_name=...` calls (`REQ-SESS-023`).
 - **config,topology**: Added `ArodonataSettings.vsnext_smo_map` (`ARODONATA_VSNEXT_SMO_MAP`) for explicit ElasticXL/SMO chassis mapping alongside inventory-based discovery, plus cross-domain `vs_slot_obj` parent resolution and `cprid` `run-script` fallback diagnostics when VSNext VGWs refuse direct SSH port 22 (`REQ-TOPO-033`).

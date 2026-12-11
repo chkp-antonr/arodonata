@@ -419,7 +419,7 @@ class ClientRulebaseReportsMixin(ClientBase):
         formats: Sequence[str] = ("html", "markdown", "json"),
         options: RenderOptions | None = None,
     ) -> RenderedReportBundle:
-        """Render a `ChangeReport` offline into any requested subset of `'html'`, `'json'`, and `'markdown'`."""
+        """Render a `ChangeReport` offline into any requested subset of `'html'`, `'json'`, `'markdown'`, and `'pdf'`."""
         return _render_change_report(
             report,
             formats=formats,

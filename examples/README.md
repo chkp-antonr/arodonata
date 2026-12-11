@@ -15,7 +15,7 @@ Progressive runnable scripts demonstrating `ArodonataClient` usage from basic ca
 | `07_context_and_overlay.py` | Dynamic `auth_context`, `user_context`, and `write_session` with `SessionOverlay` read-your-own-writes isolation (discards on exit without publishing) | No (discards uncommitted session) |
 | `08_cpcrud_operations.py` | Declarative Policy-as-Code (`client.cpcrud.validate`, `plan`, `apply`) applying `crud_example.yaml` twice to prove idempotency — see [README_CRUD.md](README_CRUD.md) | Yes (auto-reverted via `_session_guard.py`) |
 | `09_cpcrud_inverse.py` | Compensating rollback workflow: `plan` -> `apply` -> `inverse(plan, report)` -> `plan` -> `apply` | Yes (auto-reverted via `_session_guard.py`) |
-| `10_change_report_evidence.py` | Auditable `ChangeReport` evidence: live unpublished numbering via `OwnedSession` vs published cached numbering rendered to HTML, Markdown, and JSON in `examples/_tmp/` | Yes (auto-reverted via `_session_guard.py`) |
+| `10_change_report_evidence.py` | Auditable `ChangeReport` evidence: live unpublished numbering via `OwnedSession` vs published cached numbering rendered to HTML, Markdown, JSON, and PDF in `examples/_tmp/` | Yes (auto-reverted via `_session_guard.py`) |
 | `11_otel_tracing.py` | Provider-agnostic OpenTelemetry instrumentation (`arlogi.otel.setup_tracing`) with a per-span timing breakdown from exported JSONL traces | No |
 | `12_mcp_embedded.py` | Embedding Arodonata's MCP server (`create_mcp_server`, `create_asgi_app`) inside a FastAPI application with custom tools | No |
 | `13_gateway_topology_matching.py` | Gateway interface topology caching (`get_gateway_topology`, `summarize_gateway_interfaces`) and affected gateway / policy package candidate matching (`find_affected_gateways`) | No |

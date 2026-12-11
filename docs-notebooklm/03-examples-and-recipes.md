@@ -24,7 +24,7 @@ Progressive runnable scripts demonstrating `ArodonataClient` usage from basic ca
 | `07_context_and_overlay.py` | [07 — Contexts & Session Overlay](07-context-and-overlay.md) | Dynamic `auth_context`, `user_context`, and `write_session` with `SessionOverlay` read-your-own-writes isolation (discards on exit without publishing) | No (discards uncommitted session) |
 | `08_cpcrud_operations.py` | [08 — CPCRUD Operations](08-cpcrud-operations.md) | Declarative Policy-as-Code (`client.cpcrud.validate`, `plan`, `apply`) applying `crud_example.yaml` twice to prove idempotency — see [CPCRUD User Guide](../user-guide/cpcrud.md) | Yes (auto-reverted via `_session_guard.py`) |
 | `09_cpcrud_inverse.py` | [09 — CPCRUD Inverse Rollback](09-cpcrud-inverse.md) | Compensating rollback workflow: `plan` -> `apply` -> `inverse(plan, report)` -> `plan` -> `apply` | Yes (auto-reverted via `_session_guard.py`) |
-| `10_change_report_evidence.py` | [10 — Change Report Evidence](10-change-report-evidence.md) | Auditable `ChangeReport` evidence: live unpublished numbering via `OwnedSession` vs published cached numbering rendered to HTML, Markdown, and JSON | Yes (auto-reverted via `_session_guard.py`) |
+| `10_change_report_evidence.py` | [10 — Change Report Evidence](10-change-report-evidence.md) | Auditable `ChangeReport` evidence: live unpublished numbering via `OwnedSession` vs published cached numbering rendered to HTML, Markdown, JSON, and PDF | Yes (auto-reverted via `_session_guard.py`) |
 | `11_otel_tracing.py` | [11 — OpenTelemetry Tracing](11-otel-tracing.md) | Provider-agnostic OpenTelemetry instrumentation (`arlogi.otel.setup_tracing`) with a per-span timing breakdown from exported JSONL traces | No |
 | `12_mcp_embedded.py` | [12 — Embedded FastAPI MCP](12-mcp-embedded.md) | Embedding Arodonata's MCP server (`create_mcp_server`, `create_asgi_app`) inside a FastAPI application with custom tools | No |
 | `13_gateway_topology_matching.py` | [13 — Gateway Topology Matching](13-gateway-topology-matching.md) | Gateway topology sync, interface summaries, affected-gateway LPM matching, diagnostics, reconciliation, and annotations | No |
@@ -1115,12 +1115,12 @@ if __name__ == "__main__":
 
 # 10 — Change Report Evidence (`10_change_report_evidence.py`)
 
-Demonstrates collecting and rendering auditable `ChangeReport` evidence (`HTML`, `Markdown`, `JSON`), comparing live unpublished rulebase numbering (`OwnedSession`) against published cached numbering.
+Demonstrates collecting and rendering auditable `ChangeReport` evidence (`HTML`, `Markdown`, `JSON`, `PDF`), comparing live unpublished rulebase numbering (`OwnedSession`) against published cached numbering.
 
 ## Source Code (`examples/10_change_report_evidence.py`)
 
 ```python title="examples/10_change_report_evidence.py"
-"""Example 10 — Auditable change report evidence (`OwnedSession` pending vs published HTML/Markdown/JSON).
+"""Example 10 — Auditable change report evidence (`OwnedSession` pending vs published HTML/Markdown/JSON/PDF).
 
 Run:
     ARODONATA_LAB=home uv run examples/10_change_report_evidence.py
@@ -1129,7 +1129,7 @@ Demonstrates:
 1. Creating a baseline setup session and a change session in a lab domain (`Domain5` by default).
 2. Collecting and rendering a `ChangeReport` while the session is still unpublished using
    `OwnedSession(sid=..., server_ip=...)` (`numbering_source == "owned_session"`).
-3. Publishing the session and rendering the final auditable bundle (`html`, `markdown`, `json`)
+3. Publishing the session and rendering the final auditable bundle (`html`, `markdown`, `json`, `pdf`)
    to `examples/_tmp/`.
 4. Reverting the domain to its original baseline via `_session_guard.guarded_session`.
 """
@@ -1172,6 +1172,8 @@ def _write_bundle(bundle: RenderedReportBundle, prefix: str) -> None:
         (OUT_DIR / f"{prefix}.md").write_text(bundle.markdown, encoding="utf-8")
     if bundle.json_text is not None:
         (OUT_DIR / f"{prefix}.json").write_text(bundle.json_text, encoding="utf-8")
+    if bundle.pdf is not None:
+        (OUT_DIR / f"{prefix}.pdf").write_bytes(bundle.pdf)
 
     for sess in bundle.report.sessions:
         print(
@@ -1179,7 +1181,7 @@ def _write_bundle(bundle: RenderedReportBundle, prefix: str) -> None:
             f"numbering_source={sess.numbering_source} "
             f"rules={len(sess.rule_changes)} objects={len(sess.object_changes)}"
         )
-    print(f"  -> wrote {OUT_DIR / prefix}.{{html,md,json}}")
+    print(f"  -> wrote {OUT_DIR / prefix}.{{html,md,json,pdf}}")
 
 
 async def main() -> None:
@@ -1271,7 +1273,7 @@ async def main() -> None:
             )
             pending_bundle = await client.build_change_report(
                 [pending_scope],
-                formats=("html", "markdown", "json"),
+                formats=("html", "markdown", "json", "pdf"),
                 options=options,
             )
             _write_bundle(pending_bundle, "evidence-1-pending")
@@ -1298,7 +1300,7 @@ async def main() -> None:
         )
         pub_bundle = await client.build_change_report(
             [pub_scope],
-            formats=("html", "markdown", "json"),
+            formats=("html", "markdown", "json", "pdf"),
             options=options,
         )
         _write_bundle(pub_bundle, "evidence-2-published")
