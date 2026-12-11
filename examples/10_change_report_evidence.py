@@ -1,4 +1,4 @@
-"""Example 10 — Auditable change report evidence (`OwnedSession` pending vs published HTML/Markdown/JSON).
+"""Example 10 — Auditable change report evidence (`OwnedSession` pending vs published HTML/Markdown/JSON/PDF).
 
 Run:
     ARODONATA_LAB=home uv run examples/10_change_report_evidence.py
@@ -7,7 +7,7 @@ Demonstrates:
 1. Creating a baseline setup session and a change session in a lab domain (`Domain5` by default).
 2. Collecting and rendering a `ChangeReport` while the session is still unpublished using
    `OwnedSession(sid=..., server_ip=...)` (`numbering_source == "owned_session"`).
-3. Publishing the session and rendering the final auditable bundle (`html`, `markdown`, `json`)
+3. Publishing the session and rendering the final auditable bundle (`html`, `markdown`, `json`, `pdf`)
    to `examples/_tmp/`.
 4. Reverting the domain to its original baseline via `_session_guard.guarded_session`.
 """
@@ -50,6 +50,8 @@ def _write_bundle(bundle: RenderedReportBundle, prefix: str) -> None:
         (OUT_DIR / f"{prefix}.md").write_text(bundle.markdown, encoding="utf-8")
     if bundle.json_text is not None:
         (OUT_DIR / f"{prefix}.json").write_text(bundle.json_text, encoding="utf-8")
+    if bundle.pdf is not None:
+        (OUT_DIR / f"{prefix}.pdf").write_bytes(bundle.pdf)
 
     for sess in bundle.report.sessions:
         print(
@@ -57,7 +59,7 @@ def _write_bundle(bundle: RenderedReportBundle, prefix: str) -> None:
             f"numbering_source={sess.numbering_source} "
             f"rules={len(sess.rule_changes)} objects={len(sess.object_changes)}"
         )
-    print(f"  -> wrote {OUT_DIR / prefix}.{{html,md,json}}")
+    print(f"  -> wrote {OUT_DIR / prefix}.{{html,md,json,pdf}}")
 
 
 async def main() -> None:
@@ -149,7 +151,7 @@ async def main() -> None:
             )
             pending_bundle = await client.build_change_report(
                 [pending_scope],
-                formats=("html", "markdown", "json"),
+                formats=("html", "markdown", "json", "pdf"),
                 options=options,
             )
             _write_bundle(pending_bundle, "evidence-1-pending")
@@ -176,7 +178,7 @@ async def main() -> None:
         )
         pub_bundle = await client.build_change_report(
             [pub_scope],
-            formats=("html", "markdown", "json"),
+            formats=("html", "markdown", "json", "pdf"),
             options=options,
         )
         _write_bundle(pub_bundle, "evidence-2-published")

@@ -35,7 +35,7 @@ In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, 
 | **Sync, Search & Query** | `arodonata.core.services` | `DomainSyncCoordinator`, `ObjectService`, `ServiceCacheService`, `AssetRefreshService`, `SearchService` | `CacheMode` (`cache`, `smart`, `smart-fast`, `force`) |
 | **Rulebase & Numbering** | `arodonata.rulebase` | `CachedRulebaseSource`, `RulebaseRefreshService`, `fetch_paged_rulebase`, `rule_to_cpcrud_operation` | `RuleFormat` (`markdown`, `model_friendly`, `raw`, `cpcrud`) |
 | **Declarative CPCRUD** | `arodonata.cpcrud` | `CPCRUDService`, `Plan`, `ApplyReport`, `NamingPrefixes`, `StagedSessionInfo` | `checkpoint_ops_schema.json` |
-| **Evidence & Reports** | `arodonata.reports` | `collect_change_report`, `render_change_report`, `build_change_report` | `SessionScope`, `RangeScope`, `RenderOptions` |
+| **Evidence & Reports** | `arodonata.reports` | `collect_change_report`, `render_change_report`, `build_change_report` | `SessionScope`, `RangeScope`, `RenderOptions` (`html`, `markdown`, `json`, `pdf`) |
 | **MCP Integration** | `arodonata.mcp` | `create_mcp_server`, `create_asgi_app`, `ArodonataMCPSettings` | `ARODONATA_MCP_*` env vars |
 | **Unified Gateway Exec & SSH** | `arodonata.core.services.gateway_exec`, `arodonata.adapters.ssh` | `GatewayExecutionService`, `GatewayCommandBundle`, `GatewayExecutionOutcome`, `AsyncSshGatewayCliAdapter` | `ARODONATA_GATEWAY_SSH_*`, `ARODONATA_GATEWAY_GEXEC_TIMEOUT` |
 
@@ -98,10 +98,10 @@ plan = await client.cpcrud.plan(template)
 report = await client.cpcrud.apply(plan, no_publish=True, keep_session=True)
 staged_uid = report.staged_sessions[0].session_uid
 
-# Phase 2a: Collect a rich HTML/Markdown ChangeReport from the unpublished session!
+# Phase 2a: Collect a rich HTML/Markdown/PDF ChangeReport from the unpublished session!
 evidence = await client.build_change_report(
     [{"mgmt_name": mgmt, "domain": "Domain4", "session_uids": [staged_uid]}],
-    formats=["html", "markdown"],
+    formats=["html", "markdown", "pdf"],
 )
 
 # Phase 2b: After human approval, adopt via take-over-session and publish (or discard)

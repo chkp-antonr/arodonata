@@ -341,7 +341,7 @@ class ChangeReportInputError(ArodonataError):
 
 
 class UnsupportedFormat(ArodonataError):
-    """Raised when an unsupported report rendering format (e.g. 'pdf') is requested."""
+    """Raised when an unsupported report rendering format (e.g. 'docx') is requested."""
 
 
 class RepositoryScriptError(ArodonataError):

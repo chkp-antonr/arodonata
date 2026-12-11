@@ -1007,9 +1007,12 @@ async def test_render_html_markdown_json_and_escaping() -> None:
         assert roundtrip.format_version == CURRENT_FORMAT_VERSION
         assert roundtrip.sessions[0].session_uid == "s-xss"
 
-        # Unsupported format ("pdf") raises UnsupportedFormat
+        # PDF rendering succeeds offline; unrecognized formats raise UnsupportedFormat
+        pdf_bundle = render_change_report(bundle.report, formats=("pdf",))
+        assert pdf_bundle.pdf is not None
+        assert pdf_bundle.pdf.startswith(b"%PDF-")
         with pytest.raises(UnsupportedFormat):
-            render_change_report(bundle.report, formats=("pdf",))
+            render_change_report(bundle.report, formats=("docx",))
     finally:
         await db.close()
 

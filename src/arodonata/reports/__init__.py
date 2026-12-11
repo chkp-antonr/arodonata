@@ -32,6 +32,7 @@ from arodonata.reports.renderer import (
     render_change_report,
     render_safe_inline_markdown_html,
     render_safe_inline_markdown_md,
+    render_safe_inline_markdown_pdf,
 )
 
 __all__ = [
@@ -62,4 +63,5 @@ __all__ = [
     "render_change_report",
     "render_safe_inline_markdown_html",
     "render_safe_inline_markdown_md",
+    "render_safe_inline_markdown_pdf",
 ]

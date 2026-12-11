@@ -1,8 +1,8 @@
 """Multi-format offline evidence rendering (`arodonata.reports.renderer`).
 
 Implements `render_change_report` and `build_change_report`:
-- Offline rendering of `ChangeReport` into `"html"` (`bytes`), `"markdown"` (`str`), and
-  `"json"` (`str`), raising `UnsupportedFormat` for `"pdf"` or unknown formats.
+- Offline rendering of `ChangeReport` into `"html"` (`bytes`), `"markdown"` (`str`),
+  `"json"` (`str`), and `"pdf"` (`bytes`), raising `UnsupportedFormat` for unknown formats.
 - Escapes all Check Point strings in every format while supporting safe inline markdown
   (`**bold**`, `*italic*`, `` `code` ``, `[text](http/https/mailto)`) in `RenderOptions.title`
   and `header_fields`.
@@ -25,9 +25,11 @@ from arodonata.reports._renderer_formatting import (
     SUPPORTED_REPORT_FORMATS,
     render_safe_inline_markdown_html,
     render_safe_inline_markdown_md,
+    render_safe_inline_markdown_pdf,
 )
 from arodonata.reports._renderer_html import _INLINE_CSS, _render_html_document
 from arodonata.reports._renderer_markdown import _render_markdown_document
+from arodonata.reports._renderer_pdf import _render_pdf_document
 from arodonata.reports.collector import MAX_UID_LOOKUPS, _ReportCachePort, collect_change_report
 from arodonata.reports.models import ChangeReport, RenderedReportBundle, RenderOptions, ReportScope
 
@@ -39,7 +41,9 @@ def _normalize_report_formats(formats: Sequence[str]) -> list[str]:
         if clean == "md":
             clean = "markdown"
         if clean not in SUPPORTED_REPORT_FORMATS:
-            raise UnsupportedFormat(f"Unsupported report format {fmt!r}. Supported formats are: html, json, markdown.")
+            raise UnsupportedFormat(
+                f"Unsupported report format {fmt!r}. Supported formats are: html, json, markdown, pdf."
+            )
         if clean not in normalized:
             normalized.append(clean)
     return normalized
@@ -52,9 +56,9 @@ def render_change_report(
     formats: Sequence[str] = ("html", "markdown", "json"),
     options: RenderOptions | None = None,
 ) -> RenderedReportBundle:
-    """Render `report` offline into any requested subset of `'html'`, `'json'`, and `'markdown'`.
+    """Render `report` offline into any requested subset of `'html'`, `'json'`, `'markdown'`, and `'pdf'`.
 
-    Raises `UnsupportedFormat` if `'pdf'` or any unrecognized format is requested.
+    Raises `UnsupportedFormat` if any unrecognized format is requested.
     """
     normalized_formats = _normalize_report_formats(formats)
     span_attrs(formats=normalized_formats, session_count=len(report.sessions))
@@ -66,12 +70,14 @@ def render_change_report(
     html_bytes = _render_html_document(report, eff_options) if "html" in normalized_formats else None
     md_text = _render_markdown_document(report, eff_options) if "markdown" in normalized_formats else None
     json_text = report.model_dump_json(indent=2) if "json" in normalized_formats else None
+    pdf_bytes = _render_pdf_document(report, eff_options) if "pdf" in normalized_formats else None
 
     return RenderedReportBundle(
         report=report,
         html=html_bytes,
         markdown=md_text,
         json_text=json_text,
+        pdf=pdf_bytes,
     )
 
 
@@ -108,8 +114,10 @@ __all__ = [
     "_INLINE_CSS",
     "_render_html_document",
     "_render_markdown_document",
+    "_render_pdf_document",
     "build_change_report",
     "render_change_report",
     "render_safe_inline_markdown_html",
     "render_safe_inline_markdown_md",
+    "render_safe_inline_markdown_pdf",
 ]

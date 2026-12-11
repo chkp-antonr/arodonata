@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
+from xml.sax.saxutils import escape as _xml_escape
 
 from arodonata.core.primitives import escape_markdown_cell, escape_markdown_code
 from arodonata.reports._object_summary import (
@@ -15,7 +16,7 @@ from arodonata.reports._object_summary import (
 )
 from arodonata.reports.models import FieldDiff, ObjectChangeEntry, RuleChangeEntry
 
-SUPPORTED_REPORT_FORMATS: frozenset[str] = frozenset({"html", "json", "markdown"})
+SUPPORTED_REPORT_FORMATS: frozenset[str] = frozenset({"html", "json", "markdown", "pdf"})
 
 _INLINE_TOKEN_RE = re.compile(r"(`[^`\r\n]+`|\*\*[^*\r\n]+\*\*|\*[^*\r\n]+\*|!?\[[^\]\r\n]+\]\([^)\r\n]+\))")
 
@@ -107,6 +108,47 @@ def _esc_html(val: Any) -> str:
     return html.escape(str(val), quote=True)
 
 
+def _esc_pdf(val: Any) -> str:
+    """Escape text for ReportLab `Paragraph` strict XML markup, normalizing line breaks to `<br/>`."""
+    if val is None:
+        return ""
+    if isinstance(val, list):
+        return ", ".join(_esc_pdf(x) for x in val)
+    escaped = _xml_escape(str(val), {'"': "&quot;"})
+    return escaped.replace("\r\n", "<br/>").replace("\r", "<br/>").replace("\n", "<br/>")
+
+
+def render_safe_inline_markdown_pdf(text: str, *, mono_font: str = "Courier") -> str:
+    """Escape `text` for ReportLab XML while converting safe inline markdown (`**bold**`, `*italic*`, `` `code` ``, `[label](http/https/mailto)`)."""
+    if not text:
+        return ""
+    parts = _INLINE_TOKEN_RE.split(text)
+    out: list[str] = []
+    safe_mono = _esc_pdf(mono_font)
+    for part in parts:
+        if not part:
+            continue
+        if part.startswith("`") and part.endswith("`") and len(part) >= 2:
+            out.append(f'<font name="{safe_mono}" backColor="#f3f4f6">{_esc_pdf(part[1:-1])}</font>')
+        elif part.startswith("**") and part.endswith("**") and len(part) >= 4:
+            out.append(f"<b>{_esc_pdf(part[2:-2])}</b>")
+        elif part.startswith("*") and part.endswith("*") and len(part) >= 2:
+            out.append(f"<i>{_esc_pdf(part[1:-1])}</i>")
+        elif part.startswith("!["):
+            out.append(_esc_pdf(part))
+        elif part.startswith("[") and "](" in part and part.endswith(")"):
+            bracket_end = part.find("](")
+            label = part[1:bracket_end]
+            href = part[bracket_end + 2 : -1].strip()
+            if _is_safe_href(href):
+                out.append(f'<a href="{_esc_pdf(href)}" color="#1d4ed8"><u>{_esc_pdf(label)}</u></a>')
+            else:
+                out.append(_esc_pdf(part))
+        else:
+            out.append(_esc_pdf(part))
+    return "".join(out)
+
+
 def _esc_md(val: Any) -> str:
     return escape_markdown_cell(val)
 
@@ -160,6 +202,34 @@ _MD_FMT = _CellFormatter(
     enabled_mark=lambda en: "✓" if en else "✗",
     enabled_transition=lambda old_b, new_b: f"{'✓' if old_b else '✗'} -> {'✓' if new_b else '✗'}",
 )
+
+
+def _make_pdf_formatter(*, unicode_symbols: bool = True) -> _CellFormatter:
+    """Build a ReportLab XML `_CellFormatter` using Unicode or ASCII fallback symbols."""
+    arrow = "→" if unicode_symbols else "->"
+    yes_mark = "✓" if unicode_symbols else "YES"
+    no_mark = "✗" if unicode_symbols else "NO"
+    no_span = f'<font color="#dc2626"><b>{no_mark}</b></font>'
+    return _CellFormatter(
+        esc=_esc_pdf,
+        added_item=lambda s: f'<font backColor="#dcfce7" color="#166534"><b>+ {_esc_pdf(s)}</b></font>',
+        removed_item=lambda s: f'<strike><font backColor="#fee2e2" color="#991b1b">- {_esc_pdf(s)}</font></strike>',
+        transition=lambda old_s, new_s: (
+            f'<strike><font backColor="#fee2e2" color="#991b1b">{_esc_pdf(old_s)}</font></strike>'
+            f' <font color="#6b7280"><b>{arrow}</b></font> '
+            f'<font backColor="#fef08a">{_esc_pdf(new_s)}</font>'
+        ),
+        same_highlight=lambda s: f'<font backColor="#fef08a">{_esc_pdf(s)}</font>',
+        enabled_mark=lambda en: yes_mark if en else no_span,
+        enabled_transition=lambda old_b, new_b: (
+            f'<strike><font backColor="#fee2e2" color="#991b1b">{yes_mark if old_b else no_mark}</font></strike>'
+            f' <font color="#6b7280"><b>{arrow}</b></font> '
+            f"{yes_mark if new_b else no_span}"
+        ),
+    )
+
+
+_PDF_FMT = _make_pdf_formatter(unicode_symbols=True)
 
 
 def _parse_bool_diff_val(val: Any, *, default: bool) -> bool:

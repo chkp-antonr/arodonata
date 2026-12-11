@@ -35,7 +35,7 @@ def _sanitize_report_value(val: Any) -> Any:
 CURRENT_FORMAT_VERSION = 1
 
 ChangeOperation = Literal["added", "modified", "deleted", "moved"]
-ReportFormat = Literal["html", "json", "markdown"]
+ReportFormat = Literal["html", "json", "markdown", "pdf"]
 WarningCode = Literal[
     "session_fetch_failed",
     "changes_fetch_failed",
@@ -447,6 +447,7 @@ class RenderedReportBundle(BaseModel):
     html: bytes | None = None
     markdown: str | None = None
     json_text: str | None = None
+    pdf: bytes | None = None
 
     def __getitem__(self, key: str) -> bytes | str:
         norm = key.strip().lower()
@@ -456,6 +457,8 @@ class RenderedReportBundle(BaseModel):
             return self.markdown
         if norm == "json" and self.json_text is not None:
             return self.json_text
+        if norm == "pdf" and self.pdf is not None:
+            return self.pdf
         raise KeyError(key)
 
     def __contains__(self, key: object) -> bool:
@@ -468,6 +471,8 @@ class RenderedReportBundle(BaseModel):
             return self.markdown is not None
         if norm == "json":
             return self.json_text is not None
+        if norm == "pdf":
+            return self.pdf is not None
         return False
 
 

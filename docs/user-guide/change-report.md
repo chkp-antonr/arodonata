@@ -1,6 +1,6 @@
 # Auditable Change Reports (`arodonata.reports`)
 
-Arodonata v2 provides a read-only change evidence collector and offline multi-format renderer (`HTML`, `Markdown`, `JSON`) in `src/arodonata/reports/` and on `ArodonataClient`.
+Arodonata v2 provides a read-only change evidence collector and offline multi-format renderer (`HTML`, `Markdown`, `JSON`, `PDF`) in `src/arodonata/reports/` and on `ArodonataClient`.
 
 It is designed for change-management tickets, compliance audits, and human-in-the-loop review of both **unpublished staged sessions** and **historical published sessions**.
 
@@ -30,7 +30,7 @@ async with ArodonataClient() as client:
 
     bundle = await client.build_change_report(
         [scope_sessions, scope_range],
-        formats=["html", "markdown", "json"],
+        formats=["html", "markdown", "json", "pdf"],
         options=RenderOptions(
             title="Firewall Change Evidence — Ticket CHG-10492",
             include_object_changes=True,
@@ -43,7 +43,10 @@ async with ArodonataClient() as client:
     Path("report.html").write_bytes(bundle.html)
     Path("report.md").write_text(bundle.markdown, encoding="utf-8")
     Path("report.json").write_text(bundle.json_text, encoding="utf-8")
+    Path("report.pdf").write_bytes(bundle.pdf)
 ```
+
+> **Note:** `formats` defaults to `("html", "markdown", "json")` so callers who do not request `"pdf"` incur zero extra rendering overhead. When `"pdf"` is requested, Arodonata renders a self-contained **Landscape A4** PDF offline (via ReportLab), starting each subsequent session/domain on a new page and repeating table headers across page breaks.
 
 ## 2. Unpublished Live Numbering vs Published Cached Numbering
 

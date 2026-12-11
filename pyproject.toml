@@ -41,6 +41,8 @@ dependencies = [
     "pydantic>=2.10.0",
     "pydantic-settings>=2.7.0",
     "pyyaml>=6.0.2",
+    # License reviewed: reportlab is BSD; transitive Pillow is MIT-CMU and charset-normalizer is MIT
+    "reportlab>=4.0.0",
     "sqlalchemy[asyncio]>=2.0.36",
     "sqlmodel>=0.0.22",
 ]
@@ -93,6 +95,7 @@ dev = [
     "fastapi>=0.115.0",
     "mcp>=1.2.0",
     "mypy>=1.14.0",
+    "pypdf>=5.0.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.25.0",
     "pytest-cov>=6.0.0",
@@ -101,6 +104,7 @@ dev = [
     "starlette>=0.41.0",
     "types-jsonschema>=4.23.0",
     "types-pyyaml>=6.0.12",
+    "types-reportlab>=4.0.0",
     "uvicorn>=0.34.0",
     "mkdocs-git-revision-date-localized-plugin>=1.5.0",
     "mkdocs-minify-plugin>=0.8.0",

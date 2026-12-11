@@ -9,7 +9,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 31 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 24 module(s)
-- **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 12 module(s)
+- **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 13 module(s)
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
 - **client** — 8 module(s)
@@ -689,7 +689,7 @@ Raised when ChangeReport scope bounds or options are invalid.
 
 #### class `UnsupportedFormat(ArodonataError)`
 
-Raised when an unsupported report rendering format (e.g. 'pdf') is requested.
+Raised when an unsupported report rendering format (e.g. 'docx') is requested.
 
 #### class `RepositoryScriptError(ArodonataError)`
 
@@ -8265,6 +8265,10 @@ Escape `text` for HTML while converting safe inline markdown (`**bold**`, `*ital
 
 Sanitize inline markdown for Markdown output (neutralizing HTML tags and unsafe link/image schemes).
 
+##### `def render_safe_inline_markdown_pdf(text: str, *, mono_font: str = 'Courier') -> str`
+
+Escape `text` for ReportLab XML while converting safe inline markdown (`**bold**`, `*italic*`, `` `code` ``, `[label](http/https/mailto)`).
+
 ### `arodonata/reports/_renderer_html.py`
 
 Self-contained HTML document rendering and CSS styles (`arodonata.reports._renderer_html`).
@@ -8274,6 +8278,21 @@ _No public classes or functions in this module._
 ### `arodonata/reports/_renderer_markdown.py`
 
 Standalone Markdown document rendering (`arodonata.reports._renderer_markdown`).
+
+_No public classes or functions in this module._
+
+### `arodonata/reports/_renderer_pdf.py`
+
+Landscape A4 PDF evidence rendering via ReportLab (`arodonata.reports._renderer_pdf`).
+
+Renders a `ChangeReport` strictly offline into single-file Landscape A4 PDF bytes:
+- SmartConsole color palette (`#253245` table headers, `#eee8aa` section banners,
+  `NEW` / `DELETED` / `MODIFIED` / `MOVED` badges, inline diff chips).
+- Deterministic multi-session pagination: each subsequent session starts on a new page,
+  table headers repeat across page breaks (`repeatRows=1`), rows keep intact where
+  possible while large multi-item cells split cleanly (`splitInRow=1`), and section
+  banners stay paired with their first rule row (`NOSPLIT`).
+- Automatic system Unicode TrueType font discovery with safe Type1 Helvetica fallback.
 
 _No public classes or functions in this module._
 
@@ -8521,6 +8540,7 @@ report: ChangeReport
 html: bytes | None = None
 markdown: str | None = None
 json_text: str | None = None
+pdf: bytes | None = None
 ```
 ### `arodonata/reports/placement.py`
 
@@ -8563,8 +8583,8 @@ Synthesize an offline `ChangeReport` directly from a CPCRUD `Plan` for dry-run p
 Multi-format offline evidence rendering (`arodonata.reports.renderer`).
 
 Implements `render_change_report` and `build_change_report`:
-- Offline rendering of `ChangeReport` into `"html"` (`bytes`), `"markdown"` (`str`), and
-  `"json"` (`str`), raising `UnsupportedFormat` for `"pdf"` or unknown formats.
+- Offline rendering of `ChangeReport` into `"html"` (`bytes`), `"markdown"` (`str`),
+  `"json"` (`str`), and `"pdf"` (`bytes`), raising `UnsupportedFormat` for unknown formats.
 - Escapes all Check Point strings in every format while supporting safe inline markdown
   (`**bold**`, `*italic*`, `` `code` ``, `[text](http/https/mailto)`) in `RenderOptions.title`
   and `header_fields`.
@@ -8579,9 +8599,9 @@ Implements `render_change_report` and `build_change_report`:
 ```python
 @traced
 ```
-Render `report` offline into any requested subset of `'html'`, `'json'`, and `'markdown'`.
+Render `report` offline into any requested subset of `'html'`, `'json'`, `'markdown'`, and `'pdf'`.
 
-Raises `UnsupportedFormat` if `'pdf'` or any unrecognized format is requested.
+Raises `UnsupportedFormat` if any unrecognized format is requested.
 
 ##### `async def build_change_report(api: ApiPort, cache: _ReportCachePort, scopes: Sequence[ReportScope | dict[str, Any]], *, formats: Sequence[str] = ('html', 'markdown', 'json'), options: RenderOptions | None = None, max_uid_lookups: int = MAX_UID_LOOKUPS, now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None) -> RenderedReportBundle`
 
@@ -9927,7 +9947,7 @@ Synthesize an offline `ChangeReport` directly from a CPCRUD `Plan` for dry-run p
 ```python
 @traced
 ```
-Render a `ChangeReport` offline into any requested subset of `'html'`, `'json'`, and `'markdown'`.
+Render a `ChangeReport` offline into any requested subset of `'html'`, `'json'`, `'markdown'`, and `'pdf'`.
 
 ###### `async def build_change_report(self, scopes: Sequence[ReportScope | dict[str, Any]], *, formats: Sequence[str] = ('html', 'markdown', 'json'), options: RenderOptions | None = None, max_uid_lookups: int = MAX_UID_LOOKUPS) -> RenderedReportBundle`
 
