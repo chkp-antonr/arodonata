@@ -10,32 +10,33 @@ Checks:
 
 from __future__ import annotations
 
+import pytest
+
 from arodonata import ArodonataClient
 from tests.integration.conftest import BASELINE_FILE
 from tests.integration.cp_revision import BaselineSnapshot
 
 
 async def test_baseline_snapshot_captured(
-    cp_baseline_snapshot: BaselineSnapshot,
-    test_domain_a: str,
-    test_domain_b: str,
+    cp_baseline_snapshot: BaselineSnapshot | None,
+    sandbox_domains: list[str],
 ) -> None:
     """Verify session-scoped baseline snapshot is captured and written to disk."""
-    assert test_domain_a in cp_baseline_snapshot.domains
-    assert test_domain_b in cp_baseline_snapshot.domains
-    assert len(cp_baseline_snapshot.domains[test_domain_a].session_uid) == 36
-    assert len(cp_baseline_snapshot.domains[test_domain_b].session_uid) == 36
+    if cp_baseline_snapshot is None:
+        pytest.skip("cp_baseline_snapshot disabled in read-only lab mode")
+    for dom in sandbox_domains:
+        assert dom in cp_baseline_snapshot.domains
+        assert len(cp_baseline_snapshot.domains[dom].session_uid) == 36
     assert BASELINE_FILE.exists()
 
 
 async def test_all_domains_discovered(
     all_domains: list[str],
-    test_domain_a: str,
-    test_domain_b: str,
+    sandbox_domains: list[str],
 ) -> None:
     """Verify domain discovery lists sandbox domains and excludes Global by default."""
-    assert test_domain_a in all_domains
-    assert test_domain_b in all_domains
+    for dom in sandbox_domains:
+        assert dom in all_domains
     assert "Global" not in all_domains
 
 

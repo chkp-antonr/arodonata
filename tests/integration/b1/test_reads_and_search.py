@@ -43,7 +43,8 @@ async def test_typed_object_getters_and_uid_lookup(
     )
     assert len(hosts) >= 1, f"Expected at least 1 host in {test_domain_a}"
     sample = hosts[0]
-    assert sample.uid and sample.name and sample.ipv4_address
+    sample_ip = sample.ipv4_address or sample.ipv6_address
+    assert sample.uid and sample.name and sample_ip
 
     by_uid = await apikey_client.get_object_by_uid(
         mgmt_name,
@@ -102,10 +103,11 @@ async def test_search_and_query_objects(
     matched_uids = {m.uid for m in search_res.matches}
     assert target.uid in matched_uids
 
-    # 2. search_objects by IPv4 address
-    assert target.ipv4_address is not None
+    # 2. search_objects by IPv4 or IPv6 address
+    target_ip = target.ipv4_address or target.ipv6_address
+    assert target_ip is not None
     ip_res = await apikey_client.search_objects(
-        target.ipv4_address,
+        target_ip,
         mgmt_name=mgmt_name,
         domains=[test_domain_a],
         cache_mode="cache",

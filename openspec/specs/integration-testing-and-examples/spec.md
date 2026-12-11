@@ -12,7 +12,7 @@ Defines the live Check Point integration testing harness (`tests/integration/b1.
 **Intent**: Keep default unit testing fast and network-free while organizing live lab tests into rate-limit-safe buckets.\
 **Non-goals**: Automatic pytest directory marker attachment (`REQ-ITEST-002`).
 
-The repository SHALL separate fast, zero-network unit tests (`tests/unit/`) from live Check Point integration tests (`tests/integration/b1..b7`) and provide an executable `./pytest.sh` runner at the repository root.
+The repository SHALL separate fast, zero-network unit tests (`tests/unit/`) from live Check Point integration tests (`tests/integration/b1..b8`) and provide an executable `./pytest.sh` runner at the repository root supporting bucket targets (`int-1`..`int-8`, `int-full`) and read-only targets (`int-inventory`, `int-ro`).
 
 #### Scenario: SCN-ITEST-001-1 — Default test invocation executes only fast unit tests
 
@@ -21,7 +21,7 @@ The repository SHALL separate fast, zero-network unit tests (`tests/unit/`) from
 
 #### Scenario: SCN-ITEST-001-2 — Single integration bucket runs in an isolated session with short tracebacks
 
-- **WHEN** `./pytest.sh int-<N>` (`N` in `1..7`) is executed
+- **WHEN** `./pytest.sh int-<N>` (`N` in `1..8`) is executed
 - **THEN** it SHALL invoke `pytest` on `tests/integration/b<N>` with `-v`, live CLI info logging (`-o log_cli=true --log-cli-level=INFO`), `--durations=15`, and `--tb=short` so frame-local secrets never print on failure
 
 #### Scenario: SCN-ITEST-001-3 — Full integration suite runs all buckets sequentially with throttle pauses
@@ -33,7 +33,13 @@ The repository SHALL separate fast, zero-network unit tests (`tests/unit/`) from
 #### Scenario: SCN-ITEST-001-4 — Unknown integration target is rejected before pytest collection
 
 - **WHEN** `./pytest.sh int-unknown` is executed with an invalid `int-*` target
-- **THEN** `./pytest.sh` SHALL exit with code `2` and print valid bucket targets (`int-1`..`int-7`, `int-full`) without invoking `pytest`
+- **THEN** `./pytest.sh` SHALL exit with code `2` and print valid bucket targets (`int-1`..`int-8`, `int-full`, `int-inventory`, `int-ro`) without invoking `pytest`
+
+#### Scenario: SCN-ITEST-001-5 — Read-only runner targets execute bucket 8 inventory and read-only suites
+
+- **WHEN** `./pytest.sh int-inventory` or `./pytest.sh int-ro` is executed
+- **THEN** `int-inventory` SHALL run `pytest` on `tests/integration/b8` filtered to `-m "bucket_8 and inventory"`
+- **AND** `int-ro` SHALL run `pytest` on `tests/integration/b8` filtered to `-m "bucket_8 and read_only"`
 
 ### Requirement: Automatic Directory-Based Integration Markers
 
@@ -79,7 +85,7 @@ The integration harness and diagnostic scripts SHALL load lab configuration dete
 **Intent**: Prevent parallel integration runs from colliding on a live lab and verify API readiness without wasting login rate-limit slots.\
 **Non-goals**: Domain revision baseline capture and restore (`REQ-ITEST-005`).
 
-Each integration session SHALL acquire a non-blocking exclusive OS file lock (`_tmp/integration.lock`) and verify that the target Check Point API server is responsive before touching the SQLite cache database or logging in.
+Each integration session SHALL acquire a non-blocking exclusive OS file lock (`_tmp/integration.<lab>.lock` for named `ARODONATA_LAB` profiles, or `_tmp/integration.lock` when unset) and verify that the target Check Point API server is responsive before touching the SQLite cache database or logging in.
 
 #### Scenario: SCN-ITEST-004-1 — Concurrent integration run fails fast on lock contention
 
@@ -93,13 +99,19 @@ Each integration session SHALL acquire a non-blocking exclusive OS file lock (`_
 - **THEN** `generic_err_missing_required_header` or `success=True` SHALL count as ready without consuming a login rate-limit slot
 - **AND** expiring the readiness budget SHALL abort with return code `4`
 
+#### Scenario: SCN-ITEST-004-3 — Named lab profiles isolate lock files per lab
+
+- **GIVEN** two integration sessions targeting distinct `ARODONATA_LAB` profiles (e.g., `home` and `ipv6`)
+- **WHEN** lock paths are resolved for each session
+- **THEN** each session SHALL acquire `_tmp/integration.<sanitized_lab>.lock` independently without blocking runs against a different lab
+
 ### Requirement: Automatic Revision Baseline Snapshot and Teardown Revert
 
 **ID**: REQ-ITEST-005\
 **Intent**: Protect live lab domains by reverting any published mutations automatically on test session teardown.\
 **Non-goals**: In-memory replay mock state snapshots (`REQ-ITEST-015`).
 
-Integration sessions SHALL snapshot the last published revision via `show-sessions` (`view-published-sessions=True`) for `TEST_DOMAIN_A` and `TEST_DOMAIN_B` before running tests and revert any drifted domain on teardown if any `cp_mutates`-marked test executed.
+Read-write integration sessions SHALL snapshot the last published revision via `show-sessions` (`view-published-sessions=True`) for configured sandbox domains (`TEST_DOMAIN_A`, optional `TEST_DOMAIN_B`) before running tests and revert drifted domains on teardown when `cp_mutates` tests ran, whereas `ARODONATA_LAB_READ_ONLY=true` SHALL bypass snapshot capture and revert.
 
 #### Scenario: SCN-ITEST-005-1 — Baseline snapshot persisted before tests and restored after mutations
 
@@ -112,6 +124,12 @@ Integration sessions SHALL snapshot the last published revision via `show-sessio
 
 - **WHEN** capturing the initial baseline snapshot of `TEST_DOMAIN_A` or `TEST_DOMAIN_B` fails
 - **THEN** the session fixture SHALL abort immediately with return code `5` rather than executing mutating tests without recovery
+
+#### Scenario: SCN-ITEST-005-3 — Read-only lab mode skips baseline snapshot and never reverts
+
+- **GIVEN** `ARODONATA_LAB_READ_ONLY=true` configured in the active lab environment
+- **WHEN** an integration session starts and tears down
+- **THEN** the session SHALL skip `cp_baseline_snapshot` capture, auto-recovery, and teardown `revert-to-revision` calls completely
 
 ### Requirement: Deterministic Enterprise Raw Dataset and Generator
 
@@ -595,3 +613,162 @@ The `arodonata.testing` dataset and `FileReplayApiMock` SHALL emulate live R81.2
 - **GIVEN** `EXAMPLE_DOMAIN=""` set in the environment or `.env.lib`
 - **WHEN** `examples/03_gateway_relationships.py` resolves `target_domain`
 - **THEN** an empty string SHALL normalize to `None` so `get_gateways(domain=None)` queries all cached domains instead of filtering by `domain=""`
+
+### Requirement: Read-Only Lab Mode and Command Allowlist Guard
+
+**ID**: REQ-ITEST-029\
+**Intent**: Enforce zero-mutation safety on shared or evolving live Check Point labs while preserving read-only single-domain compatibility.\
+**Non-goals**: Offline emulator read-only session checks (`REQ-ITEST-019`).
+
+When `ARODONATA_LAB_READ_ONLY=true` is configured, the integration harness SHALL skip all `cp_mutates` tests, bypass baseline snapshots, wrap Check Point transport calls with an explicit command allowlist permitting only `show-*`, `login`, `logout`, `keepalive`, `where-used`, and gated `run-script`, and tolerate unset `TEST_DOMAIN_B`, unset `USER_*` credentials, and IPv6-only hosts.
+
+#### Scenario: SCN-ITEST-029-1 — Read-only lab mode skips cp_mutates tests and blocks mutating API commands
+
+- **GIVEN** `ARODONATA_LAB_READ_ONLY=true`
+- **WHEN** pytest collects integration tests or an integration fixture issues a Check Point API call
+- **THEN** every test marked `cp_mutates` SHALL be skipped during collection or setup
+- **AND** any transport call outside the read-only allowlist (including `add-*`, `set-*`, `delete-*`, `publish`, `discard`, `revert-to-revision`, `install-policy`, `verify-policy`, `assign-global-*`, `take-over-session`, and `switch-session`) SHALL fail immediately before network send
+
+#### Scenario: SCN-ITEST-029-2 — Read-only transport guard gates run-script on ARODONATA_LAB_ALLOW_RO_CPRID while blocking repository-script writes
+
+- **GIVEN** `ARODONATA_LAB_READ_ONLY=true`
+- **WHEN** `run-script` or repository-script CRUD commands (`add-repository-script`, `set-repository-script`, `delete-repository-script`) are invoked
+- **THEN** repository-script write commands SHALL always be rejected before network send
+- **AND** `run-script` SHALL be rejected unless `ARODONATA_LAB_ALLOW_RO_CPRID=true` is explicitly enabled
+
+#### Scenario: SCN-ITEST-029-3 — Read-only fixtures tolerate unset TEST_DOMAIN_B, unset USER credentials, and IPv6-only hosts
+
+- **GIVEN** a read-only lab profile with `TEST_DOMAIN_B=""`, no `USER_*` passwords, and domains containing IPv6-only hosts
+- **WHEN** `sandbox_domains` and read-only bucket 1/bucket 8 fixtures run
+- **THEN** `sandbox_domains` SHALL contain only non-empty configured domains and read-only host lookups SHALL accept `ipv4_address` or `ipv6_address` without failing
+
+### Requirement: Read-Only Live Gateway Inventory and Policy-Tolerant Smoke Verification
+
+**ID**: REQ-ITEST-030\
+**Intent**: Verify asset classification, ClusterXL/VSX/VSNext relationships, and cache refreshes on a live lab without relying on fixed policy rule counts.\
+**Non-goals**: Live gateway CLI route collection or SSH/CPRID command execution (`REQ-ITEST-031`).
+
+Bucket 8 (`tests/integration/b8/`) SHALL provide read-only live integration tests verifying gateway asset inventory classification, ClusterXL/VSX/VSNext parent-child linking, optional per-lab gateway expectations without policy-count assumptions, and policy-tolerant object, service, and rulebase cache refreshes across configured lab domains.
+
+#### Scenario: SCN-ITEST-030-1 — Live asset inventory validates roles, platforms, target flags, and ClusterXL/VSX relationships
+
+- **GIVEN** a live lab queried with `refresh_assets(mode="force")`
+- **WHEN** cached gateway assets are inspected via `get_gateways()` and `query_objects(group_by=["role", "platform"])`
+- **THEN** `RefreshOutcome.failed_domains` SHALL be empty and every asset SHALL expose valid `asset_role`, `platform_family`, `is_policy_target`, and `is_execution_target` flags
+- **AND** `virtual_switch` and `log_server` (`*_dls`) assets SHALL have `is_policy_target=False`, cluster members SHALL resolve `parent_uid` with inherited hardware/OS metadata, and Virtual Systems SHALL resolve `parent_uid` and parent `virtual_system_uids`
+
+#### Scenario: SCN-ITEST-030-2 — Optional per-lab gateway manifest validates stable gateway expectations without policy rule assertions
+
+- **GIVEN** an optional `ARODONATA_LAB_INVENTORY_EXPECTATIONS` JSON file listing expected stable gateways (`name`, `asset_role`, `platform_family`, `is_policy_target`, `is_execution_target`)
+- **WHEN** the inventory expectation test executes (or skips when no manifest is configured)
+- **THEN** every declared gateway SHALL exist in cached assets with matching classification attributes without asserting policy rule counts or mutable policy objects
+
+#### Scenario: SCN-ITEST-030-3 — Policy-tolerant cache smoke verifies object, service, and rulebase refresh without brittle count assumptions
+
+- **GIVEN** a live lab whose policies and objects may change between runs
+- **WHEN** `refresh_objects(mode="force")`, `refresh_services(mode="force")`, and `refresh_rulebases(mode="force")` execute
+- **THEN** all three refreshes SHALL complete with empty `failed_domains` and support IPv6/ICMPv6 cache queries without requiring fixed object or rule counts
+
+### Requirement: Read-Only Live Dual-Stack Topology and Dual-Transport Gateway Execution Verification
+
+**ID**: REQ-ITEST-031\
+**Intent**: Verify live dual-stack IPv4/IPv6 topology discovery and read-only gateway execution across both pooled SSH and Check Point CPRID transports.\
+**Non-goals**: Writing or deleting repository scripts on a read-only management server (`REQ-ITEST-029`).
+
+Bucket 8 (`tests/integration/b8/`) SHALL provide read-only live integration tests verifying dual-stack IPv4/IPv6 topology interface extraction, dynamic `find_affected_gateways()` matching, and non-mutating route collection and gateway command bundle execution across both pooled SSH (`arodonata[ssh]`) and CPRID (`run-script`) transports.
+
+#### Scenario: SCN-ITEST-031-1 — Dual-stack topology extraction and dynamic find_affected_gateways match live IPv4 and IPv6 interfaces
+
+- **GIVEN** live gateway assets refreshed in the local cache
+- **WHEN** `refresh_topology(collect_routes=False, mode="force")` executes and live interface IPs are sampled from cached topology entries
+- **THEN** extracted entries SHALL exclude `fe80::/64`, loopback, `Sync`, `cpfifo_*`, `br500`, `wrpj*`, and `virtual_switch` targets while populating `ip_version` and sortable hex bounds
+- **AND** `find_affected_gateways()` queried with sampled IPv4 and IPv6 addresses SHALL match their owning gateway assets without hardcoding lab policy objects
+
+#### Scenario: SCN-ITEST-031-2 — Read-only route collection and gateway command bundles succeed over pooled SSH and CPRID one-time run-script
+
+- **GIVEN** SSH credentials configured via `ARODONATA_GATEWAY_SSH_*` and/or `ARODONATA_LAB_ALLOW_RO_CPRID=true` over optional `ARODONATA_TEST_GATEWAYS` targets
+- **WHEN** `collect_gateway_routes()` and `collect_gateway_commands()` run a non-mutating `GatewayCommandBundle` over `transports=["ssh"]` and `transports=["cprid"]` (`cprid_script_mode="one_time"`, `fallback=False`)
+- **THEN** each enabled transport SHALL succeed against reachable execution targets and demultiplex multi-SGM/VSX outputs cleanly without executing mutating shell or `clish` configuration commands
+
+#### Scenario: SCN-ITEST-031-3 — Pre-provisioned repository script execution runs read-only when present and skips cleanly when absent
+
+- **GIVEN** `ARODONATA_LAB_RO_REPO_SCRIPT` naming an already-provisioned repository script (or unset / absent on the read-only MDS)
+- **WHEN** the test probes existence via `check_repository_script()` and runs `run_repository_script()` / `collect_gateway_commands(cprid_script_mode="repository")`
+- **THEN** it SHALL execute cleanly using zero management DB writes when the script is present and matching, or skip with actionable bootstrap guidance when absent
+
+### Requirement: Manual Lab Selection, Help Output, and Fast Read-Write Smoke Runner
+
+**ID**: REQ-ITEST-032\
+**Intent**: Give operators self-documenting CLI lab selection, rich help on invalid inputs, and a fast read-write smoke regression target.\
+**Non-goals**: Read-only bucket 8 runner targets (`REQ-ITEST-001`) or profile precedence internals (`REQ-ITEST-003`).
+
+The `./pytest.sh` runner SHALL accept `--lab <profile>` (or `--lab=<profile>`) to set `ARODONATA_LAB`, print complete usage including valid targets and available `.env.lab.*` profiles on `--help`/`-h`/`help` or invalid arguments, and provide `./pytest.sh int-smoke-rw` for fast read-write core regression checks.
+
+#### Scenario: SCN-ITEST-032-1 — Manual --lab option selects target lab profile for integration runs
+
+- **WHEN** `./pytest.sh --lab <profile> <mode>` (or `./pytest.sh <mode> --lab=<profile>`) is invoked
+- **THEN** the runner SHALL export `ARODONATA_LAB=<profile>` before launching pytest
+- **AND** invoking `--lab` without a profile value SHALL print usage help to `stderr` and exit with code `2`
+
+#### Scenario: SCN-ITEST-032-2 — Help flag and invalid parameters print full usage with valid modes and available lab profiles
+
+- **WHEN** `./pytest.sh --help`, `./pytest.sh -h`, `./pytest.sh help`, or `./pytest.sh <invalid-arg>` is executed
+- **THEN** `--help`/`-h`/`help` SHALL exit with code `0` and print all valid modes (`unit`, `cov`, `int-1`..`int-8`, `int-full`, `int-inventory`, `int-ro`, `int-smoke-rw`) and discovered `.env.lab.*` profiles
+- **AND** any invalid mode or flag SHALL exit with code `2` and print both the `Valid:` summary and full usage help to `stderr`
+
+#### Scenario: SCN-ITEST-032-3 — Fast int-smoke-rw target runs core auth, session, CPCRUD, publish/revert, and throttle-retry tests
+
+- **WHEN** `./pytest.sh int-smoke-rw` is executed against a read-write lab profile
+- **THEN** it SHALL run `b1/test_auth.py`, `b1/test_session_lifecycle.py`, `b2/test_cpcrud_live.py`, `b3/test_publish_revert.py`, and `b3/test_throttling.py::test_throttle_error_code_is_retried_not_fatal` in one session
+
+### Requirement: Live Negative Auth, TLS Pinning, and Invalid-Domain Login Regression Tests
+
+**ID**: REQ-ITEST-033\
+**Intent**: Verify live authentication, TLS trust pinning, and domain-login error handling fail fast without poisoning cached sessions.\
+**Non-goals**: Read-only API-key-only lab profiles lacking user credentials (`REQ-ITEST-029`).
+
+Bucket 1 (`tests/integration/b1/test_auth.py`) SHALL verify against a live Check Point MDSM that invalid API keys raise `InvalidCredentialsError` without throttle backoff, mismatched pinned TLS fingerprints raise `ServerIdentityError`, and logins targeting a non-existent domain fail cleanly without corrupting `sid_cache`.
+
+#### Scenario: SCN-ITEST-033-1 — Invalid API key fails fast with InvalidCredentialsError without login-throttle backoff
+
+- **GIVEN** an `ArodonataClient` configured with a malformed or revoked `api_key`
+- **WHEN** `create_dedicated_session()` or `api_call()` executes against the live MDSM
+- **THEN** it SHALL raise `InvalidCredentialsError` in under `30s` without sleeping for the login throttle window
+
+#### Scenario: SCN-ITEST-033-2 — Mismatched pinned TLS fingerprint fails fast with ServerIdentityError
+
+- **GIVEN** an `ArodonataClient` configured with `tls_trust="pinned"` and a non-matching SHA-256 certificate fingerprint
+- **WHEN** a live API call executes
+- **THEN** it SHALL fail immediately with `ServerIdentityError`
+
+#### Scenario: SCN-ITEST-033-3 — Login targeting a non-existent domain fails cleanly without poisoning sid_cache
+
+- **GIVEN** a valid `api_key` and a non-existent domain name
+- **WHEN** `create_dedicated_session()` or `api_call()` targets that domain
+- **THEN** the call SHALL fail cleanly without persisting an invalid entry in `sid_cache` for valid domains
+
+### Requirement: Live IPv6/Dual-Stack CPCRUD, DNS-Domain Reuse, and HA Multi-MDS Deduplication Tests
+
+**ID**: REQ-ITEST-034\
+**Intent**: Cover live read-write IPv6/dual-stack CPCRUD, dns-domain shorthand reuse, application-site opt-in, and HA Multi-MDS deduplication.\
+**Non-goals**: Read-only inventory and topology checks (`REQ-ITEST-030`, `REQ-ITEST-031`).
+
+Live read-write suites (`b2` and `b4`) SHALL verify IPv6 and dual-stack CPCRUD (`service-icmp6`, RFC-5952 reuse, dual-stack upgrade, `inverse()` rollback), `dns-domain` reuse with `CustomName:Value` shorthand and `application-site` opt-in, and HA Multi-MDS peer domain deduplication across `API_MGMT` and `API_MGMT_STANDBY`.
+
+#### Scenario: SCN-ITEST-034-1 — Live CPCRUD creates, reuses via RFC-5952, upgrades to dual-stack, and inversely rolls back IPv6 objects and service-icmp6
+
+- **GIVEN** a read-write sandbox domain on the live MDSM
+- **WHEN** `cpcrud.apply()` runs IPv6 `host`, `network`, `address-range`, `service-icmp6`, RFC-5952 alias reuse, IPv4-to-dual-stack host upgrade, and `cpcrud.inverse()` rollback
+- **THEN** all operations SHALL succeed and leave the domain restored via inverse rollback and baseline revert
+
+#### Scenario: SCN-ITEST-034-2 — Live CPCRUD verifies dns-domain reuse, CustomName:Value shorthand, and application-site opt-in object types
+
+- **GIVEN** a read-write sandbox domain and `ARODONATA_DEFAULT_OBJECT_TYPES` configuration
+- **WHEN** `cpcrud.plan()`/`apply()` creates and reuses `dns-domain` objects (including `CustomName:Value` shorthand) and refreshes `application-site` objects with opt-in defaults
+- **THEN** `dns-domain` reuse and `CustomName:Value` resolution SHALL succeed and `application-site` refresh SHALL honor opt-in configuration
+
+#### Scenario: SCN-ITEST-034-3 — Live HA Multi-MDS client deduplicates peer domains across primary and standby MDS servers
+
+- **GIVEN** `.env.lab.home` configuring both `API_MGMT` and `API_MGMT_STANDBY`
+- **WHEN** an `ArodonataClient` initialized with both servers calls `get_domains(include_global=True)` with `deduplicate_ha_mds_domains=True`
+- **THEN** each domain SHALL be returned once without peer duplicates and `show-global-domain` with `{"name": "Global"}` SHALL succeed

@@ -20,17 +20,20 @@ from arodonata import (
     RenderOptions,
     SessionScope,
 )
-from tests.integration.cp_revision import BaselineSnapshot
+from tests.integration.cp_revision import BaselineSnapshot, last_published_session
 
 
 async def test_change_report_session_scope_and_roundtrip(
     apikey_client: ArodonataClient,
     mgmt_name: str,
     test_domain_a: str,
-    cp_baseline_snapshot: BaselineSnapshot,
+    cp_baseline_snapshot: BaselineSnapshot | None,
 ) -> None:
     """Verify ``collect_change_report``, ``render_change_report``, and offline JSON round-trip."""
-    base_uid = cp_baseline_snapshot.domains[test_domain_a].session_uid
+    if cp_baseline_snapshot is not None:
+        base_uid = cp_baseline_snapshot.domains[test_domain_a].session_uid
+    else:
+        base_uid = (await last_published_session(apikey_client, mgmt_name, test_domain_a)).session_uid
 
     scope = SessionScope(
         mgmt_name=mgmt_name,
