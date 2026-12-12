@@ -517,3 +517,24 @@ When `persist_sid_cache=False`, invalid-credential eviction, MDS topology SID lo
 - **WHEN** cleanup executes and logs failures
 - **THEN** `run_write_session_lifecycle()` SHALL set `ws.discarded = True` only when `discard` returns `success=True` and log a SID-redacted `WARNING` on failure
 - **AND** every `shielded_best_effort()` `logout_sid` / `discard` caller SHALL pass `known_sids` and a descriptive `label` so bare SIDs are scrubbed before logging
+
+### Requirement: Standalone SmartCenter (SMS) Domain Synthesis and Domainless Login
+
+**ID**: REQ-SESS-025\
+**Intent**: Ensure standalone Check Point Security Management Servers (SMS) synthesize the canonical `"SMC User"` domain without invoking MDS-only `show-global-domain` and authenticate without sending an unsupported `"domain"` payload field.\
+**Non-goals**: Altering multi-domain MDS `"domain"` login routing (`REQ-SESS-001`) or MDS `Global` domain synthesis (`REQ-SESS-023`).
+
+When `show-domains` returns an empty object list or an unsupported-command error on a standalone SmartCenter (SMS), `DomainService` SHALL synthesize a single `DomainInfo` row named `SMC_USER_DOMAIN` (`"SMC User"`) with `uid=f"smc:{mgmt_name}"` and skip `show-global-domain`; `LoginCoordinator` and `build_login_payload()` SHALL omit `"domain"` from `login` payloads for `SYSTEM_DOMAIN_KEY`, `SMC_USER_DOMAIN`, and legacy cached domains whose `uid` starts with `"smc:"`.
+
+#### Scenario: SCN-SESS-025-1 — Standalone SMS synthesizes SMC User domain and skips show-global-domain
+
+- **GIVEN** a standalone SmartCenter server whose `show-domains` returns an empty `objects` list or `generic_err_command_not_found`
+- **WHEN** `DomainService.get_domains(mgmt_name, include_global=True)` discovers domains
+- **THEN** discovery SHALL synthesize one `DomainInfo` row with `name="SMC User"`, `id=f"{mgmt_name}:SMC User"`, `uid=f"smc:{mgmt_name}"`, and `is_global=False`
+- **AND** `show-global-domain` SHALL NOT be called
+
+#### Scenario: SCN-SESS-025-2 — Standalone SMS login omits domain for SMC User and legacy smc: cached rows
+
+- **GIVEN** a standalone SmartCenter login targeting `SMC_USER_DOMAIN` (`"SMC User"`) or a legacy cached `DomainInfo` with `uid="smc:<mgmt>"`, compared against a regular MDS customer domain (e.g., `"Corp"`)
+- **WHEN** `build_login_payload()` and `LoginCoordinator` execute Web API `login`
+- **THEN** the `login` payload SHALL omit `"domain"` for `"SMC User"` and legacy `smc:` rows while preserving `"domain": "Corp"` for regular MDS domains

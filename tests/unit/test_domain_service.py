@@ -1410,3 +1410,52 @@ async def test_scn_sess_023_3_show_global_domain_requires_explicit_selector() ->
     for payload in seen_payloads:
         assert payload.get("name") == "Global"
         assert payload != {}
+
+
+@pytest.mark.spec("SCN-SESS-025-1")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "show_domains_result",
+    [
+        ApiCallResult(success=True, data={"objects": [], "total": 0}),
+        ApiCallResult(
+            success=False,
+            status_code=400,
+            error_code="generic_err_command_not_found",
+            error_message="Command not supported on non-MDS server",
+        ),
+    ],
+)
+async def test_standalone_sms_synthesizes_smc_user_without_global(
+    show_domains_result: ApiCallResult,
+) -> None:
+    """Standalone SMS synthesizes `SMC User` (`uid='smc:<mgmt>'`) and skips `show-global-domain`."""
+    from arodonata.core.context import SMC_USER_DOMAIN
+
+    now = datetime(2026, 12, 12, 8, 0, 0)
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    api = FakeApiPort()
+    api.queue_response("sms1", "show-domains", show_domains_result)
+
+    settings = ArodonataSettings(mgmt_name="sms1", mgmt_ip="10.192.11.138", api_key="secret")
+    service = DomainService(
+        settings=settings,
+        api=api,
+        cache=cache,
+        lock_port=lock_port,
+        now_fn=lambda: now,
+    )
+    try:
+        domains = await service.get_domains("sms1", include_global=True)
+        assert len(domains) == 1
+        dom = domains[0]
+        assert dom.id == f"sms1:{SMC_USER_DOMAIN}"
+        assert dom.uid == "smc:sms1"
+        assert dom.name == SMC_USER_DOMAIN
+        assert dom.is_global is False
+        assert not any(call[1] == "show-global-domain" for call in api.calls)
+    finally:
+        await db.close()

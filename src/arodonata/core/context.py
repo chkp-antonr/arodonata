@@ -31,6 +31,7 @@ from arodonata.core.models.services import CPService
 if TYPE_CHECKING:
     from arodonata.core.ports import ApiPort
 
+SMC_USER_DOMAIN = "SMC User"
 SYSTEM_DOMAIN_KEY = "System Data"
 logger = arlogi.get_logger("arodonata.core.context")
 
@@ -834,6 +835,7 @@ def update_overlay_from_command(
 __all__ = [
     "NON_OVERLAY_MUTATION_TARGETS",
     "SERVICE_COMMAND_TYPES",
+    "SMC_USER_DOMAIN",
     "SYSTEM_DOMAIN_KEY",
     "AuthContext",
     "SessionOverlay",

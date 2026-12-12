@@ -19,7 +19,7 @@ from typing import Any, Protocol
 import arlogi
 
 from arodonata.core.config import ArodonataSettings
-from arodonata.core.context import SYSTEM_DOMAIN_KEY
+from arodonata.core.context import SMC_USER_DOMAIN, SYSTEM_DOMAIN_KEY
 from arodonata.core.errors import (
     ConfigurationError,
     DomainNotFoundError,
@@ -513,27 +513,29 @@ class DomainService:
             )
             return existing_domains
 
+        is_synthesized_smc = False
         if not discovered:
+            is_synthesized_smc = True
             discovered.append(
                 DomainInfo(
-                    id=f"{mgmt_name}:{mgmt_name}",
+                    id=f"{mgmt_name}:{SMC_USER_DOMAIN}",
                     mgmt_name=mgmt_name,
                     uid=f"smc:{mgmt_name}",
-                    name=mgmt_name,
+                    name=SMC_USER_DOMAIN,
                     domain_type="domain",
                     active_ip=default_host,
                     active_mds_ip=default_host,
                     standby_ips=[],
                     servers=[],
                     is_global=False,
-                    raw_data={"name": mgmt_name, "type": "domain"},
+                    raw_data={"name": SMC_USER_DOMAIN, "type": "domain"},
                     updated_at=now,
                 )
             )
 
         # Ensure an explicit Global domain row is present (`show-global-domain` or synthesized)
         has_global = any(d.is_global or d.name == "Global" for d in discovered)
-        if not has_global:
+        if not has_global and not is_synthesized_smc:
             global_dom = await self._fetch_or_synthesize_global_domain(
                 mgmt_name,
                 default_host=default_host,

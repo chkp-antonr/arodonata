@@ -2699,3 +2699,58 @@ async def test_write_session_lifecycle_inspects_discard_failure_and_scrubs_logs(
     assert any("discard" in w.lower() for w in warns)
     assert any("logout" in w.lower() for w in warns)
     assert all(secret_sid not in w for w in warns)
+
+
+@pytest.mark.spec("SCN-SESS-025-2")
+async def test_standalone_sms_login_omits_domain_for_smc_user_and_legacy_smc_uid(
+    tmp_path: Path,
+) -> None:
+    """Standalone SMS logins omit `'domain'` for `'SMC User'` and legacy `smc:` rows while MDS domains keep `'domain'`."""
+    from arodonata.adapters.checkpoint.session_credentials import build_login_payload
+    from arodonata.core.context import SMC_USER_DOMAIN
+
+    auth = AuthContext(api_key="test-key", user_id="svc")
+    assert "domain" not in build_login_payload(session_timeout=600, auth=auth, dom_key=SMC_USER_DOMAIN)
+    assert "domain" not in build_login_payload(
+        session_timeout=600,
+        auth=auth,
+        dom_key="smsNP82",
+        omit_domain=True,
+    )
+    assert build_login_payload(session_timeout=600, auth=auth, dom_key="Corp")["domain"] == "Corp"
+
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    try:
+        # 1. Explicit "SMC User" domain login omits "domain"
+        res_smc = await client.api_call("mds1", "show-gateways-and-servers", domain=SMC_USER_DOMAIN)
+        assert res_smc.success is True
+        login_calls = [c for c in server.calls if c["command"] == "login"]
+        assert "domain" not in login_calls[-1]["payload"]
+
+        # 2. Legacy cached DomainInfo(uid="smc:<mgmt>", name="sms-legacy") also omits "domain"
+        await client.cache.upsert_domains(
+            [
+                DomainInfo(
+                    id="mds1:sms-legacy",
+                    mgmt_name="mds1",
+                    uid="smc:mds1",
+                    name="sms-legacy",
+                    active_ip="10.0.0.1",
+                    active_mds_ip="10.0.0.1",
+                )
+            ]
+        )
+        res_legacy = await client.api_call("mds1", "show-hosts", domain="sms-legacy")
+        assert res_legacy.success is True
+        login_calls = [c for c in server.calls if c["command"] == "login"]
+        assert "domain" not in login_calls[-1]["payload"]
+
+        # 3. Normal multi-domain server login keeps "domain": "Corp"
+        res_corp = await client.api_call("mds1", "show-hosts", domain="Corp")
+        assert res_corp.success is True
+        login_calls = [c for c in server.calls if c["command"] == "login"]
+        assert login_calls[-1]["payload"].get("domain") == "Corp"
+    finally:
+        await client.close()
