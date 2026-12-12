@@ -5225,7 +5225,7 @@ Credential resolution, SID freshness checks, and Check Point login payload build
 
 #### Module-Level Functions
 
-##### `def build_login_payload(*, session_timeout: int, auth: AuthContext, dom_key: str, session_name: str | None = None, session_description: str | None = None, read_only: bool = False) -> dict[str, Any]`
+##### `def build_login_payload(*, session_timeout: int, auth: AuthContext, dom_key: str, session_name: str | None = None, session_description: str | None = None, read_only: bool = False, omit_domain: bool = False) -> dict[str, Any]`
 
 Construct the JSON payload for a Check Point Web API `login` call.
 

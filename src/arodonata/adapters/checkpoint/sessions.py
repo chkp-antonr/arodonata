@@ -59,6 +59,7 @@ from arodonata.adapters.checkpoint.target_resolver import (
 from arodonata.adapters.checkpoint.transport import ApiTransport, derive_session_pool_scope
 from arodonata.core.config import ArodonataSettings, ServerEndpointConfig
 from arodonata.core.context import (
+    SMC_USER_DOMAIN,
     SYSTEM_DOMAIN_KEY,
     AuthContext,
     UserContext,
@@ -679,6 +680,12 @@ class LoginCoordinator:
         tls_identity_host = pinned.tls_identity_host
         used_default_endpoint = pinned.used_default_endpoint
 
+        omit_domain = dom_key in (SYSTEM_DOMAIN_SENTINEL, SMC_USER_DOMAIN)
+        if not omit_domain:
+            cached_dom = await self._cache.get_domain(mgmt_name, dom_key)
+            if cached_dom is not None and cached_dom.uid.startswith("smc:"):
+                omit_domain = True
+
         payload = build_login_payload(
             session_timeout=self._settings.session_timeout,
             auth=auth,
@@ -686,6 +693,7 @@ class LoginCoordinator:
             session_name=session_name,
             session_description=session_description,
             read_only=read_only,
+            omit_domain=omit_domain,
         )
 
         deadline = self._monotonic() + float(self._settings.login_max_wait)

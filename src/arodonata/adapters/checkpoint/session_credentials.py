@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from arodonata.core.config import ArodonataSettings, ServerEndpointConfig
-from arodonata.core.context import SYSTEM_DOMAIN_KEY, AuthContext, get_auth_context, get_user_context
+from arodonata.core.context import SMC_USER_DOMAIN, SYSTEM_DOMAIN_KEY, AuthContext, get_auth_context, get_user_context
 from arodonata.core.errors import InvalidCredentialsError, MissingConfigurationError
 from arodonata.core.models.common import ApiCallResult
 from arodonata.core.models.domains import SIDCacheEntry
@@ -22,6 +22,7 @@ def build_login_payload(
     session_name: str | None = None,
     session_description: str | None = None,
     read_only: bool = False,
+    omit_domain: bool = False,
 ) -> dict[str, Any]:
     """Construct the JSON payload for a Check Point Web API `login` call."""
     payload: dict[str, Any] = {
@@ -33,7 +34,7 @@ def build_login_payload(
         payload["user"] = auth.username
         payload["password"] = auth.password
 
-    if dom_key != SYSTEM_DOMAIN_KEY:
+    if not omit_domain and dom_key not in (SYSTEM_DOMAIN_KEY, SMC_USER_DOMAIN):
         payload["domain"] = dom_key
     if session_name:
         payload["session-name"] = session_name
