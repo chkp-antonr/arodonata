@@ -154,3 +154,16 @@ uv run python scripts/check_external_assumptions.py
 # Print findings without failing (useful when auditing drafts)
 uv run python scripts/check_external_assumptions.py --report-only
 ```
+
+## 7. Class Contracts, ADRs & Adversarial Checklist (`scripts/check_contracts.py`)
+
+Core services declare their boundaries, public methods, invariants, and external assumptions in `openspec/contracts/*.yaml` (`LoginCoordinator`, `GatewayExecutionService`, `CPCRUDService`), and durable architectural decisions live in `docs/adr/ADR-NNN-<slug>.md` (see `docs/adr/README.md` for the four-question ADR trigger and template).
+
+- **Invariant traceability**: Every `INV-<COMP>-NNN` declared in a contract MUST be linked to at least one test via `@pytest.mark.invariant("INV-...")` (registered in `pyproject.toml`), with no baseline. Unknown marker IDs also fail.
+- **Boundary & reference checks**: `scripts/check_contracts.py` AST-verifies symbol/method existence, `forbidden_imports` at any scope, `EA-*` references in `openspec/external-assumptions.yaml`, `ADR-*` references in `docs/adr/`, and ADR metadata (`Status`, `Date`, `Related`, non-empty `## Rejected Alternatives`, valid `Superseded by ADR-NNN`).
+- **Adversarial Checklist**: Active change `design.md` files MUST carry the five-axis `## Adversarial Checklist` right after `## External Assumptions`; `scripts/check_external_assumptions.py` verifies all five axes and resolves every `ADR-NNN` cited in `ADR Trigger`.
+- **Pre-merge review**: Before squash-merging, run [PR Validator Checklist](pr-validator-checklist.md) in a clean context.
+
+```bash
+uv run python scripts/check_contracts.py
+```

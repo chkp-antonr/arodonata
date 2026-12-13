@@ -120,6 +120,7 @@ def test_position_helper_cleanup_anchors_and_section_inference() -> None:
     assert infer_rule_section_metadata({"below": "nonexistent"}, [sec], [specific_acc_rule]) == (None, None)
 
 
+@pytest.mark.invariant("INV-CPCRUD-003")
 @pytest.mark.asyncio
 async def test_cpcrud_service_lifecycle_and_staged_wrappers(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cover properties, sync/async `ensure_initialized`, schema bypass, staged wrappers, and SID logout."""

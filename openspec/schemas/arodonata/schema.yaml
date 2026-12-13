@@ -192,6 +192,8 @@ artifacts:
       - **Goals / Non-Goals**: What this design achieves and explicitly excludes. Don't restate the proposal's scope - add only design-level boundaries.
       - **Decisions**: Key technical choices with rationale (why X over Y?). Include alternatives considered for each decision.
       - **External Assumptions**: Table of external server assumptions (`ID | Statement | Status | Evidence`) registered in `openspec/external-assumptions.yaml`, or the single line `None – this change relies on no Check Point server behavior.`
+      - **Adversarial Checklist**: Five-row `Axis | Answer` table placed right after External Assumptions, answering each axis in one line: `Fail-Closed` (empty `{}`, `""`, errors, `CancelledError` mid-operation), `Trust / Secret / Auth Boundary` (`str`/`repr`/logs, TLS, RBAC, injection), `Concurrency / Cleanup / Idempotency` (locks, double discard, races), `Real Seam Verification` (which real contract or profile, not a home-made mock, proves it), and `ADR Trigger` (`Not required`, or one or more `ADR-NNN` identifiers existing under `docs/adr/`). Enforced for active changes by `scripts/check_external_assumptions.py`.
+      - **ADR trigger**: An ADR in `docs/adr/ADR-NNN-<slug>.md` MUST be created or updated when the change (1) alters a public contract or isolation boundary, (2) rejects the obvious simpler solution, (3) takes a decision that is expensive to roll back, or (4) reverses a prior ADR; a reversed ADR MUST be marked `Superseded by ADR-NNN`.
       - **Risks / Trade-offs**: Known limitations, things that could go wrong. Format: [Risk] → Mitigation
       - **Migration Plan**: Steps to deploy, rollback strategy (if applicable)
       - **Open Questions**: Unknowns that can safely be answered later without
@@ -248,6 +250,10 @@ artifacts:
         final verification MUST include `openspec validate --specs --strict --no-interactive`,
         `uv run python scripts/check_spec_traceability.py`, and
         `uv run python scripts/check_external_assumptions.py`.
+      - Every ADR cited in the design's `ADR Trigger` row MUST have a task
+        creating or updating `docs/adr/ADR-NNN-<slug>.md` (and marking any
+        reversed ADR `Superseded by ADR-NNN`), verified by
+        `uv run python scripts/check_contracts.py`.
       - Each task group MUST land the tests and documentation its own work
         calls for. Do NOT collect testing or documentation into a final group -
         when a late group first exercises work from an early one, the failures

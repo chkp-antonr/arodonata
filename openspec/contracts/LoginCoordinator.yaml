@@ -1,0 +1,43 @@
+component: LoginCoordinator
+symbol: arodonata.adapters.checkpoint.sessions.LoginCoordinator
+intent: Single owner of Check Point login, SID cache reuse, keepalive, and logout per management server.
+adr: [ADR-001, ADR-003]
+boundaries:
+  forbidden_imports:
+    - arodonata.cpcrud
+    - arodonata.mcp
+    - arodonata.reports
+    - arodonata.adapters.storage   # SID persistence only via SidCachePort
+    - sqlalchemy
+    - aiohttp                      # wire I/O only via ApiTransport
+lifecycle:
+  states: [absent, cached_fresh, active_dedicated, logged_out]
+  forbidden_transitions:
+    - logged_out -> active_dedicated   # never resurrect an evicted SID
+invariants:
+  - id: INV-LOGIN-001
+    statement: Logins against one MDS member are serialized through LoginGate; backoff sleeps never hold the gate.
+    check_kind: unit
+  - id: INV-LOGIN-002
+    statement: SIDs never appear in logs, repr(), spans, or raised error messages.
+    check_kind: canary
+  - id: INV-LOGIN-003
+    statement: Login retries are bounded and cooldown-gated; no non-login command is resent after request_sent=True.
+    check_kind: unit
+  - id: INV-LOGIN-004
+    statement: A login cancelled mid-flight leaves no half-registered SID in cache or the dedicated-session map.
+    check_kind: unit
+public_contracts:
+  - method: get_readonly_session
+    forbids: [stale SID past freshness window, silent fallback to an unpinned server_ip]
+    fail_mode: raise
+  - method: create_dedicated_session
+    forbids: [sharing a dedicated SID across principals, caching write SIDs as read-only]
+    fail_mode: raise
+  - method: logout_sid
+    forbids: [implicit discard of uncommitted changes]
+    fail_mode: best_effort
+  - method: logout_all
+    forbids: [aborting on first failure]
+    fail_mode: best_effort
+assumptions: [EA-001, EA-002, EA-003, EA-020, EA-S1, EA-D1]

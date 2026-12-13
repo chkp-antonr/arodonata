@@ -461,6 +461,7 @@ async def test_dynamic_authentication_and_fast_fail_on_invalid_credentials(tmp_p
         assert len(server.calls) == 1
 
 
+@pytest.mark.invariant("INV-LOGIN-003")
 async def test_throttled_login_waits_70s_and_transient_revision_retries(tmp_path: Path) -> None:
     """Scenarios:
     - Throttled login waits out Check Point throttle window (default 70s) before retrying
@@ -873,6 +874,7 @@ async def test_write_session_publish_failure_discards_and_shielded_logout_retain
 
 
 @pytest.mark.spec("SCN-SESS-003-1")
+@pytest.mark.invariant("INV-LOGIN-002")
 async def test_sid_cache_entry_excludes_sid_on_dump_and_includes_auth_identity_in_id(
     tmp_path: Path,
 ) -> None:
@@ -1518,6 +1520,7 @@ async def test_get_readonly_session_resolves_explicit_hostname_once(
 
 
 @pytest.mark.spec("SCN-TRANS-008-2")
+@pytest.mark.invariant("INV-LOGIN-001")
 async def test_read_sid_preserved_on_read_timeout_and_login_gate_waits_cooldown_before_lock(
     tmp_path: Path,
 ) -> None:
@@ -2858,5 +2861,39 @@ async def test_global_system_and_cma_routing_unchanged_on_mds(tmp_path: Path) ->
         cma_login = [c for c in server.calls if c["command"] == "login"][-1]
         assert cma_login["payload"].get("domain") == "Corp"
         assert cma_login["host"] == "10.0.0.3"
+    finally:
+        await client.close()
+
+
+@pytest.mark.invariant("INV-LOGIN-004")
+async def test_login_cancelled_mid_flight_leaves_no_half_registered_sid(tmp_path: Path) -> None:
+    """INV-LOGIN-004: cancelling a login mid-flight leaves SID cache and active_dedicated_sids clean."""
+    import asyncio
+
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    await client.initialize(run_startup_cleanup=False)
+
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    original_execute = client._transport.execute
+
+    async def _blocking_login(host: str, command: str, *args: Any, **kwargs: Any) -> Any:
+        if command == "login":
+            entered.set()
+            await gate.wait()
+        return await original_execute(host, command, *args, **kwargs)
+
+    client._transport.execute = _blocking_login  # type: ignore[method-assign]
+    try:
+        task = asyncio.create_task(client.login_coordinator.create_dedicated_session("mds1", "Corp"))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert client.login_coordinator.active_dedicated_sids == {}
+        assert await client.login_coordinator.list_cached_sids("mds1") == []
     finally:
         await client.close()

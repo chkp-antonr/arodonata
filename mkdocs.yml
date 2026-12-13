@@ -129,6 +129,12 @@ nav:
       - Caching, Sync & Search: architecture/caching-and-sync.md
       - Sessions, MDSM & Overlays: architecture/sessions-and-mdm.md
       - CPCRUD Engine: architecture/cpcrud.md
+      - Architecture Decisions:
+          - Overview & Template: adr/README.md
+          - ADR-001 — No Resend After request_sent=True: adr/ADR-001-no-resend-after-request-sent.md
+          - ADR-002 — Replay Schema Contract Gate: adr/ADR-002-replay-schema-contract-gate.md
+          - ADR-003 — ServerKind vs. DomainTarget ADT: adr/ADR-003-server-kind-separate-from-domain-target.md
+          - ADR-004 — Cache Query Isolation (Proposed): adr/ADR-004-cache-query-isolation.md
   - API Reference: api/
   - Examples:
       - Catalog: examples/index.md
@@ -148,5 +154,6 @@ nav:
       - 14 — IPv6 & Dual-Stack Automation: examples/14-ipv6-and-dual-stack.md
   - Project:
       - Testing & Quality Gates: development/testing.md
+      - PR Validator Checklist: development/pr-validator-checklist.md
       - Changelog: CHANGELOG.md
       - License: LICENSE

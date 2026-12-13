@@ -12,6 +12,9 @@ context: |
 rules:
   design:
     - Design documents are required whenever a change touches a Check Point command, payload, or server mode, and must include the `## External Assumptions` section tied to `openspec/external-assumptions.yaml` (or explicit `None`).
+    - Every design must include the five-row `## Adversarial Checklist` (Fail-Closed; Trust / Secret / Auth Boundary; Concurrency / Cleanup / Idempotency; Real Seam Verification; ADR Trigger) right after `## External Assumptions`.
+    - ADR trigger – create or update `docs/adr/ADR-NNN-<slug>.md` and cite it in the `ADR Trigger` row when the change (1) alters a public contract or isolation boundary, (2) rejects the obvious simpler solution, (3) takes a decision that is expensive to roll back, or (4) reverses a prior ADR (mark the reversed ADR `Superseded by ADR-NNN`); otherwise answer `Not required`.
   tasks:
     - Every `unverified` external assumption listed in `design.md` must have a verification task naming its `EA-*` ID, and final verification must run `scripts/check_external_assumptions.py`.
+    - Every ADR cited in the `ADR Trigger` row must have a task creating or updating that ADR (and marking any reversed ADR `Superseded by ADR-NNN`), and final verification must run `scripts/check_contracts.py`.
 

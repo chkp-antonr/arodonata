@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Validate external assumptions registry, evidence links, active OpenSpec designs, and server quirks."""
+"""Validate external assumptions registry, evidence links, active OpenSpec designs, and server quirks.
+
+Active change designs must also carry the five-axis `## Adversarial Checklist` whose `ADR Trigger`
+row is `Not required` or cites existing `docs/adr/ADR-NNN-*.md` records (REQ-ITEST-043).
+"""
 
 from __future__ import annotations
 
@@ -19,6 +23,17 @@ EA_ID_RE = re.compile(r"\bEA-[A-Za-z0-9][A-Za-z0-9-]*\b")
 SECTION_HEADING_RE = re.compile(r"^##\s+external\s+assumptions\s*$", re.IGNORECASE)
 ANY_H2_RE = re.compile(r"^##\s+")
 NONE_LINE_RE = re.compile(r"^none(?:\b|\s|[–—:-]|$)", re.IGNORECASE)
+CHECKLIST_HEADING_RE = re.compile(r"^##\s+adversarial\s+checklist\s*$", re.IGNORECASE)
+CHECKLIST_AXES: tuple[str, ...] = (
+    "Fail-Closed",
+    "Trust / Secret / Auth Boundary",
+    "Concurrency / Cleanup / Idempotency",
+    "Real Seam Verification",
+    "ADR Trigger",
+)
+ADR_ID_RE = re.compile(r"\bADR-(\d{3})\b")
+ADR_NOT_REQUIRED_RE = re.compile(r"^not\s+required\b", re.IGNORECASE)
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
 def _repo_root() -> Path:
@@ -168,13 +183,12 @@ def _validate_registry_entries(
     return by_id, referenced_quirks, errors
 
 
-def _extract_design_assumptions(design_text: str) -> tuple[bool, bool, list[tuple[str, str]]]:
-    """Parse `## External Assumptions` section returning `(found_heading, is_explicit_none, rows)`."""
-    lines = design_text.splitlines()
+def _extract_section_lines(design_text: str, heading_re: re.Pattern[str]) -> list[str] | None:
+    """Return raw lines of the fence-aware H2 section matching `heading_re`, or `None` when absent."""
     in_section = False
     in_fence = False
     section_lines: list[str] = []
-    for line in lines:
+    for line in design_text.splitlines():
         stripped = line.strip()
         if stripped.startswith(("```", "~~~")):
             in_fence = not in_fence
@@ -186,15 +200,21 @@ def _extract_design_assumptions(design_text: str) -> tuple[bool, bool, list[tupl
                 section_lines.append(line)
             continue
         if not in_section:
-            if SECTION_HEADING_RE.match(stripped):
+            if heading_re.match(stripped):
                 in_section = True
             continue
         if ANY_H2_RE.match(stripped):
             break
         section_lines.append(line)
+    return section_lines if in_section else None
 
-    if not in_section:
+
+def _extract_design_assumptions(design_text: str) -> tuple[bool, bool, list[tuple[str, str]]]:
+    """Parse `## External Assumptions` section returning `(found_heading, is_explicit_none, rows)`."""
+    section = _extract_section_lines(design_text, SECTION_HEADING_RE)
+    if section is None:
         return False, False, []
+    section_lines = section
 
     non_empty = [ln.strip() for ln in section_lines if ln.strip() and not ln.strip().startswith("<!--")]
     if non_empty and NONE_LINE_RE.match(non_empty[0]):
@@ -216,6 +236,53 @@ def _extract_design_assumptions(design_text: str) -> tuple[bool, bool, list[tupl
     return True, False, rows
 
 
+def _extract_adversarial_checklist(design_text: str) -> dict[str, str] | None:
+    """Parse `## Adversarial Checklist` into `{canonical_axis: answer}`, or `None` when the section is absent."""
+    section = _extract_section_lines(design_text, CHECKLIST_HEADING_RE)
+    if section is None:
+        return None
+    canonical = {axis.lower(): axis for axis in CHECKLIST_AXES}
+    answers: dict[str, str] = {}
+    for raw in section:
+        line = raw.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        axis = canonical.get(cells[0].lower())
+        if axis is not None:
+            answers[axis] = HTML_COMMENT_RE.sub("", "|".join(cells[1:])).strip()
+    return answers
+
+
+def _check_adversarial_checklist(root: Path, change_name: str, design_text: str) -> list[str]:
+    """Validate checklist presence, all five axes, and ADR Trigger references (REQ-ITEST-043)."""
+    prefix = f"change/{change_name}"
+    answers = _extract_adversarial_checklist(design_text)
+    if answers is None:
+        return [f"{prefix}: design.md missing '## Adversarial Checklist' section"]
+    errors = [
+        f"{prefix}: Adversarial Checklist missing or unanswered axis '{axis}'"
+        for axis in CHECKLIST_AXES
+        if not answers.get(axis)
+    ]
+    trigger = answers.get("ADR Trigger")
+    if not trigger:
+        return errors
+    if ADR_NOT_REQUIRED_RE.match(trigger):
+        return errors
+    adr_numbers = sorted(set(ADR_ID_RE.findall(trigger)))
+    if not adr_numbers:
+        errors.append(f"{prefix}: ADR Trigger must be 'Not required' or cite one or more ADR-NNN identifiers")
+        return errors
+    adr_dir = root / "docs" / "adr"
+    for number in adr_numbers:
+        if not any(adr_dir.glob(f"ADR-{number}-*.md")):
+            errors.append(f"{prefix}: ADR Trigger cites ADR-{number}, which has no record under docs/adr/")
+    return errors
+
+
 def _check_active_changes(
     root: Path,
     registry: Mapping[str, Mapping[str, Any]],
@@ -232,6 +299,7 @@ def _check_active_changes(
         if not design_path.is_file():
             continue
         design_text = design_path.read_text(encoding="utf-8")
+        errors.extend(_check_adversarial_checklist(root, change_dir.name, design_text))
         found, is_none, rows = _extract_design_assumptions(design_text)
         if not found:
             errors.append(f"change/{change_dir.name}: design.md missing '## External Assumptions' section")

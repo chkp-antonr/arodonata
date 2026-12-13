@@ -1,0 +1,40 @@
+component: GatewayExecutionService
+symbol: arodonata.core.services.gateway_exec.orchestrator.GatewayExecutionService
+intent: Orchestrate read-only and ad-hoc command execution across Check Point gateways via SSH and CPRID ports.
+adr: []
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # transport and CLI only via GatewayCliPort / GatewayTransportPort
+    - arodonata.cpcrud
+    - arodonata.mcp
+    - asyncssh
+    - aiohttp
+    - sqlalchemy
+lifecycle:
+  states: [unconfigured, ready, closed]
+  forbidden_transitions:
+    - closed -> ready              # close() releases owned transports deterministically
+invariants:
+  - id: INV-GWEXEC-001
+    statement: Invalid VS tokens and unsafe script names raise ValidationError before any transport call.
+    check_kind: property
+  - id: INV-GWEXEC-002
+    statement: VSX and VSNext node coalescing reclaims in-flight slots cleanly on error or cancellation.
+    check_kind: unit
+  - id: INV-GWEXEC-003
+    statement: Failed gexec or malformed bundle outputs fail closed rather than silently succeeding.
+    check_kind: unit
+  - id: INV-GWEXEC-004
+    statement: Known management SIDs are scrubbed from CLI results and formatted errors before returning.
+    check_kind: property
+public_contracts:
+  - method: collect_gateway_commands
+    forbids: [mutating gateway config on read-only collection, leaking raw SIDs in results]
+    fail_mode: typed_error
+  - method: run_gateway_script
+    forbids: [writing ad-hoc scripts to ScriptRepositoryService, bypassing VS token validation]
+    fail_mode: typed_error
+  - method: close
+    forbids: [swallowing CancelledError while closing owned transports]
+    fail_mode: best_effort
+assumptions: [EA-016]

@@ -174,6 +174,7 @@ markers = [
     "gwexec: live read-only gateway command execution over SSH and CPRID",
     "cp_mutates: test mutates live Check Point state (relies on session revert)",
     "spec(id): links a test to an OpenSpec scenario ID (e.g. SCN-CPCRUD-001-1)",
+    "invariant(id): links a test to a class-contract invariant ID (e.g. INV-LOGIN-001)",
     "property: property-based tests using Hypothesis",
     "sid_visible(reason): exempt a test from the autouse SID leak guard with an explicit reason",
 ]

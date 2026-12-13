@@ -1,6 +1,6 @@
 # Arodonata v2 — Capabilities, DB Schema, MCP Surface & Canonical OpenSpec Specifications
 
-This bundle combines the Downstream Integration Guide (`docs/CAPABILITIES.md`), the complete 18-table SQLModel database schema (`docs/architecture/database-schema.md` + `src/arodonata/adapters/storage/tables.py`), the consolidated MCP Server specification (`docs/mcp/index.md`), and all 14 canonical OpenSpec capability specifications (`openspec/specs/*/spec.md`).
+This bundle combines the Downstream Integration Guide (`docs/CAPABILITIES.md`), the complete 18-table SQLModel database schema (`docs/architecture/database-schema.md` + `src/arodonata/adapters/storage/tables.py`), the consolidated MCP Server specification (`docs/mcp/index.md`), all 14 canonical OpenSpec capability specifications (`openspec/specs/*/spec.md`), accepted Architecture Decision Records (`docs/adr/`), class contracts (`openspec/contracts/*.yaml`), and the external-assumption registry (`openspec/external-assumptions.yaml`).
 
 
 ---
@@ -6799,6 +6799,125 @@ The repository SHALL keep a registry of external assumptions, each with a unique
 - **WHEN** a quirk exists that no registry entry references
 - **THEN** the gate SHALL exit non-zero naming the quirk
 
+### Requirement: Adversarial Design Checklist and ADR Trigger Gate
+
+**ID**: REQ-ITEST-043\
+**Intent**: Force every change design to state how it fails closed, guards secrets and trust boundaries, stays safe under concurrency, proves its seams against real contracts, and whether it needs an architecture decision record.\
+**Non-goals**: Judging the quality of checklist answers; the gate checks presence and resolvable references only (see REQ-ITEST-042 for external assumptions).
+
+The repository gate SHALL fail when an active change design lacks an `Adversarial Checklist` section, when the section omits any of the five axes (Fail-Closed, Trust / Secret / Auth Boundary, Concurrency / Cleanup / Idempotency, Real Seam Verification, ADR Trigger), or when the ADR Trigger answer is neither `Not required` nor a list of existing ADR identifiers. Archived changes SHALL NOT be checked.
+
+#### Scenario: SCN-ITEST-043-1 — Design without the checklist section is rejected
+
+- **GIVEN** an active change whose design has no `Adversarial Checklist` section
+- **WHEN** the gate runs
+- **THEN** the gate SHALL exit non-zero naming the change
+
+#### Scenario: SCN-ITEST-043-2 — Missing checklist axis is rejected
+
+- **GIVEN** an active change whose checklist omits one of the five axes
+- **WHEN** the gate runs
+- **THEN** the gate SHALL exit non-zero naming the change and the missing axis
+
+#### Scenario: SCN-ITEST-043-3 — ADR trigger must resolve to an existing record
+
+- **GIVEN** an active change whose ADR Trigger row cites one or more ADR identifiers
+- **WHEN** any cited identifier has no matching record in the ADR registry
+- **THEN** the gate SHALL exit non-zero naming the change and the identifier
+- **AND** an answer of `Not required`, or one listing only existing identifiers with free-text notes, SHALL be accepted
+
+#### Scenario: SCN-ITEST-043-4 — Archived changes are not checked
+
+- **GIVEN** an archived change whose design predates the checklist
+- **WHEN** the gate runs
+- **THEN** the gate SHALL NOT report the archived change
+
+### Requirement: Architecture Decision Registry and Accepted-Only Knowledge Bundles
+
+**ID**: REQ-ITEST-044\
+**Intent**: Keep durable architecture decisions, including the simpler alternatives that were rejected, in one validated registry and expose only ratified decisions to downstream knowledge tools.\
+**Non-goals**: Recording routine implementation choices or replacing OpenSpec requirements as the source of truth for behavior.
+
+The repository SHALL keep architecture decision records with a unique number, a status of `Proposed`, `Accepted`, or `Superseded by ADR-NNN`, a date, related references, and a `Rejected Alternatives` section; a repository gate SHALL reject records violating this. Generated knowledge bundles SHALL include only `Accepted` records plus the class contracts and external-assumption registry, and SHALL exclude other records and archived changes.
+
+#### Scenario: SCN-ITEST-044-1 — Malformed decision record is rejected
+
+- **GIVEN** a decision record with an unknown status, a duplicate number, or no `Rejected Alternatives` section
+- **WHEN** the gate runs
+- **THEN** the gate SHALL exit non-zero naming the record
+
+#### Scenario: SCN-ITEST-044-2 — Superseded record must name an existing successor
+
+- **GIVEN** a decision record with status `Superseded by ADR-NNN`
+- **WHEN** no record numbered `ADR-NNN` exists
+- **THEN** the gate SHALL exit non-zero naming both identifiers
+
+#### Scenario: SCN-ITEST-044-3 — Knowledge bundle contains only ratified decisions
+
+- **GIVEN** the registry holds `Accepted`, `Proposed`, and `Superseded` records
+- **WHEN** the knowledge bundles are regenerated
+- **THEN** the OpenSpec bundle SHALL contain every `Accepted` record, every class contract, and the external-assumption registry
+- **AND** it SHALL contain no `Proposed` or `Superseded` record and no archived change content
+
+### Requirement: Class Contracts and Repository Gate
+
+**ID**: REQ-ITEST-045\
+**Intent**: Turn the boundaries, lifecycle, and invariants of core services into machine-checked contracts so that drift between documentation, code, and tests fails CI.\
+**Non-goals**: Proving invariants hold at runtime; the gate checks that each invariant has a dedicated test, not that the test is sufficient.
+
+The repository SHALL keep class contracts naming a component symbol, its public methods, forbidden imports, invariants, external assumptions, and decision records. A repository gate SHALL fail when a symbol or listed method is missing, when the component module imports a forbidden module, when an invariant has no test marked with its ID or a marker cites an unknown invariant, or when a cited assumption or decision record does not exist.
+
+#### Scenario: SCN-ITEST-045-1 — Missing symbol or public method is rejected
+
+- **GIVEN** a contract whose symbol or one of whose listed public methods does not exist in the library source
+- **WHEN** the gate runs
+- **THEN** the gate SHALL exit non-zero naming the contract and the missing name
+
+#### Scenario: SCN-ITEST-045-2 — Forbidden import is rejected
+
+- **GIVEN** a contract forbidding a module prefix
+- **WHEN** the component module imports that module at any scope
+- **THEN** the gate SHALL exit non-zero naming the contract and the import
+
+#### Scenario: SCN-ITEST-045-3 — Every invariant is traced to a marked test
+
+- **GIVEN** a contract invariant with no test carrying an invariant marker for its ID
+- **WHEN** the gate runs
+- **THEN** the gate SHALL exit non-zero naming the invariant
+- **AND** an invariant marker citing an ID that no contract declares SHALL also fail the gate
+
+#### Scenario: SCN-ITEST-045-4 — Assumption and decision references must resolve
+
+- **GIVEN** a contract citing an external-assumption ID or decision-record ID
+- **WHEN** the ID is absent from the assumption registry or the decision registry
+- **THEN** the gate SHALL exit non-zero naming the contract and the ID
+
+### Requirement: Secret Canary Registry
+
+**ID**: REQ-ITEST-046\
+**Intent**: Detect secret leakage through string rendering and logging for every library model that carries credentials or session identifiers, including models whose authors forgot to mark the field as secret.\
+**Non-goals**: Detecting leaks through serialization to external storage, telemetry exporters, or network payloads.
+
+Every library model that carries a secret, identified by secret field markers or by secret-like field names, SHALL be either registered as a secret carrier or exempted with a written reason. A registered carrier holding a canary secret SHALL NOT reveal it through `repr()`, `str()`, or captured log output, including exception tracebacks.
+
+#### Scenario: SCN-ITEST-046-1 — Registered carriers do not render the canary
+
+- **GIVEN** each registered secret carrier built with a canary value in every secret field
+- **WHEN** the carrier is rendered with `repr()` and `str()`
+- **THEN** neither rendering SHALL contain the canary value
+
+#### Scenario: SCN-ITEST-046-2 — Logging a carrier does not leak the canary
+
+- **GIVEN** each registered secret carrier built with a canary value
+- **WHEN** the carrier is logged through `%s` formatting and inside an exception logged with traceback
+- **THEN** no captured log output SHALL contain the canary value
+
+#### Scenario: SCN-ITEST-046-3 — Unregistered secret-bearing model fails discovery
+
+- **GIVEN** a library model with a field flagged by a secret marker or a secret-like field name such as `password`, `token`, or `sid`
+- **WHEN** the model is neither registered as a carrier nor exempted with a reason
+- **THEN** the discovery check SHALL fail naming the model and the field
+
 
 ---
 
@@ -8703,3 +8822,587 @@ Explicit `ARODONATA_TLS_FINGERPRINTS` pins SHALL check unpinned counterpart keys
 - **WHEN** `ApiTransport._execute_with_aiohttp()` receives the `3xx` headers or `AMgmtClient.api_call()` resolves the internal session target
 - **THEN** `ApiTransport` SHALL close the response/socket and raise `TransportError(phase="post-send", retryable_readonly_read=False)` immediately before reading any body bytes
 - **AND** internal session calls (`server_ip=None`) SHALL reuse retained `PinnedTarget` / single-domain lookup metadata without calling `list_sids()` decryption or `getaddrinfo()` per page
+
+
+---
+
+## Part 5: Accepted Architecture Decision Records (`docs/adr/`)
+
+
+---
+
+### `ADR-001-no-resend-after-request-sent.md`
+
+# ADR-001: No Resend After request_sent=True and the LoginCoordinator Exception
+
+**Status:** Accepted · **Date:** 2026-12-13 · **Related:** EA-002, REQ-TRANS-007, REQ-SESS-006
+
+## Context
+
+Check Point Management API commands (`add-*`, `set-*`, `delete-*`, `publish`, `install-policy`) are non-idempotent mutations with server-side session locks. When an HTTP connection drops or times out *after* request bytes have left the client socket, the server may already be executing or committing the mutation. Conversely, `login` calls hit per-source throttling (~60s+ window) and transient failover during MDS member switches, where callers expect automatic recovery rather than immediate failure.
+
+## Decision
+
+`ApiTransport` tracks whether request bytes were written (`request_sent: bool`) on every transport/timeout exception and **never** auto-resends any non-login `/web_api/<command>` call once `request_sent=True`. Retrying is permitted strictly before socket send (`request_sent=False`). The sole exception is `login` inside `LoginCoordinator`, which allows bounded retries paired with `LoginGate` serialization and cooldown backoff outside the gate lock.
+
+## Rejected Alternatives
+
+- **Retry all transient/timeout errors uniformly in `ApiTransport`**: simpler and familiar from generic HTTP clients, but risks duplicate object creation, partial policy mutations, or lock contention on ambiguous post-send failures.
+- **Retry "read-only" `show-*` commands automatically after `request_sent=True`**: fragile allow-list maintenance and still unsafe if a proxy or server stalls while holding session concurrency slots; keeping the transport rule binary (`request_sent=False` only) eliminates classification bugs.
+- **Forbid retries on `login` too**: pushes MDS throttling and failover handling onto every downstream script, causing thundering-herd lockouts against Management servers.
+
+## Consequences
+
+- Transport code stays simple and fail-closed for all Management API mutations.
+- `LoginCoordinator` owns the single bounded-retry and cooldown exception, guarded by `openspec/contracts/LoginCoordinator.yaml` (`INV-LOGIN-001`, `INV-LOGIN-003`).
+- Callers that want application-level retry on read-only queries must opt in explicitly above the transport layer.
+
+
+---
+
+### `ADR-002-replay-schema-contract-gate.md`
+
+# ADR-002: FileReplayApiMock Schema Contract Gate and ApiPort Double Ratchet
+
+**Status:** Accepted · **Date:** 2026-12-13 · **Related:** REQ-ITEST-036, REQ-ITEST-037, EA-A1, EA-A3
+
+## Context
+
+Escaped defects (`d0c7d18`, `b1e2819`) occurred when SDK code sent request fields that the Check Point Management API rejects (such as `from`/`to` on `show-sessions`), while unit tests passed because hand-written `api_call` doubles and `FileReplayApiMock` silently accepted any dictionary payload. At the same time, over 100 legacy test files contain hand-written `ApiPort` doubles that cannot all be rewritten in one change.
+
+## Decision
+
+Introduce a single memoized `ApiContractChecker` backed by the bundled `ApiReferenceEngine` schema (`v1.9`–`v2.2`), enforced in two modes:
+
+1. **In `FileReplayApiMock`**: enabled by default; violations return a failed `ApiCallResult` (HTTP 400) before dispatch, matching live server behavior so negative-path tests stay realistic.
+2. **In `ContractCheckingApiPort`**: wraps hand-written `ApiPort` doubles, raises `ApiContractViolationError`, and fails test teardown if any violation was recorded.
+3. **Double ratchet (`scripts/check_api_contract_doubles.py`)**: fails CI if any new test module defines `api_call` without importing the wrapper, while locking existing unwrapped modules in `scripts/api_contract_baseline.json` so the baseline can only shrink.
+
+Deviations from the bundled schema must be listed with written justification in `MOCK_EXTENSION_COMMANDS` or `CONTRACT_WAIVERS`.
+
+## Rejected Alternatives
+
+- **Raise exceptions directly inside `FileReplayApiMock`**: breaks negative-path SDK tests and changes control flow that a real Check Point server never produces.
+- **Validate at `AMgmtClient` in production**: test doubles bypass `AMgmtClient`, and running schema validation on the production hot path adds latency and risk of blocking valid live calls on schema-index drift.
+- **Rewrite all 116 hand-written doubles in one PR**: high churn and merge-conflict risk; the baseline ratchet stops new drift immediately while letting teams migrate incrementally.
+
+## Consequences
+
+- Every new replay or double-based test automatically validates request commands and fields against the bundled Check Point schema.
+- Downstream callers upgrading to strict mock validation have a one-release `enforce_api_contract=False` escape hatch emitting `DeprecationWarning`.
+
+
+---
+
+### `ADR-003-server-kind-separate-from-domain-target.md`
+
+# ADR-003: Separating ServerKind from DomainTarget ADT
+
+**Status:** Accepted · **Date:** 2026-12-13 · **Related:** REQ-SESS-026, EA-S1, EA-D1
+
+## Context
+
+Check Point login and routing previously inferred server topology from magic domain strings (`"System Data"`, `"SMC User"`, `"Global"`) and synthetic UID prefixes (`"smc:"`) scattered across `LoginCoordinator`, `session_credentials`, `target_resolver`, and `client`. That conflated *what kind of server we are talking to* (MDSM vs. standalone SMS) with *which domain context we are targeting*, causing a real collision: a customer CMA domain on an MDS named `"SMC User"` was misclassified as a standalone SMS and logged in without a `domain` field.
+
+## Decision
+
+Split the two concepts into explicit types in `arodonata.core.domain_target`:
+
+- `ServerKind` (`StrEnum`: `MDS`, `SMS`) represents the server topology, inferred from cached domain rows (`server_kind()`).
+- `DomainTarget` (`SystemData | GlobalDomain | Cma | SmsLocal` frozen dataclasses) represents the domain context, produced by one classifier (`classify_domain_info` / `classify_domain_key`).
+
+Public and port signatures keep `str` and existing cache keys stay byte-identical; classification happens once at session/routing entry points and branches use exhaustive `match` with `assert_never`. An AST guard in `tests/unit/test_architecture_boundaries.py` forbids reintroducing raw string or `smc:` prefix comparisons in migrated modules.
+
+## Rejected Alternatives
+
+- **Single `DomainTarget` union without `ServerKind`**: still leaves `"SMC User"` ambiguous between a standalone SMS and an MDS customer domain of the same name.
+- **`Literal` strings or a flat `Enum` with an optional name field**: loses type-checked payload association (`Cma.name`) and weakens `mypy --strict` exhaustiveness checking.
+- **Persist a new `server_kind` column in SQLite/PostgreSQL**: triggers a schema migration and cache invalidation for zero behavioral gain over classifying existing domain rows once at entry.
+
+## Consequences
+
+- Adding a new domain target variant produces immediate `mypy --strict` errors at every `match` site.
+- Cold-start before domain discovery remains the single explicit fallback where `"SMC User"` maps to `SmsLocal` (`SCN-SESS-026-2`).
+
+
+---
+
+## Part 6: Class Contracts (`openspec/contracts/`)
+
+
+---
+
+### `CPCRUDService.yaml`
+
+```yaml
+component: CPCRUDService
+symbol: arodonata.cpcrud.service.CPCRUDService
+intent: Declarative validate, plan, apply, inverse, publish, and discard facade over Check Point Management objects and rules.
+adr: [ADR-002]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # API calls only via ApiPort; cache reads via _PlannerCachePort
+    - arodonata.mcp
+    - sqlalchemy
+    - aiohttp
+lifecycle:
+  states: [idle, planned, staged, published, discarded]
+  forbidden_transitions:
+    - published -> discarded       # committed session cannot be reverted by discard
+    - discarded -> published       # discarded staged session cannot be published
+invariants:
+  - id: INV-CPCRUD-001
+    statement: Plan/apply/publish/discard sequences preserve state-machine invariants without dangling staged state.
+    check_kind: property
+  - id: INV-CPCRUD-002
+    statement: Write-session failure emits at most one discard warning and clears active session flags cleanly.
+    check_kind: property
+  - id: INV-CPCRUD-003
+    statement: Staged publish/discard wrappers respect session ownership and detach cleanly on logout notification.
+    check_kind: unit
+public_contracts:
+  - method: plan
+    forbids: [mutating Check Point Management state during planning]
+    fail_mode: raise
+  - method: apply
+    forbids: [silently ignoring failed write operations, publishing when auto_publish is False]
+    fail_mode: raise
+  - method: publish_staged_session
+    forbids: [publishing an unknown or already-discarded staged session]
+    fail_mode: raise
+  - method: discard_staged_session
+    forbids: [leaving a discarded session registered in staged state]
+    fail_mode: raise
+  - method: notify_sid_logged_out
+    forbids: [retaining a logged-out SID as an active staged session]
+    fail_mode: best_effort
+assumptions: [EA-003, EA-006, EA-015, EA-018, EA-019]
+```
+
+---
+
+### `GatewayExecutionService.yaml`
+
+```yaml
+component: GatewayExecutionService
+symbol: arodonata.core.services.gateway_exec.orchestrator.GatewayExecutionService
+intent: Orchestrate read-only and ad-hoc command execution across Check Point gateways via SSH and CPRID ports.
+adr: []
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # transport and CLI only via GatewayCliPort / GatewayTransportPort
+    - arodonata.cpcrud
+    - arodonata.mcp
+    - asyncssh
+    - aiohttp
+    - sqlalchemy
+lifecycle:
+  states: [unconfigured, ready, closed]
+  forbidden_transitions:
+    - closed -> ready              # close() releases owned transports deterministically
+invariants:
+  - id: INV-GWEXEC-001
+    statement: Invalid VS tokens and unsafe script names raise ValidationError before any transport call.
+    check_kind: property
+  - id: INV-GWEXEC-002
+    statement: VSX and VSNext node coalescing reclaims in-flight slots cleanly on error or cancellation.
+    check_kind: unit
+  - id: INV-GWEXEC-003
+    statement: Failed gexec or malformed bundle outputs fail closed rather than silently succeeding.
+    check_kind: unit
+  - id: INV-GWEXEC-004
+    statement: Known management SIDs are scrubbed from CLI results and formatted errors before returning.
+    check_kind: property
+public_contracts:
+  - method: collect_gateway_commands
+    forbids: [mutating gateway config on read-only collection, leaking raw SIDs in results]
+    fail_mode: typed_error
+  - method: run_gateway_script
+    forbids: [writing ad-hoc scripts to ScriptRepositoryService, bypassing VS token validation]
+    fail_mode: typed_error
+  - method: close
+    forbids: [swallowing CancelledError while closing owned transports]
+    fail_mode: best_effort
+assumptions: [EA-016]
+```
+
+---
+
+### `LoginCoordinator.yaml`
+
+```yaml
+component: LoginCoordinator
+symbol: arodonata.adapters.checkpoint.sessions.LoginCoordinator
+intent: Single owner of Check Point login, SID cache reuse, keepalive, and logout per management server.
+adr: [ADR-001, ADR-003]
+boundaries:
+  forbidden_imports:
+    - arodonata.cpcrud
+    - arodonata.mcp
+    - arodonata.reports
+    - arodonata.adapters.storage   # SID persistence only via SidCachePort
+    - sqlalchemy
+    - aiohttp                      # wire I/O only via ApiTransport
+lifecycle:
+  states: [absent, cached_fresh, active_dedicated, logged_out]
+  forbidden_transitions:
+    - logged_out -> active_dedicated   # never resurrect an evicted SID
+invariants:
+  - id: INV-LOGIN-001
+    statement: Logins against one MDS member are serialized through LoginGate; backoff sleeps never hold the gate.
+    check_kind: unit
+  - id: INV-LOGIN-002
+    statement: SIDs never appear in logs, repr(), spans, or raised error messages.
+    check_kind: canary
+  - id: INV-LOGIN-003
+    statement: Login retries are bounded and cooldown-gated; no non-login command is resent after request_sent=True.
+    check_kind: unit
+  - id: INV-LOGIN-004
+    statement: A login cancelled mid-flight leaves no half-registered SID in cache or the dedicated-session map.
+    check_kind: unit
+public_contracts:
+  - method: get_readonly_session
+    forbids: [stale SID past freshness window, silent fallback to an unpinned server_ip]
+    fail_mode: raise
+  - method: create_dedicated_session
+    forbids: [sharing a dedicated SID across principals, caching write SIDs as read-only]
+    fail_mode: raise
+  - method: logout_sid
+    forbids: [implicit discard of uncommitted changes]
+    fail_mode: best_effort
+  - method: logout_all
+    forbids: [aborting on first failure]
+    fail_mode: best_effort
+assumptions: [EA-001, EA-002, EA-003, EA-020, EA-S1, EA-D1]
+```
+
+---
+
+## Part 7: External Assumption Registry (`openspec/external-assumptions.yaml`)
+
+```yaml
+# Registry of external Check Point server assumptions relied on by Arodonata specs and replay profiles.
+# Checked in CI by `scripts/check_external_assumptions.py` (REQ-ITEST-042).
+
+- id: EA-001
+  statement: Check Point Management servers enforce per-source login throttling (~60s+ window) returning rate-limit errors retried with cooldown backoff.
+  status: unverified
+  evidence:
+    none: true
+    note: Heuristic 70s cooldown window inferred from live R81.20/R82 throttling; tests/integration/b3/test_throttling.py exercises throttle retry recovery rather than exact wall-clock window duration.
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-SESS-006]
+
+- id: EA-002
+  statement: Non-login /web_api/<command> calls must never auto-resend after request bytes leave the socket, while login inside LoginCoordinator allows bounded retry alongside cooldown backoff.
+  status: unverified
+  evidence:
+    none: true
+    note: Transport idempotency invariant preserving non-idempotent Management API mutations after socket write.
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-TRANS-007]
+
+- id: EA-003
+  statement: Calling logout on a Check Point session with uncommitted changes preserves object locks and transitions the session to disconnected rather than discarding work.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed Check Point session lifecycle semantics; live integration tests explicitly avoid leaving dangling object locks on shared labs.
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-SESS-003, SCN-ITEST-010-2]
+
+- id: EA-004
+  statement: take-over-session accepts an optional disconnect-active-session flag, and Check Point exposes no pre-flight indicator of an actively executing request; show-session may report empty application strings alongside web_api and arodonata.
+  status: unverified
+  evidence:
+    none: true
+    note: Schema confirms take-over-session defines disconnect-active-session as optional across v1.9..v2.2, while empty application strings and mid-request concurrency are runtime observations.
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [SCN-CPCRUD-011-4]
+
+- id: EA-005
+  statement: show-session, take-over-session, and discard each accept uid to inspect, adopt, and discard one specific session without affecting unrelated administrator sessions.
+  status: schema-verified
+  evidence:
+    schema:
+      command: take-over-session
+      present_fields: [uid]
+      versions: [v1.9, v2, v2.1, v2.2]
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-SESS-003]
+
+- id: EA-006
+  statement: verify-policy and install-policy require a non-read-only write session with zero uncommitted changes and return asynchronous task-id values polled via show-task.
+  status: unverified
+  evidence:
+    none: true
+    note: Bundled schema confirms asynchronous policy-package parameters on verify-policy and install-policy, whereas server-side changes == 0 enforcement is observed at runtime.
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-CPCRUD-011]
+
+- id: EA-007
+  statement: show-api-versions with sid=None responds either with success=True or generic_err_missing_required_header without consuming login rate-limit slots.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed across MDSM releases (SCN-ITEST-004-2); schema confirms show-api-versions has no required fields across v1.9..v2.2.
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [SCN-ITEST-004-2]
+
+- id: EA-008
+  statement: show-session exposes uncommitted change count in changes so DomainSyncCoordinator can fail closed when a read session is dirty.
+  status: unverified
+  evidence:
+    none: true
+    note: Server response field changes==0 verified during live read sync; integration suite does not leave dirty read sessions on shared MDSM.
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-CACHE-005, REQ-RULE-001]
+
+- id: EA-009
+  statement: show-sessions accepts only filter, limit, offset, order, view-published-sessions, and details-level and rejects from or to parameters.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-sessions
+      present_fields: [filter, limit, offset, order, view-published-sessions, details-level]
+      absent_fields: [from, to]
+      versions: [v1.9, v2, v2.1, v2.2]
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-ITEST-036, REQ-REPORT-001, REQ-TRANS-006]
+
+- id: EA-010
+  statement: show-changes date fallback requires Z-suffixed UTC ISO-8601 strings, and bare deleted or modified object UIDs may require snapshot or objects-dictionary backfill.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed across R81.x/R82.x show-changes tasks; tests/integration/b1/test_change_report_reads.py exercises published SessionScope and RangeScope collection against live MDSM.
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-REPORT-002]
+
+- id: EA-011
+  statement: Task-based query commands such as show-changes, show-logs, and show-gateways-and-servers-task return a task-id that must be polled via show-task across offsets.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-task
+      present_fields: [task-id, details-level]
+      versions: [v1.9, v2, v2.1, v2.2]
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-TRANS-006]
+
+- id: EA-012
+  statement: Paginated Check Point object listings with equal sort keys can swap duplicate UIDs across adjacent page boundaries.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed under live paginated queries when objects share sort keys; non-deterministic server ordering is simulated offline in unit tests.
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-TRANS-006]
+
+- id: EA-013
+  statement: Older or RBAC-restricted Management API versions may return generic_err_command_not_recognized for universal show-objects, requiring type-scoped fallback queries.
+  status: unverified
+  evidence:
+    none: true
+    note: Bundled schema v1.9..v2.2 includes show-objects; type-scoped fallback protects older/restricted environments (same underlying assumption as EA-S4).
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [REQ-CPCRUD-004]
+
+- id: EA-014
+  statement: Built-in ICMP services such as echo-request do not resolve by numeric filter queries on show-objects and must be loaded from show-services-icmp and show-services-icmp6.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed live against MDSM object search; bundled schema confirms show-services-icmp and show-services-icmp6 endpoints across v1.9..v2.2.
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [REQ-CPCRUD-005]
+
+- id: EA-015
+  statement: Access rules initialize empty source/destination/service cells at sentinel Any (97aeb369-9aea-11d5-bd16-0090272ccb30) and NAT rules additionally normalize Original (85c0f50f-6d8a-4528-88ab-5fb11d8fe16c).
+  status: unverified
+  evidence:
+    none: true
+    note: Sentinel UUIDs verified against live MDSM rulebase exports and fixture datasets; access rule Any round-trip exercised indirectly in tests/integration/b2/test_cpcrud_live.py.
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [REQ-CPCRUD-008, REQ-RULE-005]
+
+- id: EA-016
+  statement: Gateway interfaces with /32 host masks or unmasked points and VSX CpmiVsxSlotObj / CpmiVsSlotObj cross-domain bindings require querying show-generic-objects.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed against live VSX/VSNext MDSM topologies; bucket-8 readonly inventory suite queries gateway assets where present.
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [REQ-CACHE-010, REQ-TOPO-001]
+
+- id: EA-017
+  statement: show-networks filter performs substring text matching rather than CIDR prefix-length filtering, so callers must post-filter exact subnet and mask-length fields.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed live on Check Point show-networks queries (for example 10.1.0.0 matching both /16 and /24); schema confirms filter is an unstructured search string.
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [REQ-CACHE-010]
+
+- id: EA-018
+  statement: Check Point dns-domain object names require a leading dot (for example .example.com) on creation and lookup.
+  status: unverified
+  evidence:
+    none: true
+    note: Leading-dot dns-domain creation and reuse pass in tests/integration/b2/test_cpcrud_live.py::test_cpcrud_dns_domain_reuse_custom_name_and_app_site_opt_in; negative dotless rejection is not tested on shared lab.
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [SCN-ITEST-034-2]
+
+- id: EA-019
+  statement: show-nat-rulebase and add-nat-rule are scoped by policy package (required package parameter) and accept no layer parameter.
+  status: schema-verified
+  evidence:
+    schema:
+      command: add-nat-rule
+      required_fields: [package]
+      absent_fields: [layer]
+      versions: [v1.9, v2, v2.1, v2.2]
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [REQ-CPCRUD-008, REQ-RULE-005]
+
+- id: EA-020
+  statement: Sessions targeting the MDS Global domain route to the active server reported by show-global-domain rather than a regular CMA endpoint.
+  status: live-verified
+  evidence:
+    live: tests/integration/b4/test_multi_domain.py::test_global_domain_resolves_active_mds_and_creates_dedicated_session
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [SCN-SESS-001-3]
+
+- id: EA-021
+  statement: Local CMA rulebases reference Global entities (domain-type global domain in objects-dictionary) read-only while local CMA writes to Global objects fail with generic_err_object_read_only.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed live on MDSM with Global policies assigned; negative Global write from CMA session is not executed against shared integration lab.
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [REQ-ITEST-014]
+
+- id: EA-022
+  statement: Domains with an assigned Global Policy expose both local and Global access layers named Network, requiring UID or domain-type disambiguation.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed live on MDSM domains carrying assigned Global Policy alongside local Network layers.
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [REQ-RULE-001]
+
+- id: EA-023
+  statement: show-global-assignments may return status never_assigned or mixed-case/hyphenated status strings and assignment tasks can take up to 900s on large MDSMs.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed on unassigned CMAs and large multi-domain Global Policy assignment tasks.
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [REQ-CLIENT-006]
+
+- id: EA-024
+  statement: Unqualified domain=None lookups on multi-domain MDS servers stay local-cache-only to avoid triggering whole-MDS login storms.
+  status: unverified
+  evidence:
+    none: true
+    note: Architectural policy matching MDS login throttle constraints (EA-001).
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [REQ-CLIENT-006, REQ-CACHE-014]
+
+- id: EA-A1
+  statement: Check Point Management API answers an unknown request field with generic_err_invalid_parameter and message Unrecognized parameter [<field>].
+  status: unverified
+  evidence:
+    none: true
+    note: Observed on live show-sessions calls (fix d0c7d18); no integration test intentionally injects an unrecognized wire parameter yet.
+  refs: [REQ-ITEST-036]
+
+- id: EA-A2
+  statement: Server error codes for missing required fields, type mismatches, and invalid enum values map to generic_err_missing_parameter_value and generic_err_invalid_parameter.
+  status: unverified
+  evidence:
+    none: true
+    note: Best-effort mapping applied in api-contract-gate offline pass without live negative lab capture; tests assert HTTP 400 and success=False rather than exact error code strings.
+  refs: [REQ-ITEST-036]
+
+- id: EA-A3
+  statement: The bundled schema index accurately describes command parameter sets across Management API v1.9, v2, v2.1, and v2.2 (with CONTRACT_WAIVERS for documented exceptions).
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-sessions
+      present_fields: [filter, limit, offset, order, view-published-sessions, details-level]
+      absent_fields: [from, to]
+      versions: [v1.9, v2, v2.1, v2.2]
+  refs: [REQ-ITEST-036, REQ-ITEST-037]
+
+- id: EA-P1
+  statement: Virtual System names on real VSX/VSNext gateways contain only ASCII letters, digits, underscore, period, and hyphen (matching ^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$).
+  status: unverified
+  evidence:
+    none: true
+    docs:
+      - https://sc1.checkpoint.com/documents/R82/WebAdminGuides/EN/CP_R82_VSX_AdminGuide/index.htm
+      - https://support.checkpoint.com/results/sk/sk40179
+      - https://support.checkpoint.com/results/sk/sk131473
+    note: All 57 VS/VSX names in tests/fixtures/enterprise_raw_dataset/ match the pattern and official Check Point VSX documentation (R82 VSX Administration Guide https://sc1.checkpoint.com/documents/R82/WebAdminGuides/EN/CP_R82_VSX_AdminGuide/index.htm, sk40179 https://support.checkpoint.com/results/sk/sk40179, and sk131473 https://support.checkpoint.com/results/sk/sk131473) forbids spaces in Virtual System names; live bucket-8 gateway inventory verification remains pending a lab run.
+  refs: [REQ-GWEXEC-009]
+
+- id: EA-P2
+  statement: FileReplayApiMock session and lock-state bookkeeping matches the Check Point server closely enough for property-based CPCRUD state-machine invariants.
+  status: live-verified
+  evidence:
+    live: tests/integration/b3/test_publish_revert.py::test_write_session_overlay_discard_on_exception
+  refs: [REQ-CPCRUD-032]
+
+- id: EA-S1
+  statement: A standalone SMS rejects login payloads carrying a domain field.
+  status: unverified
+  evidence:
+    none: true
+    note: Based on fix b1e2819; no standalone SMS lab endpoint was available during this offline verification pass to capture exact wire error code and message.
+  refs: [REQ-ITEST-040, REQ-SESS-025]
+
+- id: EA-S2
+  statement: A standalone SMS answers show-domains with either an empty objects list or a command-not-found error.
+  status: unverified
+  evidence:
+    none: true
+    note: Based on REQ-SESS-025; no standalone SMS lab endpoint was available during this offline verification pass to record per-release wire behavior.
+  quirks: [SMS_SHOW_DOMAINS_NOT_FOUND]
+  refs: [REQ-ITEST-040, REQ-SESS-025]
+
+- id: EA-S3
+  statement: A standalone SMS does not serve MDS-only show-global-domain or show-mdss commands.
+  status: unverified
+  evidence:
+    none: true
+    note: No standalone SMS lab endpoint was available during this offline verification pass to capture exact command-not-recognized payloads.
+  refs: [REQ-ITEST-040]
+
+- id: EA-S4
+  statement: Some Check Point Management API versions or RBAC profiles lack universal show-objects and return generic_err_command_not_recognized.
+  status: unverified
+  evidence:
+    none: true
+    note: Checked ApiReferenceEngine.default() across all bundled versions (v1.9, v2, v2.1, v2.2) and show-objects is present in all four; kept unverified for older pre-v1.9 or RBAC-restricted deployments.
+  quirks: [NO_UNIVERSAL_SHOW_OBJECTS]
+  refs: [REQ-ITEST-041, REQ-CPCRUD-004]
+
+- id: EA-S5
+  statement: R82+ show-changes tasks wrap changed objects inside new-object and old-object directly under changes[i] without an intermediate operations object.
+  status: unverified
+  evidence:
+    none: true
+    note: Based on R82+ field observations (checkpoint-api-quirks.md section 2); tests/integration/b5/test_change_report_session.py parses change reports end-to-end without asserting raw new-object wrapper presence.
+  quirks: [WRAPPED_SHOW_CHANGES]
+  refs: [REQ-ITEST-041, REQ-REPORT-002]
+
+- id: EA-D1
+  statement: An MDS accepts a customer domain named SMC User, and logging in to it requires the domain field like any other customer domain.
+  status: unverified
+  evidence:
+    none: true
+    note: Offline pass without MDS domain creation test; if MDS rejects SMC User at creation, SCN-SESS-026-1 remains safe defensive behavior.
+  refs: [REQ-SESS-026]
+```

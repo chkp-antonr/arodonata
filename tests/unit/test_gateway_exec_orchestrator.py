@@ -637,6 +637,7 @@ async def test_gateway_exec_orchestrator_error_and_auto_mode_branches() -> None:
 
 
 @pytest.mark.spec("SCN-GWEXEC-008-2")
+@pytest.mark.invariant("INV-GWEXEC-003")
 @pytest.mark.asyncio
 async def test_failed_gexec_malformed_bundle_adhoc_vs_and_single_vs_slicing_fail_closed() -> None:
     """SCN-GWEXEC-008-2 (DA-002, DA-014): gexec rc, malformed bundles, ad-hoc VS failure, and single-VS slicing."""
@@ -931,6 +932,7 @@ async def test_custom_transport_exception_isolates_per_target_while_identity_err
         await db.close()
 
 
+@pytest.mark.invariant("INV-GWEXEC-002")
 @pytest.mark.asyncio
 async def test_vsx_node_coalescer_error_cancel_and_reclaim_paths() -> None:
     """Cover VsxNodeCoalescer leader error/cancel propagation, follower identity propagation, and reclaim."""

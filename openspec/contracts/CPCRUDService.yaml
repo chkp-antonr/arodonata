@@ -1,0 +1,42 @@
+component: CPCRUDService
+symbol: arodonata.cpcrud.service.CPCRUDService
+intent: Declarative validate, plan, apply, inverse, publish, and discard facade over Check Point Management objects and rules.
+adr: [ADR-002]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # API calls only via ApiPort; cache reads via _PlannerCachePort
+    - arodonata.mcp
+    - sqlalchemy
+    - aiohttp
+lifecycle:
+  states: [idle, planned, staged, published, discarded]
+  forbidden_transitions:
+    - published -> discarded       # committed session cannot be reverted by discard
+    - discarded -> published       # discarded staged session cannot be published
+invariants:
+  - id: INV-CPCRUD-001
+    statement: Plan/apply/publish/discard sequences preserve state-machine invariants without dangling staged state.
+    check_kind: property
+  - id: INV-CPCRUD-002
+    statement: Write-session failure emits at most one discard warning and clears active session flags cleanly.
+    check_kind: property
+  - id: INV-CPCRUD-003
+    statement: Staged publish/discard wrappers respect session ownership and detach cleanly on logout notification.
+    check_kind: unit
+public_contracts:
+  - method: plan
+    forbids: [mutating Check Point Management state during planning]
+    fail_mode: raise
+  - method: apply
+    forbids: [silently ignoring failed write operations, publishing when auto_publish is False]
+    fail_mode: raise
+  - method: publish_staged_session
+    forbids: [publishing an unknown or already-discarded staged session]
+    fail_mode: raise
+  - method: discard_staged_session
+    forbids: [leaving a discarded session registered in staged state]
+    fail_mode: raise
+  - method: notify_sid_logged_out
+    forbids: [retaining a logged-out SID as an active staged session]
+    fail_mode: best_effort
+assumptions: [EA-003, EA-006, EA-015, EA-018, EA-019]
