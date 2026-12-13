@@ -28,8 +28,10 @@ from arodonata.core.models.rulebase import (
     ThreatRuleEntry,
     extract_policy_packages,
 )
+from arodonata.rulebase._helpers import _find_layer_dict_in_package_raw, _is_global_layer
 from arodonata.rulebase.models import (
     LayerPrefixLocation,
+    LocationContext,
     NumberedLayerRulebase,
     NumberedRule,
     NumberedSection,
@@ -149,7 +151,13 @@ class _SnapshotNumberingIndex:
                 layers_by_name_lower_all.setdefault((rt, name_low), []).append(entry)
                 layers_by_name_lower_any_all.setdefault(name_low, []).append(entry)
 
-        def _ensure_synthetic_layer(rt: RulebaseType, uid: str, name: str) -> None:
+        def _ensure_synthetic_layer(
+            rt: RulebaseType,
+            uid: str,
+            name: str,
+            *,
+            is_global: bool = False,
+        ) -> None:
             if uid:
                 if (rt, uid) in layers_by_uid:
                     return
@@ -162,6 +170,7 @@ class _SnapshotNumberingIndex:
                     uid=uid,
                     name=name,
                     rulebase_type=rt,
+                    is_global=is_global,
                 )
             )
 
@@ -176,7 +185,13 @@ class _SnapshotNumberingIndex:
                 (rt, pl.package_name) if pl.package_name else None,
                 pl,
             )
-            _ensure_synthetic_layer(rt, pl.layer_uid, pl.layer_name)
+            l_meta = _find_layer_dict_in_package_raw(pl.raw_data, rt, pl.layer_uid, pl.layer_name)
+            _ensure_synthetic_layer(
+                rt,
+                pl.layer_uid,
+                pl.layer_name,
+                is_global=_is_global_layer(l_meta, snapshot.domain_name),
+            )
 
         sections: _UidOrNameBucket[tuple[RulebaseType, str], RulebaseSectionEntry] = _UidOrNameBucket()
         for sec in snapshot.sections:
@@ -787,8 +802,12 @@ def number_package_rulebase(
     embedded_domain_layer_uids: set[str] = set()
     candidate_domain_layers: list[RulebasePackageLayerEntry] = []
     for pl in pkg_layers:
-        l_entry = index.find_layer(pl.layer_uid, rulebase_type=rulebase_type)
-        is_glob = l_entry.is_global if l_entry is not None else pl.layer_name.lower().startswith("global")
+        l_entry = index.find_layer(pl.layer_uid or pl.layer_name, rulebase_type=rulebase_type)
+        if l_entry is not None:
+            is_glob = l_entry.is_global
+        else:
+            l_meta = _find_layer_dict_in_package_raw(pl.raw_data, rulebase_type, pl.layer_uid, pl.layer_name)
+            is_glob = _is_global_layer(l_meta, snapshot.domain_name)
         if not is_glob:
             candidate_domain_layers.append(pl)
 
@@ -866,7 +885,7 @@ def _record_layer_prefixes_from_rules(
     domain_name: str,
     package_uid: str | None,
     package_name: str | None,
-    context: str,
+    context: LocationContext,
     layer_prefixes: dict[str, list[LayerPrefixLocation]],
     seen_layer_uids: set[str] | None = None,
     layer_name_by_uid: dict[str, str] | None = None,
@@ -900,7 +919,7 @@ def _record_layer_prefixes_from_rules(
                 package_name=package_name,
                 parent_layer_uid=r.layer_uid,
                 parent_rule_uid=r.uid,
-                context=context,  # type: ignore[arg-type]
+                context=context,
             )
             existing = layer_prefixes.setdefault(child_layer_uid, [])
             if loc not in existing:
@@ -949,7 +968,7 @@ def _record_rulebase_locations(
     snapshot: DomainRulebaseSnapshot,
     pkg_uid: str | None,
     pkg_name: str | None,
-    context: str,
+    context: LocationContext,
     wanted_rules: set[str],
     rule_locations: dict[str, list[RuleLocation]],
     sec_ranges: dict[tuple[str, str], str],
@@ -986,7 +1005,7 @@ def _record_rulebase_locations(
             section_name=r.section_name,
             section_range=sec_range,
             parent_rule_uid=r.parent_rule_uid,
-            context=context,  # type: ignore[arg-type]
+            context=context,
         )
         existing_r = rule_locations.setdefault(r.uid, [])
         if r_loc not in existing_r:
@@ -1075,7 +1094,7 @@ def locate_rules_in_snapshot(
                     prefix=l_rb.prefix,
                     package_uid=pkg.uid,
                     package_name=pkg.name,
-                    context="package",
+                    context=LocationContext.PACKAGE,
                 )
                 if not wanted_layers or l_rb.layer_uid in wanted_layers or l_rb.layer_name in wanted_layers:
                     existing_l = layer_prefixes.setdefault(l_rb.layer_uid, [])
@@ -1088,7 +1107,7 @@ def locate_rules_in_snapshot(
                     domain_name=snapshot.domain_name,
                     package_uid=pkg.uid,
                     package_name=pkg.name,
-                    context="package",
+                    context=LocationContext.PACKAGE,
                     layer_prefixes=layer_prefixes,
                     seen_layer_uids=seen_package_layer_uids,
                     layer_name_by_uid=layer_name_by_uid,
@@ -1099,7 +1118,7 @@ def locate_rules_in_snapshot(
                 snapshot=snapshot,
                 pkg_uid=pkg.uid,
                 pkg_name=pkg.name,
-                context="package",
+                context=LocationContext.PACKAGE,
                 wanted_rules=wanted_rules,
                 rule_locations=rule_locations,
                 sec_ranges=sec_ranges,
@@ -1139,7 +1158,7 @@ def locate_rules_in_snapshot(
                 prefix="",
                 parent_layer_uid=layer.parent_layer_uid,
                 parent_rule_uid=layer.parent_rule_uid,
-                context="layer",
+                context=LocationContext.LAYER,
             )
             if not wanted_layers or layer.uid in wanted_layers or layer.name in wanted_layers:
                 existing_l = layer_prefixes.setdefault(layer.uid, [])
@@ -1152,7 +1171,7 @@ def locate_rules_in_snapshot(
                 domain_name=snapshot.domain_name,
                 package_uid=None,
                 package_name=None,
-                context="layer",
+                context=LocationContext.LAYER,
                 layer_prefixes=layer_prefixes,
                 layer_name_by_uid=layer_name_by_uid,
             )
@@ -1162,7 +1181,7 @@ def locate_rules_in_snapshot(
             snapshot=snapshot,
             pkg_uid=None,
             pkg_name=None,
-            context="layer",
+            context=LocationContext.LAYER,
             wanted_rules=wanted_rules,
             rule_locations=rule_locations,
             sec_ranges=sec_ranges,

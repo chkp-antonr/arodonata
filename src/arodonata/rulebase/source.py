@@ -17,8 +17,10 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Literal, Protocol
 
-from arodonata.core.errors import AmbiguousLayerName, DomainNotFoundError
+from arodonata.core.context import SYSTEM_DOMAIN_KEY
+from arodonata.core.errors import AmbiguousLayerName, DomainNotFoundError, redact_sid
 from arodonata.core.models.common import CacheMode, SyncStatus, to_naive_utc, utc_now
+from arodonata.core.models.domains import DomainSyncState, RefreshOutcome
 from arodonata.core.models.rulebase import DomainRulebaseSnapshot, RulebaseType
 from arodonata.core.ports import (
     DomainCachePort,
@@ -30,9 +32,11 @@ from arodonata.core.ports import (
 from arodonata.core.services.object_service import ObjectService
 from arodonata.core.services.service_cache import ServiceCacheService
 from arodonata.core.telemetry import span_attrs, traced
+from arodonata.rulebase._helpers import failed_domain_key
 from arodonata.rulebase.filter import filter_numbered_rulebase
 from arodonata.rulebase.models import (
     FilteredRulebaseResult,
+    LocationContext,
     NumberedLayerRulebase,
     PackageRulebase,
     PolicyPackageInfo,
@@ -78,6 +82,96 @@ class CachedRulebaseSource:
         self._service_cache = service_cache
         self._now: Callable[[], datetime] = lambda: to_naive_utc(now_fn())
 
+    @staticmethod
+    def _is_warm_state(st: DomainSyncState | None) -> bool:
+        """Return `True` only when a prior refresh completed successfully (`synced_at` recorded)."""
+        return st is not None and st.synced_at is not None
+
+    @staticmethod
+    def _extract_relevant_failures(
+        outcome: RefreshOutcome | None,
+        *,
+        mgmt_name: str,
+        domains: Sequence[str] | None,
+    ) -> dict[str, str]:
+        """Extract `RefreshOutcome.failed_domains` entries relevant to `(mgmt_name, domains)`."""
+        if outcome is None:
+            return {}
+        if not isinstance(outcome, RefreshOutcome):
+            dom_label = failed_domain_key(mgmt_name, domains[0]) if domains else mgmt_name
+            return {dom_label: f"Unexpected refresh outcome type {type(outcome).__name__}"}
+        if not outcome.failed_domains:
+            return {}
+        if not domains:
+            return dict(outcome.failed_domains)
+        expected_keys = {failed_domain_key(mgmt_name, d) for d in domains}
+        system_keys = {
+            failed_domain_key(mgmt_name, SYSTEM_DOMAIN_KEY),
+            failed_domain_key(mgmt_name, "__system__"),
+            mgmt_name,
+        }
+        bare_domains = set(domains)
+        relevant: dict[str, str] = {}
+        unrecognized: dict[str, str] = {}
+        mgmt_prefix = f"{mgmt_name}:"
+        for k, err in outcome.failed_domains.items():
+            if k in expected_keys or k in system_keys or k in bare_domains:
+                relevant[k] = err
+            elif not k.startswith(mgmt_prefix):
+                unrecognized[k] = err
+        return relevant or unrecognized
+
+    async def _collect_known_sids(self, mgmt_name: str) -> list[str]:
+        """Collect known cached SIDs (best-effort) so raised errors cannot leak bare SID tokens."""
+        list_sids_fn = getattr(self._cache, "list_sids", None)
+        if not callable(list_sids_fn):
+            return []
+        try:
+            entries = await list_sids_fn(mgmt_name=mgmt_name)
+        except Exception:
+            return []
+        collected: list[str] = []
+        for entry in entries:
+            sid = getattr(entry, "sid", None)
+            if isinstance(sid, str) and sid and sid not in collected:
+                collected.append(sid)
+        return collected
+
+    async def _handle_refresh_failure(
+        self,
+        outcome: RefreshOutcome | None,
+        *,
+        mgmt_name: str,
+        domains: Sequence[str] | None,
+        mode: CacheMode,
+        was_warm: bool,
+        post_failed_error: str | None = None,
+    ) -> bool:
+        """Apply Variant A fail-closed policy; return `True` when falling back on a degraded warm cache."""
+        relevant = self._extract_relevant_failures(outcome, mgmt_name=mgmt_name, domains=domains)
+        if not relevant and post_failed_error is not None and mode != "cache":
+            dom_label = failed_domain_key(mgmt_name, domains[0]) if domains else mgmt_name
+            relevant = {dom_label: post_failed_error}
+        if not relevant:
+            return False
+
+        if mode == "force" or not was_warm:
+            summary = "; ".join(f"{k}: {v}" for k, v in sorted(relevant.items()))
+            known_sids = await self._collect_known_sids(mgmt_name)
+            safe_msg = redact_sid(
+                f"Rulebase refresh failed for {mgmt_name}: {summary}",
+                known_sids=known_sids or None,
+            )
+            raise RuntimeError(safe_msg)
+        return True
+
+    async def _is_domain_warm_for_packages(self, mgmt_name: str, domain_name: str) -> bool:
+        st_pkg = await self._cache.get_sync_state(mgmt_name, domain_name, "rulebase", "packages")
+        if self._is_warm_state(st_pkg):
+            return True
+        st_full = await self._cache.get_sync_state(mgmt_name, domain_name, "rulebase", "*")
+        return self._is_warm_state(st_full)
+
     async def _list_candidate_domains(self, mgmt_name: str) -> list[str]:
         """List all known domain names on `mgmt_name` from `domains` and `domain_sync_state`."""
         seen: list[str] = []
@@ -97,7 +191,7 @@ class CachedRulebaseSource:
         domain_name: str | None,
         target_name_or_uid: str,
         *,
-        kind: Literal["package", "layer"],
+        kind: LocationContext | Literal["package", "layer"],
         rulebase_type: RulebaseType | None = None,
         cache_mode: CacheMode = "cache",
         cache_ttl: float | None = None,
@@ -119,7 +213,7 @@ class CachedRulebaseSource:
         domain_name: str | None,
         target_name_or_uid: str,
         *,
-        kind: Literal["package", "layer"],
+        kind: LocationContext | Literal["package", "layer"],
         rulebase_type: RulebaseType | None = None,
         cache_mode: CacheMode = "cache",
         cache_ttl: float | None = None,
@@ -180,7 +274,7 @@ class CachedRulebaseSource:
 
         matches = await _find_matches(candidate_domains)
         if not matches and cache_mode != "cache" and self._refresh_service is not None:
-            await self._refresh_service.refresh_policy_packages(
+            pkg_outcome = await self._refresh_service.refresh_policy_packages(
                 mgmt_name=mgmt_name,
                 include_global=True,
                 mode=cache_mode,
@@ -189,14 +283,31 @@ class CachedRulebaseSource:
             candidate_domains = await self._list_candidate_domains(mgmt_name)
             non_global = [d for d in candidate_domains if d != "Global"]
             matches = await _find_matches(candidate_domains)
+            rb_outcome: RefreshOutcome | None = None
             if not matches and kind == "layer":
-                await self._refresh_service.refresh_rulebases(
+                rb_outcome = await self._refresh_service.refresh_rulebases(
                     mgmt_name=mgmt_name,
                     include_global=True,
                     mode=cache_mode,
                     cache_ttl=cache_ttl,
                 )
                 matches = await _find_matches(candidate_domains)
+            if not matches:
+                await self._handle_refresh_failure(
+                    rb_outcome if rb_outcome is not None else pkg_outcome,
+                    mgmt_name=mgmt_name,
+                    domains=None,
+                    mode=cache_mode,
+                    was_warm=False,
+                )
+                if rb_outcome is not None:
+                    await self._handle_refresh_failure(
+                        pkg_outcome,
+                        mgmt_name=mgmt_name,
+                        domains=None,
+                        mode=cache_mode,
+                        was_warm=False,
+                    )
 
         if len(matches) == 1:
             return matches[0][0]
@@ -220,8 +331,12 @@ class CachedRulebaseSource:
         cache_ttl: float | None = None,
     ) -> tuple[DomainRulebaseSnapshot, str | None, datetime | None, SyncStatus, float | None]:
         """Optionally refresh full rulebase for `(mgmt_name, domain_name)` and return snapshot + sync metadata."""
+        was_warm = False
+        outcome: RefreshOutcome | None = None
         if cache_mode != "cache" and self._refresh_service is not None:
-            await self._refresh_service.refresh_rulebases(
+            pre_st = await self._cache.get_sync_state(mgmt_name, domain_name, "rulebase", "*")
+            was_warm = self._is_warm_state(pre_st)
+            outcome = await self._refresh_service.refresh_rulebases(
                 mgmt_name=mgmt_name,
                 domains=[domain_name],
                 include_global=(domain_name == "Global"),
@@ -231,13 +346,31 @@ class CachedRulebaseSource:
 
         snapshot = await self._cache.get_domain_rulebase(mgmt_name, domain_name)
         st = await self._cache.get_sync_state(mgmt_name, domain_name, "rulebase", "*")
+        post_failed_error: str | None = None
+        if (
+            cache_mode != "cache"
+            and st is not None
+            and st.status == "failed"
+            and (cache_mode == "force" or not was_warm)
+        ):
+            post_failed_error = st.last_error or "Rulebase refresh failed."
+
+        degraded = await self._handle_refresh_failure(
+            outcome,
+            mgmt_name=mgmt_name,
+            domains=[domain_name],
+            mode=cache_mode,
+            was_warm=was_warm,
+            post_failed_error=post_failed_error,
+        )
         if st is None:
-            return snapshot, None, None, "idle", None
+            return snapshot, None, None, ("failed" if degraded else "idle"), None
 
         age: float | None = None
         if st.synced_at is not None:
             age = max(0.0, (self._now() - st.synced_at).total_seconds())
-        return snapshot, st.last_session_uid, st.last_published_at, st.status, age
+        eff_status: SyncStatus = "failed" if degraded else st.status
+        return snapshot, st.last_session_uid, st.last_published_at, eff_status, age
 
     async def _ensure_and_load_package_snapshot(
         self,
@@ -250,8 +383,24 @@ class CachedRulebaseSource:
         cache_ttl: float | None = None,
     ) -> tuple[DomainRulebaseSnapshot, str | None, datetime | None, SyncStatus, float | None]:
         """Refresh only `(package, rulebase_type)` when `item_type='*'` is not fresh and return snapshot + sync metadata."""
+        target = package.strip()
+        was_warm = False
+        outcome: RefreshOutcome | None = None
         if cache_mode != "cache" and self._refresh_service is not None:
-            await self._refresh_service.refresh_package_rulebase(
+            pre_full = await self._cache.get_sync_state(mgmt_name, domain_name, "rulebase", "*")
+            was_warm = self._is_warm_state(pre_full)
+            if not was_warm:
+                pre_pkg_snap = await self._cache.get_domain_rulebase_packages(mgmt_name, domain_name)
+                pre_resolved = resolve_package_identity(pre_pkg_snap, target, rulebase_type=rulebase_type)
+                if pre_resolved is not None:
+                    pre_slice = await self._cache.get_sync_state(
+                        mgmt_name,
+                        domain_name,
+                        "rulebase",
+                        f"package:{rulebase_type}:{pre_resolved[0]}",
+                    )
+                    was_warm = self._is_warm_state(pre_slice)
+            outcome = await self._refresh_service.refresh_package_rulebase(
                 mgmt_name,
                 domain_name,
                 package,
@@ -261,8 +410,7 @@ class CachedRulebaseSource:
             )
 
         snapshot = await self._cache.get_domain_rulebase(mgmt_name, domain_name)
-        target = package.strip()
-        resolved = resolve_package_identity(snapshot, target)
+        resolved = resolve_package_identity(snapshot, target, rulebase_type=rulebase_type)
         pkg_uid = resolved[0] if resolved is not None else target
 
         st_slice = await self._cache.get_sync_state(
@@ -280,13 +428,31 @@ class CachedRulebaseSource:
             else:
                 st = st_slice
 
+        post_failed_error: str | None = None
+        if (
+            cache_mode != "cache"
+            and (cache_mode == "force" or not was_warm)
+            and st is not None
+            and st.status == "failed"
+        ):
+            post_failed_error = st.last_error or "Rulebase package refresh failed."
+
+        degraded = await self._handle_refresh_failure(
+            outcome,
+            mgmt_name=mgmt_name,
+            domains=[domain_name],
+            mode=cache_mode,
+            was_warm=was_warm,
+            post_failed_error=post_failed_error,
+        )
         if st is None:
-            return snapshot, None, None, "idle", None
+            return snapshot, None, None, ("failed" if degraded else "idle"), None
 
         age: float | None = None
         if st.synced_at is not None:
             age = max(0.0, (self._now() - st.synced_at).total_seconds())
-        return snapshot, st.last_session_uid, st.last_published_at, st.status, age
+        eff_status: SyncStatus = "failed" if degraded else st.status
+        return snapshot, st.last_session_uid, st.last_published_at, eff_status, age
 
     async def _load_package_only_snapshot(
         self,
@@ -311,12 +477,22 @@ class CachedRulebaseSource:
             non_global = [d for d in domains if d != "Global"]
             target_domains = non_global or domains
             if cache_mode != "cache" and self._refresh_service is not None:
-                await self._refresh_service.refresh_policy_packages(
+                was_warm = bool(target_domains) and all(
+                    [await self._is_domain_warm_for_packages(mgmt_name, d) for d in target_domains]
+                )
+                outcome = await self._refresh_service.refresh_policy_packages(
                     mgmt_name=mgmt_name,
                     domains=target_domains or None,
                     include_global=("Global" in target_domains),
                     mode=cache_mode,
                     cache_ttl=cache_ttl,
+                )
+                await self._handle_refresh_failure(
+                    outcome,
+                    mgmt_name=mgmt_name,
+                    domains=target_domains or None,
+                    mode=cache_mode,
+                    was_warm=was_warm,
                 )
                 if not target_domains:
                     domains = await self._list_candidate_domains(mgmt_name)
@@ -330,12 +506,25 @@ class CachedRulebaseSource:
 
         clean_dom = domain_name.strip()
         if cache_mode != "cache" and self._refresh_service is not None:
-            await self._refresh_service.refresh_policy_packages(
+            was_warm = await self._is_domain_warm_for_packages(mgmt_name, clean_dom)
+            outcome = await self._refresh_service.refresh_policy_packages(
                 mgmt_name=mgmt_name,
                 domains=[clean_dom],
                 include_global=(clean_dom == "Global"),
                 mode=cache_mode,
                 cache_ttl=cache_ttl,
+            )
+            post_pkg = await self._cache.get_sync_state(mgmt_name, clean_dom, "rulebase", "packages")
+            post_err: str | None = None
+            if post_pkg is not None and post_pkg.status == "failed" and (cache_mode == "force" or not was_warm):
+                post_err = post_pkg.last_error or "Policy package refresh failed."
+            await self._handle_refresh_failure(
+                outcome,
+                mgmt_name=mgmt_name,
+                domains=[clean_dom],
+                mode=cache_mode,
+                was_warm=was_warm,
+                post_failed_error=post_err,
             )
         snap = await self._load_package_only_snapshot(mgmt_name, clean_dom)
         return extract_policy_packages(snap)

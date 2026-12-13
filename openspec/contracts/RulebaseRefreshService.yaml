@@ -1,0 +1,40 @@
+component: RulebaseRefreshService
+symbol: arodonata.rulebase.refresh.RulebaseRefreshService
+intent: Single-flight dirty-session-guarded Check Point policy package and rulebase collection and pagination service into domain snapshot caches.
+adr: [ADR-005, ADR-007]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # Persistence and API transport strictly via ports and coordinator
+    - arodonata.client             # High-level client invokes refresh service, never imported downward
+    - arodonata.cpcrud             # Write planner consumes rulebase output, not refresh internals
+    - arodonata.reports            # Change reports sit downstream
+    - arodonata.mcp                # MCP adapters sit outside rulebase domain layer
+    - sqlalchemy                   # No direct ORM/SQL coupling
+    - aiohttp                      # No direct HTTP client coupling
+invariants:
+  - id: INV-RREF-001
+    statement: Paged rulebase ingestion via fetch_paged_rulebase produces outputs invariant across all page_size values in 1..100 against an unpaginated oracle across arbitrary section trees, split sections, placeholder entries, and fragmented objects-dictionary payloads.
+    check_kind: property
+  - id: INV-RREF-002
+    statement: Dirty read sessions (changes != 0 or locks != 0), incomplete pagination totals, non-dict 2xx payloads, cross-section rule_uid drift, and bool pagination limits fail closed without overwriting cached domain rulebases.
+    check_kind: property
+  - id: INV-RREF-003
+    statement: Errors raised by RulebaseRefreshService/pager and persisted last_error fields redact all known and pattern-matched Check Point session identifiers (sid).
+    check_kind: property
+public_contracts:
+  - method: refresh_rulebases
+    forbids: [overwriting cached snapshots when show-session reports uncommitted changes or locks, leaking sid tokens in failed_domains]
+    fail_mode: typed_error
+  - method: stream_refresh_rulebases
+    forbids: [omitting failed domains from completion outcome or emitting sid secrets in error events]
+    fail_mode: typed_error
+  - method: refresh_policy_packages
+    forbids: [corrupting full rulebase snapshot metadata on package catalog failure]
+    fail_mode: typed_error
+  - method: stream_refresh_policy_packages
+    forbids: [dropping failed domain records from stream outcome]
+    fail_mode: typed_error
+  - method: refresh_package_rulebase
+    forbids: [raising unhandled exceptions instead of recording per-domain failures in RefreshOutcome.failed_domains]
+    fail_mode: typed_error
+assumptions: [EA-008, EA-R1]

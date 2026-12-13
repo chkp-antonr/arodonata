@@ -1,0 +1,46 @@
+component: CachedRulebaseSource
+symbol: arodonata.rulebase.source.CachedRulebaseSource
+intent: Cached rulebase introspection, SmartConsole hierarchical numbering, rule location, and local rulebase filtering facade over domain rulebase snapshots.
+adr: [ADR-005, ADR-007]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # Cache I/O strictly through CachePort sub-protocols
+    - arodonata.client             # High-level client orchestrates source, never the reverse
+    - arodonata.cpcrud             # CPCRUD consumes rulebase exports, never imported by source
+    - arodonata.reports            # Change reporting layer sits downstream
+    - arodonata.mcp                # MCP transport adapters sit outside core/rulebase
+    - sqlalchemy                   # No direct ORM/SQL coupling in rulebase engine
+    - aiohttp                      # No direct HTTP client coupling in rulebase engine
+invariants:
+  - id: INV-RULE-001
+    statement: Variant A fail-closed error policy raises SID-redacted RuntimeError for cache_mode="force" or cold-cache "smart"/"smart-fast" on relevant refresh failures (including pre-refresh cold partial writes, concurrent single-flight followers, and System Data/__system__ discovery keys) while allowing warm-cache fallback with sync_status="failed".
+    check_kind: property
+  - id: INV-RULE-002
+    statement: SmartConsole numbering (number_layer_rulebase, number_package_rulebase, locate_rules_in_snapshot) and local filtering (filter_numbered_rulebase, rule_matches_filter) maintain cycle-safe inline traversal, EA-022 Global/Local parity, filter parity, strict AF isolation, and zero IP substring/name-spoofing false positives.
+    check_kind: property
+  - id: INV-RULE-003
+    statement: Error messages surfaced by CachedRulebaseSource never expose Check Point session identifiers (sid).
+    check_kind: property
+public_contracts:
+  - method: get_policy_packages
+    forbids: [silently returning an empty package list on force or cold-cache refresh failure]
+    fail_mode: raise
+  - method: get_package_rulebase
+    forbids: [returning stale/empty cold snapshot when refresh fails, mutating cached snapshots]
+    fail_mode: raise
+  - method: get_layer_rulebase
+    forbids: [ignoring failed_domains on cold cache or force mode, crashing on cyclic inline layers]
+    fail_mode: raise
+  - method: locate_rules
+    forbids: [returning ok status on warm fallback failure, diverging from full package numbering]
+    fail_mode: raise
+  - method: filter_rulebase
+    forbids: [matching IPv4/IPv6 queries via substring containment or unvalidated name matches]
+    fail_mode: raise
+  - method: ensure_and_load_snapshot
+    forbids: [treating a prior failed partial write with synced_at=None as a warm cache]
+    fail_mode: raise
+  - method: resolve_domain_for_target
+    forbids: [silently picking an arbitrary domain when multiple cached domains match a layer or package]
+    fail_mode: raise
+assumptions: [EA-015, EA-019, EA-022]

@@ -346,3 +346,12 @@
     none: true
     note: Management API v1.9..v2.2 specifies JSON responses for /web_api commands; non-empty non-JSON 2xx bodies indicate an intervening proxy, firewall, or captive-portal page and fail closed with error_code='invalid_json_response' (REQ-TRANS-018).
   refs: [REQ-TRANS-018]
+
+- id: EA-R1
+  statement: Check Point show-*-rulebase pagination can return trailing-probe pages at offset==total carrying empty section headers with total==0, split section headers (including unnamed sections carrying server uid or contiguous from/to split spans) across consecutive pages, sparse objects-dictionary stubs on later pages, and non-dict error wrappers only when upstream proxies interfere.
+  status: unverified
+  evidence:
+    none: true
+    note: Trailing empty sections, split section headers (keyed by uid or contiguous from/to split signals), and fragmented objects-dictionary payloads are designed against Check Point R81.x/R82.x rulebase pagination behavior and verified offline by tests/property/test_rulebase_pager_oracle.py; live malformed 2xx non-dict payloads are not injected against shared labs.
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-RULE-001, REQ-RULE-019]

@@ -7,7 +7,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
 - **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 76 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 33 module(s)
-- **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
+- **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 9 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 24 module(s)
 - **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 13 module(s)
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
@@ -1817,6 +1817,10 @@ Rulebase snapshot domain models for packages, layers, sections, and rules.
 ##### `def extract_policy_packages(snapshot: DomainRulebaseSnapshot) -> list[PolicyPackageInfo]`
 
 Build `PolicyPackageInfo` models from `snapshot.package_layers`.
+
+#### class `RulebaseKind(StrEnum)`
+
+Closed enumeration of Check Point rulebase kinds.
 
 #### class `RulebasePackageLayerEntry(BaseModel)`
 
@@ -7385,6 +7389,16 @@ Rulebase introspection, snapshot caching, SmartConsole numbering, and local filt
 
 _No public classes or functions in this module._
 
+### `arodonata/rulebase/_helpers.py`
+
+Private rulebase metadata parsing and normalization helpers (`arodonata.rulebase._helpers`).
+
+#### Module-Level Functions
+
+##### `def failed_domain_key(mgmt_name: str, domain_name: str) -> str`
+
+Return canonical `RefreshOutcome.failed_domains` key for `(mgmt_name, domain_name)`.
+
 ### `arodonata/rulebase/collector.py`
 
 Raw Check Point rulebase collection and shared BFS layer traversal (`arodonata.rulebase.collector`).
@@ -7438,9 +7452,55 @@ Normalizes Check Point NAT `"Original"` (`NAT_ORIGINAL_OBJECT_UID`) and `"Any"`
 
 Evaluate `filter_query` locally against `rulebase` and format the matching rules.
 
+#### class `IpAddressQuery`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Exact IPv4 or IPv6 host address filter query.
+
+##### Fields / Class Variables
+
+```python
+address: ipaddress.IPv4Address | ipaddress.IPv6Address
+```
+#### class `IpCidrQuery`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+IPv4 or IPv6 CIDR network filter query.
+
+##### Fields / Class Variables
+
+```python
+network: ipaddress.IPv4Network | ipaddress.IPv6Network
+```
+#### class `IpRangeQuery`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Normalized same-family IPv4 or IPv6 inclusive integer range `[lo, hi]`.
+
+##### Fields / Class Variables
+
+```python
+ip_version: Literal[4, 6]
+lo: int
+hi: int
+```
 ### `arodonata/rulebase/models.py`
 
 Typed domain models for rulebase introspection, SmartConsole numbering, and local filtering.
+
+#### class `RuleFormatKind(StrEnum)`
+
+Closed enumeration of rulebase filter output formats.
+
+#### class `LocationContext(StrEnum)`
+
+Closed enumeration of SmartConsole rule/layer numbering contexts.
 
 #### class `NumberedRule(BaseModel)`
 
@@ -7627,7 +7687,7 @@ section_uid: str | None = None
 section_name: str | None = None
 section_range: str | None = None
 parent_rule_uid: str | None = None
-context: Literal['package', 'layer'] = 'package'
+context: LocationContext = LocationContext.PACKAGE
 ```
 #### class `LayerPrefixLocation(BaseModel)`
 
@@ -7646,7 +7706,7 @@ package_uid: str | None = None
 package_name: str | None = None
 parent_layer_uid: str | None = None
 parent_rule_uid: str | None = None
-context: Literal['package', 'layer'] = 'package'
+context: LocationContext = LocationContext.PACKAGE
 ```
 #### class `RuleLocations(BaseModel)`
 
@@ -7866,7 +7926,7 @@ High-level cached rulebase introspection, SmartConsole numbering, and local filt
 
 _No docstring._
 
-###### `async def resolve_domain_for_target(self, mgmt_name: str, domain_name: str | None, target_name_or_uid: str, *, kind: Literal['package', 'layer'], rulebase_type: RulebaseType | None = None, cache_mode: CacheMode = 'cache', cache_ttl: float | None = None) -> str`
+###### `async def resolve_domain_for_target(self, mgmt_name: str, domain_name: str | None, target_name_or_uid: str, *, kind: LocationContext | Literal['package', 'layer'], rulebase_type: RulebaseType | None = None, cache_mode: CacheMode = 'cache', cache_ttl: float | None = None) -> str`
 
 Resolve `domain_name` when `None` or `""`, raising `AmbiguousLayerName` if multiple domains match.
 

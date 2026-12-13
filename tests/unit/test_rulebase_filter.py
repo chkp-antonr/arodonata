@@ -407,3 +407,205 @@ def test_nat_uid_filtering_without_catalog_matches_original_and_translated_raw_f
         res = filter_numbered_rulebase(pkg, filter_query=q)
         assert [r.uid for r in res.rules] == ["nat-uid-1"], f"failed for {q}"
         assert rule_matches_filter(nat_rule, _parse_filter_tokens(q)) is True
+
+
+@pytest.mark.spec("SCN-RULE-018-2")
+def test_ip_filter_query_adt_bracketed_ipv6_cidr_ranges_and_edge_cases() -> None:
+    """SCN-RULE-018-2: IpFilterQuery parses bracketed IPv6 CIDRs, IPv4/IPv6 ranges, and rejects zone IDs/mixed-AF."""
+    from arodonata.rulebase.filter import (
+        IpAddressQuery,
+        IpCidrQuery,
+        IpRangeQuery,
+        _parse_ip_query,
+    )
+
+    _, _, objects, services = _make_sample_rulebase()
+    objects = [
+        *objects,
+        CPObject(
+            uid="u-rng4",
+            name="Rng_v4",
+            type="address-range",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            ipv4_address_first="10.0.0.10",
+            ipv4_address_last="10.0.0.20",
+        ),
+    ]
+    rules = [
+        NumberedRule(
+            uid="r-rng4",
+            name="Range v4",
+            rule_number="1",
+            position=1,
+            rulebase_type="access",
+            source=["Rng_v4"],
+            destination=["Any"],
+            action="Accept",
+        ),
+        NumberedRule(
+            uid="r-v6",
+            name="Net v6",
+            rule_number="2",
+            position=2,
+            rulebase_type="access",
+            source=["Net_v6"],
+            destination=["Rng_v6"],
+            action="Accept",
+        ),
+    ]
+    pkg = PackageRulebase(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        package_uid="pkg-1",
+        package_name="Std",
+        rulebase_type="access",
+        rules=rules,
+        flat_rules=rules,
+    )
+
+    assert isinstance(_parse_ip_query("10.0.0.1"), IpAddressQuery)
+    assert isinstance(_parse_ip_query("[2001:db8::1]"), IpAddressQuery)
+    assert isinstance(_parse_ip_query("[2001:db8:1::]/48"), IpCidrQuery)
+    assert isinstance(_parse_ip_query("[2001:db8:1::/48]"), IpCidrQuery)
+    rng_v4 = _parse_ip_query("10.0.0.25 - 10.0.0.15")
+    assert isinstance(rng_v4, IpRangeQuery) and rng_v4.ip_version == 4 and rng_v4.lo < rng_v4.hi
+    rng_v6 = _parse_ip_query("[2001:db8:2::15] - [2001:db8:2::25]")
+    assert isinstance(rng_v6, IpRangeQuery) and rng_v6.ip_version == 6
+
+    # Reject IPv6 zone IDs and mixed-AF ranges
+    assert _parse_ip_query("fe80::1%eth0") is None
+    assert _parse_ip_query("10.0.0.1-2001:db8::1") is None
+    assert _parse_ip_query("[10.0.0.1]/24") is None
+
+    # Bracketed IPv6 CIDRs match IPv6 rules and stay AF-isolated
+    assert [
+        r.uid for r in filter_numbered_rulebase(pkg, filter_query="src:[2001:db8:1::]/48", objects=objects).rules
+    ] == ["r-v6"]
+    assert [
+        r.uid for r in filter_numbered_rulebase(pkg, filter_query="src:[2001:db8:1::/48]", objects=objects).rules
+    ] == ["r-v6"]
+    assert [
+        r.uid for r in filter_numbered_rulebase(pkg, filter_query="src:10.0.0.12-10.0.0.15", objects=objects).rules
+    ] == ["r-rng4"]
+    assert [
+        r.uid
+        for r in filter_numbered_rulebase(
+            pkg, filter_query="dst:2001:db8:2::15-2001:db8:2::18", objects=objects, services=services
+        ).rules
+    ] == ["r-v6"]
+
+
+@pytest.mark.spec("SCN-RULE-019-3")
+def test_filter_eliminates_ip_substring_false_positives_normalizes_any_and_renders_negated_model_friendly() -> None:
+    """SCN-RULE-019-3: IP queries avoid substring/name spoofing; Any normalizes []/UID; model_friendly renders NOT (...)."""
+    from arodonata.core.models.sentinels import ANY_UID
+    from arodonata.rulebase.filter import format_rules_model_friendly
+
+    objects = [
+        CPObject(
+            uid="u-h1", name="Host_10.0.0.1", type="host", mgmt_name="mds1", domain_name="Corp", ipv4_address="10.0.0.1"
+        ),
+        CPObject(
+            uid="u-h10",
+            name="Host_10.0.0.10",
+            type="host",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            ipv4_address="10.0.0.10",
+        ),
+        CPObject(
+            uid="u-spoof",
+            name="10.0.0.1",
+            type="host",
+            mgmt_name="mds1",
+            domain_name="Corp",
+            ipv4_address="10.0.0.99",
+        ),
+    ]
+    rules = [
+        NumberedRule(
+            uid="r-exact-1",
+            name="Exact 10.0.0.1",
+            rule_number="1",
+            position=1,
+            rulebase_type="access",
+            source=["Host_10.0.0.1"],
+            destination=[],
+            service=[ANY_UID],
+            action="Accept",
+        ),
+        NumberedRule(
+            uid="r-10",
+            name="Allow 10.0.0.1",
+            rule_number="2",
+            position=2,
+            rulebase_type="access",
+            source=["Host_10.0.0.10"],
+            destination=["10.0.0.10"],
+            service=["https"],
+            source_negate=True,
+            destination_negate=False,
+            service_negate=True,
+            comments="mentions 10.0.0.1",
+            action="Accept",
+        ),
+        NumberedRule(
+            uid="r-spoof",
+            name="Spoofed Name",
+            rule_number="3",
+            position=3,
+            rulebase_type="access",
+            source=["10.0.0.1"],
+            destination=["Any"],
+            action="Drop",
+        ),
+    ]
+    # Note: r-spoof uses object name "10.0.0.1" whose IP is 10.0.0.99 in catalog, Wait:
+    # if cell literal matches "10.0.0.1" directly, let's test spoofed name via a distinct cell name "u-spoof" / "SpoofObj"!
+    objects[2] = CPObject(
+        uid="u-spoof", name="10.0.0.1", type="host", mgmt_name="mds1", domain_name="Corp", ipv4_address="10.0.0.99"
+    )
+    rules[2] = NumberedRule(
+        uid="r-spoof",
+        name="Spoofed Name",
+        rule_number="3",
+        position=3,
+        rulebase_type="access",
+        source=["u-spoof"],
+        destination=["Any"],
+        service=["ssh"],
+        action="Drop",
+    )
+    pkg = PackageRulebase(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        package_uid="pkg-1",
+        package_name="Std",
+        rulebase_type="access",
+        rules=rules,
+        flat_rules=rules,
+    )
+
+    # Qualified and unqualified 10.0.0.1 must match ONLY r-exact-1 (never Host_10.0.0.10, comments, rule name, or spoofed name)
+    for query in ("src:10.0.0.1", "10.0.0.1"):
+        matched = filter_numbered_rulebase(pkg, filter_query=query, objects=objects)
+        assert [r.uid for r in matched.rules] == ["r-exact-1"], f"unexpected match for {query}: {matched.rules}"
+
+    # Explicit Any / ANY_UID matches empty [] and ANY_UID cells
+    assert [r.uid for r in filter_numbered_rulebase(pkg, filter_query="dst:Any", objects=objects).rules] == [
+        "r-exact-1",
+        "r-spoof",
+    ]
+    assert [r.uid for r in filter_numbered_rulebase(pkg, filter_query=f"svc:{ANY_UID}", objects=objects).rules] == [
+        "r-exact-1"
+    ]
+
+    # Reference semantics preserved on *_negate
+    assert [r.uid for r in filter_numbered_rulebase(pkg, filter_query="src:10.0.0.10", objects=objects).rules] == [
+        "r-10"
+    ]
+
+    # format_rules_model_friendly renders NOT (...) for negated fields
+    rendered = format_rules_model_friendly("Std", "access", [rules[1]])
+    assert "NOT (Host_10.0.0.10) -> 10.0.0.10 [NOT (https)]" in rendered

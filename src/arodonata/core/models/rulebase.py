@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -10,7 +11,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from arodonata.core.models.common import to_naive_utc, utc_now
 from arodonata.core.primitives import format_composite_id
 
-RulebaseType = Literal["access", "nat", "https", "threat"]
+
+class RulebaseKind(StrEnum):
+    """Closed enumeration of Check Point rulebase kinds."""
+
+    ACCESS = "access"
+    NAT = "nat"
+    HTTPS = "https"
+    THREAT = "threat"
+
+
+RulebaseType = RulebaseKind | Literal["access", "nat", "https", "threat"]
 
 
 class RulebasePackageLayerEntry(BaseModel):
@@ -336,6 +347,7 @@ __all__ = [
     "HttpsRuleEntry",
     "NatRuleEntry",
     "PolicyPackageInfo",
+    "RulebaseKind",
     "RulebaseLayerEntry",
     "RulebasePackageLayerEntry",
     "RulebaseSectionEntry",

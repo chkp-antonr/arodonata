@@ -1,6 +1,10 @@
 """Rulebase introspection, snapshot caching, SmartConsole numbering, and local filtering (`arodonata.rulebase`)."""
 
 from arodonata.rulebase.filter import (
+    IpAddressQuery,
+    IpCidrQuery,
+    IpFilterQuery,
+    IpRangeQuery,
     filter_numbered_rulebase,
     format_rules_markdown,
     format_rules_model_friendly,
@@ -10,12 +14,15 @@ from arodonata.rulebase.filter import (
 from arodonata.rulebase.models import (
     FilteredRulebaseResult,
     LayerPrefixLocation,
+    LocationContext,
     NumberedLayerRulebase,
     NumberedRule,
     NumberedSection,
     PackageRulebase,
     PolicyPackageInfo,
+    RulebaseKind,
     RuleFormat,
+    RuleFormatKind,
     RuleLocation,
     RuleLocations,
 )
@@ -44,7 +51,12 @@ from arodonata.rulebase.source import CachedRulebaseSource
 __all__ = [
     "CachedRulebaseSource",
     "FilteredRulebaseResult",
+    "IpAddressQuery",
+    "IpCidrQuery",
+    "IpFilterQuery",
+    "IpRangeQuery",
     "LayerPrefixLocation",
+    "LocationContext",
     "MAX_RULEBASE_PAGE_LIMIT",
     "NumberedLayerRulebase",
     "NumberedRule",
@@ -54,8 +66,10 @@ __all__ = [
     "PolicyPackageInfo",
     "RULEBASE_TYPE_TO_COMMAND",
     "RuleFormat",
+    "RuleFormatKind",
     "RuleLocation",
     "RuleLocations",
+    "RulebaseKind",
     "RulebaseRefreshService",
     "collect_domain_rulebase_snapshot",
     "extract_policy_packages",

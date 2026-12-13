@@ -12,7 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from arodonata.core.errors import is_script_permission_error, redact_sid
+from arodonata.core.errors import ValidationError, is_script_permission_error, redact_sid
 from arodonata.core.models.common import utc_now
 from arodonata.core.models.rulebase import (
     AccessRuleEntry,
@@ -88,6 +88,43 @@ def _is_section_node(node: dict[str, Any]) -> bool:
     if node_type in SECTION_NODE_TYPES or node_type.endswith("-section"):
         return True
     return isinstance(node.get("rulebase"), list) and "rule-number" not in node
+
+
+def _as_strict_int(val: Any) -> int | None:
+    """Return `val` as `int` only when it is an actual integer and never a `bool`."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return None
+
+
+def _page_has_rule_items(raw_rulebase: Any) -> bool:
+    """Return `True` if `raw_rulebase` contains at least one rule node (outside or inside sections)."""
+    if not isinstance(raw_rulebase, list):
+        return False
+    for node in raw_rulebase:
+        if not isinstance(node, dict):
+            continue
+        if _is_section_node(node):
+            nested = node.get("rulebase")
+            if isinstance(nested, list) and any(isinstance(ch, dict) for ch in nested):
+                return True
+        else:
+            return True
+    return False
+
+
+def _merge_obj_dict_entry(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge an `objects-dictionary` entry without overwriting richer attributes with empty stubs."""
+    if not existing:
+        return dict(incoming)
+    merged = dict(existing)
+    for k, v in incoming.items():
+        if v is None or v == "" or v == [] or v == {}:
+            if k not in merged:
+                merged[k] = v
+        else:
+            merged[k] = v
+    return merged
 
 
 def _resolve_ref_name(
@@ -500,17 +537,27 @@ class _RulebasePageAccumulator:
     raw_sections_by_key: dict[str, dict[str, Any]] = field(default_factory=dict)
     sec_rule_indices: dict[str, list[int]] = field(default_factory=dict)
     seen_rule_uids: dict[str, int] = field(default_factory=dict)
+    seen_rule_section: dict[str, str | None] = field(default_factory=dict)
     ordered_raw_rules: list[tuple[dict[str, Any], str | None, str | None]] = field(default_factory=list)
+    last_page_tail_unnamed_sec: str | None = None
+    last_page_tail_unnamed_declared_from: int | None = None
+    last_page_tail_unnamed_declared_to: int | None = None
+    last_page_tail_unnamed_max_rule_pos: int = 0
 
     def reset(self) -> None:
-        """Clear all seven page accumulation collections prior to a mid-fetch drift restart."""
+        """Clear all page accumulation collections prior to a mid-fetch drift restart."""
         self.combined_obj_dict.clear()
         self.sections_by_key.clear()
         self.section_order.clear()
         self.raw_sections_by_key.clear()
         self.sec_rule_indices.clear()
         self.seen_rule_uids.clear()
+        self.seen_rule_section.clear()
         self.ordered_raw_rules.clear()
+        self.last_page_tail_unnamed_sec = None
+        self.last_page_tail_unnamed_declared_from = None
+        self.last_page_tail_unnamed_declared_to = None
+        self.last_page_tail_unnamed_max_rule_pos = 0
 
     def _rule_dedup_key(self, raw_rule: dict[str, Any]) -> str:
         raw_uid = raw_rule.get("uid")
@@ -522,11 +569,15 @@ class _RulebasePageAccumulator:
         if isinstance(raw_obj_dict, list):
             for obj_item in raw_obj_dict:
                 if isinstance(obj_item, dict) and isinstance(obj_item.get("uid"), str):
-                    self.combined_obj_dict[obj_item["uid"]] = obj_item
+                    uid_key = obj_item["uid"]
+                    self.combined_obj_dict[uid_key] = _merge_obj_dict_entry(
+                        self.combined_obj_dict.get(uid_key), obj_item
+                    )
         elif isinstance(raw_obj_dict, dict):
             for k, v in raw_obj_dict.items():
                 if isinstance(v, dict):
-                    self.combined_obj_dict[str(k)] = v
+                    uid_key = str(k)
+                    self.combined_obj_dict[uid_key] = _merge_obj_dict_entry(self.combined_obj_dict.get(uid_key), v)
 
     def ingest_page(
         self,
@@ -534,6 +585,7 @@ class _RulebasePageAccumulator:
         *,
         fallback_layer_uid: str,
         fallback_layer_name: str,
+        sid: str | None = None,
     ) -> tuple[int, int]:
         """Ingest one `show-*-rulebase` page and return `(rules_seen_in_page, new_rules_in_page)`."""
         if not self.resolved_layer_uid and isinstance(data.get("uid"), str) and data["uid"]:
@@ -544,21 +596,46 @@ class _RulebasePageAccumulator:
         self._ingest_objects_dictionary(data.get("objects-dictionary"))
 
         raw_rulebase = data.get("rulebase")
-        nodes = raw_rulebase if isinstance(raw_rulebase, list) else []
+        dict_nodes = [n for n in raw_rulebase if isinstance(n, dict)] if isinstance(raw_rulebase, list) else []
 
         rules_seen_in_page = 0
         new_rules_in_page = 0
 
-        for node in nodes:
-            if not isinstance(node, dict):
-                continue
+        tail_unnamed_sec: str | None = None
+        tail_unnamed_from: int | None = None
+        tail_unnamed_to: int | None = None
+        tail_unnamed_max_pos = 0
+
+        for node_idx, node in enumerate(dict_nodes):
+            is_last_node = node_idx == len(dict_nodes) - 1
             if _is_section_node(node):
-                sec_uid = str(node.get("uid") or node.get("name") or f"sec:{len(self.section_order) + 1}")
+                raw_sec_uid = str(node.get("uid") or "").strip()
                 sec_name = str(node.get("name") or "")
-                from_val = node.get("from")
-                to_val = node.get("to")
-                sec_from = int(from_val) if isinstance(from_val, int) and from_val > 0 else None
-                sec_to = int(to_val) if isinstance(to_val, int) and to_val > 0 else None
+                from_val = _as_strict_int(node.get("from"))
+                to_val = _as_strict_int(node.get("to"))
+                sec_from = from_val if from_val is not None and from_val > 0 else None
+                sec_to = to_val if to_val is not None and to_val > 0 else None
+
+                is_unnamed = not raw_sec_uid and not sec_name
+                if not is_unnamed:
+                    sec_uid = raw_sec_uid or sec_name
+                elif node_idx == 0 and self.last_page_tail_unnamed_sec is not None:
+                    unclosed_span = (
+                        self.last_page_tail_unnamed_declared_to is not None
+                        and self.last_page_tail_unnamed_max_rule_pos < self.last_page_tail_unnamed_declared_to
+                    )
+                    matching_span_from = (
+                        sec_from is not None
+                        and self.last_page_tail_unnamed_declared_from is not None
+                        and sec_from == self.last_page_tail_unnamed_declared_from
+                    )
+                    sec_uid = (
+                        self.last_page_tail_unnamed_sec
+                        if (unclosed_span or matching_span_from)
+                        else f"sec:{len(self.section_order) + 1}"
+                    )
+                else:
+                    sec_uid = f"sec:{len(self.section_order) + 1}"
 
                 nested_items = node.get("rulebase")
                 child_rules = nested_items if isinstance(nested_items, list) else []
@@ -595,6 +672,7 @@ class _RulebasePageAccumulator:
                         sec_entry.to_rule = sec_to
                         self.raw_sections_by_key[sec_uid]["to"] = sec_to
 
+                sec_max_pos = 0
                 for child in child_rules:
                     if not isinstance(child, dict):
                         continue
@@ -604,21 +682,47 @@ class _RulebasePageAccumulator:
                         self.ordered_raw_rules.append((child, sec_uid, sec_name))
                         r_pos = len(self.ordered_raw_rules)
                         self.seen_rule_uids[dedup_key] = r_pos
+                        self.seen_rule_section[dedup_key] = sec_uid
                         self.sec_rule_indices[sec_uid].append(r_pos)
                         self.raw_sections_by_key[sec_uid]["rulebase"].append(child)
                         new_rules_in_page += 1
+                        sec_max_pos = max(sec_max_pos, r_pos)
                     else:
-                        existing_pos = self.seen_rule_uids[dedup_key]
-                        if existing_pos not in self.sec_rule_indices[sec_uid]:
-                            self.sec_rule_indices[sec_uid].append(existing_pos)
-                            self.raw_sections_by_key[sec_uid]["rulebase"].append(child)
+                        prev_sec = self.seen_rule_section.get(dedup_key)
+                        if prev_sec != sec_uid:
+                            raise _redacted_runtime_error(
+                                f"Cross-section duplicate rule drift for rule {dedup_key!r}: "
+                                f"seen in section {prev_sec!r} and {sec_uid!r}.",
+                                sid=sid,
+                            )
+                        sec_max_pos = max(sec_max_pos, self.seen_rule_uids[dedup_key])
+
+                if is_last_node and is_unnamed:
+                    tail_unnamed_sec = sec_uid
+                    tail_unnamed_from = sec_entry.from_rule
+                    tail_unnamed_to = sec_entry.to_rule
+                    tail_unnamed_max_pos = max(sec_max_pos, max(self.sec_rule_indices[sec_uid], default=0))
             else:
                 rules_seen_in_page += 1
                 dedup_key = self._rule_dedup_key(node)
                 if dedup_key not in self.seen_rule_uids:
                     self.ordered_raw_rules.append((node, None, None))
                     self.seen_rule_uids[dedup_key] = len(self.ordered_raw_rules)
+                    self.seen_rule_section[dedup_key] = None
                     new_rules_in_page += 1
+                else:
+                    prev_sec = self.seen_rule_section.get(dedup_key)
+                    if prev_sec is not None:
+                        raise _redacted_runtime_error(
+                            f"Cross-section duplicate rule drift for rule {dedup_key!r}: "
+                            f"seen in section {prev_sec!r} and top-level.",
+                            sid=sid,
+                        )
+
+        self.last_page_tail_unnamed_sec = tail_unnamed_sec
+        self.last_page_tail_unnamed_declared_from = tail_unnamed_from
+        self.last_page_tail_unnamed_declared_to = tail_unnamed_to
+        self.last_page_tail_unnamed_max_rule_pos = tail_unnamed_max_pos
 
         return rules_seen_in_page, new_rules_in_page
 
@@ -792,6 +896,8 @@ async def fetch_paged_rulebase(
     max_objects: int = MAX_RULEBASE_OBJECTS,
 ) -> PagedRulebaseResult:
     """Page `show-*-rulebase` in chunks of up to 100 rules, stitching split sections and preserving empty trailing sections."""
+    if isinstance(limit, bool):
+        raise ValidationError("Rulebase pagination 'limit' must be an integer, not bool.")
     page_limit = max(1, min(int(limit), MAX_RULEBASE_PAGE_LIMIT))
     command = RULEBASE_TYPE_TO_COMMAND[rulebase_type]
     eff_domain = domain_name or ""
@@ -863,11 +969,23 @@ async def fetch_paged_rulebase(
                 sid=sid,
             )
 
-        data = res.data if isinstance(res.data, dict) else {}
+        if not isinstance(res.data, dict):
+            raise _redacted_runtime_error(
+                f"Invalid non-dict response payload for {command} on {mgmt_name}:{eff_domain}: "
+                f"got {type(res.data).__name__}.",
+                sid=sid,
+            )
+
+        data = res.data
         raw_total = data.get("total")
-        if isinstance(raw_total, int) and not isinstance(raw_total, bool):
-            page_total = int(raw_total)
-            is_trailing_eof = did_trailing_probe and page_total == 0 and not data.get("rulebase")
+        if (page_total := _as_strict_int(raw_total)) is not None:
+            is_trailing_eof = (
+                did_trailing_probe
+                and total_reported is not None
+                and offset >= total_reported
+                and page_total == 0
+                and not _page_has_rule_items(data.get("rulebase"))
+            )
             if total_reported is None:
                 total_reported = page_total
             elif page_total != total_reported and not is_trailing_eof:
@@ -889,6 +1007,7 @@ async def fetch_paged_rulebase(
             data,
             fallback_layer_uid=target_layer_uid or (package_uid or ""),
             fallback_layer_name=target_layer_name or (package_name or ""),
+            sid=sid,
         )
 
         if len(acc.ordered_raw_rules) > max_objects:
@@ -916,8 +1035,8 @@ async def fetch_paged_rulebase(
         else:
             consecutive_zero_new_pages = 0
 
-        to_index = data.get("to")
-        if isinstance(to_index, int) and to_index > offset:
+        to_index = _as_strict_int(data.get("to"))
+        if to_index is not None and to_index > offset:
             next_offset = to_index
         elif new_rules_in_page > 0:
             next_offset = offset + new_rules_in_page
@@ -939,7 +1058,7 @@ async def fetch_paged_rulebase(
                 continue
             break
 
-        if rules_seen_in_page == 0 and isinstance(to_index, int) and to_index > offset:
+        if rules_seen_in_page == 0 and to_index is not None and to_index > offset:
             offset = next_offset
             continue
         if rules_seen_in_page < page_limit:

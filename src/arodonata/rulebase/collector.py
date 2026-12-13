@@ -21,6 +21,13 @@ from arodonata.core.models.rulebase import (
     ThreatRuleEntry,
 )
 from arodonata.core.ports import ApiPort
+from arodonata.rulebase._helpers import (
+    _extract_ordered_layers_from_package,
+    _find_layer_dict_in_package_raw,
+    _has_nat_policy,
+    _is_global_layer,
+    _parse_layer_position,
+)
 from arodonata.rulebase.models import PolicyPackageInfo
 from arodonata.rulebase.pager import (
     MAX_RULEBASE_PAGE_LIMIT,
@@ -28,46 +35,6 @@ from arodonata.rulebase.pager import (
     fetch_paged_rulebase,
     list_collection_with_fallback,
 )
-
-
-def _extract_ordered_layers_from_package(pkg: dict[str, Any], key: str) -> list[dict[str, Any]]:
-    """Extract ordered layer dicts from a `show-packages` item under `key` (e.g. `access-layers`)."""
-    val = pkg.get(key)
-    if isinstance(val, list):
-        return [item for item in val if isinstance(item, dict)]
-    if isinstance(val, dict):
-        for sub_key in ("layers", "objects", "value"):
-            sub = val.get(sub_key)
-            if isinstance(sub, list):
-                return [item for item in sub if isinstance(item, dict)]
-    return []
-
-
-def _has_nat_policy(pkg: dict[str, Any]) -> bool:
-    """Return `True` if a package dict indicates an enabled/present NAT policy."""
-    if "nat-policy" in pkg:
-        val = pkg["nat-policy"]
-        return val if isinstance(val, bool) else bool(val)
-    if "nat_policy" in pkg:
-        return bool(pkg["nat_policy"])
-    return False
-
-
-def _is_global_layer(raw_layer: dict[str, Any], domain_name: str) -> bool:
-    """Determine whether a layer dict belongs to the `Global` domain."""
-    if domain_name == "Global":
-        return True
-    for flag_key in ("is-global", "is_global"):
-        val = raw_layer.get(flag_key)
-        if isinstance(val, bool):
-            return val
-    dom_meta = raw_layer.get("domain")
-    if isinstance(dom_meta, dict):
-        d_type = str(dom_meta.get("domain-type") or dom_meta.get("type") or "").lower()
-        d_name = str(dom_meta.get("name") or "")
-        if d_type or d_name:
-            return "global" in d_type or d_name == "Global"
-    return str(raw_layer.get("name") or "").lower().startswith("global")
 
 
 async def _fetch_domain_packages_raw(
@@ -146,7 +113,7 @@ def _extract_package_layers_and_seeds(
                 l_name = str(l_dict.get("name") or l_uid)
                 if not l_uid:
                     continue
-                pos = int(l_dict.get("position") or idx)
+                pos = _parse_layer_position(l_dict.get("position"), idx)
                 package_layers.append(
                     RulebasePackageLayerEntry(
                         mgmt_name=mgmt_name,
@@ -191,32 +158,6 @@ def extract_package_layer_entries(
         now=now or utc_now(),
     )
     return package_layers
-
-
-def _find_layer_dict_in_package_raw(
-    pkg_raw: dict[str, Any],
-    rulebase_type: RulebaseType,
-    layer_uid: str,
-    layer_name: str,
-) -> dict[str, Any]:
-    """Extract the layer metadata dict embedded inside `pkg_raw[<type>-layers]` when available."""
-    field_map: dict[RulebaseType, str] = {
-        "access": "access-layers",
-        "https": "https-layers",
-        "threat": "threat-layers",
-        "nat": "nat-policy",
-    }
-    items = _extract_ordered_layers_from_package(pkg_raw, field_map.get(rulebase_type, ""))
-    if layer_uid:
-        for item in items:
-            if str(item.get("uid") or "") == layer_uid:
-                return dict(item)
-    if layer_name:
-        for item in items:
-            i_uid = str(item.get("uid") or "")
-            if (not layer_uid or not i_uid) and str(item.get("name") or "") == layer_name:
-                return dict(item)
-    return {"uid": layer_uid, "name": layer_name}
 
 
 @dataclass(slots=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -13,13 +14,31 @@ from arodonata.core.models.rulebase import (
     HttpsRuleEntry,
     NatRuleEntry,
     PolicyPackageInfo,
+    RulebaseKind,
     RulebaseLayerEntry,
     RulebaseSectionEntry,
     RulebaseType,
     ThreatRuleEntry,
 )
 
-RuleFormat = Literal["markdown", "model_friendly", "raw", "cpcrud"]
+
+class RuleFormatKind(StrEnum):
+    """Closed enumeration of rulebase filter output formats."""
+
+    MARKDOWN = "markdown"
+    MODEL_FRIENDLY = "model_friendly"
+    RAW = "raw"
+    CPCRUD = "cpcrud"
+
+
+RuleFormat = RuleFormatKind | Literal["markdown", "model_friendly", "raw", "cpcrud"]
+
+
+class LocationContext(StrEnum):
+    """Closed enumeration of SmartConsole rule/layer numbering contexts."""
+
+    PACKAGE = "package"
+    LAYER = "layer"
 
 
 class NumberedRule(BaseModel):
@@ -345,7 +364,7 @@ class RuleLocation(BaseModel):
     section_name: str | None = None
     section_range: str | None = None
     parent_rule_uid: str | None = None
-    context: Literal["package", "layer"] = "package"
+    context: LocationContext = LocationContext.PACKAGE
 
 
 class LayerPrefixLocation(BaseModel):
@@ -363,7 +382,7 @@ class LayerPrefixLocation(BaseModel):
     package_name: str | None = None
     parent_layer_uid: str | None = None
     parent_rule_uid: str | None = None
-    context: Literal["package", "layer"] = "package"
+    context: LocationContext = LocationContext.PACKAGE
 
 
 class RuleLocations(BaseModel):
@@ -415,12 +434,15 @@ NumberedSection.model_rebuild()
 __all__ = [
     "FilteredRulebaseResult",
     "LayerPrefixLocation",
+    "LocationContext",
     "NumberedLayerRulebase",
     "NumberedRule",
     "NumberedSection",
     "PackageRulebase",
     "PolicyPackageInfo",
     "RuleFormat",
+    "RuleFormatKind",
     "RuleLocation",
     "RuleLocations",
+    "RulebaseKind",
 ]

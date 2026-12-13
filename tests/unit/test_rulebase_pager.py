@@ -670,3 +670,213 @@ async def test_list_collection_never_falls_back_to_unpaginated_api_call() -> Non
             data_keys=("packages",),
         )
     assert api.api_calls == []
+
+
+@pytest.mark.spec("SCN-RULE-019-1")
+@pytest.mark.asyncio
+async def test_pager_hardening_bool_non_dict_trailing_empty_split_and_obj_dict_merge() -> None:
+    """SCN-RULE-019-1: Reject bool limit and non-dict 2xx; keep empty trailing section at total=0; stitch split sections safely; merge obj dict."""
+    from arodonata.core.errors import ValidationError
+
+    # 1. Bool limit fails closed with ValidationError
+    with pytest.raises(ValidationError, match="not bool"):
+        await fetch_paged_rulebase(
+            PagerFakeApi({}),
+            "mds1",
+            "Corp",
+            rulebase_type="access",
+            layer_uid="l-1",
+            limit=True,  # type: ignore[arg-type]
+        )
+
+    # 2. Non-dict 2xx payload (None or list) fails closed with SID-redacted RuntimeError
+    for bad_data in (None, ["unexpected", "sid-secret-123"]):
+
+        class _NonDictApi(PagerFakeApi):
+            def __init__(self, val: Any) -> None:
+                super().__init__({})
+                self._val = val
+
+            async def api_call(self, *args: Any, **kwargs: Any) -> ApiCallResult:
+                return ApiCallResult.model_construct(success=True, data=self._val)
+
+        with pytest.raises(RuntimeError, match="Invalid non-dict") as exc_info:
+            await fetch_paged_rulebase(
+                _NonDictApi(bad_data),
+                "mds1",
+                "Corp",
+                rulebase_type="access",
+                layer_uid="l-1",
+                sid="sid-secret-123",
+            )
+        assert "sid-secret-123" not in str(exc_info.value)
+
+    # 3. Trailing probe at offset == total with empty sections + total: 0 preserves headers without false drift
+    trailing_zero_pages = {
+        0: {
+            "uid": "l-1",
+            "name": "Net",
+            "from": 1,
+            "to": 2,
+            "total": 2,
+            "objects-dictionary": [
+                {"uid": "obj-1", "name": "WebServer", "type": "host", "ipv4-address": "10.0.0.10"},
+            ],
+            "rulebase": [
+                {
+                    "uid": "sec-a",
+                    "name": "Main",
+                    "type": "access-section",
+                    "from": 1,
+                    "to": 2,
+                    "rulebase": [
+                        {"uid": "r1", "name": "R1", "type": "access-rule", "source": ["obj-1"]},
+                        {"uid": "r2", "name": "R2", "type": "access-rule"},
+                    ],
+                }
+            ],
+        },
+        2: {
+            "uid": "l-1",
+            "name": "Net",
+            "from": True,
+            "to": False,
+            "total": 0,
+            "objects-dictionary": [
+                {"uid": "obj-1", "name": ""},  # Sparse stub must NOT overwrite WebServer!
+            ],
+            "rulebase": [
+                {"uid": "sec-tail", "name": "EmptyTail", "type": "access-section", "rulebase": []},
+            ],
+        },
+    }
+    res_trailing = await fetch_paged_rulebase(
+        PagerFakeApi(trailing_zero_pages),
+        "mds1",
+        "Corp",
+        rulebase_type="access",
+        layer_uid="l-1",
+        limit=2,
+    )
+    assert [s.uid for s in res_trailing.sections] == ["sec-a", "sec-tail"]
+    assert res_trailing.access_rules[0].source == ["WebServer"]
+    assert res_trailing.objects_dictionary["obj-1"]["ipv4-address"] == "10.0.0.10"
+
+    # 4. Empty-section page BEFORE total_reported (offset < total) still fails closed
+    premature_empty_sec = {
+        0: {
+            "uid": "l-1",
+            "name": "Net",
+            "from": 1,
+            "to": 2,
+            "total": 4,
+            "rulebase": [
+                {"uid": "r1", "name": "R1", "type": "access-rule"},
+                {"uid": "r2", "name": "R2", "type": "access-rule"},
+            ],
+        },
+        2: {
+            "uid": "l-1",
+            "name": "Net",
+            "total": 0,
+            "rulebase": [{"uid": "sec-mid", "name": "Empty", "type": "access-section", "rulebase": []}],
+        },
+    }
+    with pytest.raises(RuntimeError, match="Total rule count changed mid-fetch"):
+        await fetch_paged_rulebase(
+            PagerFakeApi(premature_empty_sec),
+            "mds1",
+            "Corp",
+            rulebase_type="access",
+            layer_uid="l-1",
+            limit=2,
+        )
+
+    # 5. Cross-section duplicate rule_uid fails closed instead of attributing rule to two sections
+    cross_sec_pages = {
+        0: {
+            "uid": "l-1",
+            "name": "Net",
+            "to": 1,
+            "total": 2,
+            "rulebase": [
+                {"uid": "sec-1", "name": "S1", "type": "access-section", "rulebase": [{"uid": "r-dup", "name": "Dup"}]}
+            ],
+        },
+        1: {
+            "uid": "l-1",
+            "name": "Net",
+            "to": 2,
+            "total": 2,
+            "rulebase": [
+                {"uid": "sec-2", "name": "S2", "type": "access-section", "rulebase": [{"uid": "r-dup", "name": "Dup"}]}
+            ],
+        },
+    }
+    with pytest.raises(RuntimeError, match="Cross-section duplicate rule drift") as drift_exc:
+        await fetch_paged_rulebase(
+            PagerFakeApi(cross_sec_pages),
+            "mds1",
+            "Corp",
+            rulebase_type="access",
+            layer_uid="l-1",
+            limit=1,
+            sid="sid-leak-check-999",
+        )
+    assert "sid-leak-check-999" not in str(drift_exc.value)
+
+    # 6. Unnamed split sections: merge ONLY on positive split signal (unclosed span), keep distinct adjacent unnamed sections separate
+    split_unnamed_pages = {
+        0: {
+            "uid": "l-1",
+            "name": "Net",
+            "to": 1,
+            "total": 2,
+            "rulebase": [{"type": "access-section", "from": 1, "to": 2, "rulebase": [{"uid": "r-u1", "name": "U1"}]}],
+        },
+        1: {
+            "uid": "l-1",
+            "name": "Net",
+            "to": 2,
+            "total": 2,
+            "rulebase": [{"type": "access-section", "from": 2, "to": 2, "rulebase": [{"uid": "r-u2", "name": "U2"}]}],
+        },
+    }
+    res_split = await fetch_paged_rulebase(
+        PagerFakeApi(split_unnamed_pages),
+        "mds1",
+        "Corp",
+        rulebase_type="access",
+        layer_uid="l-1",
+        limit=1,
+    )
+    assert len(res_split.sections) == 1
+    assert res_split.sections[0].rule_uids == ["r-u1", "r-u2"]
+
+    distinct_unnamed_pages = {
+        0: {
+            "uid": "l-1",
+            "name": "Net",
+            "to": 1,
+            "total": 2,
+            "rulebase": [{"type": "access-section", "from": 1, "to": 1, "rulebase": [{"uid": "r-u1", "name": "U1"}]}],
+        },
+        1: {
+            "uid": "l-1",
+            "name": "Net",
+            "to": 2,
+            "total": 2,
+            "rulebase": [{"type": "access-section", "from": 2, "to": 2, "rulebase": [{"uid": "r-u2", "name": "U2"}]}],
+        },
+    }
+    res_distinct = await fetch_paged_rulebase(
+        PagerFakeApi(distinct_unnamed_pages),
+        "mds1",
+        "Corp",
+        rulebase_type="access",
+        layer_uid="l-1",
+        limit=1,
+    )
+    assert len(res_distinct.sections) == 2
+    assert res_distinct.sections[0].rule_uids == ["r-u1"]
+    assert res_distinct.sections[1].rule_uids == ["r-u2"]
