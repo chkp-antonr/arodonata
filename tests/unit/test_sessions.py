@@ -2708,16 +2708,13 @@ async def test_standalone_sms_login_omits_domain_for_smc_user_and_legacy_smc_uid
     """Standalone SMS logins omit `'domain'` for `'SMC User'` and legacy `smc:` rows while MDS domains keep `'domain'`."""
     from arodonata.adapters.checkpoint.session_credentials import build_login_payload
     from arodonata.core.context import SMC_USER_DOMAIN
+    from arodonata.core.domain_target import Cma, GlobalDomain, SmsLocal, SystemData
 
     auth = AuthContext(api_key="test-key", user_id="svc")
-    assert "domain" not in build_login_payload(session_timeout=600, auth=auth, dom_key=SMC_USER_DOMAIN)
-    assert "domain" not in build_login_payload(
-        session_timeout=600,
-        auth=auth,
-        dom_key="smsNP82",
-        omit_domain=True,
-    )
-    assert build_login_payload(session_timeout=600, auth=auth, dom_key="Corp")["domain"] == "Corp"
+    assert "domain" not in build_login_payload(session_timeout=600, auth=auth, target=SystemData())
+    assert "domain" not in build_login_payload(session_timeout=600, auth=auth, target=SmsLocal())
+    assert build_login_payload(session_timeout=600, auth=auth, target=GlobalDomain())["domain"] == "Global"
+    assert build_login_payload(session_timeout=600, auth=auth, target=Cma("Corp"))["domain"] == "Corp"
 
     server = FakeCheckpointServer()
     rig = FakeTimeRig()
@@ -2752,5 +2749,114 @@ async def test_standalone_sms_login_omits_domain_for_smc_user_and_legacy_smc_uid
         assert res_corp.success is True
         login_calls = [c for c in server.calls if c["command"] == "login"]
         assert login_calls[-1]["payload"].get("domain") == "Corp"
+    finally:
+        await client.close()
+
+
+@pytest.mark.spec("SCN-SESS-026-1")
+async def test_mds_customer_domain_named_smc_user_logs_in_with_domain(tmp_path: Path) -> None:
+    """SCN-SESS-026-1: MDS with a cached server-issued `"SMC User"` CMA includes `"domain": "SMC User"`."""
+    from arodonata.core.context import SMC_USER_DOMAIN
+
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    await client.initialize(run_startup_cleanup=False)
+    try:
+        await client.cache.upsert_domains(
+            [
+                DomainInfo(
+                    id="mds1:SMC User",
+                    mgmt_name="mds1",
+                    uid="uid-mds-customer-smc-user",
+                    name=SMC_USER_DOMAIN,
+                    domain_type="domain",
+                    active_ip="10.0.0.1",
+                    active_mds_ip="10.0.0.1",
+                )
+            ]
+        )
+        res = await client.api_call("mds1", "show-hosts", domain=SMC_USER_DOMAIN)
+        assert res.success is True
+        login_calls = [c for c in server.calls if c["command"] == "login"]
+        assert login_calls[-1]["payload"].get("domain") == SMC_USER_DOMAIN
+    finally:
+        await client.close()
+
+
+@pytest.mark.spec("SCN-SESS-026-2")
+async def test_cold_cache_keeps_standalone_domainless_login_for_smc_user(tmp_path: Path) -> None:
+    """SCN-SESS-026-2: With no cached domains, login for `SMC_USER_DOMAIN` omits `"domain"`."""
+    from arodonata.core.context import SMC_USER_DOMAIN
+
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    await client.initialize(run_startup_cleanup=False)
+    try:
+        assert await client.cache.get_domains("mds1", include_global=True) == []
+        res = await client.api_call("mds1", "show-hosts", domain=SMC_USER_DOMAIN)
+        assert res.success is True
+        login_calls = [c for c in server.calls if c["command"] == "login"]
+        assert "domain" not in login_calls[-1]["payload"]
+    finally:
+        await client.close()
+
+
+@pytest.mark.spec("SCN-SESS-026-4")
+async def test_global_system_and_cma_routing_unchanged_on_mds(tmp_path: Path) -> None:
+    """SCN-SESS-026-4: MDS routes System Data without domain, Global to active Global MDS, and CMA by name."""
+    from arodonata.core.context import SYSTEM_DOMAIN_KEY
+
+    server = FakeCheckpointServer()
+    server.domains = [{"uid": "uid-corp", "name": "Corp", "domain-type": "domain"}]
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    await client.initialize(run_startup_cleanup=False)
+    try:
+        await client.cache.upsert_domains(
+            [
+                DomainInfo(
+                    id="mds1:Global",
+                    mgmt_name="mds1",
+                    uid="global:mds1",
+                    name="Global",
+                    domain_type="global",
+                    is_global=True,
+                    active_ip="10.0.0.2",
+                    active_mds_ip="10.0.0.2",
+                ),
+                DomainInfo(
+                    id="mds1:Corp",
+                    mgmt_name="mds1",
+                    uid="uid-corp",
+                    name="Corp",
+                    domain_type="domain",
+                    active_ip="10.0.0.3",
+                    active_mds_ip="10.0.0.1",
+                ),
+            ]
+        )
+
+        # System context omits "domain"
+        res_sys = await client.api_call("mds1", "show-domains", domain=SYSTEM_DOMAIN_KEY)
+        assert res_sys.success is True
+        sys_login = [c for c in server.calls if c["command"] == "login"][-1]
+        assert "domain" not in sys_login["payload"]
+        assert sys_login["host"] == "10.0.0.1"
+
+        # Global routes to Global MDS active_ip with "domain": "Global"
+        res_global = await client.api_call("mds1", "show-hosts", domain="Global")
+        assert res_global.success is True
+        glob_login = [c for c in server.calls if c["command"] == "login"][-1]
+        assert glob_login["payload"].get("domain") == "Global"
+        assert glob_login["host"] == "10.0.0.2"
+
+        # Regular CMA sends its own domain name and routes to its active CMA IP
+        res_cma = await client.api_call("mds1", "show-hosts", domain="Corp")
+        assert res_cma.success is True
+        cma_login = [c for c in server.calls if c["command"] == "login"][-1]
+        assert cma_login["payload"].get("domain") == "Corp"
+        assert cma_login["host"] == "10.0.0.3"
     finally:
         await client.close()

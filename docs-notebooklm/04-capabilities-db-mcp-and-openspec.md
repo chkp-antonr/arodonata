@@ -2547,6 +2547,32 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 - **THEN** `DatabaseManager.close()` SHALL remove its registered SQLite `connect` listener cleanly without disturbing sibling listeners
 - **AND** `_cp_object_to_row()` SHALL populate canonical Check Point `raw_data` keys so all application-site and metadata fields survive cache round-trips
 
+### Requirement: Lossless and Idempotent Store/Load for All Cached Model Types
+
+**ID**: REQ-CACHE-031\
+**Intent**: Guarantee that no caller-settable field of a cached model is dropped or altered by persistence, for any value and for models constructed without `raw_data`.\
+**Non-goals**: Changing table schemas, the documented defaulting of `original_domain` to `domain_name`, or naive-UTC timestamp normalization.
+
+For `DomainInfo`, `CPObject`, `CPService`, `Asset`, `GatewayTopologyEntry`, topology annotations and exclusions, and every cached rulebase entry type, storing a model through `CachePort` and loading it back SHALL return a model equal to the original on all caller-settable fields. Storing the loaded model again SHALL produce an identical stored row.
+
+#### Scenario: SCN-CACHE-031-1 — Arbitrary CPObject built without raw_data survives store and load
+
+- **GIVEN** any valid `CPObject` constructed directly with `raw_data={}` and arbitrary `description`, `groups`, `tags`, `members`, and `application-site` fields
+- **WHEN** it is stored and loaded back
+- **THEN** every caller-settable field SHALL equal the original value
+
+#### Scenario: SCN-CACHE-031-2 — Store/load is idempotent for every cached model type
+
+- **GIVEN** any valid instance of each cached model type
+- **WHEN** it is stored, loaded, and stored again
+- **THEN** the second stored row SHALL be identical to the first
+
+#### Scenario: SCN-CACHE-031-3 — Limit equals truncation of the unlimited result under an overlay
+
+- **GIVEN** a cache holding objects, services, and assets and an active `WriteSession` overlay with pending adds, edits, and deletes
+- **WHEN** a query runs with `limit=n` and again with no limit using the same filters
+- **THEN** the limited result SHALL equal the first `n` items of the unlimited result
+
 
 ---
 
@@ -4653,6 +4679,34 @@ CPCRUD SHALL enforce `strict_name` and explicit traffic fields on rule matching 
 - **WHEN** `TemplateValidator`, `compute_plan()`, or `checkpoint_ops_schema.json` validates the template
 - **THEN** bucket exclusivity SHALL run uniformly before target expansion and `checkpoint_ops_schema.json` SHALL share `#/definitions/RuleListCell` and accept valid `GroupOperation` flags
 
+### Requirement: Write-Session Lifecycle Invariants Under Arbitrary Operation Sequences
+
+**ID**: REQ-CPCRUD-032\
+**Intent**: Guarantee that lock release and discard reporting hold for every interleaving of mutations, publishes, discards, and API failures, not only for the sequences covered by example tests.\
+**Non-goals**: Changing publish/discard semantics (`REQ-CPCRUD-031`) or concurrent multi-session behavior.
+
+For any sequence of CPCRUD add, set, delete, publish, and discard steps with API failures injected at any step, a finished `CPCRUDService` run SHALL leave no object lock held by its session, SHALL report `discarded=True` only when the server session was discarded, and SHALL report `published=True` only when the server session was published.
+
+#### Scenario: SCN-CPCRUD-032-1 — No lock outlives a finished run
+
+- **GIVEN** an arbitrary sequence of CPCRUD steps executed against a stateful Check Point test double
+- **WHEN** each run finishes by publish, discard, or failure
+- **THEN** the server SHALL hold no object lock owned by that run's session
+
+#### Scenario: SCN-CPCRUD-032-2 — Reported discard and publish flags match server state
+
+- **GIVEN** an arbitrary sequence of CPCRUD steps with a `discard` or `publish` call made to fail at an arbitrary point
+- **WHEN** the run finishes
+- **THEN** `discarded` SHALL be `True` only if the server session state is discarded
+- **AND** `published` SHALL be `True` only if the server session state is published
+
+#### Scenario: SCN-CPCRUD-032-3 — Failed discard is reported once and visibly
+
+- **GIVEN** a run whose only `discard` attempt fails
+- **WHEN** the run finishes
+- **THEN** exactly one `discard` call SHALL have been sent for that session
+- **AND** the run result SHALL contain a discard-failure warning free of session identifiers
+
 
 ---
 
@@ -4871,6 +4925,34 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 - **WHEN** SSH connections open, verify host keys, retry, or close concurrently
 - **THEN** `close()` SHALL synchronize with connect locks via `_closed`, failed retry entries SHALL be evicted from the pool, and `asyncssh.HostKeyNotVerifiable` or key-extraction errors SHALL raise `ServerIdentityError` or `TrustStoreError` fail-closed
 - **AND** `known_hosts` and TOFU lock paths SHALL reject symlinks (`O_NOFOLLOW`), unsafe ownership, and group/world-writable permissions (`0o700` dirs / `0o600` lock files)
+
+### Requirement: Allow-List Validation of Virtual System Names and Scope Tokens
+
+**ID**: REQ-GWEXEC-009\
+**Intent**: Make shell safety of Virtual System names a positive guarantee that holds for every possible input rather than a list of known-bad characters.\
+**Non-goals**: Changing quoting of validated values in generated scripts (`REQ-GWEXEC-008`) or the handling of numeric VSIDs.
+
+`vs_name` and string `vs_scope` items passed to `collect_gateway_commands()`, `run_gateway_script()`, and gateway topology collection SHALL be accepted only when they consist of ASCII letters, digits, `_`, `.`, and `-`, are 1–64 characters long, and do not start with `-`. Any other value SHALL raise `ValidationError` before a script is compiled or a transport is contacted.
+
+#### Scenario: SCN-GWEXEC-009-1 — Names outside the allow-list are rejected before execution
+
+- **GIVEN** a `vs_name` or `vs_scope` item containing `#`, `%`, `=`, a non-ASCII character, or a leading `-`
+- **WHEN** a gateway command bundle or ad-hoc script is requested
+- **THEN** `ValidationError` SHALL be raised naming the offending value
+- **AND** no SSH or CPRID transport call SHALL be made
+
+#### Scenario: SCN-GWEXEC-009-2 — Every accepted name appears in the script only as inert data
+
+- **GIVEN** any string accepted by Virtual System name validation
+- **WHEN** a gateway script is compiled with it
+- **THEN** the compiled script SHALL parse without syntax errors under `bash -n`
+- **AND** shell tokenization of the script SHALL yield the name only as a complete word or inside a quoted string
+
+#### Scenario: SCN-GWEXEC-009-3 — Conventional Virtual System names remain accepted
+
+- **GIVEN** names such as `VS_1`, `vs-edge-01`, `DMZ.vsx`, and `VS0`
+- **WHEN** they are validated
+- **THEN** each SHALL be accepted unchanged apart from surrounding whitespace removal
 
 
 ---
@@ -6480,6 +6562,243 @@ Live read-write suites (`b2` and `b4`) SHALL verify IPv6 and dual-stack CPCRUD (
 - **THEN** it SHALL return `generic_err_object_not_found` (HTTP `404`), matching `to-session` domain-binding guards
 - **AND** `openspec/specs/integration-testing-and-examples/spec.md`, `README.md`, and `docs/development/testing.md` SHALL reflect `b1..b8`, `int-8`, `int-inventory`, `int-ro`, and `int-smoke-rw`
 
+### Requirement: Schema-Gated Replay Mock Requests
+
+**ID**: REQ-ITEST-036\
+**Intent**: Make `FileReplayApiMock` reject the same malformed requests a real Check Point Management API server rejects, so request-contract drift fails in the zero-network unit gate.\
+**Non-goals**: Validating response shapes or server-mode behavior such as standalone SMS (owned by the separate server-profiles change).
+
+`FileReplayApiMock` SHALL validate every request against the bundled versioned Check Point API schema for its configured API version before dispatch and SHALL return a failed `ApiCallResult` without mutating state when the request is schema-invalid. Commands outside the schema SHALL be served only when listed in the published mock-extension registry. `show-api-versions` SHALL report the configured API version.
+
+#### Scenario: SCN-ITEST-036-1 — Unknown request parameter is rejected like a live server
+
+- **GIVEN** a `FileReplayApiMock` with default settings and an authenticated session
+- **WHEN** `show-sessions` is called with a `from` parameter
+- **THEN** the result SHALL have `success=False`, HTTP status `400`, and a message containing `Unrecognized parameter [from]`
+- **AND** the mock's session and domain state SHALL be unchanged
+
+#### Scenario: SCN-ITEST-036-2 — Missing required selector or credential is rejected
+
+- **GIVEN** a `FileReplayApiMock` with default settings
+- **WHEN** `login` is called without `password` or `api-key`, or `show-global-domain` is called without `uid` or `name`
+- **THEN** each call SHALL return `success=False` with HTTP status `400`
+- **AND** no session identifier SHALL be issued for the rejected `login`
+
+#### Scenario: SCN-ITEST-036-3 — Commands outside the schema require a registry entry
+
+- **GIVEN** a command name that is absent from the Check Point API schema
+- **WHEN** it is sent to `FileReplayApiMock`
+- **THEN** it SHALL be served only if the mock-extension registry lists it with a justification
+- **AND** an unlisted command SHALL return `generic_err_command_not_recognized`
+
+#### Scenario: SCN-ITEST-036-4 — Reported API version matches the validated version
+
+- **GIVEN** a `FileReplayApiMock` constructed with `api_version="v1.9"`
+- **WHEN** `show-api-versions` is called and a `v2.2`-only field is sent on a later request
+- **THEN** `current-version` SHALL be `1.9`
+- **AND** the later request SHALL be rejected as unsupported in that version
+
+#### Scenario: SCN-ITEST-036-5 — Lenient mode preserves legacy behavior for one release
+
+- **GIVEN** a `FileReplayApiMock` constructed with `enforce_api_contract=False`
+- **WHEN** a schema-invalid request is sent
+- **THEN** the mock SHALL dispatch it as before this change
+- **AND** construction SHALL emit a `DeprecationWarning` naming the removal release
+
+### Requirement: Contract-Checking Wrapper for Custom ApiPort Test Doubles
+
+**ID**: REQ-ITEST-037\
+**Intent**: Extend request-contract validation to hand-written `ApiPort` doubles, which carry most SDK-to-API traffic in the unit suite, and stop new unchecked doubles from appearing.\
+**Non-goals**: Rewriting every existing double in one change; grandfathered doubles are tracked by the baseline.
+
+`arodonata.testing` SHALL provide a wrapper that validates every `api_call` and `api_query` request passed to any wrapped `ApiPort` against the versioned schema, records each violation, and fails the owning test at teardown when violations exist. A repository gate SHALL fail when a test module defines an unwrapped `ApiPort` double that is not in the shrink-only baseline, or when the baseline lists a module that no longer needs it.
+
+#### Scenario: SCN-ITEST-037-1 — Violation fails the test even when the SDK swallows the error
+
+- **GIVEN** a hand-written `ApiPort` double wrapped by the contract-checking wrapper
+- **WHEN** SDK code under test sends a schema-invalid request and catches the resulting error
+- **THEN** the violation SHALL be recorded with command, field, issue code, and API version
+- **AND** the test SHALL fail at teardown listing every recorded violation
+
+#### Scenario: SCN-ITEST-037-2 — Valid traffic passes through unchanged
+
+- **GIVEN** a wrapped `ApiPort` double returning canned results
+- **WHEN** the SDK sends only schema-valid requests
+- **THEN** each call SHALL reach the double with identical arguments and return its result unchanged
+- **AND** no violation SHALL be recorded
+
+#### Scenario: SCN-ITEST-037-3 — New unwrapped double fails the repository gate
+
+- **GIVEN** a new test module defining a class with an `api_call` coroutine that is not wrapped and not in the baseline
+- **WHEN** the contract-double gate runs
+- **THEN** it SHALL exit non-zero naming the module
+
+#### Scenario: SCN-ITEST-037-4 — Baseline can only shrink
+
+- **GIVEN** a baseline entry for a module whose doubles are now wrapped or removed
+- **WHEN** the contract-double gate runs
+- **THEN** it SHALL exit non-zero until the stale entry is deleted from the baseline
+
+### Requirement: Session-Identifier Leak Guard for the Unit Suite
+
+**ID**: REQ-ITEST-038\
+**Intent**: Turn the rule that session identifiers never appear in logs, errors, or reports into a check applied to every unit test instead of to selected call sites.\
+**Non-goals**: Scanning live integration runs, whose identifiers are not known in advance.
+
+The unit test gate SHALL fail any test during which a session identifier issued by `FileReplayApiMock` appears in captured log output. A test SHALL be exempt only through an explicit marker carrying a reason. `redact_sid()` SHALL remove every supplied known identifier from arbitrary text, and SDK results and errors produced under `persist_sid_cache=True` and `False` SHALL be equally free of identifiers.
+
+#### Scenario: SCN-ITEST-038-1 — Logged mock session identifier fails the test
+
+- **GIVEN** a unit test that causes SDK code to log a session identifier issued by `FileReplayApiMock`
+- **WHEN** the test finishes
+- **THEN** the test SHALL be reported as failed with the offending log record identified
+
+#### Scenario: SCN-ITEST-038-2 — Exemption requires an explicit reason
+
+- **GIVEN** a test that must handle raw identifiers and carries the exemption marker
+- **WHEN** the marker has no reason text
+- **THEN** test collection SHALL fail
+
+#### Scenario: SCN-ITEST-038-3 — Redaction removes every known identifier from arbitrary text
+
+- **GIVEN** arbitrary text with any number of known session identifiers embedded at arbitrary positions
+- **WHEN** `redact_sid(text, known_sids)` is applied
+- **THEN** no known identifier SHALL remain as a substring of the result
+
+#### Scenario: SCN-ITEST-038-4 — Persisted and in-memory SID modes behave identically
+
+- **GIVEN** the same sequence of read, failed-credential, and cleanup operations run with `persist_sid_cache=True` and with `persist_sid_cache=False`
+- **WHEN** results, raised error types, and rendered error messages are compared
+- **THEN** they SHALL be equal between the two modes
+- **AND** neither mode SHALL expose a session identifier
+
+### Requirement: Deterministic and Reproducible Property-Based Tests
+
+**ID**: REQ-ITEST-039\
+**Intent**: Keep generated-input tests compatible with a mandatory zero-network gate that must not flake.\
+**Non-goals**: Long randomized soak runs, which stay opt-in.
+
+Property-based tests SHALL run as part of the default unit gate with a fixed derivation of inputs in CI, SHALL require no network, and SHALL print on failure the minimal failing input together with a way to replay it. A separate opt-in profile SHALL run a larger number of randomized inputs.
+
+#### Scenario: SCN-ITEST-039-1 — CI runs are deterministic
+
+- **GIVEN** the unit gate running in CI on an unchanged commit
+- **WHEN** it is executed twice
+- **THEN** the property-based tests SHALL generate the same inputs and produce the same outcome
+
+#### Scenario: SCN-ITEST-039-2 — Failure output is replayable
+
+- **GIVEN** a property-based test that fails
+- **WHEN** the failure is reported
+- **THEN** the report SHALL contain the minimal failing input and a replay instruction
+
+#### Scenario: SCN-ITEST-039-3 — Thorough profile is opt-in
+
+- **GIVEN** the documented thorough profile selected through its environment variable
+- **WHEN** the property-based tests run
+- **THEN** they SHALL execute at least ten times the default number of inputs per property
+
+### Requirement: Replay Mock Server-Kind Profiles Including Standalone SMS
+
+**ID**: REQ-ITEST-040\
+**Intent**: Let the zero-network gate exercise the SDK against a standalone Security Management Server, whose behavior differs from an MDSM in ways that have caused live-only defects.\
+**Non-goals**: Emulating SmartCenter high availability or Smart-1 Cloud.
+
+`FileReplayApiMock` SHALL accept a server profile selecting a multi-domain or standalone server kind, with the multi-domain kind as default and unchanged in behavior. Under the standalone kind the mock SHALL expose one local policy database, SHALL reject `login` carrying `domain`, SHALL answer `show-domains` as configured (empty list or command-not-found), and SHALL NOT recognize `show-global-domain` or `show-mdss`.
+
+#### Scenario: SCN-ITEST-040-1 — Standalone profile rejects domain on login
+
+- **GIVEN** a `FileReplayApiMock` with the standalone SMS profile
+- **WHEN** `login` is sent with a `domain` field and again without one
+- **THEN** the first call SHALL fail without issuing a session identifier
+- **AND** the second call SHALL succeed
+
+#### Scenario: SCN-ITEST-040-2 — Standalone profile has no multi-domain commands
+
+- **GIVEN** a `FileReplayApiMock` with the standalone SMS profile
+- **WHEN** `show-global-domain` or `show-mdss` is sent
+- **THEN** each SHALL return a command-not-recognized error
+
+#### Scenario: SCN-ITEST-040-3 — SDK cold start succeeds against a standalone server
+
+- **GIVEN** an `ArodonataClient` with an empty cache connected to the standalone SMS profile, for both configured `show-domains` behaviors
+- **WHEN** domains are discovered and an object is read
+- **THEN** discovery SHALL return the single synthesized `SMC User` domain
+- **AND** the mock's call log SHALL contain no `show-global-domain` call and no `login` carrying `domain`
+
+#### Scenario: SCN-ITEST-040-4 — Default profile preserves existing behavior
+
+- **GIVEN** a `FileReplayApiMock` constructed without a profile
+- **WHEN** the existing replay test suite runs
+- **THEN** every test SHALL pass without modification
+
+### Requirement: Replay Mock API-Version and Quirk Profiles with a Journey Matrix
+
+**ID**: REQ-ITEST-041\
+**Intent**: Turn documented version-specific and release-specific server behaviors into selectable mock behavior so each is exercised by tests rather than described in prose.\
+**Non-goals**: Emulating every Check Point release; only quirks recorded in the external-assumption registry are modeled.
+
+A server profile SHALL carry the Management API version and a set of named quirks, each changing one documented server behavior. `arodonata.testing` SHALL ship named profiles for a server without universal `show-objects` and for R82-style `show-changes` payloads. The core SDK journeys SHALL pass against every shipped profile.
+
+#### Scenario: SCN-ITEST-041-1 — Server without universal show-objects triggers type-scoped fallback
+
+- **GIVEN** a profile whose quirks disable universal `show-objects`
+- **WHEN** a CPCRUD cold-cache lookup resolves a host and a service
+- **THEN** `show-objects` SHALL return a command-not-recognized error
+- **AND** the lookup SHALL succeed through type-scoped commands
+
+#### Scenario: SCN-ITEST-041-2 — R82-style wrapped show-changes is parsed
+
+- **GIVEN** a profile whose quirks wrap changed objects in `new-object` / `old-object` without an `operations` level
+- **WHEN** a change report is collected over a published session
+- **THEN** the report SHALL list the same added, modified, and deleted objects as under the default profile
+
+#### Scenario: SCN-ITEST-041-3 — Journey matrix covers every shipped profile
+
+- **GIVEN** the set of named profiles shipped by `arodonata.testing`
+- **WHEN** the profile-matrix suite runs
+- **THEN** cold start, object read, CPCRUD write with publish, and change-report journeys SHALL each run once per profile
+- **AND** a profile added without matrix coverage SHALL fail the suite
+
+### Requirement: External-Assumption Registry and Repository Gate
+
+**ID**: REQ-ITEST-042\
+**Intent**: Make every belief about live Check Point behavior that a change relies on explicit, classified by how it was verified, and checkable by tooling.\
+**Non-goals**: Proving assumptions automatically; the gate checks that evidence exists and resolves, not that the server behaves as stated.
+
+The repository SHALL keep a registry of external assumptions, each with a unique ID, a statement, a status of `schema-verified`, `live-verified`, or `unverified`, and evidence. A repository gate SHALL fail when evidence does not resolve, when an active change relies on an `unverified` assumption without a task naming it, when a change design lacks the assumptions section, or when a mock profile quirk cites no registry entry.
+
+#### Scenario: SCN-ITEST-042-1 — Schema evidence must resolve against the bundled API schema
+
+- **GIVEN** a registry entry with status `schema-verified` citing a command and field
+- **WHEN** the gate runs and the bundled schema does not support the cited claim for the cited versions
+- **THEN** the gate SHALL exit non-zero naming the entry
+
+#### Scenario: SCN-ITEST-042-2 — Live evidence must name an existing integration test
+
+- **GIVEN** a registry entry with status `live-verified`
+- **WHEN** its evidence names a test that does not exist under `tests/integration/`
+- **THEN** the gate SHALL exit non-zero naming the entry
+
+#### Scenario: SCN-ITEST-042-3 — Unverified assumption in an active change needs a verifying task
+
+- **GIVEN** an active change whose design lists an assumption with status `unverified`
+- **WHEN** no task in that change names the assumption ID
+- **THEN** the gate SHALL exit non-zero naming the change and the assumption
+
+#### Scenario: SCN-ITEST-042-4 — Design without the assumptions section is rejected
+
+- **GIVEN** an active change containing a design document without an `External Assumptions` section
+- **WHEN** the gate runs
+- **THEN** the gate SHALL exit non-zero
+- **AND** a section stating that the change relies on no external behavior SHALL be accepted
+
+#### Scenario: SCN-ITEST-042-5 — Every mock quirk cites a registry entry
+
+- **GIVEN** the named quirks available to server profiles
+- **WHEN** a quirk exists that no registry entry references
+- **THEN** the gate SHALL exit non-zero naming the quirk
+
 
 ---
 
@@ -7935,7 +8254,7 @@ When `persist_sid_cache=False`, invalid-credential eviction, MDS topology SID lo
 **Intent**: Ensure standalone Check Point Security Management Servers (SMS) synthesize the canonical `"SMC User"` domain without invoking MDS-only `show-global-domain` and authenticate without sending an unsupported `"domain"` payload field.\
 **Non-goals**: Altering multi-domain MDS `"domain"` login routing (`REQ-SESS-001`) or MDS `Global` domain synthesis (`REQ-SESS-023`).
 
-When `show-domains` returns an empty object list or an unsupported-command error on a standalone SmartCenter (SMS), `DomainService` SHALL synthesize a single `DomainInfo` row named `SMC_USER_DOMAIN` (`"SMC User"`) with `uid=f"smc:{mgmt_name}"` and skip `show-global-domain`; `LoginCoordinator` and `build_login_payload()` SHALL omit `"domain"` from `login` payloads for `SYSTEM_DOMAIN_KEY`, `SMC_USER_DOMAIN`, and legacy cached domains whose `uid` starts with `"smc:"`.
+When `show-domains` returns an empty object list or an unsupported-command error on a standalone SmartCenter (SMS), `DomainService` SHALL synthesize a single `DomainInfo` row named `SMC_USER_DOMAIN` (`"SMC User"`) with `uid=f"smc:{mgmt_name}"` and skip `show-global-domain`; `login` payloads SHALL omit `"domain"` for `SYSTEM_DOMAIN_KEY`, for that synthesized domain (including legacy cached `uid` `"smc:"` rows), and for `SMC_USER_DOMAIN` when the server has no cached domains.
 
 #### Scenario: SCN-SESS-025-1 — Standalone SMS synthesizes SMC User domain and skips show-global-domain
 
@@ -7949,6 +8268,39 @@ When `show-domains` returns an empty object list or an unsupported-command error
 - **GIVEN** a standalone SmartCenter login targeting `SMC_USER_DOMAIN` (`"SMC User"`) or a legacy cached `DomainInfo` with `uid="smc:<mgmt>"`, compared against a regular MDS customer domain (e.g., `"Corp"`)
 - **WHEN** `build_login_payload()` and `LoginCoordinator` execute Web API `login`
 - **THEN** the `login` payload SHALL omit `"domain"` for `"SMC User"` and legacy `smc:` rows while preserving `"domain": "Corp"` for regular MDS domains
+
+### Requirement: Domain-Target Classification by Server Kind
+
+**ID**: REQ-SESS-026\
+**Intent**: Make routing decisions depend on what a domain is on the server it belongs to, not on its name alone, so a customer domain whose name equals a reserved label is still handled as a customer domain.\
+**Non-goals**: Changing public `domain` parameters, `DomainInfo` fields, cache keys, or Global-domain routing (`REQ-SESS-001`, `REQ-SESS-023`).
+
+Every session and routing decision SHALL treat a domain as exactly one of: system context, Global domain, customer domain, or standalone local database. A domain SHALL be the standalone local database only when the server's cached domains contain the synthesized standalone row, or when no domains are cached and the name is `SMC_USER_DOMAIN`. On a server with discovered customer domains, a domain named `SMC User` SHALL be a customer domain.
+
+#### Scenario: SCN-SESS-026-1 — Customer domain named SMC User on an MDS logs in with its domain
+
+- **GIVEN** a multi-domain server whose discovered domains include a customer domain named `SMC User` with a server-issued `uid`
+- **WHEN** a session is opened for that domain
+- **THEN** the `login` payload SHALL contain `"domain": "SMC User"`
+
+#### Scenario: SCN-SESS-026-2 — Cold cache keeps the standalone default for SMC User
+
+- **GIVEN** a server with no cached domains
+- **WHEN** a session is opened for `SMC_USER_DOMAIN`
+- **THEN** the `login` payload SHALL omit `"domain"`
+
+#### Scenario: SCN-SESS-026-3 — Discovery and login agree on server kind
+
+- **GIVEN** a server whose discovery synthesized the standalone domain
+- **WHEN** domains are listed and sessions are opened for `None`, `"System Data"`, and `"SMC User"`
+- **THEN** no `login` SHALL carry `"domain"`
+- **AND** no `show-global-domain` call SHALL be made
+
+#### Scenario: SCN-SESS-026-4 — Global and system targets are unchanged on an MDS
+
+- **GIVEN** a multi-domain server with a discovered Global domain
+- **WHEN** sessions are opened for `"Global"`, `"System Data"`, and a regular customer domain
+- **THEN** `login` SHALL carry `"domain": "Global"` routed to the server reported by `show-global-domain`, no `domain` for the system context, and the customer domain name respectively
 
 
 ---

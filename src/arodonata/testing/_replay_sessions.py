@@ -15,6 +15,7 @@ from ._emulator_changes import (
     parse_checkpoint_date_ms,
 )
 from ._emulator_models import PublishedDelta, SidBinding, WorkSession, cp_error, cp_ok
+from .profiles import ServerKind, ServerQuirk, wrap_r82_show_changes_entries
 
 if TYPE_CHECKING:
     from .replay_mock import FileReplayApiMock
@@ -28,13 +29,15 @@ def handle_login(
     dom_name: str,
 ) -> ApiCallResult:
     """Create or resume a stateful mock session and bind a fresh `sid`."""
-    login_dom = mock._normalize_domain(req.get("domain") or dom_name)
+    if mock.profile.kind == ServerKind.SMS:
+        if req.get("domain") is not None:
+            msg = "Standalone SMS login does not accept a 'domain' parameter."
+            return cp_error("generic_err_invalid_parameter", msg, status_code=400)
+        login_dom = mock.profile.backing_domain
+    else:
+        login_dom = mock._normalize_domain(req.get("domain") or dom_name)
     if login_dom != "System Data" and login_dom not in mock._domain_data:
-        return cp_error(
-            "generic_err_object_not_found",
-            f"Domain [{login_dom}] not found in dataset",
-            status_code=404,
-        )
+        return cp_error("generic_err_object_not_found", f"Domain [{login_dom}] not found in dataset", status_code=404)
     mock._sid_seq += 1
     new_sid = f"mock-sid-{login_dom}-{mock._sid_seq}"
     sid_ref = f"sid#{mock._sid_seq:04d}"
@@ -457,6 +460,8 @@ def handle_show_changes(
                 continue
             change_entries.append(copy.deepcopy(p_delta.changes))
 
+    if ServerQuirk.WRAPPED_SHOW_CHANGES in mock.profile.quirks:
+        change_entries = wrap_r82_show_changes_entries(change_entries)
     tid = mock._next_task_id()
     task_obj = build_show_changes_task(tid, change_entries)
     mock._tasks[tid] = task_obj

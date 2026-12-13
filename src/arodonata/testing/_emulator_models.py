@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from arodonata.api_reference.engine import DEFAULT_API_VERSION
 from arodonata.core.errors import REDACTED_PLACEHOLDER, is_sensitive_key, redact_sid, sanitize_mapping
 from arodonata.core.models.common import ApiCallResult
 from arodonata.core.models.sentinels import (
@@ -351,6 +352,8 @@ class ReplayStateSnapshot:
     allow_repository_script: bool = True
     manage_repository_scripts: str = "write"
     encode_repository_script_body_base64: bool = False
+    api_version: str = DEFAULT_API_VERSION
+    enforce_api_contract: bool = True
     bundle_overrides: dict[str, str] = field(default_factory=dict)
     sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = field(default_factory=dict)
 

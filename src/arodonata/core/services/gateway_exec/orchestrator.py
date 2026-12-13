@@ -1086,7 +1086,7 @@ class GatewayExecutionService:
             )
         if wrap_vs_context:
             for t in targets:
-                if t.vs_name and t.vs_name.strip():
+                if t.vs_name is not None:
                     validate_vs_token(t.vs_name, label="vs_name")
 
         cprid_sessions: dict[tuple[str, str], tuple[str, str]] = {}

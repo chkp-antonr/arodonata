@@ -172,7 +172,18 @@ case "$mode" in
     exit 0
     ;;
   unit)
-    exec uv run pytest -v tests/unit "$@"
+    has_path=0
+    for arg in "$@"; do
+      if [[ "$arg" != -* && ( -e "$arg" || "$arg" == tests/* ) ]]; then
+        has_path=1
+        break
+      fi
+    done
+    if [[ "$has_path" -eq 1 ]]; then
+      exec uv run pytest -v "$@"
+    else
+      exec uv run pytest -v tests/unit tests/property "$@"
+    fi
     ;;
   cov)
     uv run pytest --cov --cov-report=json "$@" || exit $?
@@ -225,8 +236,8 @@ case "$mode" in
     print_invalid_usage "Unknown option: $mode"
     ;;
   -*)
-    # Bare flags: "./pytest.sh -k foo" -> unit with those flags
-    exec uv run pytest -v tests/unit "${args[@]}"
+    # Bare flags: "./pytest.sh -k foo" -> unit + property with those flags
+    exec uv run pytest -v tests/unit tests/property "${args[@]}"
     ;;
   *)
     print_invalid_usage "Unknown mode: $mode"

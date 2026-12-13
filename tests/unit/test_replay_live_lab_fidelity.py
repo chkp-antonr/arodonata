@@ -83,7 +83,7 @@ async def test_scn_itest_028_2_realistic_cli_and_show_global_domain_selector() -
     bad_global = await api_mock.api_call("mds", "show-global-domain", {})
     assert not bad_global.success
     assert bad_global.status_code == 400
-    assert bad_global.error_code == "err_validation_failed"
+    assert bad_global.error_code == "generic_err_missing_required_parameters"
 
     ok_global = await api_mock.api_call("mds", "show-global-domain", {"name": "Global", "details-level": "full"})
     assert ok_global.success

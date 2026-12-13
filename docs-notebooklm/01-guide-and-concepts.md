@@ -1376,6 +1376,7 @@ sequenceDiagram
 
 ## 4. MDSM Discovery, Failover & Login Throttling Recovery
 
+- **Typed Target Classification (`core/domain_target.py`)**: `DomainService`, `_domain_discovery`, `LoginCoordinator`, `session_credentials`, `target_resolver`, and `AMgmtClient` share a single algebraic classifier (`DomainTarget = SystemData | GlobalDomain | Cma | SmsLocal` plus `ServerKind`) rather than comparing domain strings against reserved literals inline. `classify_domain_info()` and `classify_domain_key()` classify each login/routing boundary once using discovered `DomainInfo` rows (`uid="smc:<mgmt>"` -> `SmsLocal`, server-issued `"SMC User"` on MDS -> `Cma("SMC User")`, cold cache `"SMC User"` -> `SmsLocal`), while SQLite/PostgreSQL SID-cache, login-lock, and sync-state storage keys remain normalized string keys (`normalize_domain_key`) for zero-migration backward compatibility.
 - **Domain & Active CMA Failover**: `DomainService` caches `show-domains` (falling back to `details-level="standard"` if RBAC rejects `full` while preserving cached CMA IPs) with a `1h` TTL (`domain_list_ttl`). If a read-only call hits a stale standby CMA IP, `LoginCoordinator` clears cached SIDs and re-resolves active CMA IPs via `DomainService` / `show-global-domain`. Coalesced background keepalive sweeps (`RateLimiter.run_coalesced_keepalive`) keep long-lived sessions valid and evict expired SIDs immediately (`"object not found"` / revision reverts).
 - **Login Throttling Recovery (`LoginGate`)**: Check Point R81.20 / R82 Management servers enforce a strict login rate limit returning HTTP `400` / `429` (`err_too_many_requests` / `"Too many login attempts"`). `LoginGate` (`src/arodonata/adapters/checkpoint/rate_limiter.py`) serializes login attempts per MDS member IP with inter-login spacing and opens a shared `login_throttle_window` (`70.0s` default) cooldown gate up to `login_max_wait` (`900.0s`), while genuine auth failures (`InvalidCredentialsError`, e.g. `"Authentication to server failed."`) fail fast with zero retries.
 
@@ -1857,6 +1858,7 @@ compiled_bash = client.compile_gateway_command_bundle(bundle, gexec_timeout=30)
 `compile_gateway_command_bundle(bundle, gexec_timeout=...)` compiles the bundle into a deterministic, zero-argument bash script guarded by strict validation:
 
 - **Zero-Argument Portability:** Works identically over direct SSH (`bash -s`) and Check Point Script Repository (`cprid` `run-script` with `script-type="repository"` and empty `args`), avoiding `eval "$1"` RBAC issues.
+- **Virtual System Name Allow-List (`REQ-GWEXEC-009`):** `vs_name` and string `vs_scope` entries are trimmed of surrounding whitespace and validated before script compilation or transport execution against `^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$` (1–64 ASCII letters, digits, `_`, `.`, `-`, and never starting with `-`). Any other input raises `ValidationError`.
 - **Self-Detecting Environment:** Sources `/etc/profile.d/CP.sh` and `/etc/profile.d/vsenv.sh` when available, enumerates active IPv4/IPv6/L3 Virtual Systems safely via `vsx stat -l` / `ip netns` (`vsenv <vsid>` or `ip netns exec CTX<vsid>` fallback), and never hardcodes platform assumptions.
 - **Scalable Platform (`gexec`) Fan-Out:** Commands with `sgm_scope="all_sgms"` or `sgm_scope="global"` base64-encode an inner bash payload into `gexec [-a] -x <timeout> -c "bash -c 'echo <b64> | base64 -d | bash'"` (bounded by `MAX_GEXEC_INNER_BYTES`), falling back cleanly to `local` execution on non-Scalable Platforms.
 - **Structured Markers:** Emits `===ARODONATA_EXEC_BUNDLE_START===`, `===ARODONATA_SGM_START id=...===`, `===ARODONATA_VS_START vsid=... name=...===`, and `===ARODONATA_CMD_START <key>===` / `===ARODONATA_CMD_END <key> rc=<code>===` markers parsed into typed `GatewayExecutionOutcome -> NodeExecutionResult -> SgmExecutionResult -> VsExecutionResult -> CommandExecutionResult` models.
@@ -2185,6 +2187,107 @@ npx markdownlint-cli "**/*.md" --ignore node_modules --ignore .venv --fix
 
 # 5. OpenSpec specification validation
 openspec validate --specs --no-interactive
+```
+
+## 3. API Request-Contract Gate (`arodonata.testing`)
+
+`FileReplayApiMock` validates every incoming request against the bundled versioned Check Point Management API schema via `ApiContractChecker` (using `MOCK_EXTENSION_COMMANDS` for emulator-only helper commands and `CONTRACT_WAIVERS` for documented schema exceptions).
+
+Hand-written `ApiPort` test doubles in unit tests should be wrapped with `ContractCheckingApiPort` (or the `contract_checked` pytest fixture in `tests/conftest.py`), which records schema violations, raises `ApiContractViolationError`, and fails the test at teardown even if SDK error handling catches the exception:
+
+```python
+import asyncio
+from arodonata.core.models.common import ApiCallResult
+from arodonata.testing import ApiContractChecker, ContractCheckingApiPort
+
+
+class MyDouble:
+    async def api_call(self, mgmt_name, command, payload=None, **_kwargs):
+        return ApiCallResult(success=True, status_code=200, data={"sid": "ok"})
+
+
+async def main() -> None:
+    checker = ApiContractChecker(api_version="v2.2")
+    wrapped = ContractCheckingApiPort(MyDouble(), checker=checker)
+    res = await wrapped.api_call("mds1", "login", {"user": "admin", "password": "secret"})
+    assert res.success
+
+
+asyncio.run(main())
+```
+
+## 4. Property-Based Testing (`tests/property/`)
+
+Property-based tests use `hypothesis` (`MPL-2.0`, installed strictly in `[dependency-groups].dev`) and live in `tests/property/` under `@pytest.mark.property`. They are part of the default zero-network unit gate (`./pytest.sh` / `./pytest.sh unit`) and coverage gate (`./pytest.sh cov`).
+
+### Hypothesis Profiles & Replay
+
+`tests/conftest.py` registers three Hypothesis profiles:
+
+- `default` (local runs): `deadline=None`, `max_examples=30`, `print_blob=True`.
+- `ci` (selected automatically when `CI` is set and `HYPOTHESIS_PROFILE` is unset): derandomized, `database=None`, `deadline=None`, `max_examples=30`, `print_blob=True`, ensuring identical inputs across repeated runs on the same commit.
+- `thorough` (opt-in soak): `deadline=None`, `max_examples=300` (10x default), `print_blob=True`.
+
+Run commands:
+
+```bash
+# Default property suite
+uv run pytest tests/property
+
+# Thorough randomized profile (10x examples per property)
+HYPOTHESIS_PROFILE=thorough uv run pytest tests/property
+
+# Deterministic CI profile
+CI=true uv run pytest tests/property
+```
+
+When a property fails, Hypothesis prints the minimal shrunk example alongside an `@reproduce_failure(...)` decorator line that can be pasted onto the test locally to replay that exact counterexample.
+
+Measured default-profile wall time for the full `tests/property/` suite (`23` tests at `max_examples=30`): `~30.3s` (within the `60s` local gate budget).
+
+### Findings Policy
+
+When a property reveals a defect in existing code:
+
+1. Defects confined to the mapper, validator, or scrub helper under test are fixed immediately with the property kept as the regression test.
+2. Wider architectural or multi-module defects outside the immediate scope are documented in `BACKLOG.md` with their minimal failing input and tracked under `@pytest.mark.xfail(strict=True, reason="BACKLOG: ...")` so the test turns red automatically once fixed.
+
+## 5. Server Profiles & Quirk Matrix (`tests/unit/test_server_profile_matrix.py`)
+
+`arodonata.testing` ships composable server-kind and quirk profiles (`src/arodonata/testing/profiles.py`) that drive `FileReplayApiMock(profile=...)` without subclasses:
+
+- `MDSM_DEFAULT` (`ServerKind.MDS`, `v2.2`): Default multi-domain management behavior (byte-identical baseline).
+- `STANDALONE_SMS` (`ServerKind.SMS`, `v2.2`): Rejects `domain` on `login`, serves empty `show-domains`, and rejects MDS-only commands (`show-global-domain`, `show-mdss`, global assignments). Modeled offline per `EA-S1`–`EA-S3` (`unverified`).
+- `STANDALONE_SMS_NO_SHOW_DOMAINS` (`ServerKind.SMS`, quirk `SMS_SHOW_DOMAINS_NOT_FOUND`): Returns `generic_err_command_not_found` (`404`) on `show-domains`.
+- `MDSM_NO_SHOW_OBJECTS` (`ServerKind.MDS`, `v1.9`, quirk `NO_UNIVERSAL_SHOW_OBJECTS`): Rejects universal `show-objects` with `generic_err_command_not_recognized`, exercising type-scoped CPCRUD/sync fallbacks.
+- `MDSM_R82_CHANGES` (`ServerKind.MDS`, `v2.2`, quirk `WRAPPED_SHOW_CHANGES`): Emits R82+ `new-object` / `old-object` wrapped `show-changes` items directly under `changes[i]` without `.operations`.
+
+Run the profile matrix (`28` checks covering `ALL_PROFILES`, `~6.2s`):
+
+```bash
+uv run pytest tests/unit/test_server_profile_matrix.py
+```
+
+### Adding a New Server Quirk
+
+1. Register an `EA-*` assumption entry in `openspec/external-assumptions.yaml` naming the quirk in its `quirks` list (`status: unverified` unless already proved by schema or an existing integration test).
+2. Add the new member to `ServerQuirk` and define or update a named `ServerProfile` in `ALL_PROFILES` (`src/arodonata/testing/profiles.py`), hooking its behavior in `apply_profile_gate()` or the replay emulator handler.
+3. Add or extend scenario tests in `tests/unit/test_server_profile_matrix.py`; the meta-test fails if any `ALL_PROFILES` entry lacks matrix coverage.
+
+## 6. External Assumptions Registry (`openspec/external-assumptions.yaml`)
+
+Every assumption about live Check Point server behavior that specs, quirks docs, or mock profiles rely on is recorded in `openspec/external-assumptions.yaml` and validated by `scripts/check_external_assumptions.py` (`REQ-ITEST-042`):
+
+- **Statuses**: `schema-verified` (proved against bundled `ApiReferenceEngine` metadata), `live-verified` (citing an existing test node under `tests/integration/`), or `unverified` (paired with `none: true` and an explanatory `note`).
+- **Evidence kinds**: `schema` (`command`, `versions`, `present_fields` / `absent_fields` / `required_fields`), `live` (`tests/integration/<bucket>/test_*.py::test_*`), or `none` with `note`.
+- **Author workflow**: Active OpenSpec `design.md` files MUST include `## External Assumptions` (either an assumption table tied to `openspec/external-assumptions.yaml`, or `None – this change relies on no Check Point server behavior.`). Every `unverified` ID relied on by an active change MUST be named in that change's `tasks.md`.
+
+```bash
+# Enforce all registry, schema, live-node, quirk, and active-change rules
+uv run python scripts/check_external_assumptions.py
+
+# Print findings without failing (useful when auditing drafts)
+uv run python scripts/check_external_assumptions.py --report-only
 ```
 
 
@@ -3000,45 +3103,46 @@ Real-world Check Point Management API versions (`R80.x`, `R81.x`, `R82.x`, Manag
 
 ## 1. Session Lifecycle & Login Throttling
 
-- **Login Rate-Limit Window (`70s`)**: Check Point Management servers enforce per-source login throttling (roughly once per `60s`+ window). `LoginCoordinator` tracks shared cooldown gates per server IP (`login_throttle_window=70.0`, bounded by `login_max_wait=900.0`) so concurrent tasks back off together instead of hammering the server (`REQ-SESS-006`).
-- **Gated Login Exception vs. General No-Resend**: General `/web_api/<command>` calls NEVER resend after request bytes leave the socket (`request_sent=True`) to avoid duplicating non-idempotent mutations (`REQ-TRANS-007`). Login attempts inside `LoginCoordinator` are an explicit single-retry exception alongside cooldown backoff.
-- **Dirty `logout` Preserves Object Locks**: Calling `logout` on a Check Point session with uncommitted changes does **not** roll back or release locks—it transitions the session to `"disconnected"` while retaining object locks. Always call `discard` (or `publish`) before `logout` (`REQ-SESS-003`, `SCN-ITEST-010-2`).
-- **`take-over-session` Ownership & `application` Quirk**: Check Point exposes no pre-flight flag showing whether an external Web API SID is actively mid-request. For non-disruptive staged adoption (`force_disconnect=False`), `CPCRUDService` omits `disconnect-active-session` from `take-over-session` so active sessions are not terminated, and accepts empty `application == ""` alongside `"web_api"` and `"arodonata"` in `show-session` (`SCN-CPCRUD-011-4`).
-- **Targeted `session_uid` + `take-over-session` Discard Rules**: Never sweep-discard arbitrary sessions on a shared Management Server or MDSM. Always record the workflow's exact `session_uid`, inspect its state with `show-session(uid=session_uid)`, adopt it via `take-over-session(uid=session_uid)` (omitting `disconnect-active-session` unless forced disconnect is explicitly approved), call `discard`, and then `logout` cleanly so unrelated administrators' pending changes and locks remain untouched.
-- **`verify-policy` & `install-policy` Non-Publish Write-Session Requirements**: Policy verification (`verify-policy`) and installation (`install-policy`) require a write-capable (non-`read-only`) session with **zero uncommitted changes** (`changes == 0`). Always run them after `publish` finishes (and task polling completes) or from a clean write session. Both commands return asynchronous `task-id` values that must be polled via `show-task` (inspecting per-target `tasks[].task-details[]`), and callers must ensure session identifiers (`sid`) and credentials never appear in logs or reports.
-- **Unauthenticated Readiness Probe**: `show-api-versions` called with `sid=None` responds either with `success=True` or `generic_err_missing_required_header`, allowing readiness probes without consuming login rate-limit slots (`SCN-ITEST-004-2`).
+- **Login Rate-Limit Window (`70s`)**: Check Point Management servers enforce per-source login throttling (roughly once per `60s`+ window). `LoginCoordinator` tracks shared cooldown gates per server IP (`login_throttle_window=70.0`, bounded by `login_max_wait=900.0`) so concurrent tasks back off together instead of hammering the server (`EA-001`, `REQ-SESS-006`).
+- **Gated Login Exception vs. General No-Resend**: General `/web_api/<command>` calls NEVER resend after request bytes leave the socket (`request_sent=True`) to avoid duplicating non-idempotent mutations (`REQ-TRANS-007`). Login attempts inside `LoginCoordinator` are an explicit single-retry exception alongside cooldown backoff (`EA-002`).
+- **Dirty `logout` Preserves Object Locks**: Calling `logout` on a Check Point session with uncommitted changes does **not** roll back or release locks – it transitions the session to `"disconnected"` while retaining object locks. Always call `discard` (or `publish`) before `logout` (`EA-003`, `REQ-SESS-003`, `SCN-ITEST-010-2`).
+- **`take-over-session` Ownership & `application` Quirk**: Check Point exposes no pre-flight flag showing whether an external Web API SID is actively mid-request. For non-disruptive staged adoption (`force_disconnect=False`), `CPCRUDService` omits `disconnect-active-session` from `take-over-session` so active sessions are not terminated, and accepts empty `application == ""` alongside `"web_api"` and `"arodonata"` in `show-session` (`EA-004`, `SCN-CPCRUD-011-4`).
+- **Targeted `session_uid` + `take-over-session` Discard Rules**: Never sweep-discard arbitrary sessions on a shared Management Server or MDSM. Always record the workflow's exact `session_uid`, inspect its state with `show-session(uid=session_uid)`, adopt it via `take-over-session(uid=session_uid)` (omitting `disconnect-active-session` unless forced disconnect is explicitly approved), call `discard`, and then `logout` cleanly so unrelated administrators' pending changes and locks remain untouched (`EA-005`).
+- **`verify-policy` & `install-policy` Non-Publish Write-Session Requirements**: Policy verification (`verify-policy`) and installation (`install-policy`) require a write-capable (non-`read-only`) session with **zero uncommitted changes** (`changes == 0`). Always run them after `publish` finishes (and task polling completes) or from a clean write session. Both commands return asynchronous `task-id` values that must be polled via `show-task` (inspecting per-target `tasks[].task-details[]`), and callers must ensure session identifiers (`sid`) and credentials never appear in logs or reports (`EA-006`).
+- **Unauthenticated Readiness Probe**: `show-api-versions` called with `sid=None` responds either with `success=True` or `generic_err_missing_required_header`, allowing readiness probes without consuming login rate-limit slots (`EA-007`, `SCN-ITEST-004-2`).
 
 ## 2. Clean-Session Gate, Incremental Sync & Pagination
 
-- **Fail-Closed Dirty Session Check (`show-session`)**: Before syncing shared cache tables (`arodonata_objects`, `arodonata_services`, `arodonata_rulebase_*`), `DomainSyncCoordinator` verifies the read session has `changes == 0` via `show-session` so uncommitted session state never leaks into the shared cache (`REQ-CACHE-005`, `REQ-RULE-001`).
-- **`show-sessions` Rejects `from` / `to` & Descending Publish-Time Order**: Per Check Point Management API `v1.9`–`v2.2` schema (`ApiReferenceEngine.default().describe_command("show-sessions")`), `show-sessions` accepts only `filter`, `limit`, `offset`, `order`, `view-published-sessions`, and `details-level`, failing with `Unrecognized parameter [from]` if `from` or `to` date keys are passed. By default, `show-sessions` returns published sessions sorted descending by publish time (`publish-time`), so `RangeScope(from_date=...)` omits `from`/`to` on the wire, filters by exact UTC `publish-time` client-side, and stops pagination early once a descending page drops older than `from_date` minus a 5-minute safety margin (while `from_session`/`to_session` ranges still scan full history to fail closed on missing UIDs) (`REQ-REPORT-001`, `REQ-TRANS-006`).
-- **`show-changes` Time & Payload Differences**:
+- **Fail-Closed Dirty Session Check (`show-session`)**: Before syncing shared cache tables (`arodonata_objects`, `arodonata_services`, `arodonata_rulebase_*`), `DomainSyncCoordinator` verifies the read session has `changes == 0` via `show-session` so uncommitted session state never leaks into the shared cache (`EA-008`, `REQ-CACHE-005`, `REQ-RULE-001`).
+- **`show-sessions` Rejects `from` / `to` & Descending Publish-Time Order**: Per Check Point Management API `v1.9`–`v2.2` schema (`ApiReferenceEngine.default().describe_command("show-sessions")`), `show-sessions` accepts only `filter`, `limit`, `offset`, `order`, `view-published-sessions`, and `details-level`, failing with `Unrecognized parameter [from]` if `from` or `to` date keys are passed (enforced offline by `FileReplayApiMock`'s `ApiContractChecker` request gate, `EA-009`, `REQ-ITEST-036`). By default, `show-sessions` returns published sessions sorted descending by publish time (`publish-time`), so `RangeScope(from_date=...)` omits `from`/`to` on the wire, filters by exact UTC `publish-time` client-side, and stops pagination early once a descending page drops older than `from_date` minus a 5-minute safety margin (while `from_session`/`to_session` ranges still scan full history to fail closed on missing UIDs) (`REQ-REPORT-001`, `REQ-TRANS-006`).
+- **`show-changes` Time & Payload Differences**: (`EA-010`, `EA-S5`)
   - Prefer `from-session` over `from-date` (when date fallback is needed, Check Point requires UTC `Z`-suffixed ISO-8601 timestamps).
-  - R82+ servers may wrap changed objects inside `{"new-object": ...}` and `{"old-object": ...}` inside `changes[]` buckets (with `added-objects`, `modified-objects`, `deleted-objects`, etc. directly under `changes[i]`, without an intermediate `.operations` object).
+  - R82+ servers may wrap changed objects inside `{"new-object": ...}` and `{"old-object": ...}` inside `changes[]` buckets (with `added-objects`, `modified-objects`, `deleted-objects`, etc. directly under `changes[i]`, without an intermediate `.operations` object; see `EA-S5`).
   - Bare deleted or modified object UIDs in `show-changes` can be backfilled from pre-change snapshots or `objects-dictionary` (`REQ-REPORT-002`).
-- **Task-Based Query Commands**: Commands such as `show-changes`, `show-logs`, and `show-gateways-and-servers-task` return a `task-id` rather than direct inline items and must be polled via `show-task` (`tasks[].task-details[]`) across pagination offsets (`REQ-TRANS-006`).
-- **Boundary-Swap Duplicate UIDs on Pagination**: Check Point object listings sorted with equal keys can swap two objects across page boundaries. `AMgmtClient.api_query()` detects duplicate UIDs at page seams and re-reads a small boundary window instead of restarting full scans, restarting once if `total` drifts (`REQ-TRANS-006`).
+- **Task-Based Query Commands**: Commands such as `show-changes`, `show-logs`, and `show-gateways-and-servers-task` return a `task-id` rather than direct inline items and must be polled via `show-task` (`tasks[].task-details[]`) across pagination offsets (`EA-011`, `REQ-TRANS-006`).
+- **Boundary-Swap Duplicate UIDs on Pagination**: Check Point object listings sorted with equal keys can swap two objects across page boundaries. `AMgmtClient.api_query()` detects duplicate UIDs at page seams and re-reads a small boundary window instead of restarting full scans, restarting once if `total` drifts (`EA-012`, `REQ-TRANS-006`).
 
 ## 3. Object Listings, Services & Sentinels
 
-- **Multi-Version `show-objects` Fallback**: Older or restricted Management API versions may return `generic_err_command_not_recognized` for universal `show-objects`. CPCRUD cold-cache lookups automatically fall back to type-scoped endpoints (`show-hosts`, `show-networks`, `show-address-ranges`, `show-services-*`) (`REQ-CPCRUD-004`).
-- **Built-In ICMP Names & Non-Numeric Matching**: Built-in ICMP services such as `echo-request` cannot be found by numeric `filter="8"` queries on `show-objects`; Arodonata queries single-page `show-services-icmp` / `show-services-icmp6` directly (`REQ-CPCRUD-005`).
-- **`Any` and NAT `Original` Sentinels**: Access rules start empty cells at `"Any"` (`97aeb369-9aea-11d5-bd16-0090272ccb30`), which Check Point strips automatically as soon as concrete members are added and restores when the last member is removed. NAT rules additionally normalize `"Original"` (`85c0f50f-6d8a-4528-88ab-5fb11d8fe16c`) (`REQ-CPCRUD-008`, `REQ-RULE-005`).
-- **Zero-Mask Host Rules**: Gateway interfaces with `/32` (`255.255.255.255`) or unmasked points and VSX `CpmiVsxSlotObj` / `CpmiVsSlotObj` cross-domain Virtual System bindings require querying generic objects (`show-generic-objects`) beyond standard gateway listings (`REQ-CACHE-010`, `REQ-TOPO-001`).
-- **`show-networks` Mask-Length Post-Filtering**: `show-networks` `filter` performs substring text matching against object names and IP strings rather than CIDR prefix-length matching (for example, `filter="10.1.0.0"` returns both `/16` and `/24` networks). Callers MUST post-filter results on exact `subnet4` and `mask-length4` (`CPObject.subnet4`, `CPObject.mask_length4`) instead of relying on server-side `filter`.
-- **`dns-domain` Leading-Dot Requirement**: Check Point Management API requires `dns-domain` object names to start with a leading dot (for example, `.example.com`). Creating or looking up `example.com` without the leading dot fails or misses the object; Arodonata preserves `.example.com` in `CPObject.name` while populating `CPObject.fqdn = "example.com"`.
-- **`nat-rule` Package Scoping**: NAT rulebase commands (`show-nat-rulebase`, `add-nat-rule`, `set-nat-rule`, `delete-nat-rule`) are scoped strictly by policy `package` (not by access `layer`), and apply `"Original"` / `"Any"` sentinel normalization across `original-*` and `translated-*` columns (`REQ-CPCRUD-008`, `REQ-RULE-005`).
+- **Multi-Version `show-objects` Fallback**: Older or restricted Management API versions may return `generic_err_command_not_recognized` for universal `show-objects`. CPCRUD cold-cache lookups automatically fall back to type-scoped endpoints (`show-hosts`, `show-networks`, `show-address-ranges`, `show-services-*`) (`EA-013`, `EA-S4`, `REQ-CPCRUD-004`).
+- **Built-In ICMP Names & Non-Numeric Matching**: Built-in ICMP services such as `echo-request` cannot be found by numeric `filter="8"` queries on `show-objects`; Arodonata queries single-page `show-services-icmp` / `show-services-icmp6` directly (`EA-014`, `REQ-CPCRUD-005`).
+- **`Any` and NAT `Original` Sentinels**: Access rules start empty cells at `"Any"` (`97aeb369-9aea-11d5-bd16-0090272ccb30`), which Check Point strips automatically as soon as concrete members are added and restores when the last member is removed. NAT rules additionally normalize `"Original"` (`85c0f50f-6d8a-4528-88ab-5fb11d8fe16c`) (`EA-015`, `REQ-CPCRUD-008`, `REQ-RULE-005`).
+- **Zero-Mask Host Rules**: Gateway interfaces with `/32` (`255.255.255.255`) or unmasked points and VSX `CpmiVsxSlotObj` / `CpmiVsSlotObj` cross-domain Virtual System bindings require querying generic objects (`show-generic-objects`) beyond standard gateway listings (`EA-016`, `REQ-CACHE-010`, `REQ-TOPO-001`).
+- **`show-networks` Mask-Length Post-Filtering**: `show-networks` `filter` performs substring text matching against object names and IP strings rather than CIDR prefix-length matching (for example, `filter="10.1.0.0"` returns both `/16` and `/24` networks). Callers MUST post-filter results on exact `subnet4` and `mask-length4` (`CPObject.subnet4`, `CPObject.mask_length4`) instead of relying on server-side `filter` (`EA-017`).
+- **`dns-domain` Leading-Dot Requirement**: Check Point Management API requires `dns-domain` object names to start with a leading dot (for example, `.example.com`). Creating or looking up `example.com` without the leading dot fails or misses the object; Arodonata preserves `.example.com` in `CPObject.name` while populating `CPObject.fqdn = "example.com"` (`EA-018`).
+- **`nat-rule` Package Scoping**: NAT rulebase commands (`show-nat-rulebase`, `add-nat-rule`, `set-nat-rule`, `delete-nat-rule`) are scoped strictly by policy `package` (not by access `layer`), and apply `"Original"` / `"Any"` sentinel normalization across `original-*` and `translated-*` columns (`EA-019`, `REQ-CPCRUD-008`, `REQ-RULE-005`).
 
 ## 4. MDSM Global Domain & Failover Semantics
 
-- **Global Domain Routing**: Sessions to the `"Global"` MDS domain route to the active server returned by `show-global-domain` rather than treating `"Global"` as a regular CMA (`SCN-SESS-001-3`).
-- **Global Read Visibility vs. Write Protection**: Local domain rulebases can reference `Global` objects (resolved in `objects-dictionary` with `domain.domain-type == "global domain"`), while local bulk listings (`show-hosts`, `show-networks`, etc.) remain domain-scoped and local CMA writes targeting `Global` entities fail with `generic_err_object_read_only` (`REQ-ITEST-014`).
-- **MDSM Global vs. Local `"Network"` Layer Collisions**: Domains with an assigned Global Policy often expose two access layers both named `"Network"`—one owned by `Global` (`domain.domain-type == "global domain"`) and one owned by the local CMA. Never target `"Network"` ambiguously by bare name on such domains; disambiguate explicitly by layer `uid` or `domain.domain-type` (Arodonata raises `AmbiguousLayerName` when a bare name collides).
-- **`show-global-assignments` Safeguards**:
-  - Newly provisioned or unassigned local domains may return `"never_assigned"` or empty assignment lists instead of a normal assignment record—treat `"never_assigned"` as a valid unassigned baseline rather than a hard error.
+- **Global Domain Routing**: Sessions to the `"Global"` MDS domain route to the active server returned by `show-global-domain` rather than treating `"Global"` as a regular CMA (`EA-020`, `SCN-SESS-001-3`).
+- **Typed Server-Kind & Domain-Target Classification (`SMC User` Collision Guard)**: `src/arodonata/core/domain_target.py` classifies discovered `DomainInfo` rows (`classify_domain_info`) and domain keys (`classify_domain_key`) once per login/routing boundary into `SystemData`, `GlobalDomain`, `Cma(name)`, or `SmsLocal` (`ServerKind.MDS` vs `ServerKind.SMS`). When cached MDS domains exist with a customer CMA named `"SMC User"` (carrying a server-issued UID), login includes `"domain": "SMC User"`, whereas synthesized `smc:<mgmt>` rows and cold-cache `"SMC User"` omit `"domain"` (`EA-D1`, `REQ-SESS-026`).
+- **Global Read Visibility vs. Write Protection**: Local domain rulebases can reference `Global` objects (resolved in `objects-dictionary` with `domain.domain-type == "global domain"`), while local bulk listings (`show-hosts`, `show-networks`, etc.) remain domain-scoped and local CMA writes targeting `Global` entities fail with `generic_err_object_read_only` (`EA-021`, `REQ-ITEST-014`).
+- **MDSM Global vs. Local `"Network"` Layer Collisions**: Domains with an assigned Global Policy often expose two access layers both named `"Network"` – one owned by `Global` (`domain.domain-type == "global domain"`) and one owned by the local CMA. Never target `"Network"` ambiguously by bare name on such domains; disambiguate explicitly by layer `uid` or `domain.domain-type` (Arodonata raises `AmbiguousLayerName` when a bare name collides) (`EA-022`).
+- **`show-global-assignments` Safeguards**: (`EA-023`)
+  - Newly provisioned or unassigned local domains may return `"never_assigned"` or empty assignment lists instead of a normal assignment record – treat `"never_assigned"` as a valid unassigned baseline rather than a hard error.
   - Normalize status strings defensively across whitespace, hyphens, and case (for example, `"up to date"` vs. `"up-to-date"`, `"in progress"`, `"assigned"`).
   - Global policy assignment operations (`assign-global-assignment`, `reassign-global-assignments`) can span many CMAs on large MDSMs; budget up to `15` minutes (`900s`) for `show-task` polling before timing out.
-- **Wildcard & Cross-Domain Lookups on MDS**: Unqualified lookups (`domain=None`) keep multi-domain MDS caches strictly local (`cache_mode="cache"`) to prevent costly accidental whole-MDS login storms (`REQ-CLIENT-006`, `REQ-CACHE-014`).
+- **Wildcard & Cross-Domain Lookups on MDS**: Unqualified lookups (`domain=None`) keep multi-domain MDS caches strictly local (`cache_mode="cache"`) to prevent costly accidental whole-MDS login storms (`EA-024`, `REQ-CLIENT-006`, `REQ-CACHE-014`).
 
 
 ---
@@ -3135,6 +3239,25 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## Unreleased
+
+### Added
+
+- **testing,openspec** (`REQ-ITEST-040`, `REQ-ITEST-041`, `REQ-ITEST-042`): Added `openspec/external-assumptions.yaml` seeded with `EA-001`..`EA-024`, `EA-A1`..`EA-A3`, `EA-P1`..`EA-P2`, and `EA-S1`..`EA-S5`, plus `scripts/check_external_assumptions.py` enforced in CI; added `arodonata.testing.profiles` (`ServerKind`, `ServerQuirk`, `ServerProfile`, `MDSM_DEFAULT`, `STANDALONE_SMS`, `STANDALONE_SMS_NO_SHOW_DOMAINS`, `MDSM_NO_SHOW_OBJECTS`, `MDSM_R82_CHANGES`, `ALL_PROFILES`), `FileReplayApiMock(profile=...)` wiring, and `tests/unit/test_server_profile_matrix.py`.
+- **testing,property** (`REQ-CACHE-031`, `REQ-CPCRUD-032`, `REQ-ITEST-038`, `REQ-ITEST-039`): Added dev-only Hypothesis (`MPL-2.0`) property suite under `tests/property/` covering all 16 cache/rulebase mapper round-trips, VS token allow-list + `bash -n`/`shlex` oracle, `limit` overlay equivalence, `persist_sid_cache` differential parity, CPCRUD `RuleBasedStateMachine` invariants, and `redact_sid` scrubbing, alongside a suite-wide autouse SID leak guard (`@pytest.mark.sid_visible(...)` exemption) in `tests/conftest.py`.
+
+### Breaking
+
+- **gateway-exec,topology** (`REQ-GWEXEC-009`): Replaced the shell-metacharacter deny-list on Virtual System names (`vs_name` and string `vs_scope` items) with strict allow-list validation (`^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$` after outer whitespace trimming – ASCII letters, digits, `_`, `.`, `-`, 1–64 chars, no leading `-`). Values containing spaces, `#`, `%`, `=`, non-ASCII characters, or a leading `-` now raise `ValidationError` before compiling scripts or invoking SSH/CPRID transports.
+
+### Fixed
+
+- **sessions,domains** (`REQ-SESS-025`, `REQ-SESS-026`): Added algebraic `DomainTarget` (`SystemData`, `GlobalDomain`, `Cma`, `SmsLocal`) and `ServerKind` classification in `arodonata.core.domain_target`, eliminating the `"SMC User"` domain name collision when an MDS hosts a customer domain named `"SMC User"` with a server-issued UID. Internal signature and helper changes relevant to downstream adapters: `build_login_payload()` in `adapters/checkpoint/session_credentials.py` now takes `target: DomainTarget` instead of `dom_key` / `omit_domain`; `LoginCoordinator._perform_gated_login_with_tls()` reads `cache.get_domains(..., include_global=True)` via `classify_domain_key()`; `core/services/_domain_discovery._SYNTHETIC_DOMAIN_PREFIXES` was replaced by `_SYNTHETIC_DOMAIN_UID_PREFIX` paired with `classify_domain_info()`. Boundary signatures of `DomainService.{get_domains, get_domain, refresh_domains, _discover_server_domains}` and `LoginCoordinator.{get_readonly_session, create_dedicated_session, logout_sid, resolve_target_ips}` retain `domain: str | None`.
+
+### Breaking (Test Harness)
+
+- **testing**: Added `ApiContractChecker`, `ContractCheckingApiPort`, `MOCK_EXTENSION_COMMANDS`, and `CONTRACT_WAIVERS` in `arodonata.testing.contract`, and enabled schema-gated request validation (`enforce_api_contract=True`, `api_version=DEFAULT_API_VERSION`) in `FileReplayApiMock` (with safe class-level defaults `_profile`, `_api_version`, `_enforce_api_contract`, and lazy `_contract_checker` so subclasses skipping `super().__init__()` do not fail with `AttributeError`). Schema-invalid mock requests now return HTTP `400` instead of dispatching silently (`enforce_api_contract=False` emits `DeprecationWarning` until `v2.11.0`); `show-api-versions` now derives its payload from `api_version`; and `scripts/check_api_contract_doubles.py` enforces a shrink-only baseline for hand-written `ApiPort` doubles (`REQ-ITEST-036`, `REQ-ITEST-037`).
 
 ## v2.9.1 (2026-12-12)
 

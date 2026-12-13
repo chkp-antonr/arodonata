@@ -2,16 +2,7 @@
 
 from __future__ import annotations
 
-from arodonata.core.errors import ValidationError
-from arodonata.core.models.gateway_exec import _UNSAFE_VS_TOKEN_RE
-
-
-def validate_vs_token(name: str, *, label: str = "vs_name") -> str:
-    """Validate that a Virtual System name/token is non-blank and free of shell metacharacters."""
-    cleaned = str(name).strip()
-    if not cleaned or _UNSAFE_VS_TOKEN_RE.search(cleaned):
-        raise ValidationError(f"{label} contains blank or shell-unsafe VS name {name!r}.")
-    return cleaned
+from arodonata.core.models.gateway_exec import validate_vs_token as validate_vs_token
 
 
 def profile_source_snippet(*, include_vsenv: bool = True, indent: str = "") -> str:

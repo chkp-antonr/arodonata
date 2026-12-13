@@ -347,6 +347,9 @@ async def test_e2e_in_process_mmp_decommission_cpcrud_reports_and_mcp(tmp_path: 
 
 
 @pytest.mark.spec("SCN-ITEST-008-2", "SCN-ITEST-014-3", "SCN-ITEST-016-2")
+@pytest.mark.sid_visible(
+    "aiosqlite DEBUG driver log echoes SQL bind parameters when persisting mock SIDs to arodonata_sid_cache"
+)
 @pytest.mark.asyncio
 async def test_e2e_https_server_amgmt_cpcrud_reports_global_and_otel(
     tmp_path: Path,

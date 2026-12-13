@@ -23,7 +23,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime, timedelta
-from typing import Protocol
+from typing import Protocol, assert_never
 
 from arodonata.adapters.checkpoint.rate_limiter import LoginGate, RateLimiter
 from arodonata.adapters.checkpoint.response_classifiers import (
@@ -59,12 +59,19 @@ from arodonata.adapters.checkpoint.target_resolver import (
 from arodonata.adapters.checkpoint.transport import ApiTransport, derive_session_pool_scope
 from arodonata.core.config import ArodonataSettings, ServerEndpointConfig
 from arodonata.core.context import (
-    SMC_USER_DOMAIN,
-    SYSTEM_DOMAIN_KEY,
+    SYSTEM_DOMAIN_KEY,  # kept only for cache/lock storage keys & legacy export
     AuthContext,
     UserContext,
     get_user_context,
     normalize_domain_key,
+)
+from arodonata.core.domain_target import (
+    Cma,
+    DomainTarget,
+    GlobalDomain,
+    SmsLocal,
+    SystemData,
+    classify_domain_key,
 )
 from arodonata.core.errors import (
     ApiTimeoutError,
@@ -87,6 +94,17 @@ class _LoginCachePort(DomainCachePort, SidCachePort, Protocol):
 
 
 SYSTEM_DOMAIN_SENTINEL = SYSTEM_DOMAIN_KEY
+
+
+def _is_non_system_target(target: DomainTarget) -> bool:
+    """Return `True` when `target` represents a non-`SystemData` login or routing target."""
+    match target:
+        case SystemData():
+            return False
+        case GlobalDomain() | Cma() | SmsLocal():
+            return True
+        case _:
+            assert_never(target)
 
 
 class LoginCoordinator:
@@ -301,7 +319,7 @@ class LoginCoordinator:
         dom_key = normalize_domain_key(domain)
         raw_target = endpoint.host
         raw_mds = endpoint.host
-        if dom_key != SYSTEM_DOMAIN_SENTINEL:
+        if _is_non_system_target(classify_domain_key(dom_key, None)):
             cached_dom = await self._cache.get_domain(mgmt_name, dom_key)
             if cached_dom is not None:
                 raw_target = cached_dom.active_ip or endpoint.host
@@ -334,7 +352,7 @@ class LoginCoordinator:
             raw_target = endpoint.host
             raw_mds = endpoint.host
             used_default_endpoint = True
-            if dom_key != SYSTEM_DOMAIN_SENTINEL:
+            if _is_non_system_target(classify_domain_key(dom_key, None)):
                 cached_dom = await self._cache.get_domain(mgmt_name, dom_key)
                 if cached_dom is not None:
                     if cached_dom.active_ip:
@@ -418,7 +436,7 @@ class LoginCoordinator:
 
         raw_target = session_ip or (cached_pinned.target_ip if cached_pinned is not None else endpoint.host)
         raw_mds = endpoint.host
-        if dom_key != SYSTEM_DOMAIN_SENTINEL:
+        if _is_non_system_target(classify_domain_key(dom_key, None)):
             cached_dom = await self._cache.get_domain(mgmt_name, dom_key)
             if cached_dom is not None:
                 raw_mds = resolve_domain_mds_host(cached_dom, endpoint.host)
@@ -680,20 +698,16 @@ class LoginCoordinator:
         tls_identity_host = pinned.tls_identity_host
         used_default_endpoint = pinned.used_default_endpoint
 
-        omit_domain = dom_key in (SYSTEM_DOMAIN_SENTINEL, SMC_USER_DOMAIN)
-        if not omit_domain:
-            cached_dom = await self._cache.get_domain(mgmt_name, dom_key)
-            if cached_dom is not None and cached_dom.uid.startswith("smc:"):
-                omit_domain = True
+        cached_domains = await self._cache.get_domains(mgmt_name, include_global=True)
+        target = classify_domain_key(dom_key, cached_domains)
 
         payload = build_login_payload(
             session_timeout=self._settings.session_timeout,
             auth=auth,
-            dom_key=dom_key,
+            target=target,
             session_name=session_name,
             session_description=session_description,
             read_only=read_only,
-            omit_domain=omit_domain,
         )
 
         deadline = self._monotonic() + float(self._settings.login_max_wait)
@@ -754,7 +768,7 @@ class LoginCoordinator:
                     ) from transport_exc
                 if (
                     not failover_attempted
-                    and dom_key != SYSTEM_DOMAIN_SENTINEL
+                    and _is_non_system_target(target)
                     and explicit_server_ip is None
                     and not used_default_endpoint
                 ):
@@ -855,7 +869,7 @@ class LoginCoordinator:
             # 3. Active domain server failover or cold domain IP resolution -> re-query MDS system domain
             if (
                 not failover_attempted
-                and dom_key != SYSTEM_DOMAIN_SENTINEL
+                and _is_non_system_target(target)
                 and explicit_server_ip is None
                 and (is_failover_or_unreachable_result(res) or used_default_endpoint)
             ):

@@ -540,6 +540,9 @@ async def test_enterprise_topology_raw_replay_scale_pipeline(tmp_path: Path) -> 
 
 
 @pytest.mark.spec("SCN-ITEST-006-1", "SCN-ITEST-008-1")
+@pytest.mark.sid_visible(
+    "aiosqlite DEBUG driver log echoes SQL bind parameters when persisting mock SIDs to arodonata_sid_cache"
+)
 @pytest.mark.asyncio
 async def test_standalone_https_mock_server_with_real_arodonata_client(tmp_path: Path) -> None:
     """Verify `CheckPointReplayHttpServer` serves `ArodonataClient` (`AMgmtClient` + `ApiTransport`) over real HTTPS."""

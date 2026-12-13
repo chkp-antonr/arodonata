@@ -5164,8 +5164,8 @@ async def test_stream_refresh_completion_order_lpm_annotation_manual_export_and_
         assert exported[0].gateway_uid == "gw-man-uid"
         assert exported[0].gateway_asset_id == "mds1:Corp:gw-man-name"
 
-    # 4. Inline and repository route scripts extract full spaced VS Name in awk instead of $2
-    inline_script = build_route_collection_script(vs_name="VS Prod 01")
+    # 4. Inline and repository route scripts extract full VS Name in awk instead of $2
+    inline_script = build_route_collection_script(vs_name="VS_Prod-01")
     repo_script = build_route_collection_repository_script()
     for script_text in (inline_script, repo_script):
         assert 'sub(/^Name:[ \\t]*/, "")' in script_text

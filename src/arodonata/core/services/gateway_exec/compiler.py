@@ -381,7 +381,7 @@ def compile_adhoc_vs_wrapped_script(
         )
         return header + body + footer
 
-    if vs_name is not None and vs_name.strip():
+    if vs_name is not None:
         safe_name = validate_vs_token(vs_name, label="vs_name")
         return header + _emit_explicit_vs_list_block([safe_name], run_line, fail_var="_adhoc_rc") + footer
 

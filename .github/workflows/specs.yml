@@ -45,6 +45,9 @@ jobs:
       - name: Check spec IDs, cross-references, and pytest traceability
         run: uv run --no-project python scripts/check_spec_traceability.py
 
+      - name: Check API contract double ratchet
+        run: uv run --no-project python scripts/check_api_contract_doubles.py
+
   quality:
     runs-on: ubuntu-latest
     steps:
@@ -67,6 +70,9 @@ jobs:
 
       - name: Strict mypy type check
         run: uv run mypy src
+
+      - name: Check external assumptions registry and active designs
+        run: uv run python scripts/check_external_assumptions.py
 
       - name: Run unit test suite
         run: ./pytest.sh

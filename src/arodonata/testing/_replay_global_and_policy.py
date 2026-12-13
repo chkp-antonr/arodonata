@@ -298,9 +298,9 @@ def handle_global_assignments_cmd(
                 status_code=400,
             )
 
-        raw_globs = req.get("global-domains") or req.get("global-domain") or ["Global"]
+        raw_globs = req.get("global-domains") or ["Global"]
         global_list = [str(g) for g in (raw_globs if isinstance(raw_globs, list) else [raw_globs])]
-        raw_deps = req.get("dependent-domains") or req.get("dependent-domain")
+        raw_deps = req.get("dependent-domains")
         if raw_deps is None:
             dep_list = [d for d in USER_DOMAINS if d in mock._domain_data]
         else:

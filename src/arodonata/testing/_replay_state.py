@@ -8,11 +8,57 @@ from collections import Counter
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
-from ._emulator_models import ReplayStateSnapshot
+from arodonata.api_reference.engine import DEFAULT_API_VERSION
+
+from ._emulator_models import (
+    ReplayStateSnapshot,
+    SidBinding,
+    WorkSession,
+    format_domain_meta,
+    sanitize_call_payload,
+    summarize_payload,
+)
+from .contract import ApiContractChecker
 from .dataset_generator import ALL_DOMAINS
+from .profiles import ServerKind, ServerProfile, resolve_mock_profile
 
 if TYPE_CHECKING:
     from .replay_mock import FileReplayApiMock
+
+
+def initialize_mock_runtime(
+    mock: FileReplayApiMock,
+    *,
+    profile: ServerProfile | None,
+    api_version: str | None,
+    enforce_api_contract: bool,
+) -> None:
+    """Resolve immutable server profile, API contract checker, and runtime counters on `mock`."""
+    resolved_profile = resolve_mock_profile(profile, api_version)
+    mock._profile = resolved_profile
+    mock._contract_checker = ApiContractChecker(api_version=resolved_profile.api_version)
+    mock._api_version = mock._contract_checker.api_version
+    mock._enforce_api_contract = bool(enforce_api_contract)
+    mock._initial_allow_one_time_script = mock.allow_one_time_script
+    mock._initial_allow_repository_script = mock.allow_repository_script
+    mock._initial_manage_repository_scripts = mock._manage_repository_scripts
+    mock._initial_encode_repository_script_body_base64 = mock.encode_repository_script_body_base64
+    mock._initial_api_version = mock._api_version
+    mock._initial_enforce_api_contract = mock._enforce_api_contract
+
+    initialize_dataset_state(mock)
+
+    mock._sid_seq = 0
+    mock._task_seq = 0
+    mock._session_seq = 0
+    mock._uid_seq = 0
+    mock._ts_seq = 1794300000000
+
+    mock.api_call_counts = Counter()
+    mock.api_query_counts = Counter()
+    mock.command_counts = Counter()
+    mock.gateway_detail_queries = []
+    mock.call_log = []
 
 
 def load_domain_files(mock: FileReplayApiMock, dom_name: str) -> dict[str, Any]:
@@ -99,6 +145,8 @@ def capture_snapshot(mock: FileReplayApiMock) -> ReplayStateSnapshot:
         allow_repository_script=mock.allow_repository_script,
         manage_repository_scripts=mock.manage_repository_scripts,
         encode_repository_script_body_base64=mock.encode_repository_script_body_base64,
+        api_version=mock.api_version,
+        enforce_api_contract=mock.enforce_api_contract,
     )
 
 
@@ -122,6 +170,11 @@ def apply_snapshot(mock: FileReplayApiMock, snapshot: ReplayStateSnapshot) -> No
     mock.allow_repository_script = bool(snapshot.allow_repository_script)
     mock.manage_repository_scripts = str(snapshot.manage_repository_scripts)
     mock.encode_repository_script_body_base64 = bool(getattr(snapshot, "encode_repository_script_body_base64", False))
+    restored_ver = str(getattr(snapshot, "api_version", DEFAULT_API_VERSION))
+    if restored_ver != mock.api_version:
+        mock._api_version = restored_ver
+        mock._contract_checker = ApiContractChecker(api_version=restored_ver)
+    mock._enforce_api_contract = bool(getattr(snapshot, "enforce_api_contract", True))
 
     mock._sid_seq = snapshot.counters.get("sid_seq", mock._sid_seq)
     mock._task_seq = snapshot.counters.get("task_seq", mock._task_seq)
@@ -180,6 +233,11 @@ def reset_mock_state(mock: FileReplayApiMock) -> None:
     mock.encode_repository_script_body_base64 = bool(
         getattr(mock, "_initial_encode_repository_script_body_base64", False)
     )
+    init_ver = str(getattr(mock, "_initial_api_version", DEFAULT_API_VERSION))
+    if init_ver != mock.api_version:
+        mock._api_version = init_ver
+        mock._contract_checker = ApiContractChecker(api_version=init_ver)
+    mock._enforce_api_contract = bool(getattr(mock, "_initial_enforce_api_contract", True))
     mock.reset_counters()
 
 
@@ -306,3 +364,111 @@ def bump_published_session(
     sessions_list.insert(0, copy.deepcopy(new_sess))
     dom_files["show-sessions"]["total"] = len(sessions_list)
     dom_files["show-sessions"]["to"] = len(sessions_list)
+
+
+def create_work_session(
+    mock: FileReplayApiMock,
+    domain: str,
+    *,
+    user_name: str = "admin",
+    name: str = "",
+    description: str = "",
+    application: str = "WEB_API",
+    read_only: bool = False,
+) -> WorkSession:
+    """Allocate and register a new `WorkSession` inside `mock._work_sessions`."""
+    mock._session_seq += 1
+    ts_ms = mock._next_timestamp_ms()
+    ws = WorkSession(
+        uid=f"sess-{domain.lower().replace(' ', '-')}-{mock._session_seq:06d}",
+        domain=domain,
+        user_name=user_name,
+        name=name,
+        description=description,
+        application=application,
+        read_only=read_only,
+        state="open",
+        base_published_uid=mock._published_session_by_domain.get(domain, ""),
+        created_time_posix=ts_ms,
+        last_modify_posix=ts_ms,
+        base_domain_gen=mock._domain_generation[domain],
+        domain_meta=format_domain_meta(domain),
+    )
+    mock._work_sessions[ws.uid] = ws
+    return ws
+
+
+def build_dedicated_login_payload(
+    dom_name: str,
+    domain: str | None,
+    *,
+    auth: Any,
+    session_name: str | None,
+    session_description: str | None,
+    is_sms: bool = False,
+) -> dict[str, Any]:
+    """Build a schema-valid `login` payload for `FileReplayApiMock.create_dedicated_session`."""
+    user_name = str(auth.username) if auth is not None and getattr(auth, "username", None) else "admin"
+    payload: dict[str, Any] = {"user": user_name}
+    if not is_sms:
+        payload["domain"] = "Global" if domain == "Global" else dom_name
+    if auth is not None and getattr(auth, "api_key", None):
+        payload["api-key"] = str(auth.api_key)
+    elif auth is not None and getattr(auth, "password", None):
+        payload["password"] = str(auth.password)
+    else:
+        payload["password"] = "mock-password"
+    if session_name:
+        payload["session-name"] = session_name
+    if session_description:
+        payload["session-description"] = session_description
+    return payload
+
+
+def build_call_log_entry(
+    *,
+    mgmt_name: str,
+    dom_name: str,
+    clean_cmd: str,
+    is_mut: bool,
+    sid_ref: str | None,
+    binding: SidBinding | None,
+    req: dict[str, Any],
+    known_sids: set[str],
+) -> dict[str, Any]:
+    """Build a sanitized `call_log` dictionary for `FileReplayApiMock.api_call`."""
+    return {
+        "mgmt_name": mgmt_name,
+        "domain": dom_name,
+        "command": clean_cmd,
+        "is_mutating": is_mut,
+        "mutating": is_mut,
+        "sid_ref": sid_ref,
+        "session_uid": binding.session_uid if binding is not None else None,
+        "read_only_session": binding.read_only if binding is not None else None,
+        "payload": sanitize_call_payload(req, known_sids=known_sids),
+        "payload_summary": summarize_payload(clean_cmd, req, known_sids=known_sids),
+        "status_code": 200,
+        "success": True,
+        "error_code": None,
+    }
+
+
+def normalize_mock_domain(mock: FileReplayApiMock, domain: str | None) -> str:
+    """Resolve `domain` string/UID to canonical mock domain name (`System Data`, `Global`, or CMA)."""
+    prof = mock._profile
+    if prof.kind == ServerKind.SMS:
+        if not domain or not domain.strip() or domain.strip() in ("System Data", "SMC User", prof.backing_domain):
+            return str(prof.backing_domain)
+        return domain.strip()
+    if not domain or not domain.strip() or domain.strip() == "System Data":
+        return "System Data"
+    clean = domain.strip()
+    if clean in mock._domain_data:
+        return clean
+    for d_obj in mock._show_domains.get("objects", []):
+        if d_obj.get("uid") == clean or str(d_obj.get("name", "")).lower() == clean.lower():
+            return str(d_obj["name"])
+    if clean.lower() == "global" or mock._show_global_domain.get("uid") == clean:
+        return "Global"
+    return clean

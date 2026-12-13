@@ -42,14 +42,11 @@ from ._replay_sessions import (
     handle_take_over_session,
     resolve_session_by_uid,
 )
+from .contract import ApiContractChecker
+from .profiles import apply_profile_gate
 
 if TYPE_CHECKING:
     from .replay_mock import FileReplayApiMock
-
-
-_SHOW_SESSIONS_ALLOWED_PARAMS: frozenset[str] = frozenset(
-    {"filter", "limit", "offset", "order", "view-published-sessions", "details-level"}
-)
 
 
 def _system_data_session() -> dict[str, Any]:
@@ -246,6 +243,14 @@ def apply_domain_mutation(
     return None
 
 
+def _get_contract_checker(mock: FileReplayApiMock) -> ApiContractChecker:
+    checker = mock._contract_checker
+    if checker is None:
+        checker = ApiContractChecker(api_version=mock._api_version)
+        mock._contract_checker = checker
+    return checker
+
+
 def dispatch_api_call(
     mock: FileReplayApiMock,
     mgmt_name: str,
@@ -258,6 +263,12 @@ def dispatch_api_call(
     wait_for_task: bool,
 ) -> ApiCallResult:
     """Dispatch a single normalized Check Point Management API call on `FileReplayApiMock`."""
+    if mock._enforce_api_contract:
+        checker = _get_contract_checker(mock)
+        violations = checker.check(clean_cmd, req)
+        if violations:
+            return checker.to_mock_error(violations)
+
     if clean_cmd == "login":
         return handle_login(mock, mgmt_name, req, dom_name=dom_name)
 
@@ -290,18 +301,16 @@ def dispatch_api_call(
     if clean_cmd == "publish":
         return handle_publish(mock, req, binding=binding, wait_for_task=wait_for_task)
     if clean_cmd == "show-api-versions":
-        return cp_ok({"current-version": "1.9.1", "supported-versions": ["1.8", "1.9", "1.9.1"]})
+        return cp_ok(_get_contract_checker(mock).api_versions_payload())
+
+    gate_err = apply_profile_gate(mock, clean_cmd, req)
+    if gate_err is not None:
+        return gate_err
 
     if clean_cmd == "show-domains":
         items = mock._show_domains.get("objects", [])
         return cp_ok(mock._paginate_list(items, req, collection_key="objects"))
     if clean_cmd == "show-global-domain":
-        if not (str(req.get("name") or "").strip() or str(req.get("uid") or "").strip()):
-            return cp_error(
-                "err_validation_failed",
-                "Missing parameter: [name] or [uid] is required for show-global-domain",
-                status_code=400,
-            )
         return cp_ok(copy.deepcopy(mock._show_global_domain))
     if clean_cmd in (
         "show-global-assignments",
@@ -348,13 +357,6 @@ def dispatch_api_call(
             return cp_ok(_system_data_session())
 
     if clean_cmd == "show-sessions":
-        unknown_params = sorted(k for k in req if k not in _SHOW_SESSIONS_ALLOWED_PARAMS)
-        if unknown_params:
-            return cp_error(
-                "generic_err_invalid_parameter",
-                f"Unrecognized parameter [{unknown_params[0]}]",
-                status_code=400,
-            )
         if req.get("view-published-sessions") is False:
             open_sessions = [
                 ws.to_checkpoint_dict()

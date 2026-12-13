@@ -15,10 +15,11 @@ Provides:
 from __future__ import annotations
 
 import copy
+import warnings
 from collections import Counter
 from collections.abc import Awaitable, Iterable, Mapping
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
@@ -35,10 +36,7 @@ from arodonata.testing._emulator_models import (
     ReplayStateSnapshot,
     SidBinding,
     WorkSession,
-    format_domain_meta,
     is_mutating_command,
-    sanitize_call_payload,
-    summarize_payload,
 )
 from arodonata.testing._emulator_projection import paginate_items, project_replay_details_level
 from arodonata.testing._replay_cli import FileReplayCliMock
@@ -49,11 +47,15 @@ from arodonata.testing._replay_state import (
     assert_command_not_called,
     assert_no_full_object_scans,
     assert_no_global_mutations,
+    build_call_log_entry,
+    build_dedicated_login_payload,
     bump_published_session,
     capture_snapshot,
+    create_work_session,
     filter_calls,
-    initialize_dataset_state,
+    initialize_mock_runtime,
     load_domain_files,
+    normalize_mock_domain,
     reset_mock_state,
     update_gateway_interfaces,
 )
@@ -61,6 +63,10 @@ from arodonata.testing.dataset_generator import (
     DEFAULT_DATASET_DIR,
     ensure_enterprise_raw_dataset,
 )
+from arodonata.testing.profiles import MDSM_DEFAULT, ServerKind, ServerProfile
+
+if TYPE_CHECKING:
+    from arodonata.testing.contract import ApiContractChecker
 
 
 class FileReplayApiMock(ApiPort):
@@ -82,6 +88,21 @@ class FileReplayApiMock(ApiPort):
     _work_sessions: dict[str, WorkSession]
     _published_session_by_domain: dict[str, str]
     _published_deltas: dict[str, list[PublishedDelta]]
+    _profile: ServerProfile = MDSM_DEFAULT
+    _contract_checker: ApiContractChecker | None = None
+    _api_version: str = MDSM_DEFAULT.api_version
+    _enforce_api_contract: bool = True
+    _initial_allow_one_time_script: bool
+    _initial_allow_repository_script: bool
+    _initial_manage_repository_scripts: str
+    _initial_encode_repository_script_body_base64: bool
+    _initial_api_version: str
+    _initial_enforce_api_contract: bool
+    _sid_seq: int
+    _task_seq: int
+    _session_seq: int
+    _uid_seq: int
+    _ts_seq: int
 
     def __init__(
         self,
@@ -92,6 +113,9 @@ class FileReplayApiMock(ApiPort):
         allow_repository_script: bool = True,
         manage_repository_scripts: str = "write",
         encode_repository_script_body_base64: bool = False,
+        profile: ServerProfile | None = None,
+        api_version: str | None = None,
+        enforce_api_contract: bool = True,
     ) -> None:
         self._dataset_dir = ensure_enterprise_raw_dataset(dataset_dir)
         self._cli_mock = cli_mock or FileReplayCliMock(self._dataset_dir)
@@ -100,25 +124,23 @@ class FileReplayApiMock(ApiPort):
         self._manage_repository_scripts: str = "write"
         self.manage_repository_scripts = manage_repository_scripts
         self.encode_repository_script_body_base64: bool = bool(encode_repository_script_body_base64)
-        self._initial_allow_one_time_script: bool = self.allow_one_time_script
-        self._initial_allow_repository_script: bool = self.allow_repository_script
-        self._initial_manage_repository_scripts: str = self._manage_repository_scripts
-        self._initial_encode_repository_script_body_base64: bool = self.encode_repository_script_body_base64
-
-        initialize_dataset_state(self)
-
-        self._sid_seq = 0
-        self._task_seq = 0
-        self._session_seq = 0
-        self._uid_seq = 0
-        self._ts_seq = 1794300000000
-
-        # Call counters and call logs for test assertions
-        self.api_call_counts: Counter[tuple[str, str]] = Counter()
-        self.api_query_counts: Counter[tuple[str, str]] = Counter()
-        self.command_counts: Counter[str] = Counter()
-        self.gateway_detail_queries: list[tuple[str, str, str]] = []
-        self.call_log: list[dict[str, Any]] = []
+        self.api_call_counts: Counter[tuple[str, str]]
+        self.api_query_counts: Counter[tuple[str, str]]
+        self.command_counts: Counter[str]
+        self.gateway_detail_queries: list[tuple[str, str, str]]
+        self.call_log: list[dict[str, Any]]
+        initialize_mock_runtime(
+            self,
+            profile=profile,
+            api_version=api_version,
+            enforce_api_contract=enforce_api_contract,
+        )
+        if not self._enforce_api_contract:
+            warnings.warn(
+                "FileReplayApiMock(enforce_api_contract=False) is deprecated and will be removed in v2.11.0.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
     def __repr__(self) -> str:
         return (
@@ -153,6 +175,21 @@ class FileReplayApiMock(ApiPort):
     def manifest(self) -> dict[str, Any]:
         """Loaded `manifest.json` metadata dictionary."""
         return self._manifest
+
+    @property
+    def profile(self) -> ServerProfile:
+        """Configured immutable server profile for this mock adapter."""
+        return self._profile
+
+    @property
+    def api_version(self) -> str:
+        """Configured Check Point Management API version validated by this mock."""
+        return self._api_version
+
+    @property
+    def enforce_api_contract(self) -> bool:
+        """Whether incoming requests are validated against the versioned Check Point API schema."""
+        return self._enforce_api_contract
 
     def reset_counters(self) -> None:
         """Reset all API and CLI call counters and logs."""
@@ -227,13 +264,7 @@ class FileReplayApiMock(ApiPort):
         """Fail if any command in `commands` was invoked (e.g., to guard against uncached full-table scans)."""
         assert_no_full_object_scans(self, commands)
 
-    def assert_command_called(
-        self,
-        command: str,
-        *,
-        domain: str | None = None,
-        times: int | None = None,
-    ) -> None:
+    def assert_command_called(self, command: str, *, domain: str | None = None, times: int | None = None) -> None:
         """Assert that `command` was called (optionally within `domain` and exact `times` count)."""
         assert_command_called(self, command, domain=domain, times=times)
 
@@ -278,26 +309,15 @@ class FileReplayApiMock(ApiPort):
         application: str = "WEB_API",
         read_only: bool = False,
     ) -> WorkSession:
-        self._session_seq += 1
-        ts_ms = self._next_timestamp_ms()
-        dom_meta = format_domain_meta(domain)
-        ws = WorkSession(
-            uid=f"sess-{domain.lower().replace(' ', '-')}-{self._session_seq:06d}",
-            domain=domain,
+        return create_work_session(
+            self,
+            domain,
             user_name=user_name,
             name=name,
             description=description,
             application=application,
             read_only=read_only,
-            state="open",
-            base_published_uid=self._published_session_by_domain.get(domain, ""),
-            created_time_posix=ts_ms,
-            last_modify_posix=ts_ms,
-            base_domain_gen=self._domain_generation[domain],
-            domain_meta=dom_meta,
         )
-        self._work_sessions[ws.uid] = ws
-        return ws
 
     def _effective_domain_files(self, dom_name: str, binding: SidBinding | None) -> dict[str, Any] | None:
         if binding is not None and binding.active and binding.domain == dom_name:
@@ -328,21 +348,12 @@ class FileReplayApiMock(ApiPort):
     # ------------------------------------------------------------------
 
     def update_gateway_interfaces(
-        self,
-        domain: str,
-        gateway_name_or_uid: str,
-        interfaces: list[dict[str, Any]],
+        self, domain: str, gateway_name_or_uid: str, interfaces: list[dict[str, Any]]
     ) -> None:
         """Update the raw `interfaces` list for a single gateway across summary and detail payloads in memory."""
         update_gateway_interfaces(self, domain, gateway_name_or_uid, interfaces)
 
-    def update_gateway_cli_stdout(
-        self,
-        node_name: str,
-        stdout: str,
-        *,
-        vsid: int = 0,
-    ) -> None:
+    def update_gateway_cli_stdout(self, node_name: str, stdout: str, *, vsid: int = 0) -> None:
         """Update the raw CLI routing stdout for `(node_name, vsid)` in the associated `FileReplayCliMock`."""
         self._cli_mock.set_cli_stdout(node_name, vsid, stdout)
 
@@ -368,17 +379,7 @@ class FileReplayApiMock(ApiPort):
     # ------------------------------------------------------------------
 
     def _normalize_domain(self, domain: str | None) -> str:
-        if not domain or not domain.strip() or domain.strip() == "System Data":
-            return "System Data"
-        clean = domain.strip()
-        if clean in self._domain_data:
-            return clean
-        for d_obj in self._show_domains.get("objects", []):
-            if d_obj.get("uid") == clean or str(d_obj.get("name", "")).lower() == clean.lower():
-                return str(d_obj["name"])
-        if clean.lower() == "global" or self._show_global_domain.get("uid") == clean:
-            return "Global"
-        return clean
+        return normalize_mock_domain(self, domain)
 
     @staticmethod
     def _paginate_list(
@@ -482,21 +483,16 @@ class FileReplayApiMock(ApiPort):
         is_mut = is_mutating_command(clean_cmd)
         self.api_call_counts[(dom_name, clean_cmd)] += 1
         self.command_counts[clean_cmd] += 1
-        log_entry: dict[str, Any] = {
-            "mgmt_name": mgmt_name,
-            "domain": dom_name,
-            "command": clean_cmd,
-            "is_mutating": is_mut,
-            "mutating": is_mut,
-            "sid_ref": sid_ref,
-            "session_uid": binding.session_uid if binding is not None else None,
-            "read_only_session": binding.read_only if binding is not None else None,
-            "payload": sanitize_call_payload(req, known_sids=known_sids),
-            "payload_summary": summarize_payload(clean_cmd, req, known_sids=known_sids),
-            "status_code": 200,
-            "success": True,
-            "error_code": None,
-        }
+        log_entry = build_call_log_entry(
+            mgmt_name=mgmt_name,
+            dom_name=dom_name,
+            clean_cmd=clean_cmd,
+            is_mut=is_mut,
+            sid_ref=sid_ref,
+            binding=binding,
+            req=req,
+            known_sids=known_sids,
+        )
         self.call_log.append(log_entry)
 
         span_attrs(
@@ -594,16 +590,14 @@ class FileReplayApiMock(ApiPort):
     ) -> tuple[str, str]:
         """Open a registered stateful mock session and return `(sid, server_ip)`."""
         dom_name = self._normalize_domain(domain)
-        user_name = "admin"
-        if auth is not None and getattr(auth, "username", None):
-            user_name = str(auth.username)
-        login_payload: dict[str, Any] = {"domain": dom_name, "user": user_name}
-        if session_name:
-            login_payload["session-name"] = session_name
-        if session_description:
-            login_payload["session-description"] = session_description
-        if domain == "Global":
-            login_payload["domain"] = "Global"
+        login_payload = build_dedicated_login_payload(
+            dom_name,
+            domain,
+            auth=auth,
+            session_name=session_name,
+            session_description=session_description,
+            is_sms=(self._profile.kind == ServerKind.SMS),
+        )
         res = await self.api_call(mgmt_name, "login", login_payload, domain=dom_name)
         new_sid = str(res.data.get("sid") or "") if isinstance(res.data, dict) else ""
         if not res.success or not new_sid:

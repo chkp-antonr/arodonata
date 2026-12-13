@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Validate external assumptions registry, evidence links, active OpenSpec designs, and server quirks."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import re
+import sys
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+VALID_STATUSES: frozenset[str] = frozenset({"schema-verified", "live-verified", "unverified"})
+DEFAULT_SCHEMA_VERSIONS: tuple[str, ...] = ("v1.9", "v2", "v2.1", "v2.2")
+EA_ID_RE = re.compile(r"\bEA-[A-Za-z0-9][A-Za-z0-9-]*\b")
+SECTION_HEADING_RE = re.compile(r"^##\s+external\s+assumptions\s*$", re.IGNORECASE)
+ANY_H2_RE = re.compile(r"^##\s+")
+NONE_LINE_RE = re.compile(r"^none(?:\b|\s|[–—:-]|$)", re.IGNORECASE)
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _resolve_live_test_node(root: Path, entry_id: str, node_id: str) -> str | None:
+    """Verify `<rel_path>::<test_fn>` (or `<Class>::<method>`) exists under `tests/integration/`."""
+    parts = [p.strip() for p in node_id.split("::") if p.strip()]
+    if len(parts) < 2:
+        return f"{entry_id}: invalid live node id {node_id!r} (expected '<path>::<test_name>')"
+    rel_path = parts[0]
+    norm_parts = Path(rel_path).parts
+    if len(norm_parts) < 3 or norm_parts[0] != "tests" or norm_parts[1] != "integration":
+        return f"{entry_id}: live evidence path {rel_path!r} must reside under tests/integration/"
+    target_file = root / rel_path
+    if not target_file.is_file():
+        return f"{entry_id}: live evidence file {rel_path!r} does not exist"
+    try:
+        tree = ast.parse(target_file.read_text(encoding="utf-8"), filename=str(target_file))
+    except SyntaxError as exc:
+        return f"{entry_id}: failed to parse {rel_path!r}: {exc}"
+
+    if len(parts) == 2:
+        fn_name = parts[1]
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == fn_name:
+                return None
+        return f"{entry_id}: live test function {fn_name!r} not found in {rel_path!r}"
+
+    cls_name, method_name = parts[1], parts[2]
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == cls_name:
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == method_name:
+                    return None
+            return f"{entry_id}: live test method {cls_name}.{method_name} not found in {rel_path!r}"
+    return f"{entry_id}: live test class {cls_name!r} not found in {rel_path!r}"
+
+
+def _resolve_schema_evidence(entry_id: str, schema_spec: Mapping[str, Any], engine: Any) -> list[str]:
+    """Resolve schema claim against `ApiReferenceEngine` for each declared version."""
+    errors: list[str] = []
+    cmd = str(schema_spec.get("command") or "").strip()
+    if not cmd:
+        return [f"{entry_id}: schema evidence missing 'command'"]
+
+    raw_versions = schema_spec.get("versions")
+    versions = (
+        [str(v) for v in raw_versions]
+        if isinstance(raw_versions, Sequence) and not isinstance(raw_versions, str)
+        else list(DEFAULT_SCHEMA_VERSIONS)
+    )
+    if not versions:
+        return [f"{entry_id}: schema evidence versions list cannot be empty"]
+
+    absent_cmd = bool(schema_spec.get("absent_command", False))
+    present_fields = [str(f) for f in (schema_spec.get("present_fields") or [])]
+    absent_fields = [str(f) for f in (schema_spec.get("absent_fields") or [])]
+    required_fields = [str(f) for f in (schema_spec.get("required_fields") or [])]
+
+    for ver in versions:
+        desc = engine.describe_command(cmd, version=ver)
+        if absent_cmd:
+            if desc is not None:
+                errors.append(f"{entry_id}: command {cmd!r} unexpectedly exists in schema version {ver!r}")
+            continue
+        if desc is None:
+            errors.append(f"{entry_id}: command {cmd!r} not found in bundled schema version {ver!r}")
+            continue
+        fields_map = {str(f["name"]): f for f in desc.get("fields", []) if isinstance(f, Mapping) and f.get("name")}
+        for fname in present_fields:
+            if fname not in fields_map:
+                errors.append(f"{entry_id}: expected field {fname!r} missing on {cmd!r} ({ver})")
+        for fname in absent_fields:
+            if fname in fields_map:
+                errors.append(f"{entry_id}: forbidden field {fname!r} unexpectedly present on {cmd!r} ({ver})")
+        for fname in required_fields:
+            if fname not in fields_map:
+                errors.append(f"{entry_id}: required field {fname!r} missing on {cmd!r} ({ver})")
+            elif not bool(fields_map[fname].get("required", False)):
+                errors.append(f"{entry_id}: field {fname!r} is not marked required on {cmd!r} ({ver})")
+    return errors
+
+
+def _validate_registry_entries(
+    raw_entries: Any,
+    root: Path,
+    engine: Any,
+) -> tuple[dict[str, dict[str, Any]], set[str], list[str]]:
+    """Validate YAML entries, resolve evidence, and return `(by_id, referenced_quirks, errors)`."""
+    errors: list[str] = []
+    by_id: dict[str, dict[str, Any]] = {}
+    referenced_quirks: set[str] = set()
+
+    if not isinstance(raw_entries, list):
+        return by_id, referenced_quirks, ["Registry root must be a YAML list of assumption mappings."]
+
+    for idx, raw in enumerate(raw_entries, start=1):
+        if not isinstance(raw, Mapping):
+            errors.append(f"Entry #{idx}: expected mapping, got {type(raw).__name__}")
+            continue
+        entry_id = str(raw.get("id") or "").strip()
+        if not entry_id or not EA_ID_RE.fullmatch(entry_id):
+            errors.append(f"Entry #{idx}: invalid or missing id {raw.get('id')!r}")
+            continue
+        if entry_id in by_id:
+            errors.append(f"{entry_id}: duplicate assumption ID in registry")
+            continue
+        statement = str(raw.get("statement") or "").strip()
+        if not statement:
+            errors.append(f"{entry_id}: missing non-empty 'statement'")
+        status = str(raw.get("status") or "").strip()
+        if status not in VALID_STATUSES:
+            errors.append(f"{entry_id}: invalid status {status!r}; expected one of {sorted(VALID_STATUSES)}")
+        evidence = raw.get("evidence")
+        if not isinstance(evidence, Mapping):
+            errors.append(f"{entry_id}: missing 'evidence' mapping")
+        else:
+            if status == "schema-verified":
+                schema_spec = evidence.get("schema")
+                if not isinstance(schema_spec, Mapping):
+                    errors.append(f"{entry_id}: status 'schema-verified' requires evidence.schema mapping")
+                else:
+                    errors.extend(_resolve_schema_evidence(entry_id, schema_spec, engine))
+            elif status == "live-verified":
+                live_node = evidence.get("live")
+                if not isinstance(live_node, str) or not live_node.strip():
+                    errors.append(f"{entry_id}: status 'live-verified' requires evidence.live pytest node id")
+                else:
+                    live_err = _resolve_live_test_node(root, entry_id, live_node.strip())
+                    if live_err is not None:
+                        errors.append(live_err)
+            elif status == "unverified":
+                if not evidence.get("none") or not str(evidence.get("note") or "").strip():
+                    errors.append(f"{entry_id}: status 'unverified' requires evidence.none and non-empty note")
+
+        quirks_val = raw.get("quirks")
+        if quirks_val is not None:
+            if not isinstance(quirks_val, list) or not all(isinstance(q, str) and q.strip() for q in quirks_val):
+                errors.append(f"{entry_id}: optional 'quirks' field must be a list of non-empty strings")
+            else:
+                referenced_quirks.update(q.strip() for q in quirks_val)
+
+        by_id[entry_id] = dict(raw)
+
+    return by_id, referenced_quirks, errors
+
+
+def _extract_design_assumptions(design_text: str) -> tuple[bool, bool, list[tuple[str, str]]]:
+    """Parse `## External Assumptions` section returning `(found_heading, is_explicit_none, rows)`."""
+    lines = design_text.splitlines()
+    in_section = False
+    in_fence = False
+    section_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            if in_section:
+                section_lines.append(line)
+            continue
+        if in_fence:
+            if in_section:
+                section_lines.append(line)
+            continue
+        if not in_section:
+            if SECTION_HEADING_RE.match(stripped):
+                in_section = True
+            continue
+        if ANY_H2_RE.match(stripped):
+            break
+        section_lines.append(line)
+
+    if not in_section:
+        return False, False, []
+
+    non_empty = [ln.strip() for ln in section_lines if ln.strip() and not ln.strip().startswith("<!--")]
+    if non_empty and NONE_LINE_RE.match(non_empty[0]):
+        return True, True, []
+
+    rows: list[tuple[str, str]] = []
+    for ln in non_empty:
+        if not ln.startswith("|"):
+            continue
+        cells = [c.strip() for c in ln.strip("|").split("|")]
+        if len(cells) < 3:
+            continue
+        first = cells[0]
+        if first.upper() == "ID" or set(first) <= {"-", ":"}:
+            continue
+        match = EA_ID_RE.search(first)
+        if match:
+            rows.append((match.group(0), cells[2].strip()))
+    return True, False, rows
+
+
+def _check_active_changes(
+    root: Path,
+    registry: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    errors: list[str] = []
+    changes_dir = root / "openspec" / "changes"
+    if not changes_dir.is_dir():
+        return errors
+
+    for change_dir in sorted(changes_dir.iterdir()):
+        if not change_dir.is_dir() or change_dir.name == "archive":
+            continue
+        design_path = change_dir / "design.md"
+        if not design_path.is_file():
+            continue
+        design_text = design_path.read_text(encoding="utf-8")
+        found, is_none, rows = _extract_design_assumptions(design_text)
+        if not found:
+            errors.append(f"change/{change_dir.name}: design.md missing '## External Assumptions' section")
+            continue
+        if is_none:
+            continue
+        if not rows:
+            errors.append(
+                f"change/{change_dir.name}: '## External Assumptions' must contain a populated table or explicit 'None' line"
+            )
+            continue
+
+        tasks_path = change_dir / "tasks.md"
+        tasks_text = tasks_path.read_text(encoding="utf-8") if tasks_path.is_file() else ""
+        for ea_id, table_status in rows:
+            reg_entry = registry.get(ea_id)
+            if reg_entry is None:
+                errors.append(f"change/{change_dir.name}: {ea_id} referenced in design.md is missing from registry")
+                continue
+            reg_status = str(reg_entry.get("status") or "")
+            is_unverified = reg_status == "unverified" or table_status.lower() == "unverified"
+            if is_unverified and not re.search(rf"\b{re.escape(ea_id)}\b", tasks_text):
+                errors.append(f"change/{change_dir.name}: unverified assumption {ea_id} must be named in tasks.md")
+    return errors
+
+
+def _default_server_quirks() -> set[str]:
+    try:
+        from arodonata.testing.profiles import ServerQuirk
+    except ImportError:
+        return set()
+    return {member.name for member in ServerQuirk}
+
+
+def run_checks(
+    root: Path | None = None,
+    *,
+    registry_path: Path | None = None,
+    quirk_names: Iterable[str] | None = None,
+    engine: Any | None = None,
+) -> list[str]:
+    """Run all external-assumption checks and return a list of failure messages."""
+    repo_root = (root or _repo_root()).resolve()
+    reg_file = registry_path or (repo_root / "openspec" / "external-assumptions.yaml")
+    if not reg_file.is_file():
+        return [f"Missing external assumptions registry: {reg_file}"]
+
+    raw_data = yaml.safe_load(reg_file.read_text(encoding="utf-8"))
+    if engine is None:
+        from arodonata.api_reference.engine import ApiReferenceEngine
+
+        engine = ApiReferenceEngine.default()
+
+    registry, referenced_quirks, errors = _validate_registry_entries(raw_data, repo_root, engine)
+    errors.extend(_check_active_changes(repo_root, registry))
+
+    quirks_doc = repo_root / "docs" / "troubleshooting" / "checkpoint-api-quirks.md"
+    if quirks_doc.is_file():
+        quirks_text = quirks_doc.read_text(encoding="utf-8")
+        for token in sorted(set(EA_ID_RE.findall(quirks_text))):
+            if token not in registry:
+                errors.append(f"docs/troubleshooting/checkpoint-api-quirks.md: {token} is missing from registry")
+
+    expected_quirks = {str(q) for q in quirk_names} if quirk_names is not None else _default_server_quirks()
+    for quirk in sorted(expected_quirks):
+        if quirk not in referenced_quirks:
+            errors.append(f"ServerQuirk.{quirk} is not referenced by any entry in external-assumptions.yaml")
+    for unknown_quirk in sorted(referenced_quirks - expected_quirks):
+        if expected_quirks:
+            errors.append(f"Registry quirk reference {unknown_quirk!r} does not match any ServerQuirk member")
+
+    return errors
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Validate OpenSpec external assumptions registry.")
+    parser.add_argument("--root", type=Path, default=_repo_root(), help="Repository root directory.")
+    parser.add_argument("--registry", type=Path, default=None, help="Explicit path to external-assumptions.yaml.")
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Print findings without failing (exit 0).",
+    )
+    args = parser.parse_args(argv)
+
+    findings = run_checks(args.root, registry_path=args.registry)
+    if findings:
+        for item in findings:
+            print(f"[external-assumptions] {item}", file=sys.stderr)
+        if args.report_only:
+            print(f"[external-assumptions] --report-only: {len(findings)} finding(s) reported.", file=sys.stderr)
+            return 0
+        print(f"[external-assumptions] FAILED with {len(findings)} finding(s).", file=sys.stderr)
+        return 1
+
+    print("[external-assumptions] OK: all registry entries, active designs, and quirks verified.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

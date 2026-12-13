@@ -17,7 +17,18 @@ VsScope = Literal["auto", "all", "vs0"]
 
 _SAFE_BUNDLE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_COMMAND_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_UNSAFE_VS_TOKEN_RE = re.compile(r"[\s\x00-\x1f\x7f'\"\\$`;&|<>()\[\]{}*?!~]")
+_SAFE_VS_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$")
+
+
+def validate_vs_token(name: str, *, label: str = "vs_name") -> str:
+    """Validate that a Virtual System name/token matches the shell-safe ASCII allow-list."""
+    cleaned = str(name).strip()
+    if not cleaned or not _SAFE_VS_TOKEN_RE.fullmatch(cleaned):
+        raise ValidationError(
+            f"{label} {name!r} is invalid: must be 1–64 chars of ASCII letters, digits, '_', '.', '-', "
+            "and must not start with '-'."
+        )
+    return cleaned
 
 
 def _validate_gexec_timeout(value: int | None, *, label: str) -> None:
@@ -33,13 +44,11 @@ def _validate_vs_scope(vs_scope: VsScope | list[int | str], *, label: str) -> No
     if not vs_scope:
         raise ValidationError(f"{label} explicit list must not be empty.")
     for item in vs_scope:
-        if isinstance(item, int):
+        if isinstance(item, int) and not isinstance(item, bool):
             if item < 0:
                 raise ValidationError(f"{label} VSID must be >= 0 (got {item!r}).")
             continue
-        cleaned = str(item).strip()
-        if not cleaned or _UNSAFE_VS_TOKEN_RE.search(cleaned):
-            raise ValidationError(f"{label} contains blank or shell-unsafe VS name {item!r}.")
+        validate_vs_token(str(item), label=label)
 
 
 class GatewayCommand(BaseModel):
@@ -342,4 +351,5 @@ __all__ = [
     "SgmScope",
     "VsExecutionResult",
     "VsScope",
+    "validate_vs_token",
 ]

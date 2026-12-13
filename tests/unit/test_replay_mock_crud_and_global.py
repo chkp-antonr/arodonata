@@ -45,7 +45,7 @@ async def test_all_12_entity_types_crud_groups_rename_and_unused_cleanup() -> No
         ),
         (
             "application-site",
-            {"name": "Crud_App_01", "url-list": ["app.example.internal"]},
+            {"name": "Crud_App_01", "primary-category": "Custom_Apps", "url-list": ["app.example.internal"]},
             {"primary-category": "Custom_Apps", "comments": "updated app"},
             ("primary-category", "Custom_Apps"),
         ),
@@ -216,7 +216,15 @@ async def test_all_12_entity_types_crud_groups_rename_and_unused_cleanup() -> No
     assert host_uid not in unused_uids
 
     # Delete rule & unlink group before deleting all created objects cleanly
-    assert (await api.api_call("mds", "delete-access-rule", {"uid": rule_uid}, domain="Branch", sid=sid)).success
+    assert (
+        await api.api_call(
+            "mds",
+            "delete-access-rule",
+            {"layer": "Branch_Standard_Pkg Network", "uid": rule_uid},
+            domain="Branch",
+            sid=sid,
+        )
+    ).success
     assert (
         await api.api_call(
             "mds",
@@ -315,7 +323,15 @@ async def test_referential_integrity_blocks_delete_until_unlinked() -> None:
     assert still_blocked_1.error_code == "generic_err_object_cannot_be_deleted"
 
     # Remove Access rule ref -> still blocked by NAT rule
-    assert (await api.api_call("mds", "delete-access-rule", {"uid": a_uid}, domain="Branch", sid=sid)).success
+    assert (
+        await api.api_call(
+            "mds",
+            "delete-access-rule",
+            {"layer": "Branch_Standard_Pkg Network", "uid": a_uid},
+            domain="Branch",
+            sid=sid,
+        )
+    ).success
     still_blocked_2 = await api.api_call("mds", "delete-host", {"uid": h_uid}, domain="Branch", sid=sid)
     assert not still_blocked_2.success
     assert still_blocked_2.error_code == "generic_err_object_cannot_be_deleted"
@@ -399,7 +415,7 @@ async def test_access_and_nat_rule_section_positioning_cells_and_read_consistenc
     r_top_mod = await api.api_call(
         "mds",
         "set-access-rule",
-        {"uid": r_top["uid"], "source": {"add": [h1]}},
+        {"layer": "Branch_Standard_Pkg Network", "uid": r_top["uid"], "source": {"add": [h1]}},
         domain="Branch",
         sid=sid,
     )
@@ -409,7 +425,13 @@ async def test_access_and_nat_rule_section_positioning_cells_and_read_consistenc
     r_top_reverted = await api.api_call(
         "mds",
         "set-access-rule",
-        {"uid": r_top["uid"], "source": {"remove": [h1]}, "enabled": False, "comments": "emptied-cell"},
+        {
+            "layer": "Branch_Standard_Pkg Network",
+            "uid": r_top["uid"],
+            "source": {"remove": [h1]},
+            "enabled": False,
+            "comments": "emptied-cell",
+        },
         domain="Branch",
         sid=sid,
     )
@@ -453,9 +475,15 @@ async def test_access_and_nat_rule_section_positioning_cells_and_read_consistenc
     ).data
     assert (
         r_sec_0["rule-number"]
-        < (await api.api_call("mds", "show-access-rule", {"uid": r_sec_1["uid"]}, domain="Branch", sid=sid)).data[
-            "rule-number"
-        ]
+        < (
+            await api.api_call(
+                "mds",
+                "show-access-rule",
+                {"layer": "Branch_Standard_Pkg Network", "uid": r_sec_1["uid"]},
+                domain="Branch",
+                sid=sid,
+            )
+        ).data["rule-number"]
     )
 
     # Move R_Sec_First above R_Sec_Above with {"above": ...}, then move it to rule-number 2 with new-position=2
@@ -463,7 +491,11 @@ async def test_access_and_nat_rule_section_positioning_cells_and_read_consistenc
         await api.api_call(
             "mds",
             "set-access-rule",
-            {"uid": r_sec_1["uid"], "new-position": {"below": r_sec_0["uid"]}},
+            {
+                "layer": "Branch_Standard_Pkg Network",
+                "uid": r_sec_1["uid"],
+                "new-position": {"below": r_sec_0["uid"]},
+            },
             domain="Branch",
             sid=sid,
         )
@@ -471,7 +503,7 @@ async def test_access_and_nat_rule_section_positioning_cells_and_read_consistenc
     moved_num = await api.api_call(
         "mds",
         "set-access-rule",
-        {"uid": r_sec_1["uid"], "new-position": 2},
+        {"layer": "Branch_Standard_Pkg Network", "uid": r_sec_1["uid"], "new-position": 2},
         domain="Branch",
         sid=sid,
     )
@@ -705,7 +737,7 @@ async def test_mdsm_global_visibility_shadowing_write_protection_and_global_assi
     sync_assign = await api.api_call(
         "mds",
         "assign-global-assignment",
-        {"dependent-domain": "Branch", "global-domain": "Global"},
+        {"dependent-domains": ["Branch"], "global-domains": ["Global"]},
         domain="System Data",
         sid=mds_sid,
         wait_for_task=True,
@@ -741,7 +773,7 @@ async def test_invalid_rule_number_validation_and_sequential_global_publish_delt
             )
             assert not res.success
             assert res.status_code == 400
-            assert res.error_code == "err_validation_failed"
+            assert res.error_code == "generic_err_invalid_parameter"
 
     # Two sequential Global publishes produce isolated per-session deltas
     g_sid, _ = await api.create_dedicated_session("mds", "Global", session_name="glob-1")
@@ -797,7 +829,7 @@ async def test_emulator_atomic_rollback_on_failed_section_set_and_group_cross_fi
     api = FileReplayApiMock()
     sid, _ = await api.create_dedicated_session("mds", "Branch", session_name="atomic-rb")
 
-    # 1. Section set with new-name + invalid new-position restores original index and original name
+    # 1. set-access-section rejects mock-only `new-position`; rule set with new-name + invalid new-position rolls back atomically
     add_s1 = await api.api_call(
         "mds",
         "add-access-section",
@@ -814,7 +846,7 @@ async def test_emulator_atomic_rollback_on_failed_section_set_and_group_cross_fi
     )
     assert add_s1.success and add_s2.success
 
-    bad_sec_set = await api.api_call(
+    bad_sec_pos = await api.api_call(
         "mds",
         "set-access-section",
         {
@@ -826,7 +858,39 @@ async def test_emulator_atomic_rollback_on_failed_section_set_and_group_cross_fi
         domain="Branch",
         sid=sid,
     )
-    assert not bad_sec_set.success
+    assert not bad_sec_pos.success
+    assert bad_sec_pos.status_code == 400
+
+    add_r1 = await api.api_call(
+        "mds",
+        "add-access-rule",
+        {
+            "layer": "Branch_Standard_Pkg Network",
+            "name": "Rule_RB_Orig",
+            "position": "top",
+            "source": ["Any"],
+            "destination": ["Any"],
+            "service": ["Any"],
+            "action": "Accept",
+        },
+        domain="Branch",
+        sid=sid,
+    )
+    assert add_r1.success
+
+    bad_rule_set = await api.api_call(
+        "mds",
+        "set-access-rule",
+        {
+            "layer": "Branch_Standard_Pkg Network",
+            "uid": add_r1.data["uid"],
+            "new-name": "Rule_RB_Fail",
+            "new-position": {"above": "nonexistent-rule-999"},
+        },
+        domain="Branch",
+        sid=sid,
+    )
+    assert not bad_rule_set.success
 
     rb_after = await api.api_call(
         "mds",
@@ -839,6 +903,9 @@ async def test_emulator_atomic_rollback_on_failed_section_set_and_group_cross_fi
     sec_names = [n["name"] for n in rb_after.data["rulebase"] if n.get("type") == "access-section"]
     assert "Sec_Renamed_Fail" not in sec_names
     assert sec_names.index("Sec_One") < sec_names.index("Sec_Two")
+    rule_names = [n.get("name") for n in rb_after.data["rulebase"] if n.get("type") == "access-rule"]
+    assert "Rule_RB_Orig" in rule_names
+    assert "Rule_RB_Fail" not in rule_names
 
     # 2. Group add/set with valid members + invalid groups rolls back sibling object reverse groups links
     h_res = await api.api_call(
@@ -1049,7 +1116,12 @@ async def test_replay_emulator_application_site_group_and_category_parity(tmp_pa
     site_res = await api.api_call(
         "mds",
         "add-application-site",
-        {"name": "AppSite_1", "url-list": ["https://app1.example.com"], "groups": ["AppGrp_1"]},
+        {
+            "name": "AppSite_1",
+            "primary-category": "Custom_Apps",
+            "url-list": ["https://app1.example.com"],
+            "groups": ["AppGrp_1"],
+        },
         domain="Branch",
         sid=sid,
     )

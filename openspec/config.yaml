@@ -9,3 +9,9 @@ context: |
   - Provider-agnostic OpenTelemetry instrumentation (`opentelemetry-api` + `arlogi.otel.traced`); never owns or configures a global `TracerProvider`.
   - Downstream consumers follow "Delegate, Never Duplicate": Arodonata is the single authoritative engine for Check Point transport, session pooling, caching, declarative CPCRUD, rulebase introspection, change reporting, and MCP tooling.
 
+rules:
+  design:
+    - Design documents are required whenever a change touches a Check Point command, payload, or server mode, and must include the `## External Assumptions` section tied to `openspec/external-assumptions.yaml` (or explicit `None`).
+  tasks:
+    - Every `unverified` external assumption listed in `design.md` must have a verification task naming its `EA-*` ID, and final verification must run `scripts/check_external_assumptions.py`.
+

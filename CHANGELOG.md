@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- **testing,openspec** (`REQ-ITEST-040`, `REQ-ITEST-041`, `REQ-ITEST-042`): Added `openspec/external-assumptions.yaml` seeded with `EA-001`..`EA-024`, `EA-A1`..`EA-A3`, `EA-P1`..`EA-P2`, and `EA-S1`..`EA-S5`, plus `scripts/check_external_assumptions.py` enforced in CI; added `arodonata.testing.profiles` (`ServerKind`, `ServerQuirk`, `ServerProfile`, `MDSM_DEFAULT`, `STANDALONE_SMS`, `STANDALONE_SMS_NO_SHOW_DOMAINS`, `MDSM_NO_SHOW_OBJECTS`, `MDSM_R82_CHANGES`, `ALL_PROFILES`), `FileReplayApiMock(profile=...)` wiring, and `tests/unit/test_server_profile_matrix.py`.
+- **testing,property** (`REQ-CACHE-031`, `REQ-CPCRUD-032`, `REQ-ITEST-038`, `REQ-ITEST-039`): Added dev-only Hypothesis (`MPL-2.0`) property suite under `tests/property/` covering all 16 cache/rulebase mapper round-trips, VS token allow-list + `bash -n`/`shlex` oracle, `limit` overlay equivalence, `persist_sid_cache` differential parity, CPCRUD `RuleBasedStateMachine` invariants, and `redact_sid` scrubbing, alongside a suite-wide autouse SID leak guard (`@pytest.mark.sid_visible(...)` exemption) in `tests/conftest.py`.
+
+### Breaking
+
+- **gateway-exec,topology** (`REQ-GWEXEC-009`): Replaced the shell-metacharacter deny-list on Virtual System names (`vs_name` and string `vs_scope` items) with strict allow-list validation (`^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$` after outer whitespace trimming – ASCII letters, digits, `_`, `.`, `-`, 1–64 chars, no leading `-`). Values containing spaces, `#`, `%`, `=`, non-ASCII characters, or a leading `-` now raise `ValidationError` before compiling scripts or invoking SSH/CPRID transports.
+
+### Fixed
+
+- **sessions,domains** (`REQ-SESS-025`, `REQ-SESS-026`): Added algebraic `DomainTarget` (`SystemData`, `GlobalDomain`, `Cma`, `SmsLocal`) and `ServerKind` classification in `arodonata.core.domain_target`, eliminating the `"SMC User"` domain name collision when an MDS hosts a customer domain named `"SMC User"` with a server-issued UID. Internal signature and helper changes relevant to downstream adapters: `build_login_payload()` in `adapters/checkpoint/session_credentials.py` now takes `target: DomainTarget` instead of `dom_key` / `omit_domain`; `LoginCoordinator._perform_gated_login_with_tls()` reads `cache.get_domains(..., include_global=True)` via `classify_domain_key()`; `core/services/_domain_discovery._SYNTHETIC_DOMAIN_PREFIXES` was replaced by `_SYNTHETIC_DOMAIN_UID_PREFIX` paired with `classify_domain_info()`. Boundary signatures of `DomainService.{get_domains, get_domain, refresh_domains, _discover_server_domains}` and `LoginCoordinator.{get_readonly_session, create_dedicated_session, logout_sid, resolve_target_ips}` retain `domain: str | None`.
+
+### Breaking (Test Harness)
+
+- **testing**: Added `ApiContractChecker`, `ContractCheckingApiPort`, `MOCK_EXTENSION_COMMANDS`, and `CONTRACT_WAIVERS` in `arodonata.testing.contract`, and enabled schema-gated request validation (`enforce_api_contract=True`, `api_version=DEFAULT_API_VERSION`) in `FileReplayApiMock` (with safe class-level defaults `_profile`, `_api_version`, `_enforce_api_contract`, and lazy `_contract_checker` so subclasses skipping `super().__init__()` do not fail with `AttributeError`). Schema-invalid mock requests now return HTTP `400` instead of dispatching silently (`enforce_api_contract=False` emits `DeprecationWarning` until `v2.11.0`); `show-api-versions` now derives its payload from `api_version`; and `scripts/check_api_contract_doubles.py` enforces a shrink-only baseline for hand-written `ApiPort` doubles (`REQ-ITEST-036`, `REQ-ITEST-037`).
+
 ## v2.9.1 (2026-12-12)
 
 ### Fix

@@ -5,11 +5,18 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, assert_never
 
 import arlogi
 
 from arodonata.core.config import ServerEndpointConfig
+from arodonata.core.domain_target import (
+    Cma,
+    GlobalDomain,
+    SmsLocal,
+    SystemData,
+    classify_domain_info,
+)
 from arodonata.core.errors import ServerIdentityError, redact_sid
 from arodonata.core.models.common import ApiCallResult, utc_now
 from arodonata.core.models.domains import (
@@ -511,7 +518,7 @@ async def discover_mds_domains(
     )
 
 
-_SYNTHETIC_DOMAIN_PREFIXES: tuple[str, ...] = ("smc:", "global:", "domain:")
+_SYNTHETIC_DOMAIN_UID_PREFIX = "domain:"
 
 
 def extract_mds_cluster_ips(
@@ -539,11 +546,18 @@ def extract_mds_cluster_ips(
 
 
 def _logical_domain_key(dom: DomainInfo) -> tuple[str, str]:
-    if dom.is_global or dom.domain_type == "global" or dom.name == "Global":
-        return ("global", "Global")
-    if dom.uid and not dom.uid.startswith(_SYNTHETIC_DOMAIN_PREFIXES):
-        return ("uid", dom.uid)
-    return ("name", dom.name)
+    target = classify_domain_info(dom)
+    match target:
+        case GlobalDomain():
+            return ("global", "Global")
+        case SystemData() | SmsLocal():
+            return ("name", dom.name)
+        case Cma(name=cma_name):
+            if dom.uid and not dom.uid.startswith(_SYNTHETIC_DOMAIN_UID_PREFIX):
+                return ("uid", dom.uid)
+            return ("name", cma_name)
+        case _:
+            assert_never(target)
 
 
 def _select_ha_domain_winner(
@@ -620,10 +634,15 @@ def deduplicate_ha_mds_domains(
     for dom in domains:
         if dom.mgmt_name not in parent:
             continue
-        if dom.is_global or dom.domain_type == "global" or dom.name == "Global":
-            continue
-        if not dom.uid or dom.uid.startswith(_SYNTHETIC_DOMAIN_PREFIXES):
-            continue
+        target = classify_domain_info(dom)
+        match target:
+            case GlobalDomain() | SystemData() | SmsLocal():
+                continue
+            case Cma():
+                if not dom.uid or dom.uid.startswith(_SYNTHETIC_DOMAIN_UID_PREFIX):
+                    continue
+            case _:
+                assert_never(target)
         sig_ip = canonicalize_host(dom.active_ip or dom.active_mds_ip or "")
         if sig_ip:
             sigs_by_uid.setdefault(dom.uid, []).append((dom.mgmt_name, sig_ip))

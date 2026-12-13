@@ -19,7 +19,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, assert_never
 
 import arlogi
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -27,7 +27,6 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from arodonata.adapters.checkpoint.pager import DEFAULT_PAGE_LIMIT, PageStopPredicate, paginate_objects
 from arodonata.adapters.checkpoint.rate_limiter import LoginGate, RateLimiter
 from arodonata.adapters.checkpoint.sessions import (
-    SYSTEM_DOMAIN_SENTINEL,
     LoginCoordinator,
     SessionCleaner,
     is_failover_or_unreachable_result,
@@ -60,6 +59,14 @@ from arodonata.core.context import (
     run_write_session_lifecycle,
     update_overlay_from_command,
 )
+from arodonata.core.domain_target import (
+    Cma,
+    DomainTarget,
+    GlobalDomain,
+    SmsLocal,
+    SystemData,
+    classify_domain_key,
+)
 from arodonata.core.errors import (
     ApiTimeoutError,
     RateLimitTimeoutError,
@@ -87,6 +94,17 @@ logger = arlogi.get_logger(__name__)
 
 # Backward-compatible private alias (canonical implementation lives in `arodonata.core.context`).
 _update_overlay_from_command = update_overlay_from_command
+
+
+def _is_system_target(target: DomainTarget) -> bool:
+    """Return `True` when `target` is `SystemData` (routed directly to the management endpoint)."""
+    match target:
+        case SystemData():
+            return True
+        case GlobalDomain() | Cma() | SmsLocal():
+            return False
+        case _:
+            assert_never(target)
 
 
 @dataclass(slots=True)
@@ -381,7 +399,9 @@ class AMgmtClient:
                 domain,
                 server_ip=server_ip,
             )
-            raw_target_ip = server_ip or (endpoint.host if dom_key == SYSTEM_DOMAIN_SENTINEL else ro_ip)
+            raw_target_ip = server_ip or (
+                endpoint.host if _is_system_target(classify_domain_key(dom_key, None)) else ro_ip
+            )
             pinned = await self._login_coordinator.resolve_internal_session_target(
                 mgmt_name,
                 domain,
@@ -548,7 +568,7 @@ class AMgmtClient:
             server_ip=server_ip,
             force_new=True,
         )
-        raw_target_ip = server_ip or (endpoint.host if dom_key == SYSTEM_DOMAIN_SENTINEL else ro_ip)
+        raw_target_ip = server_ip or (endpoint.host if _is_system_target(classify_domain_key(dom_key, None)) else ro_ip)
         pinned = await self._login_coordinator.resolve_internal_session_target(
             mgmt_name,
             domain,
@@ -647,6 +667,7 @@ class AMgmtClient:
             is_readonly=is_readonly,
         )
 
+        is_system = _is_system_target(classify_domain_key(dom_key, None))
         try:
             res = await self._execute_with_readonly_retry(mgmt_name, dom_key, clean_cmd, payload, ctx, call_budget)
         except (ServerIdentityError, RateLimitTimeoutError):
@@ -660,7 +681,7 @@ class AMgmtClient:
                 and not exc.request_sent
                 and exc.phase == "connect"
                 and server_ip is None
-                and dom_key != SYSTEM_DOMAIN_SENTINEL
+                and not is_system
             )
             if can_retry_failover:
                 switched, retry_res = await self._retry_domain_failover(
@@ -701,7 +722,7 @@ class AMgmtClient:
             is_readonly
             and not res.success
             and server_ip is None
-            and dom_key != SYSTEM_DOMAIN_SENTINEL
+            and not is_system
             and is_failover_or_unreachable_result(res)
         ):
             switched, retry_res = await self._retry_domain_failover(

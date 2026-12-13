@@ -34,7 +34,6 @@ from arodonata.reports.models import (
     SessionScope,
 )
 from arodonata.reports.renderer import build_change_report, render_change_report
-from arodonata.testing._replay_dispatch import _SHOW_SESSIONS_ALLOWED_PARAMS
 
 
 class FakeReportsApi:
@@ -156,9 +155,6 @@ class FakeReportsApi:
         limit: int = 300,
     ) -> ApiQueryResult:
         if command == "show-sessions":
-            unknown = sorted(k for k in (payload or {}) if k not in _SHOW_SESSIONS_ALLOWED_PARAMS)
-            if unknown:
-                return ApiQueryResult(success=False, error_message=f"Unrecognized parameter [{unknown[0]}]")
             dom = domain or "Global"
             all_sess = self.sessions_list_by_domain.get(dom, [])
             return ApiQueryResult(success=True, objects=list(all_sess), total=len(all_sess))
@@ -194,12 +190,12 @@ class FakeReportsApi:
 
 
 @pytest.mark.asyncio
-async def test_scope_validation_and_timezone_conversion() -> None:
+async def test_scope_validation_and_timezone_conversion(contract_checked: Any) -> None:
     """`collect_change_report` validates scopes strictly and converts timezone-aware datetimes to UTC."""
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         # Empty scopes list
@@ -232,12 +228,12 @@ async def test_scope_validation_and_timezone_conversion() -> None:
 
 @pytest.mark.spec("SCN-REPORT-002-2")
 @pytest.mark.asyncio
-async def test_session_deduplication_range_filtering_and_partial_warnings() -> None:
+async def test_session_deduplication_range_filtering_and_partial_warnings(contract_checked: Any) -> None:
     """Overlapping SessionScope and RangeScope deduplicate sessions, filter by exact UTC publish time, and emit warnings on partial errors."""
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         # Session 1 published at 2026-10-23T12:00:00Z (15:00+03:00)
@@ -403,12 +399,12 @@ async def test_session_deduplication_range_filtering_and_partial_warnings() -> N
 
 @pytest.mark.spec("SCN-REPORT-001-3")
 @pytest.mark.asyncio
-async def test_uid_resolution_cap_200_emits_warning() -> None:
+async def test_uid_resolution_cap_200_emits_warning(contract_checked: Any) -> None:
     """When more than 200 bare UIDs require `show-object` lookup, lookup stops at 200 and emits `names_unresolved`."""
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         api.sessions_by_uid["s-205"] = {
@@ -459,12 +455,12 @@ async def test_uid_resolution_cap_200_emits_warning() -> None:
 
 @pytest.mark.spec("SCN-REPORT-003-2")
 @pytest.mark.asyncio
-async def test_live_owned_session_numbering_and_strict_sid_redaction() -> None:
+async def test_live_owned_session_numbering_and_strict_sid_redaction(contract_checked: Any) -> None:
     """Unpublished `OwnedSession` reads rulebase live without mutating/closing the session and completely redacts SID."""
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         secret_sid = "SUPER-SECRET-OWNED-SID-99999"
@@ -559,12 +555,12 @@ async def test_live_owned_session_numbering_and_strict_sid_redaction() -> None:
 
 @pytest.mark.spec("SCN-REPORT-003-1")
 @pytest.mark.asyncio
-async def test_object_only_session_skips_placement_and_omits_basis_banner() -> None:
+async def test_object_only_session_skips_placement_and_omits_basis_banner(contract_checked: Any) -> None:
     """When a session has zero `rule_changes`, placement is skipped (`not_applicable`) and no basis banner is rendered."""
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         owned = OwnedSession(sid="published-sid-111", server_ip="10.1.0.1")
@@ -625,12 +621,12 @@ async def test_object_only_session_skips_placement_and_omits_basis_banner() -> N
 
 @pytest.mark.spec("SCN-REPORT-003-3")
 @pytest.mark.asyncio
-async def test_post_publish_clean_owned_session_numbers_live_and_warms_cache() -> None:
+async def test_post_publish_clean_owned_session_numbers_live_and_warms_cache(contract_checked: Any) -> None:
     """After `publish` (before `logout`), `OwnedSession` rotates to a clean working session (`changes == 0`, `locks == 0`) and numbers rules live in-memory without writing uncoordinated snapshots to CachePort (`C2`, `W6`)."""
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         post_pub_sid = "post-publish-live-sid-777"
@@ -731,12 +727,12 @@ async def test_post_publish_clean_owned_session_numbers_live_and_warms_cache() -
 
 @pytest.mark.spec("SCN-REPORT-003-4")
 @pytest.mark.asyncio
-async def test_dirty_unrelated_owned_session_emits_warning_and_falls_back_to_cache() -> None:
+async def test_dirty_unrelated_owned_session_emits_warning_and_falls_back_to_cache(contract_checked: Any) -> None:
     """When `OwnedSession` points to a different session with uncommitted edits (`changes > 0`), placement emits `owned_session_not_used` and falls back to cache."""
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         owned = OwnedSession(sid="dirty-other-sid-222", server_ip="10.1.0.1")
@@ -789,12 +785,14 @@ async def test_dirty_unrelated_owned_session_emits_warning_and_falls_back_to_cac
 
 @pytest.mark.spec("SCN-CACHE-012-1", "SCN-REPORT-001-3")
 @pytest.mark.asyncio
-async def test_cold_cache_fetches_live_published_rulebase_and_warms_cache_plus_bare_layer_uid() -> None:
+async def test_cold_cache_fetches_live_published_rulebase_and_warms_cache_plus_bare_layer_uid(
+    contract_checked: Any,
+) -> None:
     """When cache is cold and no `OwnedSession` is supplied, rule changes trigger an on-demand live published rulebase read and bare `layer_uid` resolves via `show-object`."""
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         bare_layer_uid = str(uuid.uuid4())
@@ -890,12 +888,12 @@ async def test_cold_cache_fetches_live_published_rulebase_and_warms_cache_plus_b
 
 
 @pytest.mark.asyncio
-async def test_render_html_markdown_json_and_escaping() -> None:
+async def test_render_html_markdown_json_and_escaping(contract_checked: Any) -> None:
     """`render_change_report` produces self-contained HTML, Markdown, and versioned JSON with strict HTML escaping."""
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         api.sessions_by_uid["s-xss"] = {
@@ -1023,7 +1021,9 @@ async def test_render_html_markdown_json_and_escaping() -> None:
 
 @pytest.mark.spec("SCN-CACHE-012-1", "SCN-REPORT-001-4", "SCN-REPORT-003-4")
 @pytest.mark.asyncio
-async def test_case2_strict_cleanliness_cross_domain_and_concurrent_refresh_race_protection() -> None:
+async def test_case2_strict_cleanliness_cross_domain_and_concurrent_refresh_race_protection(
+    contract_checked: Any,
+) -> None:
     """Verify C2 & W6:
     - Case 2 post-publish OwnedSession rejects missing `changes`, `locks > 0`, `number-of-published-changes > 0`,
       mismatched `OwnedSession.session_uid`, or wrong-domain SID (`owned_session_not_used`).
@@ -1033,7 +1033,7 @@ async def test_case2_strict_cleanliness_cross_domain_and_concurrent_refresh_race
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         api.sessions_by_uid["sess-pub-strict"] = {
@@ -1253,9 +1253,9 @@ async def test_case2_strict_cleanliness_cross_domain_and_concurrent_refresh_race
 
 @pytest.mark.spec("SCN-REPORT-002-1", "SCN-REPORT-002-2")
 @pytest.mark.asyncio
-async def test_snapshot_field_diffs_rules_partial_removal_sole_member_any_nat_merge_and_no_false_positive_group_diff() -> (
-    None
-):
+async def test_snapshot_field_diffs_rules_partial_removal_sole_member_any_nat_merge_and_no_false_positive_group_diff(
+    contract_checked: Any,
+) -> None:
     """Synthesize `FieldDiff` entries from `old-object` vs `new-object` snapshots for rules and objects:
     - Partial rule cell removal (`["t_grp_servers_G", "t_ar03_G"]` -> `["t_grp_servers_G"]`).
     - Sole-member replacement with `Any` + rule disable (`["t_h02_G"]` -> `["Any"]`, `enabled: True -> False`, `comments`).
@@ -1266,7 +1266,7 @@ async def test_snapshot_field_diffs_rules_partial_removal_sole_member_any_nat_me
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         api.sessions_by_uid["s-decom"] = {
@@ -1481,7 +1481,9 @@ async def test_snapshot_field_diffs_rules_partial_removal_sole_member_any_nat_me
 
 @pytest.mark.spec("SCN-REPORT-001-3", "SCN-REPORT-002-4")
 @pytest.mark.asyncio
-async def test_old_object_bare_uid_resolution_enriched_summaries_and_system_noise_filtering() -> None:
+async def test_old_object_bare_uid_resolution_enriched_summaries_and_system_noise_filtering(
+    contract_checked: Any,
+) -> None:
     """Verify Task 1.3:
     - Bare UUIDs appearing only in `old-object` (such as removed `group.members` UUIDs) resolve via
       recursive `{uid, name}` harvesting, `CachePort`, and bounded `show-object` calls.
@@ -1492,7 +1494,7 @@ async def test_old_object_bare_uid_resolution_enriched_summaries_and_system_nois
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         # 1. Seed one removed member UID in CachePort and one in API show-object; one is nested in old-object rule dict
@@ -1735,7 +1737,7 @@ async def test_old_object_bare_uid_resolution_enriched_summaries_and_system_nois
 
 @pytest.mark.spec("SCN-REPORT-005-2")
 @pytest.mark.asyncio
-async def test_inline_cell_diffs_html_markdown_escaping_and_json_roundtrip() -> None:
+async def test_inline_cell_diffs_html_markdown_escaping_and_json_roundtrip(contract_checked: Any) -> None:
     """Verify Tasks 2.1 and 2.2:
     - HTML renders `.diff-removed`, `.diff-added`, `.diff-arrow` inline inside `Rule Changes` and `Object Changes`
       cells with strict HTML escaping and zero `<script>` tags.
@@ -1746,7 +1748,7 @@ async def test_inline_cell_diffs_html_markdown_escaping_and_json_roundtrip() -> 
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         api.sessions_by_uid["s-inline"] = {
@@ -1925,7 +1927,9 @@ async def test_inline_cell_diffs_html_markdown_escaping_and_json_roundtrip() -> 
 
 @pytest.mark.spec("SCN-REPORT-001-3", "SCN-REPORT-002-4", "SCN-REPORT-005-2")
 @pytest.mark.asyncio
-async def test_review_fixes_multi_layer_sort_system_delete_track_uid_composite_diffs_and_bool_parsing() -> None:
+async def test_review_fixes_multi_layer_sort_system_delete_track_uid_composite_diffs_and_bool_parsing(
+    contract_checked: Any,
+) -> None:
     """Verify code-review fixes (#1-#10):
     - #1: Multi-layer + NAT rule sorting groups by `(package, rulebase_type, layer)` before rule number so section headers never interleave across layers.
     - #2: User deletion (`deleted-objects`) or modification without new `meta-info` of an object originally created by `System` (`old-object.meta-info.last-modifier == "System"`) is NOT filtered out.
@@ -1938,7 +1942,7 @@ async def test_review_fixes_multi_layer_sort_system_delete_track_uid_composite_d
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         track_old_uid = str(uuid.uuid4())
@@ -2294,7 +2298,9 @@ async def test_review_fixes_multi_layer_sort_system_delete_track_uid_composite_d
 
 
 @pytest.mark.asyncio
-async def test_placement_skips_refresh_on_empty_or_system_data_domain_and_avoids_double_live_fetch() -> None:
+async def test_placement_skips_refresh_on_empty_or_system_data_domain_and_avoids_double_live_fetch(
+    contract_checked: Any,
+) -> None:
     """Verify R6:
     1. When `session_report.domain_name` is empty (`""`) or `"System Data"`, `apply_session_rule_placement`
        does not invoke `refresh_rulebase_fn` (preventing an accidental `domains=None` all-domain refresh).
@@ -2307,7 +2313,7 @@ async def test_placement_skips_refresh_on_empty_or_system_data_domain_and_avoids
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
 
     try:
         refresh_calls: list[tuple[str, str]] = []
@@ -2411,7 +2417,7 @@ async def test_placement_skips_refresh_on_empty_or_system_data_domain_and_avoids
 
 @pytest.mark.spec("SCN-REPORT-006-1", "SCN-REPORT-006-2", "SCN-REPORT-006-3")
 @pytest.mark.asyncio
-async def test_reports_range_bounds_owned_fallback_placement_diffs_and_safe_markup() -> None:
+async def test_reports_range_bounds_owned_fallback_placement_diffs_and_safe_markup(contract_checked: Any) -> None:
     """SCN-REPORT-006-1..3: Fail-closed RangeScope UIDs, OwnedSession fallback, nested placement, unordered diffs, dotted plan numbers, and safe inline markup."""
     from arodonata.core.models.rulebase import PolicyPackageInfo, RulebaseLayerEntry
     from arodonata.cpcrud.models import Outcome, Plan, PlannedAction
@@ -2436,7 +2442,7 @@ async def test_reports_range_bounds_owned_fallback_placement_diffs_and_safe_mark
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeReportsApi()
+    api = contract_checked(FakeReportsApi())
     try:
         api.sessions_by_uid["s-pub"] = {
             "uid": "s-pub",
@@ -2670,7 +2676,9 @@ def test_report_redaction_and_markdown_injection_escaping() -> None:
 
 @pytest.mark.spec("SCN-REPORT-008-1")
 @pytest.mark.asyncio
-async def test_unparsed_range_bound_fails_closed_and_invalid_owned_session_not_forwarded() -> None:
+async def test_unparsed_range_bound_fails_closed_and_invalid_owned_session_not_forwarded(
+    contract_checked: Any,
+) -> None:
     """SCN-REPORT-008-1 (DA-025, DA-026): Unparsed range bounds fail closed with warning, invalidated OwnedSession stops propagating, and known_names redact SIDs."""
     from arodonata.core.errors import REDACTED_PLACEHOLDER
     from arodonata.core.models.common import ApiCallResult, ApiQueryResult
@@ -2698,7 +2706,7 @@ async def test_unparsed_range_bound_fails_closed_and_invalid_owned_session_not_f
     cache = SqlCacheAdapter(db)
     try:
         rep = await collect_change_report(
-            api=_UnparsedRangeApi(),  # type: ignore[arg-type]
+            api=contract_checked(_UnparsedRangeApi()),  # type: ignore[arg-type]
             cache=cache,  # type: ignore[arg-type]
             scopes=[RangeScope(mgmt_name="mds1", domains=["Corp"], from_session="s-bad-ts")],
         )
@@ -2755,7 +2763,7 @@ async def test_unparsed_range_bound_fails_closed_and_invalid_owned_session_not_f
                 return ApiCallResult(success=True, data={})
 
         rep2 = await collect_change_report(
-            api=_OwnedFailApi(),  # type: ignore[arg-type]
+            api=contract_checked(_OwnedFailApi()),  # type: ignore[arg-type]
             cache=cache,  # type: ignore[arg-type]
             scopes=[
                 SessionScope(
@@ -2789,7 +2797,9 @@ def test_render_safe_inline_markdown_md_blocks_nested_links_and_images_in_bold_a
 
 
 @pytest.mark.spec("SCN-REPORT-009-1")
-async def test_range_scope_to_session_omits_date_filter_and_owned_session_context_disables_cleanly() -> None:
+async def test_range_scope_to_session_omits_date_filter_and_owned_session_context_disables_cleanly(
+    contract_checked: Any,
+) -> None:
     """DA-029, DA-030, DA-042: RangeScope(to_session=...) omits server date bounds and failed OwnedSession stays disabled."""
     from datetime import UTC, datetime
 
@@ -2861,7 +2871,7 @@ async def test_range_scope_to_session_omits_date_filter_and_owned_session_contex
         sid="owned-bad-sid", server_ip="10.0.0.1", session_uid="s-owned", mgmt_name="mds1", domain="Corp"
     )
     report = await collect_change_report(
-        _ReportFakeApi(),  # type: ignore[arg-type]
+        contract_checked(_ReportFakeApi()),  # type: ignore[arg-type]
         _MinRepCache(),  # type: ignore[arg-type]
         [
             RangeScope(
@@ -2920,7 +2930,9 @@ def test_scn_report_010_1_markdown_backslash_before_delimiter_neutralization() -
 
 @pytest.mark.spec("SCN-REPORT-010-2")
 @pytest.mark.asyncio
-async def test_scn_report_010_2_owned_session_404_preservation_partial_package_warm_and_warning_code() -> None:
+async def test_scn_report_010_2_owned_session_404_preservation_partial_package_warm_and_warning_code(
+    contract_checked: Any,
+) -> None:
     """SCN-REPORT-010-2: show-object 404 keeps healthy OwnedSession alive, partial slice triggers full warm, and WarningCode includes timestamp warning."""
     from typing import get_args
 
@@ -3008,7 +3020,7 @@ async def test_scn_report_010_2_owned_session_404_preservation_partial_package_w
         sid="owned-good-sid", server_ip="10.0.0.1", session_uid="s-live", mgmt_name="mds1", domain="Corp"
     )
     report = await collect_change_report(
-        _Owned404Api(),  # type: ignore[arg-type]
+        contract_checked(_Owned404Api()),  # type: ignore[arg-type]
         _MinCache(),  # type: ignore[arg-type]
         [SessionScope(mgmt_name="mds1", domain="Corp", session_uids=["s-live"], owned_sessions=[owned])],
     )
@@ -3061,7 +3073,7 @@ async def test_scn_report_010_2_owned_session_404_preservation_partial_package_w
     )
     await apply_session_rule_placement(
         sess_rep,
-        api=_Owned404Api(),  # type: ignore[arg-type]
+        api=contract_checked(_Owned404Api()),  # type: ignore[arg-type]
         cache=_PartialCache(),  # type: ignore[arg-type]
         warnings=[],
         refresh_rulebase_fn=_failing_warm,

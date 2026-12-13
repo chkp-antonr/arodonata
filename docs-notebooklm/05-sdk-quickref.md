@@ -438,16 +438,19 @@ def render_change_report(report: ChangeReport, *, formats: Sequence[str] = ('htm
 
 ## 8. `arodonata.testing` Replay & Mock Helpers
 
-Exports (`__all__`): `ALL_DOMAINS, DATASET_VERSION, DEFAULT_DATASET_DIR, DEFAULT_SEED, USER_DOMAINS, CheckPointReplayHttpServer, FileReplayApiMock, FileReplayCliMock, ReplayStateSnapshot, ensure_enterprise_raw_dataset, generate_enterprise_raw_dataset`.
+Exports (`__all__`): `ALL_DOMAINS, ALL_PROFILES, CONTRACT_WAIVERS, DATASET_VERSION, DEFAULT_DATASET_DIR, DEFAULT_SEED, MDSM_DEFAULT, MDSM_NO_SHOW_OBJECTS, MDSM_R82_CHANGES, MOCK_EXTENSION_COMMANDS, STANDALONE_SMS, STANDALONE_SMS_NO_SHOW_DOMAINS, USER_DOMAINS, ApiContractChecker, ApiContractViolation, ApiContractViolationError, CheckPointReplayHttpServer, ContractCheckingApiPort, FileReplayApiMock, FileReplayCliMock, ReplayStateSnapshot, ServerKind, ServerProfile, ServerQuirk, ensure_enterprise_raw_dataset, generate_enterprise_raw_dataset`.
 
 ```python
 # FileReplayApiMock
-def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, cli_mock: FileReplayCliMock | None = None, allow_one_time_script: bool = True, allow_repository_script: bool = True, manage_repository_scripts: str = 'write', encode_repository_script_body_base64: bool = False) -> None
+def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, cli_mock: FileReplayCliMock | None = None, allow_one_time_script: bool = True, allow_repository_script: bool = True, manage_repository_scripts: str = 'write', encode_repository_script_body_base64: bool = False, profile: ServerProfile | None = None, api_version: str | None = None, enforce_api_contract: bool = True) -> None
 @property def dataset_dir(self) -> Path
 @property def cli_mock(self) -> FileReplayCliMock
 @property def manage_repository_scripts(self) -> str
 def manage_repository_scripts(self, value: str) -> None
 @property def manifest(self) -> dict[str, Any]
+@property def profile(self) -> ServerProfile
+@property def api_version(self) -> str
+@property def enforce_api_contract(self) -> bool
 def reset_counters(self) -> None
 def get_active_sid_binding(self, sid: str | None) -> SidBinding | None
 def snapshot_state(self) -> ReplayStateSnapshot
@@ -511,6 +514,8 @@ allow_one_time_script: bool = True
 allow_repository_script: bool = True
 manage_repository_scripts: str = 'write'
 encode_repository_script_body_base64: bool = False
+api_version: str = DEFAULT_API_VERSION
+enforce_api_contract: bool = True
 bundle_overrides: dict[str, str] = field(default_factory=dict)
 sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = field(default_factory=dict)
 

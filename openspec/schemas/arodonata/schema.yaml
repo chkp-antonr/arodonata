@@ -180,7 +180,8 @@ artifacts:
     instruction: |
       Create the design document that explains HOW to implement the change.
 
-      When to include design.md (create only if any apply):
+      When to include design.md (create when any apply):
+      - ALWAYS required when the change touches any Check Point command, payload, or server-mode behavior
       - Cross-cutting change (multiple services/modules) or new architectural pattern
       - New external dependency or significant data model changes
       - Security, performance, or migration complexity
@@ -190,6 +191,7 @@ artifacts:
       - **Context**: Only the current state and constraints needed to explain the approach. Reference the proposal for motivation instead of restating it (e.g., "See proposal.md - Why").
       - **Goals / Non-Goals**: What this design achieves and explicitly excludes. Don't restate the proposal's scope - add only design-level boundaries.
       - **Decisions**: Key technical choices with rationale (why X over Y?). Include alternatives considered for each decision.
+      - **External Assumptions**: Table of external server assumptions (`ID | Statement | Status | Evidence`) registered in `openspec/external-assumptions.yaml`, or the single line `None – this change relies on no Check Point server behavior.`
       - **Risks / Trade-offs**: Known limitations, things that could go wrong. Format: [Risk] → Mitigation
       - **Migration Plan**: Steps to deploy, rollback strategy (if applicable)
       - **Open Questions**: Unknowns that can safely be answered later without
@@ -241,9 +243,11 @@ artifacts:
         when it checks broader integration or system behavior that spans
         multiple implementation tasks.
       - Tests implementing new or modified scenarios MUST carry
-        `@pytest.mark.spec("SCN-<DOM>-<NNN>-<K>")` markers, and final
-        verification MUST include `openspec validate --specs --strict --no-interactive`
-        and `uv run python scripts/check_spec_traceability.py`.
+        `@pytest.mark.spec("SCN-<DOM>-<NNN>-<K>")` markers, every `unverified`
+        assumption in `design.md` MUST have a task naming its `EA-*` ID, and
+        final verification MUST include `openspec validate --specs --strict --no-interactive`,
+        `uv run python scripts/check_spec_traceability.py`, and
+        `uv run python scripts/check_external_assumptions.py`.
       - Each task group MUST land the tests and documentation its own work
         calls for. Do NOT collect testing or documentation into a final group -
         when a late group first exercises work from an early one, the failures

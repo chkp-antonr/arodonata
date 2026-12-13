@@ -198,7 +198,18 @@ def test_dataset_generator_deterministic_parity(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_nat_rule_lock_preflight_without_package_parameter() -> None:
     """NAT lock preflight still resolves target UIDs when `package` is omitted on set/delete by name."""
-    api = replay_mock.FileReplayApiMock()
+    # Strict default mock rejects set-nat-rule without required `package` at the contract gate
+    strict_api = replay_mock.FileReplayApiMock()
+    strict_sid, _ = await strict_api.create_dedicated_session("mds", "Branch")
+    strict_err = await strict_api.api_call(
+        "mds", "set-nat-rule", {"name": "any", "comments": "x"}, domain="Branch", sid=strict_sid
+    )
+    assert not strict_err.success
+    assert strict_err.status_code == 400
+    assert strict_err.error_code == "generic_err_missing_required_parameters"
+
+    with pytest.warns(DeprecationWarning, match=r"v2\.11\.0"):
+        api = replay_mock.FileReplayApiMock(enforce_api_contract=False)
     sid_a, _ = await api.create_dedicated_session("mds", "Branch")
     sid_b, _ = await api.create_dedicated_session("mds", "Branch")
 

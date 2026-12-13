@@ -408,3 +408,103 @@ async def test_cache_port_subprotocols_narrowed_consumers_and_rulebase_refresh_p
         assert any("without rulebase_refresh" in rec.message for rec in caplog.records)
     finally:
         await db.close()
+
+
+_FORBIDDEN_DOMAIN_LITERALS: frozenset[str] = frozenset({"Global", "System Data", "SMC User"})
+_FORBIDDEN_DOMAIN_SENTINELS: frozenset[str] = frozenset(
+    {"SYSTEM_DOMAIN_KEY", "SYSTEM_DOMAIN_SENTINEL", "SMC_USER_DOMAIN"}
+)
+_MIGRATED_DOMAIN_TARGET_MODULES: tuple[str, ...] = (
+    "src/arodonata/adapters/checkpoint/session_credentials.py",
+    "src/arodonata/adapters/checkpoint/sessions.py",
+    "src/arodonata/adapters/checkpoint/target_resolver.py",
+    "src/arodonata/adapters/checkpoint/client.py",
+    "src/arodonata/core/services/domain_service.py",
+    "src/arodonata/core/services/_domain_discovery.py",
+)
+
+
+def _iter_compare_operands(node: ast.AST) -> list[ast.AST]:
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        out: list[ast.AST] = []
+        for elt in node.elts:
+            out.extend(_iter_compare_operands(elt))
+        return out
+    return [node]
+
+
+def _scan_forbidden_domain_target_patterns(source: str, filename: str) -> list[str]:
+    tree = ast.parse(source, filename=filename)
+    findings: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            operands = [node.left, *node.comparators]
+            for operand in operands:
+                for atom in _iter_compare_operands(operand):
+                    if isinstance(atom, ast.Constant) and atom.value in _FORBIDDEN_DOMAIN_LITERALS:
+                        findings.append(f"{filename}:{node.lineno}: reserved literal comparison {atom.value!r}")
+                    elif isinstance(atom, ast.Name) and atom.id in _FORBIDDEN_DOMAIN_SENTINELS:
+                        findings.append(f"{filename}:{node.lineno}: sentinel comparison {atom.id!r}")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "startswith"
+            and node.args
+        ):
+            for atom in _iter_compare_operands(node.args[0]):
+                if isinstance(atom, ast.Constant) and atom.value == "smc:":
+                    findings.append(f"{filename}:{node.lineno}: forbidden .startswith('smc:') check")
+    return findings
+
+
+def test_migrated_domain_target_modules_forbid_sentinel_comparisons_and_smc_prefix() -> None:
+    """Task 4.1 AST guard: migrated modules do not compare against reserved literals/sentinels or 'smc:'."""
+    repo_root = Path(__file__).resolve().parents[2]
+    all_findings: list[str] = []
+    for rel_path in _MIGRATED_DOMAIN_TARGET_MODULES:
+        src_text = (repo_root / rel_path).read_text(encoding="utf-8")
+        all_findings.extend(_scan_forbidden_domain_target_patterns(src_text, rel_path))
+    assert not all_findings, f"Forbidden domain sentinel checks found: {all_findings}"
+
+    # Negative self-tests: comparisons and startswith('smc:') fail, while row construction stays allowed.
+    bad_cmp = _scan_forbidden_domain_target_patterns('if domain_name == "Global":\n    pass\n', "bad.py")
+    assert len(bad_cmp) == 1
+    bad_smc = _scan_forbidden_domain_target_patterns('if dom.uid.startswith("smc:"):\n    pass\n', "bad.py")
+    assert len(bad_smc) == 1
+    ok_ctor = _scan_forbidden_domain_target_patterns(
+        'DomainInfo(id="m:Global", mgmt_name="m", uid="global:m", name="Global")\n', "ok.py"
+    )
+    assert ok_ctor == []
+
+
+def test_migrated_target_match_sites_handle_all_four_domain_targets() -> None:
+    """Task 4.1 runtime guard: each migrated match site exhaustively handles all four DomainTarget variants."""
+    from arodonata.adapters.checkpoint import session_credentials, sessions, target_resolver
+    from arodonata.core.context import SMC_USER_DOMAIN, SYSTEM_DOMAIN_KEY, AuthContext
+    from arodonata.core.domain_target import Cma, GlobalDomain, SmsLocal, SystemData
+    from arodonata.core.models.domains import DomainInfo
+    from arodonata.core.services import _domain_discovery, domain_service
+
+    auth = AuthContext(api_key="test-key", user_id="u1")
+    targets = (SystemData(), GlobalDomain(), Cma("Corp"), SmsLocal())
+
+    for target in targets:
+        payload = session_credentials.build_login_payload(session_timeout=600, auth=auth, target=target)
+        assert isinstance(payload, dict)
+        assert isinstance(sessions._is_non_system_target(target), bool)
+        assert isinstance(target_resolver._is_global_target(target), bool)
+        refresh = target_resolver._refresh_target_for_explicit_ip(
+            target, dom_key="Corp", cached_names=set(), has_cached=False
+        )
+        assert refresh is None or isinstance(refresh, str)
+        assert isinstance(checkpoint_client._is_system_target(target), bool)
+
+    rows = (
+        DomainInfo(id="m:sys", mgmt_name="m", uid="sys", name=SYSTEM_DOMAIN_KEY),
+        DomainInfo(id="m:Global", mgmt_name="m", uid="global:m", name="Global", domain_type="global", is_global=True),
+        DomainInfo(id="m:Corp", mgmt_name="m", uid="uid-corp", name="Corp", domain_type="domain"),
+        DomainInfo(id="m:smc", mgmt_name="m", uid="smc:m", name=SMC_USER_DOMAIN, domain_type="domain"),
+    )
+    for row in rows:
+        assert isinstance(domain_service._is_global_row(row), bool)
+        assert isinstance(_domain_discovery._logical_domain_key(row), tuple)

@@ -81,8 +81,9 @@ def redact_sid(text: str, known_sids: Iterable[str] | None = None) -> str:
     sanitized = _KV_EQUALS_UNQUOTED_RE.sub(rf"\1={REDACTED_PLACEHOLDER}", sanitized)
     sanitized = _URL_PASSWORD_RE.sub(rf"\1{REDACTED_PLACEHOLDER}\3", sanitized)
     if known_sids:
-        for sid in known_sids:
-            if sid and len(sid) >= 4 and sid in sanitized:
+        ordered_sids = sorted({s for s in known_sids if s and len(s) >= 4}, key=len, reverse=True)
+        for sid in ordered_sids:
+            if sid in sanitized:
                 sanitized = sanitized.replace(sid, REDACTED_PLACEHOLDER)
     return sanitized
 
