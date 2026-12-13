@@ -7,7 +7,7 @@ import socket
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, assert_never
 
 import arlogi
 
@@ -18,6 +18,14 @@ from arodonata.adapters.checkpoint.response_classifiers import (
 from arodonata.adapters.checkpoint.transport import ApiTransport
 from arodonata.core.config import ArodonataSettings, ServerEndpointConfig
 from arodonata.core.context import SYSTEM_DOMAIN_KEY, normalize_domain_key
+from arodonata.core.domain_target import (
+    Cma,
+    DomainTarget,
+    GlobalDomain,
+    SmsLocal,
+    SystemData,
+    classify_domain_key,
+)
 from arodonata.core.errors import ServerIdentityError, ValidationError
 from arodonata.core.models.common import ApiCallResult
 from arodonata.core.models.domains import (
@@ -49,6 +57,34 @@ class PinnedTarget:
     port: int
     tls_identity_host: str | None = None
     used_default_endpoint: bool = False
+
+
+def _is_global_target(target: DomainTarget) -> bool:
+    """Return `True` when `target` is the MDS `GlobalDomain`."""
+    match target:
+        case GlobalDomain():
+            return True
+        case SystemData() | Cma() | SmsLocal():
+            return False
+        case _:
+            assert_never(target)
+
+
+def _refresh_target_for_explicit_ip(
+    target: DomainTarget,
+    *,
+    dom_key: str,
+    cached_names: set[str],
+    has_cached: bool,
+) -> str | None:
+    """Return the domain name to refresh when verifying an unknown explicit IP, or `None` if warm."""
+    match target:
+        case SystemData():
+            return None if has_cached else "Global"
+        case GlobalDomain() | Cma() | SmsLocal():
+            return None if (has_cached and dom_key in cached_names) else dom_key
+        case _:
+            assert_never(target)
 
 
 def _canonicalize_host(host: str) -> str:
@@ -220,6 +256,8 @@ async def fetch_domain_topology_from_mds(
         return res
 
     existing_domains = await cache.get_domains(mgmt_name, include_global=True)
+    target = classify_domain_key(normalize_domain_key(domain_name), existing_domains)
+    need_mdss = _is_global_target(target)
     discovery = await discover_mds_domains(
         mgmt_name,
         _exec_mds_cmd,
@@ -227,7 +265,7 @@ async def fetch_domain_topology_from_mds(
         default_host=endpoint.host,
         use_default_host_on_parse=False,
         fallback_uid=False,
-        need_mdss_for_global=(domain_name == "Global"),
+        need_mdss_for_global=need_mdss,
         on_mds_ip=lambda ip: known_mds_ips.add(_canonicalize_host(ip)),
         known_sids=[sys_sid] if sys_sid else None,
         log=logger,
@@ -238,7 +276,7 @@ async def fetch_domain_topology_from_mds(
     parsed_domains = list(discovery.domains)
     matched: DomainInfo | None = next((d for d in parsed_domains if d.name == domain_name), None)
 
-    if domain_name == "Global" and matched is None:
+    if need_mdss and matched is None:
         g_info = await fetch_global_domain_entry(
             mgmt_name,
             _exec_mds_cmd,
@@ -328,12 +366,15 @@ async def validate_explicit_server_ip(
     if canonical_ip not in trusted_ips:
         dom_key = normalize_domain_key(domain)
         cached_names = {d.name for d in cached_domains}
-        is_cold_or_missing_domain = not cached_domains or (dom_key != SYSTEM_DOMAIN_KEY and dom_key not in cached_names)
-        if is_cold_or_missing_domain:
-            await refresh_domain_fn(
-                mgmt_name,
-                dom_key if dom_key != SYSTEM_DOMAIN_KEY else "Global",
-            )
+        target = classify_domain_key(dom_key, cached_domains)
+        refresh_dom = _refresh_target_for_explicit_ip(
+            target,
+            dom_key=dom_key,
+            cached_names=cached_names,
+            has_cached=bool(cached_domains),
+        )
+        if refresh_dom is not None:
+            await refresh_domain_fn(mgmt_name, refresh_dom)
             trusted_ips, cached_domains = await collect_hosts_fn(mgmt_name, endpoint.host)
 
     endpoint_resolved: Collection[str] = ()

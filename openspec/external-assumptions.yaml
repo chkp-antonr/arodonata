@@ -1,0 +1,324 @@
+# Registry of external Check Point server assumptions relied on by Arodonata specs and replay profiles.
+# Checked in CI by `scripts/check_external_assumptions.py` (REQ-ITEST-042).
+
+- id: EA-001
+  statement: Check Point Management servers enforce per-source login throttling (~60s+ window) returning rate-limit errors retried with cooldown backoff.
+  status: unverified
+  evidence:
+    none: true
+    note: Heuristic 70s cooldown window inferred from live R81.20/R82 throttling; tests/integration/b3/test_throttling.py exercises throttle retry recovery rather than exact wall-clock window duration.
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-SESS-006]
+
+- id: EA-002
+  statement: Non-login /web_api/<command> calls must never auto-resend after request bytes leave the socket, while login inside LoginCoordinator allows bounded retry alongside cooldown backoff.
+  status: unverified
+  evidence:
+    none: true
+    note: Transport idempotency invariant preserving non-idempotent Management API mutations after socket write.
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-TRANS-007]
+
+- id: EA-003
+  statement: Calling logout on a Check Point session with uncommitted changes preserves object locks and transitions the session to disconnected rather than discarding work.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed Check Point session lifecycle semantics; live integration tests explicitly avoid leaving dangling object locks on shared labs.
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-SESS-003, SCN-ITEST-010-2]
+
+- id: EA-004
+  statement: take-over-session accepts an optional disconnect-active-session flag, and Check Point exposes no pre-flight indicator of an actively executing request; show-session may report empty application strings alongside web_api and arodonata.
+  status: unverified
+  evidence:
+    none: true
+    note: Schema confirms take-over-session defines disconnect-active-session as optional across v1.9..v2.2, while empty application strings and mid-request concurrency are runtime observations.
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [SCN-CPCRUD-011-4]
+
+- id: EA-005
+  statement: show-session, take-over-session, and discard each accept uid to inspect, adopt, and discard one specific session without affecting unrelated administrator sessions.
+  status: schema-verified
+  evidence:
+    schema:
+      command: take-over-session
+      present_fields: [uid]
+      versions: [v1.9, v2, v2.1, v2.2]
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-SESS-003]
+
+- id: EA-006
+  statement: verify-policy and install-policy require a non-read-only write session with zero uncommitted changes and return asynchronous task-id values polled via show-task.
+  status: unverified
+  evidence:
+    none: true
+    note: Bundled schema confirms asynchronous policy-package parameters on verify-policy and install-policy, whereas server-side changes == 0 enforcement is observed at runtime.
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-CPCRUD-011]
+
+- id: EA-007
+  statement: show-api-versions with sid=None responds either with success=True or generic_err_missing_required_header without consuming login rate-limit slots.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed across MDSM releases (SCN-ITEST-004-2); schema confirms show-api-versions has no required fields across v1.9..v2.2.
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [SCN-ITEST-004-2]
+
+- id: EA-008
+  statement: show-session exposes uncommitted change count in changes so DomainSyncCoordinator can fail closed when a read session is dirty.
+  status: unverified
+  evidence:
+    none: true
+    note: Server response field changes==0 verified during live read sync; integration suite does not leave dirty read sessions on shared MDSM.
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-CACHE-005, REQ-RULE-001]
+
+- id: EA-009
+  statement: show-sessions accepts only filter, limit, offset, order, view-published-sessions, and details-level and rejects from or to parameters.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-sessions
+      present_fields: [filter, limit, offset, order, view-published-sessions, details-level]
+      absent_fields: [from, to]
+      versions: [v1.9, v2, v2.1, v2.2]
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-ITEST-036, REQ-REPORT-001, REQ-TRANS-006]
+
+- id: EA-010
+  statement: show-changes date fallback requires Z-suffixed UTC ISO-8601 strings, and bare deleted or modified object UIDs may require snapshot or objects-dictionary backfill.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed across R81.x/R82.x show-changes tasks; tests/integration/b1/test_change_report_reads.py exercises published SessionScope and RangeScope collection against live MDSM.
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-REPORT-002]
+
+- id: EA-011
+  statement: Task-based query commands such as show-changes, show-logs, and show-gateways-and-servers-task return a task-id that must be polled via show-task across offsets.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-task
+      present_fields: [task-id, details-level]
+      versions: [v1.9, v2, v2.1, v2.2]
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-TRANS-006]
+
+- id: EA-012
+  statement: Paginated Check Point object listings with equal sort keys can swap duplicate UIDs across adjacent page boundaries.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed under live paginated queries when objects share sort keys; non-deterministic server ordering is simulated offline in unit tests.
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-TRANS-006]
+
+- id: EA-013
+  statement: Older or RBAC-restricted Management API versions may return generic_err_command_not_recognized for universal show-objects, requiring type-scoped fallback queries.
+  status: unverified
+  evidence:
+    none: true
+    note: Bundled schema v1.9..v2.2 includes show-objects; type-scoped fallback protects older/restricted environments (same underlying assumption as EA-S4).
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [REQ-CPCRUD-004]
+
+- id: EA-014
+  statement: Built-in ICMP services such as echo-request do not resolve by numeric filter queries on show-objects and must be loaded from show-services-icmp and show-services-icmp6.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed live against MDSM object search; bundled schema confirms show-services-icmp and show-services-icmp6 endpoints across v1.9..v2.2.
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [REQ-CPCRUD-005]
+
+- id: EA-015
+  statement: Access rules initialize empty source/destination/service cells at sentinel Any (97aeb369-9aea-11d5-bd16-0090272ccb30) and NAT rules additionally normalize Original (85c0f50f-6d8a-4528-88ab-5fb11d8fe16c).
+  status: unverified
+  evidence:
+    none: true
+    note: Sentinel UUIDs verified against live MDSM rulebase exports and fixture datasets; access rule Any round-trip exercised indirectly in tests/integration/b2/test_cpcrud_live.py.
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [REQ-CPCRUD-008, REQ-RULE-005]
+
+- id: EA-016
+  statement: Gateway interfaces with /32 host masks or unmasked points and VSX CpmiVsxSlotObj / CpmiVsSlotObj cross-domain bindings require querying show-generic-objects.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed against live VSX/VSNext MDSM topologies; bucket-8 readonly inventory suite queries gateway assets where present.
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [REQ-CACHE-010, REQ-TOPO-001]
+
+- id: EA-017
+  statement: show-networks filter performs substring text matching rather than CIDR prefix-length filtering, so callers must post-filter exact subnet and mask-length fields.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed live on Check Point show-networks queries (for example 10.1.0.0 matching both /16 and /24); schema confirms filter is an unstructured search string.
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [REQ-CACHE-010]
+
+- id: EA-018
+  statement: Check Point dns-domain object names require a leading dot (for example .example.com) on creation and lookup.
+  status: unverified
+  evidence:
+    none: true
+    note: Leading-dot dns-domain creation and reuse pass in tests/integration/b2/test_cpcrud_live.py::test_cpcrud_dns_domain_reuse_custom_name_and_app_site_opt_in; negative dotless rejection is not tested on shared lab.
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [SCN-ITEST-034-2]
+
+- id: EA-019
+  statement: show-nat-rulebase and add-nat-rule are scoped by policy package (required package parameter) and accept no layer parameter.
+  status: schema-verified
+  evidence:
+    schema:
+      command: add-nat-rule
+      required_fields: [package]
+      absent_fields: [layer]
+      versions: [v1.9, v2, v2.1, v2.2]
+  quirks_doc: "3. Object Listings, Services & Sentinels"
+  refs: [REQ-CPCRUD-008, REQ-RULE-005]
+
+- id: EA-020
+  statement: Sessions targeting the MDS Global domain route to the active server reported by show-global-domain rather than a regular CMA endpoint.
+  status: live-verified
+  evidence:
+    live: tests/integration/b4/test_multi_domain.py::test_global_domain_resolves_active_mds_and_creates_dedicated_session
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [SCN-SESS-001-3]
+
+- id: EA-021
+  statement: Local CMA rulebases reference Global entities (domain-type global domain in objects-dictionary) read-only while local CMA writes to Global objects fail with generic_err_object_read_only.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed live on MDSM with Global policies assigned; negative Global write from CMA session is not executed against shared integration lab.
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [REQ-ITEST-014]
+
+- id: EA-022
+  statement: Domains with an assigned Global Policy expose both local and Global access layers named Network, requiring UID or domain-type disambiguation.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed live on MDSM domains carrying assigned Global Policy alongside local Network layers.
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [REQ-RULE-001]
+
+- id: EA-023
+  statement: show-global-assignments may return status never_assigned or mixed-case/hyphenated status strings and assignment tasks can take up to 900s on large MDSMs.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed on unassigned CMAs and large multi-domain Global Policy assignment tasks.
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [REQ-CLIENT-006]
+
+- id: EA-024
+  statement: Unqualified domain=None lookups on multi-domain MDS servers stay local-cache-only to avoid triggering whole-MDS login storms.
+  status: unverified
+  evidence:
+    none: true
+    note: Architectural policy matching MDS login throttle constraints (EA-001).
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [REQ-CLIENT-006, REQ-CACHE-014]
+
+- id: EA-A1
+  statement: Check Point Management API answers an unknown request field with generic_err_invalid_parameter and message Unrecognized parameter [<field>].
+  status: unverified
+  evidence:
+    none: true
+    note: Observed on live show-sessions calls (fix d0c7d18); no integration test intentionally injects an unrecognized wire parameter yet.
+  refs: [REQ-ITEST-036]
+
+- id: EA-A2
+  statement: Server error codes for missing required fields, type mismatches, and invalid enum values map to generic_err_missing_parameter_value and generic_err_invalid_parameter.
+  status: unverified
+  evidence:
+    none: true
+    note: Best-effort mapping applied in api-contract-gate offline pass without live negative lab capture; tests assert HTTP 400 and success=False rather than exact error code strings.
+  refs: [REQ-ITEST-036]
+
+- id: EA-A3
+  statement: The bundled schema index accurately describes command parameter sets across Management API v1.9, v2, v2.1, and v2.2 (with CONTRACT_WAIVERS for documented exceptions).
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-sessions
+      present_fields: [filter, limit, offset, order, view-published-sessions, details-level]
+      absent_fields: [from, to]
+      versions: [v1.9, v2, v2.1, v2.2]
+  refs: [REQ-ITEST-036, REQ-ITEST-037]
+
+- id: EA-P1
+  statement: Virtual System names on real VSX/VSNext gateways contain only ASCII letters, digits, underscore, period, and hyphen (matching ^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$).
+  status: unverified
+  evidence:
+    none: true
+    docs:
+      - https://sc1.checkpoint.com/documents/R82/WebAdminGuides/EN/CP_R82_VSX_AdminGuide/index.htm
+      - https://support.checkpoint.com/results/sk/sk40179
+      - https://support.checkpoint.com/results/sk/sk131473
+    note: All 57 VS/VSX names in tests/fixtures/enterprise_raw_dataset/ match the pattern and official Check Point VSX documentation (R82 VSX Administration Guide https://sc1.checkpoint.com/documents/R82/WebAdminGuides/EN/CP_R82_VSX_AdminGuide/index.htm, sk40179 https://support.checkpoint.com/results/sk/sk40179, and sk131473 https://support.checkpoint.com/results/sk/sk131473) forbids spaces in Virtual System names; live bucket-8 gateway inventory verification remains pending a lab run.
+  refs: [REQ-GWEXEC-009]
+
+- id: EA-P2
+  statement: FileReplayApiMock session and lock-state bookkeeping matches the Check Point server closely enough for property-based CPCRUD state-machine invariants.
+  status: live-verified
+  evidence:
+    live: tests/integration/b3/test_publish_revert.py::test_write_session_overlay_discard_on_exception
+  refs: [REQ-CPCRUD-032]
+
+- id: EA-S1
+  statement: A standalone SMS rejects login payloads carrying a domain field.
+  status: unverified
+  evidence:
+    none: true
+    note: Based on fix b1e2819; no standalone SMS lab endpoint was available during this offline verification pass to capture exact wire error code and message.
+  refs: [REQ-ITEST-040, REQ-SESS-025]
+
+- id: EA-S2
+  statement: A standalone SMS answers show-domains with either an empty objects list or a command-not-found error.
+  status: unverified
+  evidence:
+    none: true
+    note: Based on REQ-SESS-025; no standalone SMS lab endpoint was available during this offline verification pass to record per-release wire behavior.
+  quirks: [SMS_SHOW_DOMAINS_NOT_FOUND]
+  refs: [REQ-ITEST-040, REQ-SESS-025]
+
+- id: EA-S3
+  statement: A standalone SMS does not serve MDS-only show-global-domain or show-mdss commands.
+  status: unverified
+  evidence:
+    none: true
+    note: No standalone SMS lab endpoint was available during this offline verification pass to capture exact command-not-recognized payloads.
+  refs: [REQ-ITEST-040]
+
+- id: EA-S4
+  statement: Some Check Point Management API versions or RBAC profiles lack universal show-objects and return generic_err_command_not_recognized.
+  status: unverified
+  evidence:
+    none: true
+    note: Checked ApiReferenceEngine.default() across all bundled versions (v1.9, v2, v2.1, v2.2) and show-objects is present in all four; kept unverified for older pre-v1.9 or RBAC-restricted deployments.
+  quirks: [NO_UNIVERSAL_SHOW_OBJECTS]
+  refs: [REQ-ITEST-041, REQ-CPCRUD-004]
+
+- id: EA-S5
+  statement: R82+ show-changes tasks wrap changed objects inside new-object and old-object directly under changes[i] without an intermediate operations object.
+  status: unverified
+  evidence:
+    none: true
+    note: Based on R82+ field observations (checkpoint-api-quirks.md section 2); tests/integration/b5/test_change_report_session.py parses change reports end-to-end without asserting raw new-object wrapper presence.
+  quirks: [WRAPPED_SHOW_CHANGES]
+  refs: [REQ-ITEST-041, REQ-REPORT-002]
+
+- id: EA-D1
+  statement: An MDS accepts a customer domain named SMC User, and logging in to it requires the domain field like any other customer domain.
+  status: unverified
+  evidence:
+    none: true
+    note: Offline pass without MDS domain creation test; if MDS rejects SMC User at creation, SCN-SESS-026-1 remains safe defensive behavior.
+  refs: [REQ-SESS-026]

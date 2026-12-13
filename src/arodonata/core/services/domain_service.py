@@ -14,12 +14,19 @@ import asyncio
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Protocol, assert_never
 
 import arlogi
 
 from arodonata.core.config import ArodonataSettings
 from arodonata.core.context import SMC_USER_DOMAIN, SYSTEM_DOMAIN_KEY
+from arodonata.core.domain_target import (
+    Cma,
+    GlobalDomain,
+    SmsLocal,
+    SystemData,
+    classify_domain_info,
+)
 from arodonata.core.errors import (
     ConfigurationError,
     DomainNotFoundError,
@@ -43,6 +50,18 @@ from arodonata.core.services._domain_discovery import (
     fetch_mds_ip_map,
 )
 from arodonata.core.telemetry import span_attrs, traced
+
+
+def _is_global_row(row: DomainInfo) -> bool:
+    """Return `True` when `classify_domain_info(row)` resolves to `GlobalDomain`."""
+    target = classify_domain_info(row)
+    match target:
+        case GlobalDomain():
+            return True
+        case SystemData() | Cma() | SmsLocal():
+            return False
+        case _:
+            assert_never(target)
 
 
 class _DomainServiceCachePort(DomainCachePort, SyncStatePort, Protocol):
@@ -534,7 +553,7 @@ class DomainService:
             )
 
         # Ensure an explicit Global domain row is present (`show-global-domain` or synthesized)
-        has_global = any(d.is_global or d.name == "Global" for d in discovered)
+        has_global = any(_is_global_row(d) for d in discovered)
         if not has_global and not is_synthesized_smc:
             global_dom = await self._fetch_or_synthesize_global_domain(
                 mgmt_name,

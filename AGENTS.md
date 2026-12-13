@@ -109,6 +109,7 @@ uv run python scripts/check_branch_coverage.py --json coverage.json
 openspec schema validate arodonata
 openspec validate --all --strict --no-interactive
 uv run python scripts/check_spec_traceability.py
+uv run python scripts/check_external_assumptions.py
 ```
 
 ### Markdown Standards & Mandatory Linting on Save

@@ -85,8 +85,8 @@ def test_default_pytest_config_and_unit_runner_exclude_integration(tmp_path: Pat
     assert r_default.returncode == 0
     assert r_unit.returncode == 0
     lines = log_file.read_text(encoding="utf-8").splitlines()
-    assert lines[0] == "run pytest -v tests/unit"
-    assert lines[1] == "run pytest -v tests/unit -k smoke"
+    assert lines[0] == "run pytest -v tests/unit tests/property"
+    assert lines[1] == "run pytest -v tests/unit tests/property -k smoke"
 
 
 @pytest.mark.spec("SCN-ITEST-001-2")
@@ -640,9 +640,7 @@ async def test_emulator_show_and_delete_unused_objects_preserves_referenced_and_
     ).success
     assert (await mock.api_call("mds", "publish", {}, domain="Branch", sid=sid)).success
 
-    unused_res = await mock.api_call(
-        "mds", "show-unused-objects", {"type": "host", "filter": "H_Spec_"}, domain="Branch", sid=sid
-    )
+    unused_res = await mock.api_call("mds", "show-unused-objects", {"filter": "H_Spec_"}, domain="Branch", sid=sid)
     assert unused_res.success
     unused_names = {o["name"] for o in unused_res.data["objects"]}
     assert "H_Spec_Unused" in unused_names
@@ -1089,10 +1087,10 @@ async def test_replay_mock_enforces_strict_command_name_validation_parity() -> N
             await mock.api_query("mds1", bad)
     assert not mock.command_counts
 
-    res = await mock.api_call("mds1", "/web_api/login", {})
+    res = await mock.api_call("mds1", "/web_api/login", {"user": "admin", "password": "pw"})
     assert res.success is True
     assert mock.command_counts["login"] == 1
-    await mock.api_call("mds1", "web_api/show-session", {})
+    await mock.api_call("mds1", "web_api/show-session", {}, sid=str(res.data["sid"]))
     assert mock.command_counts["show-session"] == 1
 
 

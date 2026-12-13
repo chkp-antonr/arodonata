@@ -11,6 +11,7 @@ from arodonata.core.errors import SessionError
 from arodonata.reports.collector import collect_change_report
 from arodonata.reports.models import OwnedSession, RangeScope, SessionScope
 from arodonata.testing.replay_mock import FileReplayApiMock
+from tests.unit._mock_helpers import mock_login
 
 
 @pytest.mark.spec("SCN-ITEST-007-2", "SCN-ITEST-009-1", "SCN-ITEST-009-2")
@@ -21,7 +22,7 @@ async def test_session_overlay_isolation_and_read_only_enforcement() -> None:
 
     sid_a, _ = await api.create_dedicated_session("mds", "Branch", session_name="writer-a")
     sid_b, _ = await api.create_dedicated_session("mds", "Branch", session_name="writer-b")
-    ro_login = await api.api_call("mds", "login", {"domain": "Branch", "read-only": True}, domain="Branch")
+    ro_login = await mock_login(api, "mds", domain="Branch", read_only=True)
     assert ro_login.success
     sid_ro = str(ro_login.data["sid"])
 
@@ -297,21 +298,33 @@ async def test_session_lifecycle_takeover_switch_and_continue_session() -> None:
     )
     assert add_res.success
 
-    # Disconnect with continue-session-in-smartconsole -> overlay persists and can be resumed via continue-last-session
-    disc_logout = await api.api_call(
+    # logout with non-schema `continue-session-in-smartconsole` is rejected; use the dedicated command
+    bad_logout = await api.api_call(
         "mds",
         "logout",
         {"continue-session-in-smartconsole": True},
         domain="Branch",
         sid=sid_1,
     )
+    assert not bad_logout.success
+    assert bad_logout.status_code == 400
+
+    # Disconnect with continue-session-in-smartconsole -> overlay persists and can be resumed via continue-last-session
+    disc_logout = await api.api_call(
+        "mds",
+        "continue-session-in-smartconsole",
+        {},
+        domain="Branch",
+        sid=sid_1,
+    )
     assert disc_logout.success
 
-    resumed_login = await api.api_call(
+    resumed_login = await mock_login(
+        api,
         "mds",
-        "login",
-        {"domain": "Branch", "user": "admin", "continue-last-session": True},
         domain="Branch",
+        user="admin",
+        continue_last_session=True,
     )
     assert resumed_login.success
     assert resumed_login.data["uid"] == sess_1_uid
@@ -767,16 +780,22 @@ async def test_take_over_session_disconnect_flag_and_create_dedicated_session_er
     """`take-over-session` honors `disconnect-active-session`; failed login raises `SessionError`."""
     api = FileReplayApiMock()
 
-    # SmartConsole session requires disconnect-active-session=True when active
-    sc_login = await api.api_call(
+    # login rejects non-schema `application` field at the contract gate
+    bad_app_login = await api.api_call(
         "mds",
         "login",
         {"user": "admin", "password": "pw", "domain": "Branch", "application": "SmartConsole"},
         domain="Branch",
     )
+    assert not bad_app_login.success
+    assert bad_app_login.status_code == 400
+
+    # SmartConsole session requires disconnect-active-session=True when active
+    sc_login = await mock_login(api, "mds", domain="Branch", user="admin", password="pw")
     assert sc_login.success
     sc_sid = str(sc_login.data["sid"])
     sc_uid = str(sc_login.data["uid"])
+    api._work_sessions[sc_uid].application = "SmartConsole"
 
     taker_sid, _ = await api.create_dedicated_session("mds", "Branch")
     blocked = await api.api_call(
@@ -865,7 +884,7 @@ async def test_wave8_emulator_track_wire_types_rollback_readonly_and_lazy_baseli
     ).success
 
     # 3. read_only session cannot switch-session or discard
-    ro_login = await api.api_call("mds", "login", {"domain": "Branch", "read-only": True}, domain="Branch")
+    ro_login = await mock_login(api, "mds", domain="Branch", read_only=True)
     assert ro_login.success
     sid_ro = str(ro_login.data["sid"])
     w_uid = str((await api.api_call("mds", "show-session", {}, domain="Branch", sid=sid_w)).data["uid"])
@@ -914,7 +933,7 @@ async def test_switch_session_rotation_readonly_disconnect_guard_and_zero_disk_d
     assert (await api.api_call("mds", "show-session", {}, domain="Branch", sid=sid_b)).data["uid"] == ws_target_uid
 
     # 2. Read-only session cannot disconnect another active session
-    ro_login = await api.api_call("mds", "login", {"domain": "Branch", "read-only": True}, domain="Branch")
+    ro_login = await mock_login(api, "mds", domain="Branch", read_only=True)
     assert ro_login.success
     sid_ro = str(ro_login.data["sid"])
     disc_res = await api.api_call("mds", "disconnect", {"uid": ws_target_uid}, domain="Branch", sid=sid_ro)
@@ -938,7 +957,7 @@ async def test_switch_session_rotation_readonly_disconnect_guard_and_zero_disk_d
     ga_res = await api2.api_call(
         "mds",
         "assign-global-assignment",
-        {"dependent-domain": "Branch", "global-domains": ["Global"]},
+        {"dependent-domains": ["Branch"], "global-domains": ["Global"]},
         domain="System Data",
         sid=sys_sid,
         wait_for_task=True,
@@ -1021,8 +1040,12 @@ async def test_scn_itest_022_2_http_400_on_malformed_cmd_and_verify_install_poli
     clean_vp = await api.api_call("mds", "verify-policy", {"policy-package": pkg_name}, domain="Branch", sid=rw_sid)
     assert clean_vp.success
 
-    # Disconnected session must also be blocked
-    await api.api_call("mds", "disconnect", {}, domain="Branch", sid=rw_sid)
+    # Disconnected session must also be blocked (disconnect requires `uid` in Check Point API schema)
+    bad_disc = await api.api_call("mds", "disconnect", {}, domain="Branch", sid=rw_sid)
+    assert not bad_disc.success and bad_disc.status_code == 400
+    rw_uid = str((await api.api_call("mds", "show-session", {}, domain="Branch", sid=rw_sid)).data["uid"])
+    disc_ok = await api.api_call("mds", "disconnect", {"uid": rw_uid}, domain="Branch", sid=rw_sid)
+    assert disc_ok.success
     disc_ip = await api.api_call(
         "mds", "install-policy", {"policy-package": pkg_name, "targets": ["all"]}, domain="Branch", sid=rw_sid
     )

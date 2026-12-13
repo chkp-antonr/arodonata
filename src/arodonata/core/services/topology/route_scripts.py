@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
-import re
 import shlex
 from dataclasses import dataclass
 from typing import Literal
 
 from arodonata.core.context import normalize_domain_key
-from arodonata.core.errors import ServerIdentityError, ValidationError
+from arodonata.core.errors import ServerIdentityError
+from arodonata.core.models.gateway_exec import validate_vs_token
 from arodonata.core.models.topology import GatewayCliTarget, TopologySourceType
 from arodonata.core.services.gateway_exec._gaia_snippets import (
     profile_source_snippet,
@@ -40,8 +40,6 @@ VSX_BUNDLE_END_MARKER = "===ARODONATA_VSX_BUNDLE_END==="
 VS_START_PREFIX = "===ARODONATA_VS_START "
 VS_END_MARKER = "===ARODONATA_VS_END==="
 VS_ERROR_PREFIX = "===ARODONATA_VS_ERROR "
-
-_UNSAFE_VS_NAME_RE = re.compile(r"[\s\x00-\x1f\x7f'\"\\$`;&|<>()\[\]{}*?!~]")
 
 
 class AutoScriptModeResolver:
@@ -246,8 +244,8 @@ def build_route_collection_script(
             + _vsenv_verify_snippet()
             + routes_block
         )
-    if vs_name:
-        safe_vs_name = shlex.quote(vs_name)
+    if vs_name is not None:
+        safe_vs_name = shlex.quote(validate_vs_token(vs_name, label="vs_name"))
         return (
             _profile_source_snippet(include_vsenv=True)
             + _vsenv_restore_trap_snippet()
@@ -375,12 +373,8 @@ def format_route_collection_repository_args(
     eff_vsid = int(target.vsid) if target.vsid is not None and int(target.vsid) > 0 else 0
     if eff_vsid > 0:
         return f"{eff_max} {eff_vsid}"
-    if target.vs_name is not None and target.vs_name.strip():
-        clean_vs = target.vs_name.strip()
-        if _UNSAFE_VS_NAME_RE.search(clean_vs):
-            raise ValidationError(
-                f"Unsafe Virtual System name {target.vs_name!r} for repository script positional args."
-            )
+    if target.vs_name is not None:
+        clean_vs = validate_vs_token(target.vs_name, label="vs_name")
         return f"{eff_max} 0 {clean_vs}"
     return f"{eff_max} 0"
 

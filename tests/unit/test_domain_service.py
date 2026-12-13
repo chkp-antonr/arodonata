@@ -92,14 +92,14 @@ class FakeApiPort:
 
 @pytest.mark.spec("SCN-SESS-001-1")
 @pytest.mark.asyncio
-async def test_domain_discovery_global_synthesis_and_opt_in_visibility() -> None:
+async def test_domain_discovery_global_synthesis_and_opt_in_visibility(contract_checked: Any) -> None:
     """`get_domains` discovers MDS domains, synthesizes `Global`, and filters `Global` unless `include_global=True`."""
     now = datetime(2026, 10, 23, 18, 0, 0)
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
     lock_port = SqlLockAdapter(db)
-    api = FakeApiPort()
+    api = contract_checked(FakeApiPort())
 
     api.queue_response(
         "mds1",
@@ -188,13 +188,13 @@ async def test_domain_discovery_global_synthesis_and_opt_in_visibility() -> None
 
 @pytest.mark.spec("SCN-SESS-001-2")
 @pytest.mark.asyncio
-async def test_domain_list_refresh_tracker_1_hour_ttl_and_force() -> None:
+async def test_domain_list_refresh_tracker_1_hour_ttl_and_force(contract_checked: Any) -> None:
     """`DomainListRefreshTracker` skips re-fetching within 1 hour and re-fetches after 3600s or on `mode='force'`."""
     clock = [datetime(2026, 10, 23, 12, 0, 0)]
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeApiPort()
+    api = contract_checked(FakeApiPort())
 
     api.queue_response(
         "mds1",
@@ -242,12 +242,12 @@ async def test_domain_list_refresh_tracker_1_hour_ttl_and_force() -> None:
 
 
 @pytest.mark.asyncio
-async def test_domain_failover_active_ip_re_resolution() -> None:
+async def test_domain_failover_active_ip_re_resolution(contract_checked: Any) -> None:
     """`refresh_domain_failover` updates `active_ip` and `active_mds_ip` when a domain fails over to standby."""
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeApiPort()
+    api = contract_checked(FakeApiPort())
 
     # Initial topology: CMA on 10.10.1.11 (MDS 10.10.0.1) is active, 10.10.2.11 (MDS 10.10.0.2) is standby
     api.queue_response(
@@ -334,12 +334,12 @@ async def test_domain_failover_active_ip_re_resolution() -> None:
 
 
 @pytest.mark.asyncio
-async def test_domain_service_paginates_show_domains_across_multiple_pages() -> None:
+async def test_domain_service_paginates_show_domains_across_multiple_pages(contract_checked: Any) -> None:
     """Adversarial test for I14: `DomainService` paginates `show-domains` when `total` exceeds first page."""
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeApiPort()
+    api = contract_checked(FakeApiPort())
 
     api.queue_response(
         "mds1",
@@ -376,6 +376,7 @@ async def test_domain_service_paginates_show_domains_across_multiple_pages() -> 
 @pytest.mark.asyncio
 async def test_domain_service_falls_back_to_standard_details_level_on_rbac_rejection_and_preserves_cached_cma_ips(
     monkeypatch: pytest.MonkeyPatch,
+    contract_checked: Any,
 ) -> None:
     """`DomainService` retries `show-domains` with `details-level='standard'` only on RBAC rejection, preserves cached CMA IPs, and does NOT fall back on 5xx errors."""
     from arodonata.core.models.domains import DomainInfo
@@ -401,7 +402,7 @@ async def test_domain_service_falls_back_to_standard_details_level_on_rbac_rejec
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = FakeApiPort()
+    api = contract_checked(FakeApiPort())
 
     # Seed an existing cached domain with known CMA active_ip ("10.10.2.50") and servers list
     await cache.upsert_domains(
@@ -490,7 +491,9 @@ async def test_domain_service_falls_back_to_standard_details_level_on_rbac_rejec
 
 
 @pytest.mark.asyncio
-async def test_domain_service_catches_authentication_and_transport_errors_and_preserves_cached_domains() -> None:
+async def test_domain_service_catches_authentication_and_transport_errors_and_preserves_cached_domains(
+    contract_checked: Any,
+) -> None:
     """`DomainService` catches `AuthenticationError` / `TransportError` from `api_call('show-domains')`, skips standard retry, records failed sync state, and preserves cached domains (while re-raising `ServerIdentityError`)."""
     from arodonata.core.errors import (
         AuthenticationError,
@@ -534,7 +537,7 @@ async def test_domain_service_catches_authentication_and_transport_errors_and_pr
     db = DatabaseManager()
     await db.initialize()
     cache = SqlCacheAdapter(db)
-    api = RaisingApiPort()
+    api = contract_checked(RaisingApiPort())
     settings = ArodonataSettings(mgmt_name="smsNP82", mgmt_ip="10.192.11.138", api_key="secret")
     service = DomainService(settings=settings, api=api, cache=cache)
 
@@ -621,7 +624,9 @@ def test_domain_list_refresh_tracker_global_invalidate_none_forces_refresh() -> 
 
 @pytest.mark.spec("SCN-SESS-013-1")
 @pytest.mark.asyncio
-async def test_canonical_domain_parser_mds_standard_fallback_and_shared_write_session_lifecycle() -> None:
+async def test_canonical_domain_parser_mds_standard_fallback_and_shared_write_session_lifecycle(
+    contract_checked: Any,
+) -> None:
     """Verify canonical `parse_domain_entry`/`parse_domain_dict` parity, MDS RBAC fallback preserving cached CMA IPs, and shared WriteSession lifecycle."""
     from arodonata.adapters.checkpoint import response_classifiers
     from arodonata.adapters.checkpoint import sessions as sessions_mod
@@ -713,13 +718,15 @@ async def test_canonical_domain_parser_mds_standard_fallback_and_shared_write_se
             calls.append(f"logout:{sid}")
             return True
 
-    async with open_api_write_session(_FakeApi(), "mds1", "Corp"):  # type: ignore[arg-type]
+    async with open_api_write_session(contract_checked(_FakeApi()), "mds1", "Corp"):  # type: ignore[arg-type]
         pass
     assert calls == ["publish", "logout:ws-sid-1"]
     await db.close()
 
 
-async def test_discover_mds_domains_stalled_pagination_and_write_session_error_preservation() -> None:
+async def test_discover_mds_domains_stalled_pagination_and_write_session_error_preservation(
+    contract_checked: Any,
+) -> None:
     """DA-021/DA-022/DA-029: Stop on stalled domain pagination and preserve body exception on discard failure."""
     from arodonata.core.context import open_api_write_session
     from arodonata.core.services._domain_discovery import discover_mds_domains
@@ -756,13 +763,13 @@ async def test_discover_mds_domains_stalled_pagination_and_write_session_error_p
             return True
 
     with pytest.raises(ValueError, match="original body error"):
-        async with open_api_write_session(_FailingDiscardApi(), "mds1", "Corp"):  # type: ignore[arg-type]
+        async with open_api_write_session(contract_checked(_FailingDiscardApi()), "mds1", "Corp"):  # type: ignore[arg-type]
             raise ValueError("original body error")
 
 
 @pytest.mark.spec("SCN-SESS-014-2")
 @pytest.mark.asyncio
-async def test_failed_domain_discovery_does_not_suppress_smart_retries(tmp_path: Path) -> None:
+async def test_failed_domain_discovery_does_not_suppress_smart_retries(tmp_path: Path, contract_checked: Any) -> None:
     """SCN-SESS-014-2: Failed show-domains sync state does not suppress subsequent smart refreshes for domain_list_ttl."""
     from arodonata.core.context import SYSTEM_DOMAIN_KEY
     from arodonata.core.models.domains import DomainInfo, DomainSyncState
@@ -802,7 +809,7 @@ async def test_failed_domain_discovery_does_not_suppress_smart_retries(tmp_path:
                 return ApiCallResult(success=False, status_code=404, error_message="no global")
             return ApiCallResult(success=True, data={})
 
-    api = _FlakyApi()
+    api = contract_checked(_FlakyApi())
     settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret", domain_list_ttl=3600)
     svc = DomainService(settings=settings, api=api, cache=cache, now_fn=lambda: clock[0])  # type: ignore[arg-type]
 
@@ -848,6 +855,7 @@ async def test_failed_domain_discovery_does_not_suppress_smart_retries(tmp_path:
 @pytest.mark.asyncio
 async def test_midflight_domain_invalidation_cold_failure_synced_at_and_discovery_redaction(
     monkeypatch: pytest.MonkeyPatch,
+    contract_checked: Any,
 ) -> None:
     """SCN-CACHE-021-1: Mid-flight domain invalidation preserved, cold failure synced_at=None, discovery logs/ApiQueryResult redacted."""
     from arodonata.core.errors import REDACTED_PLACEHOLDER
@@ -907,7 +915,9 @@ async def test_midflight_domain_invalidation_cold_failure_synced_at_and_discover
     await db.initialize()
     cache = SqlCacheAdapter(db)
     settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
-    svc = DomainService(settings=settings, api=_LeakingFailApi(), cache=cache, now_fn=lambda: clock[0])  # type: ignore[arg-type]
+    svc = DomainService(
+        settings=settings, api=contract_checked(_LeakingFailApi()), cache=cache, now_fn=lambda: clock[0]
+    )  # type: ignore[arg-type]
     await svc.get_domains("mds1", cache_mode="force")
     assert warn_msgs
     assert all("sid_secret_warn_999" not in m for m in warn_msgs)
@@ -919,7 +929,7 @@ async def test_midflight_domain_invalidation_cold_failure_synced_at_and_discover
     await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d1", name="Corp")])
     coord = DomainSyncCoordinator(
         settings=settings,
-        api=_LeakingFailApi(),  # type: ignore[arg-type]
+        api=contract_checked(_LeakingFailApi()),  # type: ignore[arg-type]
         cache=cache,
         lock_port=SqlLockAdapter(db),
         domain_service=svc,
@@ -964,7 +974,9 @@ def test_domain_list_tracker_cooldown_precedes_invalidation() -> None:
 
 
 @pytest.mark.spec("SCN-SESS-021-2")
-async def test_partial_show_domains_pagination_records_failed_and_keeps_smart_retry(tmp_path: Path) -> None:
+async def test_partial_show_domains_pagination_records_failed_and_keeps_smart_retry(
+    tmp_path: Path, contract_checked: Any
+) -> None:
     """SCN-SESS-021-2: Incomplete multi-page show-domains marks sync failed without suppressing smart retries."""
     from datetime import timedelta
 
@@ -1028,7 +1040,7 @@ async def test_partial_show_domains_pagination_records_failed_and_keeps_smart_re
                 return ApiCallResult(success=False, status_code=404, error_code="not_found", error_message="missing")
             return ApiCallResult(success=True, status_code=200, data={})
 
-    svc = DomainService(api=_PagedApi(), cache=cache, settings=settings, now_fn=lambda: clock[0])  # type: ignore[arg-type]
+    svc = DomainService(api=contract_checked(_PagedApi()), cache=cache, settings=settings, now_fn=lambda: clock[0])  # type: ignore[arg-type]
     doms1 = await svc.get_domains("mds1", cache_mode="smart")
     assert [d.name for d in doms1] == ["Corp"]
     st1 = await cache.get_sync_state("mds1", SYSTEM_DOMAIN_KEY, "domains", "*")
@@ -1046,7 +1058,9 @@ async def test_partial_show_domains_pagination_records_failed_and_keeps_smart_re
 
 
 @pytest.mark.spec("SCN-SESS-022-2")
-async def test_complete_domain_discovery_replaces_and_prunes_while_partial_keeps(tmp_path: Path) -> None:
+async def test_complete_domain_discovery_replaces_and_prunes_while_partial_keeps(
+    tmp_path: Path, contract_checked: Any
+) -> None:
     """SCN-SESS-022-2: Complete domain discovery atomically prunes deleted domains; partial keeps existing."""
     db = DatabaseManager(f"sqlite+aiosqlite:///{tmp_path / 'replace_doms.db'}")
     await db.initialize()
@@ -1106,7 +1120,7 @@ async def test_complete_domain_discovery_replaces_and_prunes_while_partial_keeps
                 return ApiCallResult(success=False, status_code=404, error_code="not_found", error_message="missing")
             return ApiCallResult(success=True, status_code=200, data={})
 
-    svc = DomainService(api=_ReconcileApi(), cache=cache, settings=settings)  # type: ignore[arg-type]
+    svc = DomainService(api=contract_checked(_ReconcileApi()), cache=cache, settings=settings)  # type: ignore[arg-type]
     initial = await svc.get_domains("mds1", cache_mode="force")
     assert sorted(d.name for d in initial) == ["Branch", "Corp", "Legacy"]
 
@@ -1126,7 +1140,9 @@ async def test_complete_domain_discovery_replaces_and_prunes_while_partial_keeps
 
 @pytest.mark.spec("SCN-SESS-023-1")
 @pytest.mark.asyncio
-async def test_scn_sess_023_1_ha_mds_peer_deduplication_and_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_scn_sess_023_1_ha_mds_peer_deduplication_and_warning(
+    monkeypatch: pytest.MonkeyPatch, contract_checked: Any
+) -> None:
     """SCN-SESS-023-1: HA MDS peers deduplicate unscoped discovery/sync to active owners and log one WARNING."""
     import arlogi
 
@@ -1231,7 +1247,7 @@ async def test_scn_sess_023_1_ha_mds_peer_deduplication_and_warning(monkeypatch:
                     )
                 return ApiCallResult(success=True, status_code=200, data={})
 
-        ha_api = _HaMdsApi()
+        ha_api = contract_checked(_HaMdsApi())
         warnings: list[str] = []
         orig_warn = dom_mod.logger.warning
         monkeypatch.setattr(dom_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(str(msg)))
@@ -1289,7 +1305,7 @@ async def test_scn_sess_023_1_ha_mds_peer_deduplication_and_warning(monkeypatch:
 
 @pytest.mark.spec("SCN-SESS-023-2")
 @pytest.mark.asyncio
-async def test_scn_sess_023_2_independent_mds_isolation_and_explicit_mgmt_name() -> None:
+async def test_scn_sess_023_2_independent_mds_isolation_and_explicit_mgmt_name(contract_checked: Any) -> None:
     """SCN-SESS-023-2: Independent MDS servers stay isolated and explicit mgmt_name queries bypass deduplication."""
     from arodonata.core.models.domains import DomainInfo
 
@@ -1304,7 +1320,7 @@ async def test_scn_sess_023_2_independent_mds_isolation_and_explicit_mgmt_name()
     try:
         cache = SqlCacheAdapter(db)
         lock_port = SqlLockAdapter(db)
-        api = FakeApiPort()
+        api = contract_checked(FakeApiPort())
 
         await cache.replace_domains(
             "mds-ind-1",
@@ -1367,7 +1383,7 @@ async def test_scn_sess_023_2_independent_mds_isolation_and_explicit_mgmt_name()
                     return ApiCallResult(success=False, status_code=404, error_message="missing")
                 return ApiCallResult(success=True, status_code=200, data={})
 
-        explicit_api = _ExplicitApi()
+        explicit_api = contract_checked(_ExplicitApi())
         ha_svc = DomainService(settings=ha_settings, api=explicit_api, cache=cache, lock_port=lock_port)  # type: ignore[arg-type]
         ha_svc._mds_cluster_ips["mds6a"] = {"10.6.0.10", "10.6.0.11"}
         res_6b = await ha_svc.refresh_domains(mgmt_name="mds6b", mode="force")
@@ -1428,6 +1444,7 @@ async def test_scn_sess_023_3_show_global_domain_requires_explicit_selector() ->
 )
 async def test_standalone_sms_synthesizes_smc_user_without_global(
     show_domains_result: ApiCallResult,
+    contract_checked: Any,
 ) -> None:
     """Standalone SMS synthesizes `SMC User` (`uid='smc:<mgmt>'`) and skips `show-global-domain`."""
     from arodonata.core.context import SMC_USER_DOMAIN
@@ -1437,7 +1454,7 @@ async def test_standalone_sms_synthesizes_smc_user_without_global(
     await db.initialize()
     cache = SqlCacheAdapter(db)
     lock_port = SqlLockAdapter(db)
-    api = FakeApiPort()
+    api = contract_checked(FakeApiPort())
     api.queue_response("sms1", "show-domains", show_domains_result)
 
     settings = ArodonataSettings(mgmt_name="sms1", mgmt_ip="10.192.11.138", api_key="secret")
@@ -1459,3 +1476,96 @@ async def test_standalone_sms_synthesizes_smc_user_without_global(
         assert not any(call[1] == "show-global-domain" for call in api.calls)
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-SESS-026-3")
+async def test_discovery_and_login_agree_on_server_kind_for_standalone_and_mds() -> None:
+    """SCN-SESS-026-3: Discovery and login agree on SMS (domainless, no Global) vs MDS server kind."""
+    import hashlib
+    import json
+    from collections.abc import Mapping
+
+    from arodonata import ArodonataClient
+    from arodonata.adapters.checkpoint import AMgmtClient, TaskWaiter
+    from arodonata.adapters.checkpoint.tls import TrustPolicy
+    from arodonata.adapters.checkpoint.transport import (
+        ApiTransport,
+        PooledSocketEntry,
+        RawHttpResponse,
+        VerifiedConnectionPool,
+    )
+    from arodonata.core.context import SMC_USER_DOMAIN, SYSTEM_DOMAIN_KEY
+    from arodonata.core.domain_target import ServerKind, server_kind
+    from arodonata.testing import MDSM_DEFAULT, STANDALONE_SMS, FileReplayApiMock
+
+    async def _run_kind(mgmt: str, mock: FileReplayApiMock) -> None:
+        dummy_der = b"scn-sess-026-3-cert"
+        fp = hashlib.sha256(dummy_der).hexdigest()
+
+        async def sender(
+            *,
+            host: str,
+            port: int,
+            command: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes,
+            connect_timeout: float,
+            read_timeout: float,
+            reused_entry: PooledSocketEntry | None,
+        ) -> tuple[RawHttpResponse, PooledSocketEntry | None]:
+            _ = (url, connect_timeout, read_timeout)
+            payload = json.loads(body.decode("utf-8")) if body else {}
+            res = await mock.api_call(mgmt, command, payload, sid=headers.get("X-chkp-sid"), wait_for_task=False)
+            wire: dict[str, Any] = (
+                dict(res.data)
+                if res.success and isinstance(res.data, Mapping)
+                else {"code": res.error_code or "err", "message": res.error_message or "err"}
+            )
+            entry = reused_entry or PooledSocketEntry(
+                host=host, port=port, fingerprint=fp, protocol=object(), last_used_at=1.0
+            )
+            return RawHttpResponse(status=res.status_code, body=json.dumps(wire).encode("utf-8")), entry
+
+        settings = ArodonataSettings(
+            mgmt_name=mgmt,
+            mgmt_ip="127.0.0.1",
+            api_key="test-key",
+            tls_trust="lab-memory",
+            database_url="sqlite+aiosqlite:///:memory:",
+            persist_sid_cache=False,
+            login_throttle_window=0.01,
+        )
+        trust = TrustPolicy(mode="lab-memory", lab_env="1")
+        transport = ApiTransport(
+            settings=settings,
+            trust_policy=trust,
+            connection_pool=VerifiedConnectionPool(),
+            peer_cert_getter=lambda _h, _p: dummy_der,
+            request_sender=sender,
+        )
+        amgmt = AMgmtClient(
+            settings=settings,
+            transport=transport,
+            trust_policy=trust,
+            task_waiter=TaskWaiter(task_timeout=5.0, initial_delay=0.001, max_delay=0.01),
+        )
+        async with ArodonataClient(settings=settings, api=amgmt) as client:
+            doms = await client.get_domains(mgmt, include_global=True)
+            if mock.profile.kind == ServerKind.SMS:
+                assert server_kind(doms) == ServerKind.SMS
+                mock.assert_command_not_called("show-global-domain")
+                assert (await client.api_call(mgmt, "show-hosts", domain=None)).success
+                assert (await client.api_call(mgmt, "show-hosts", domain=SYSTEM_DOMAIN_KEY)).success
+                assert (await client.api_call(mgmt, "show-hosts", domain=SMC_USER_DOMAIN)).success
+                assert all("domain" not in (c.get("payload") or {}) for c in mock.get_calls(command="login"))
+            else:
+                assert server_kind(doms) == ServerKind.MDS
+                assert (await client.api_call(mgmt, "show-hosts", domain="Branch")).success
+                branch_logins = [
+                    c for c in mock.get_calls(command="login") if (c.get("payload") or {}).get("domain") == "Branch"
+                ]
+                assert branch_logins
+
+    await _run_kind("sms1", FileReplayApiMock(profile=STANDALONE_SMS))
+    await _run_kind("mds1", FileReplayApiMock(profile=MDSM_DEFAULT))

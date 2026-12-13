@@ -10,6 +10,7 @@ from arodonata import ArodonataClient, ArodonataSettings, RepositoryScriptNotFou
 from arodonata.core.models.scripts import decode_base64_task_message
 from arodonata.core.services.route_collector import build_route_collection_repository_script
 from arodonata.testing import FileReplayApiMock
+from tests.unit._mock_helpers import mock_login
 
 
 @pytest.mark.spec("SCN-TOPO-018-1")
@@ -18,13 +19,11 @@ async def test_replay_mock_repository_script_crud_session_isolation_and_snapshot
     mock = FileReplayApiMock()
 
     # Open two dedicated write sessions on Branch and a read-only session on Branch
-    s1_login = await mock.api_call("mds", "login", {"domain": "Branch", "user": "admin1"}, domain="Branch")
+    s1_login = await mock_login(mock, "mds", domain="Branch", user="admin1")
     s1 = s1_login.data["sid"]
-    s2_login = await mock.api_call("mds", "login", {"domain": "Branch", "user": "admin2"}, domain="Branch")
+    s2_login = await mock_login(mock, "mds", domain="Branch", user="admin2")
     s2 = s2_login.data["sid"]
-    ro_login = await mock.api_call(
-        "mds", "login", {"domain": "Branch", "user": "reader", "read-only": True}, domain="Branch"
-    )
+    ro_login = await mock_login(mock, "mds", domain="Branch", user="reader", read_only=True)
     ro_sid = ro_login.data["sid"]
 
     # 1. Add script inside s1 -> visible inside s1, invisible to s2/ro_sid/run-script until publish
@@ -143,9 +142,7 @@ async def test_replay_mock_permissions_readonly_and_positional_args_execution() 
         )
 
         # 1. Read-only session rejects both one-time and repository run-script
-        ro_login = await mock.api_call(
-            "mds", "login", {"domain": "Branch", "user": "ro", "read-only": True}, domain="Branch"
-        )
+        ro_login = await mock_login(mock, "mds", domain="Branch", user="ro", read_only=True)
         ro_sid = ro_login.data["sid"]
         ro_repo = await mock.api_call(
             "mds",
@@ -162,7 +159,7 @@ async def test_replay_mock_permissions_readonly_and_positional_args_execution() 
         mock.allow_repository_script = True
         mock.manage_repository_scripts = "read"
 
-        rw_login = await mock.api_call("mds", "login", {"domain": "Branch", "user": "restricted"}, domain="Branch")
+        rw_login = await mock_login(mock, "mds", domain="Branch", user="restricted")
         rw_sid = rw_login.data["sid"]
 
         # Inline one-time denied

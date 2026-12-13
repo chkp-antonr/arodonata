@@ -32,3 +32,4 @@
 ## Impact
 
 <!-- Affected code, APIs, dependencies, systems -->
+- **External assumptions**: `<EA-* IDs or none>`

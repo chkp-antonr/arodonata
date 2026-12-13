@@ -5,7 +5,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 ## Package Map
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
-- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 74 module(s)
+- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 75 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 31 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 24 module(s)
@@ -13,7 +13,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
 - **client** — 8 module(s)
-- **testing** — 33 module(s)
+- **testing** — 35 module(s)
 
 
 ---
@@ -506,6 +506,72 @@ Return the raw session identifier for transport calls (never included in repr).
 ###### `def matches_scope(self, mgmt_name: str | None = None, domain_name: str | None = None) -> bool`
 
 Return True if this write session targets the specified `(mgmt_name, domain_name)`.
+
+### `arodonata/core/domain_target.py`
+
+Typed representation and single classifier for Check Point domain/server targets.
+
+All other session, routing, and domain-discovery modules operate on `DomainTarget` rather
+than comparing domain strings against reserved literals (`"Global"`, `"System Data"`,
+`"SMC User"`) or `"smc:"` UID prefixes directly.
+
+#### Module-Level Functions
+
+##### `def classify_domain_info(info: DomainInfo) -> DomainTarget`
+
+Classify a persisted or discovered `DomainInfo` row into its canonical `DomainTarget`.
+
+##### `def classify_domain_key(dom_key: str, cached: Sequence[DomainInfo] | None) -> DomainTarget`
+
+Classify normalized domain key `dom_key` using `cached` domains as server-kind context.
+
+Rules, in order (D2):
+1. System key -> `SystemData()`
+2. Matching cached row by name -> `classify_domain_info(row)`
+3. No cached domains at all and name is `SMC_USER_DOMAIN` -> `SmsLocal()` (cold-start preservation)
+4. Name `"Global"` -> `GlobalDomain()`
+5. Otherwise -> `Cma(name=dom_key)`
+
+##### `def server_kind(cached: Sequence[DomainInfo]) -> ServerKind | None`
+
+Infer server kind from cached `DomainInfo` rows (`None` when cache is empty).
+
+#### class `ServerKind(StrEnum)`
+
+Management server architecture inferred from cached domains or replay profiles.
+
+#### class `SystemData`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+MDS System Data or connection-level system authentication context.
+
+#### class `GlobalDomain`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+MDS Global domain context.
+
+#### class `Cma`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Named MDS Customer Management Add-on (CMA) domain.
+
+##### Fields / Class Variables
+
+```python
+name: str
+```
+#### class `SmsLocal`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Standalone SmartCenter / SMS local policy database.
 
 ### `arodonata/core/errors.py`
 
@@ -1265,6 +1331,12 @@ _No docstring._
 ### `arodonata/core/models/gateway_exec.py`
 
 Declarative gateway command bundle and hierarchical execution outcome models.
+
+#### Module-Level Functions
+
+##### `def validate_vs_token(name: str, *, label: str = 'vs_name') -> str`
+
+Validate that a Virtual System name/token matches the shell-safe ASCII allow-list.
 
 #### class `GatewayCommand(BaseModel)`
 
@@ -3367,10 +3439,6 @@ Shared Gaia OS bash snippet builders and VS token validation for `gateway_exec` 
 
 #### Module-Level Functions
 
-##### `def validate_vs_token(name: str, *, label: str = 'vs_name') -> str`
-
-Validate that a Virtual System name/token is non-blank and free of shell metacharacters.
-
 ##### `def profile_source_snippet(*, include_vsenv: bool = True, indent: str = '') -> str`
 
 Source Gaia profile scripts when readable so non-login SSH shells initialize Check Point tooling.
@@ -5225,7 +5293,7 @@ Credential resolution, SID freshness checks, and Check Point login payload build
 
 #### Module-Level Functions
 
-##### `def build_login_payload(*, session_timeout: int, auth: AuthContext, dom_key: str, session_name: str | None = None, session_description: str | None = None, read_only: bool = False, omit_domain: bool = False) -> dict[str, Any]`
+##### `def build_login_payload(*, session_timeout: int, auth: AuthContext, target: DomainTarget, session_name: str | None = None, session_description: str | None = None, read_only: bool = False) -> dict[str, Any]`
 
 Construct the JSON payload for a Check Point Web API `login` call.
 
@@ -10917,6 +10985,8 @@ allow_one_time_script: bool = True
 allow_repository_script: bool = True
 manage_repository_scripts: str = 'write'
 encode_repository_script_body_base64: bool = False
+api_version: str = DEFAULT_API_VERSION
+enforce_api_contract: bool = True
 bundle_overrides: dict[str, str] = field(default_factory=dict)
 sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = field(default_factory=dict)
 ```
@@ -11294,6 +11364,10 @@ Snapshot/restore, call-log assertions, and in-memory test mutation helpers for `
 
 #### Module-Level Functions
 
+##### `def initialize_mock_runtime(mock: FileReplayApiMock, *, profile: ServerProfile | None, api_version: str | None, enforce_api_contract: bool) -> None`
+
+Resolve immutable server profile, API contract checker, and runtime counters on `mock`.
+
 ##### `def load_domain_files(mock: FileReplayApiMock, dom_name: str) -> dict[str, Any]`
 
 Load all per-command JSON fixture files for `dom_name` from disk.
@@ -11341,6 +11415,146 @@ Update the raw `interfaces` list for a single gateway across summary and detail 
 ##### `def bump_published_session(mock: FileReplayApiMock, domain: str, *, new_session_uid: str, new_iso_time: str = '2026-11-09T12:00:00Z', new_posix_time: int = 1794225600000) -> None`
 
 Simulate a new `publish` in `domain` by updating `show-last-published-session` and `show-sessions`.
+
+##### `def create_work_session(mock: FileReplayApiMock, domain: str, *, user_name: str = 'admin', name: str = '', description: str = '', application: str = 'WEB_API', read_only: bool = False) -> WorkSession`
+
+Allocate and register a new `WorkSession` inside `mock._work_sessions`.
+
+##### `def build_dedicated_login_payload(dom_name: str, domain: str | None, *, auth: Any, session_name: str | None, session_description: str | None, is_sms: bool = False) -> dict[str, Any]`
+
+Build a schema-valid `login` payload for `FileReplayApiMock.create_dedicated_session`.
+
+##### `def build_call_log_entry(*, mgmt_name: str, dom_name: str, clean_cmd: str, is_mut: bool, sid_ref: str | None, binding: SidBinding | None, req: dict[str, Any], known_sids: set[str]) -> dict[str, Any]`
+
+Build a sanitized `call_log` dictionary for `FileReplayApiMock.api_call`.
+
+##### `def normalize_mock_domain(mock: FileReplayApiMock, domain: str | None) -> str`
+
+Resolve `domain` string/UID to canonical mock domain name (`System Data`, `Global`, or CMA).
+
+### `arodonata/testing/contract.py`
+
+Check Point Management API request-contract validation for replay mocks and `ApiPort` doubles (`contract.py`).
+
+#### class `ApiContractViolation`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Single Check Point Management API request-contract violation.
+
+##### Fields / Class Variables
+
+```python
+command: str
+field: str | None
+code: str
+message: str
+api_version: str
+```
+#### class `ApiContractViolationError(AssertionError)`
+
+Raised by `ContractCheckingApiPort` when a request violates the Check Point API schema.
+
+##### Methods
+
+###### `def __init__(self, violations: Sequence[ApiContractViolation]) -> None`
+
+_No docstring._
+
+#### class `ApiContractChecker`
+
+Memoized Check Point API request-schema validator shared by replay mocks and `ApiPort` wrappers.
+
+##### Methods
+
+###### `def __init__(self, *, api_version: str = DEFAULT_API_VERSION, engine: ApiReferenceEngine | None = None, extension_commands: Mapping[str, str] | None = None, waivers: Mapping[tuple[str, str], str] | None = None, max_cache_size: int = 4096) -> None`
+
+_No docstring._
+
+###### `def api_version(self) -> str`
+
+```python
+@property
+```
+Canonical normalized Check Point API version (`v1.9`, `v2`, `v2.1`, `v2.2`).
+
+###### `def engine(self) -> ApiReferenceEngine`
+
+```python
+@property
+```
+Underlying `ApiReferenceEngine` instance.
+
+###### `def extension_commands(self) -> Mapping[str, str]`
+
+```python
+@property
+```
+Registered mock-only commands exempt from schema presence checks.
+
+###### `def waivers(self) -> Mapping[tuple[str, str], str]`
+
+```python
+@property
+```
+Registered `(command, field)` schema waivers.
+
+###### `def check(self, command: str, payload: Any = None) -> tuple[ApiContractViolation, ...]`
+
+Validate `(command, payload)` against the bundled Check Point API schema.
+
+###### `def to_mock_error(self, violations: Sequence[ApiContractViolation]) -> ApiCallResult`
+
+Convert schema violations into a Check Point-compatible HTTP 400 `ApiCallResult`.
+
+###### `def api_versions_payload(self) -> dict[str, Any]`
+
+Return a `show-api-versions` payload consistent with `self.api_version`.
+
+#### class `ContractCheckingApiPort(ApiPort)`
+
+Validating `ApiPort` wrapper that records schema violations and fails on invalid requests.
+
+##### Methods
+
+###### `def __init__(self, inner: Any, *, checker: ApiContractChecker | None = None, api_version: str = DEFAULT_API_VERSION) -> None`
+
+_No docstring._
+
+###### `def inner(self) -> Any`
+
+```python
+@property
+```
+Wrapped `ApiPort` test double.
+
+###### `def checker(self) -> ApiContractChecker`
+
+```python
+@property
+```
+Schema checker used by this wrapper.
+
+###### `async def api_call(self, mgmt_name: str, command: str, *args: Any, **kwargs: Any) -> ApiCallResult`
+
+Validate `command` and `payload` before delegating `api_call` to the wrapped double.
+
+###### `async def api_query(self, mgmt_name: str, command: str, *args: Any, **kwargs: Any) -> ApiQueryResult`
+
+Validate paginated query command and payload before delegating `api_query`.
+
+###### `async def create_dedicated_session(self, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, session_name: str | None = None, session_description: str | None = None) -> tuple[str, str]`
+
+Delegate `create_dedicated_session` to the wrapped double.
+
+###### `def logout_sid(self, mgmt_name: str, sid: str, *, server_ip: str | None = None) -> Awaitable[bool]`
+
+Delegate `logout_sid` to the wrapped double.
+
+###### `async def close(self, *, logout: bool | None = None) -> None`
+
+Delegate `close` to the wrapped double.
 
 ### `arodonata/testing/dataset_generator.py`
 
@@ -11461,6 +11675,48 @@ Start the HTTPS server on `(self.host, self.port)`.
 
 Stop the HTTPS server and clean up any temporary TLS certificate directory.
 
+### `arodonata/testing/profiles.py`
+
+Selectable Check Point server profiles and quirk gates for `FileReplayApiMock` (`profiles.py`).
+
+NOTE: `EA-S1`, `EA-S2`, `EA-S3`, `EA-S4`, and `EA-S5` in `openspec/external-assumptions.yaml` are currently
+`unverified` offline models pending live standalone SMS and R82+ capture; see `external-assumptions.yaml` for
+the exact status and evidence of each behavior modeled below.
+
+#### Module-Level Functions
+
+##### `def resolve_mock_profile(profile: ServerProfile | None, api_version: str | None) -> ServerProfile`
+
+Resolve effective `ServerProfile` from optional `profile` and `api_version` shorthand.
+
+##### `def apply_profile_gate(mock: FileReplayApiMock, clean_cmd: str, req: dict[str, Any]) -> ApiCallResult | None`
+
+Apply early profile-based command restrictions or synthetic standalone responses.
+
+##### `def wrap_r82_show_changes_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]`
+
+Wrap object and rule change entries in `new-object` / `old-object` per R82+ (`EA-S5`).
+
+#### class `ServerQuirk(StrEnum)`
+
+Named Check Point Management API version or release behavior overrides.
+
+#### class `ServerProfile`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Immutable server profile controlling server kind, schema version, and active quirks.
+
+##### Fields / Class Variables
+
+```python
+name: str
+kind: ServerKind
+api_version: str = DEFAULT_API_VERSION
+quirks: frozenset[ServerQuirk] = frozenset()
+backing_domain: str = 'Branch'
+```
 ### `arodonata/testing/replay_mock.py`
 
 File-backed Check Point Management API and Gateway CLI replay adapters (`replay_mock.py`).
@@ -11499,10 +11755,25 @@ _sid_bindings: dict[str, SidBinding]
 _work_sessions: dict[str, WorkSession]
 _published_session_by_domain: dict[str, str]
 _published_deltas: dict[str, list[PublishedDelta]]
+_profile: ServerProfile = MDSM_DEFAULT
+_contract_checker: ApiContractChecker | None = None
+_api_version: str = MDSM_DEFAULT.api_version
+_enforce_api_contract: bool = True
+_initial_allow_one_time_script: bool
+_initial_allow_repository_script: bool
+_initial_manage_repository_scripts: str
+_initial_encode_repository_script_body_base64: bool
+_initial_api_version: str
+_initial_enforce_api_contract: bool
+_sid_seq: int
+_task_seq: int
+_session_seq: int
+_uid_seq: int
+_ts_seq: int
 ```
 ##### Methods
 
-###### `def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, cli_mock: FileReplayCliMock | None = None, allow_one_time_script: bool = True, allow_repository_script: bool = True, manage_repository_scripts: str = 'write', encode_repository_script_body_base64: bool = False) -> None`
+###### `def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, cli_mock: FileReplayCliMock | None = None, allow_one_time_script: bool = True, allow_repository_script: bool = True, manage_repository_scripts: str = 'write', encode_repository_script_body_base64: bool = False, profile: ServerProfile | None = None, api_version: str | None = None, enforce_api_contract: bool = True) -> None`
 
 _No docstring._
 
@@ -11540,6 +11811,27 @@ _No docstring._
 @property
 ```
 Loaded `manifest.json` metadata dictionary.
+
+###### `def profile(self) -> ServerProfile`
+
+```python
+@property
+```
+Configured immutable server profile for this mock adapter.
+
+###### `def api_version(self) -> str`
+
+```python
+@property
+```
+Configured Check Point Management API version validated by this mock.
+
+###### `def enforce_api_contract(self) -> bool`
+
+```python
+@property
+```
+Whether incoming requests are validated against the versioned Check Point API schema.
 
 ###### `def reset_counters(self) -> None`
 
