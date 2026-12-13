@@ -12,6 +12,9 @@ boundaries:
 lifecycle:
   states: [initialized, open, closed]
   forbidden_transitions: []
+concurrency:
+  model: keep-alive pooling isolated by PoolKey(host, port, scope, tls_sni_host)
+  cancel_cleanup: closes leased socket on CancelledError and closes all pooled entries on close()
 invariants:
   - id: INV-TRANS-001
     statement: Non-login requests are never resent by ApiTransport or AMgmtClient mutating callers after bytes leave the socket (including 5xx, read timeouts, connection resets, oversized bodies, 3xx redirects, and non-JSON 2xx responses).
@@ -28,8 +31,12 @@ invariants:
 public_contracts:
   - method: execute
     forbids: [resending after request_sent=True, following 3xx redirects, silent success on non-empty non-JSON 2xx, leaking SIDs in errors or raw_text]
+    guarantees: [at-most-once wire send after request_sent=True, fail-closed 3xx/PeerAddressPolicy, zero SID leakage]
+    enforces: [INV-TRANS-001, INV-TRANS-002, INV-TRANS-003, INV-TRANS-004]
     fail_mode: raise
   - method: close
     forbids: [leaving pooled sockets open after transport close]
+    guarantees: [releases and closes all pooled sockets idempotently]
+    enforces: [INV-TRANS-004]
     fail_mode: best_effort
 assumptions: [EA-002, EA-T1, EA-T3]

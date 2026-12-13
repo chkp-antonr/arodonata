@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
 from arodonata.core.models.rulebase import RulebaseType
 from arodonata.core.primitives import is_uuid
+from arodonata.reports._collector_range import _parse_bool_flag
 from arodonata.reports._object_summary import build_object_summary_fields, format_plain_object_summary
-from arodonata.reports.models import ChangeOperation, FieldDiff
+from arodonata.reports.models import ChangeOp, ChangeOperation, FieldDiff
 
 RULE_OBJECT_TYPES: frozenset[str] = frozenset(
     {
@@ -98,13 +100,17 @@ def is_bare_uid(value: Any) -> bool:
     return is_uuid(value)
 
 
+_OBJ_TYPE_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+
 def _rulebase_type_from_obj_type(obj_type: str) -> RulebaseType:
     low = obj_type.strip().lower()
-    if "nat" in low:
+    tokens = {tok for tok in _OBJ_TYPE_TOKEN_SPLIT_RE.split(low) if tok}
+    if "nat" in tokens:
         return "nat"
-    if "https" in low:
+    if "https" in tokens:
         return "https"
-    if "threat" in low:
+    if "threat" in tokens:
         return "threat"
     return "access"
 
@@ -306,11 +312,11 @@ def _synthesize_rule_snapshot_diffs(
         if field.lower() in existing_diff_fields or (field not in old_core and field not in core):
             continue
         if field == "enabled":
-            old_v: Any = bool(old_core.get("enabled", True))
-            new_v: Any = bool(core.get("enabled", True))
+            old_v: Any = _parse_bool_flag(old_core.get("enabled", True), default=True)
+            new_v: Any = _parse_bool_flag(core.get("enabled", True), default=True)
         elif field in ("source-negate", "destination-negate", "service-negate"):
-            old_v = bool(old_core.get(field, False))
-            new_v = bool(core.get(field, False))
+            old_v = _parse_bool_flag(old_core.get(field, False), default=False)
+            new_v = _parse_bool_flag(core.get(field, False), default=False)
         elif field == "comments":
             old_v = str(old_core.get("comments") or "")
             new_v = str(core.get("comments") or "")
@@ -384,7 +390,7 @@ def _is_system_maintenance_object(
     core: dict[str, Any],
     old_core: dict[str, Any],
     *,
-    op: ChangeOperation,
+    op: ChangeOperation | ChangeOp,
     session_user_name: str = "",
 ) -> bool:
     """Return `True` if a non-rule change entry is a background Check Point `'System'` maintenance object.

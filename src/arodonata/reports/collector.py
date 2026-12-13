@@ -14,9 +14,8 @@ Implements `collect_change_report`:
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Protocol
 
 import arlogi
@@ -27,18 +26,26 @@ from arodonata.core.errors import (
     redact_sid,
     sanitize_mapping,
 )
-from arodonata.core.models.common import parse_cp_publish_timestamp, to_naive_utc, utc_now
+from arodonata.core.models.common import parse_cp_publish_timestamp, utc_now
 from arodonata.core.ports import ApiPort, ObjectCachePort, RulebaseCachePort, ServiceCachePort, SyncStatePort
 from arodonata.core.telemetry import span_attrs, traced
 from arodonata.reports._collector_changes import (
     _extract_session_user_from_changes,
-    _filter_range_sessions,
     _OwnedSessionContext,
     _parse_change_containers,
     _parse_rule_and_object_changes,
     _replace_resolved_uids_in_session,
 )
 from arodonata.reports._collector_diffs import is_bare_uid
+from arodonata.reports._collector_range import (
+    _RANGE_EARLY_STOP_MARGIN,
+    _RANGE_EARLY_STOP_PAGE_LIMIT,
+    _build_range_stop_predicate,
+    _collect_scope_known_sids,
+    _filter_range_sessions,
+    _parse_nonneg_int,
+    _supports_stop_when,
+)
 from arodonata.reports.models import (
     ChangeReport,
     OwnedSession,
@@ -47,77 +54,22 @@ from arodonata.reports.models import (
     RenderOptions,
     ReportScope,
     ReportWarning,
+    ReportWarningCode,
     SessionChangeReport,
     SessionScope,
+    _normalize_known_sids,
 )
 from arodonata.reports.placement import apply_session_rule_placement
 
 logger = arlogi.get_logger(__name__)
 
 MAX_UID_LOOKUPS = 200
-_RANGE_EARLY_STOP_MARGIN = timedelta(minutes=5)
-_RANGE_EARLY_STOP_PAGE_LIMIT = 100
 
 _TargetSessionEntry = tuple[str, str, str, dict[str, Any] | None, OwnedSession | None]
 
 
-def _build_range_stop_predicate(scope: RangeScope) -> Callable[[list[dict[str, Any]]], bool] | None:
-    """Stop descending `show-sessions` pagination once published timestamps drop past `from_date`."""
-    if scope.from_date is None or scope.from_session is not None or scope.to_session is not None:
-        return None
-    from_utc = to_naive_utc(scope.from_date)
-    if from_utc is None:
-        return None
-    cutoff = from_utc - _RANGE_EARLY_STOP_MARGIN
-
-    def _stop_when(page_items: list[dict[str, Any]]) -> bool:
-        dts: list[datetime] = []
-        for item in page_items:
-            if not isinstance(item, dict):
-                continue
-            dt = parse_cp_publish_timestamp(item.get("publish-time") or item.get("last-modify-time"))
-            if dt is not None:
-                dts.append(dt)
-        if len(dts) < 2 or dts[0] <= dts[-1]:
-            return False
-        return dts[-1] < cutoff
-
-    return _stop_when
-
-
-def _supports_stop_when(api: ApiPort) -> bool:
-    """Return True if `api.api_query` accepts a `stop_when` keyword argument."""
-    try:
-        params = inspect.signature(api.api_query).parameters
-    except (TypeError, ValueError):
-        return False
-    return "stop_when" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-
 class _ReportCachePort(ObjectCachePort, ServiceCachePort, RulebaseCachePort, SyncStatePort, Protocol):
     """Cache capabilities required by change report collection and placement numbering."""
-
-
-def _collect_scope_known_sids(validated_scopes: Sequence[ReportScope]) -> list[str]:
-    """Collect any caller-supplied `OwnedSession.sid` values for SID redaction during discovery."""
-    sids: list[str] = []
-    seen: set[str] = set()
-    for scope in validated_scopes:
-        if not isinstance(scope, SessionScope) or scope.owned_sessions is None:
-            continue
-        owned_raw = scope.owned_sessions
-        candidates: list[OwnedSession]
-        if isinstance(owned_raw, OwnedSession):
-            candidates = [owned_raw]
-        elif isinstance(owned_raw, dict):
-            candidates = list(owned_raw.values())
-        else:
-            candidates = list(owned_raw)
-        for owned in candidates:
-            if owned.sid and owned.sid not in seen:
-                seen.add(owned.sid)
-                sids.append(owned.sid)
-    return sids
 
 
 async def _discover_target_sessions(
@@ -131,6 +83,7 @@ async def _discover_target_sessions(
     """Expand and deduplicate `SessionScope` and `RangeScope` entries into ordered target sessions."""
     target_sessions: dict[tuple[str, str, str], _TargetSessionEntry] = {}
     session_order: list[tuple[str, str, str]] = []
+    norm_sids = _normalize_known_sids(known_sids)
 
     for scope in validated_scopes:
         mgmt_name = scope.mgmt_name
@@ -176,11 +129,11 @@ async def _discover_target_sessions(
                 if not q_res.success:
                     safe_fail = redact_sid(
                         q_res.error_message or q_res.code or "query failed",
-                        known_sids=known_sids,
+                        known_sids=norm_sids,
                     )
                     warnings.append(
                         ReportWarning(
-                            code="session_fetch_failed",
+                            code=ReportWarningCode.SESSION_FETCH_FAILED,
                             mgmt_name=mgmt_name,
                             domain=dom_name or None,
                             message=f"Failed to list published sessions on {mgmt_name}:{dom_name}: {safe_fail}",
@@ -193,10 +146,10 @@ async def _discover_target_sessions(
                         mgmt_name=mgmt_name,
                         domain=dom_name or None,
                         command="show-sessions",
-                        payload=sanitize_mapping(payload, known_sids=known_sids),
+                        payload=sanitize_mapping(payload, known_sids=norm_sids),
                         response=sanitize_mapping(
                             {"total": q_res.total, "objects": q_res.objects},
-                            known_sids=known_sids,
+                            known_sids=norm_sids,
                         ),
                     )
                 )
@@ -217,28 +170,40 @@ async def _discover_target_sessions(
                 if missing_bounds:
                     warnings.append(
                         ReportWarning(
-                            code="range_session_not_found",
+                            code=ReportWarningCode.RANGE_SESSION_NOT_FOUND,
                             mgmt_name=mgmt_name,
                             domain=dom_name or None,
-                            message=(
-                                f"Requested RangeScope session bound "
-                                f"(from={scope.from_session!r}, to={scope.to_session!r}) not found in {mgmt_name}:{dom_name}."
+                            message=redact_sid(
+                                (
+                                    f"Requested RangeScope session bound "
+                                    f"(from={scope.from_session!r}, to={scope.to_session!r}) not found in {mgmt_name}:{dom_name}."
+                                ),
+                                known_sids=norm_sids,
                             ),
                         )
                     )
                 elif unparsed_bounds:
                     warnings.append(
                         ReportWarning(
-                            code="range_session_timestamp_missing",
+                            code=ReportWarningCode.RANGE_SESSION_TIMESTAMP_MISSING,
                             mgmt_name=mgmt_name,
                             domain=dom_name or None,
-                            message=(
-                                f"Requested RangeScope session bound(s) {unparsed_bounds!r} lack a parseable "
-                                f"publish/modify timestamp in {mgmt_name}:{dom_name}; failing closed."
+                            message=redact_sid(
+                                (
+                                    f"Requested RangeScope session bound(s) {unparsed_bounds!r} lack a parseable "
+                                    f"publish/modify timestamp in {mgmt_name}:{dom_name}; failing closed."
+                                ),
+                                known_sids=norm_sids,
                             ),
                         )
                     )
-                for s_meta in _filter_range_sessions(candidate_sessions, scope):
+                for s_meta in _filter_range_sessions(
+                    candidate_sessions,
+                    scope,
+                    warnings=warnings,
+                    mgmt_name=mgmt_name,
+                    domain=dom_name or None,
+                ):
                     s_uid = str(s_meta["uid"])
                     key = (mgmt_name, dom_name, s_uid)
                     if key not in target_sessions:
@@ -250,10 +215,10 @@ async def _discover_target_sessions(
             except ServerIdentityError:
                 raise
             except Exception as exc:
-                safe_exc = redact_sid(str(exc), known_sids=known_sids)
+                safe_exc = redact_sid(str(exc), known_sids=norm_sids)
                 warnings.append(
                     ReportWarning(
-                        code="session_fetch_failed",
+                        code=ReportWarningCode.SESSION_FETCH_FAILED,
                         mgmt_name=mgmt_name,
                         domain=dom_name or None,
                         message=f"Error listing sessions on {mgmt_name}:{dom_name}: {safe_exc}",
@@ -290,13 +255,15 @@ async def _resolve_session_bare_uids(
 
         cached_obj = await cache.get_object_by_uid(mgmt_name, dom_name, u)
         if cached_obj is not None and cached_obj.name:
-            known_names[u] = cached_obj.name
-            global_resolved_uids[cache_key] = cached_obj.name
+            safe_cached_obj = redact_sid(cached_obj.name, known_sids=known_sids)
+            known_names[u] = safe_cached_obj
+            global_resolved_uids[cache_key] = safe_cached_obj
             continue
         cached_svc = await cache.get_service_by_uid(mgmt_name, dom_name, u)
         if cached_svc is not None and cached_svc.name:
-            known_names[u] = cached_svc.name
-            global_resolved_uids[cache_key] = cached_svc.name
+            safe_cached_svc = redact_sid(cached_svc.name, known_sids=known_sids)
+            known_names[u] = safe_cached_svc
+            global_resolved_uids[cache_key] = safe_cached_svc
             continue
 
         if uid_lookup_count >= max_uid_lookups:
@@ -304,7 +271,7 @@ async def _resolve_session_bare_uids(
                 lookup_cap_warned = True
                 warnings.append(
                     ReportWarning(
-                        code="names_unresolved",
+                        code=ReportWarningCode.NAMES_UNRESOLVED,
                         mgmt_name=mgmt_name,
                         domain=dom_name or None,
                         session_uid=s_uid,
@@ -339,12 +306,12 @@ async def _resolve_session_bare_uids(
             safe_err = redact_sid(str(last_exc), known_sids=known_sids)
             warnings.append(
                 ReportWarning(
-                    code="names_unresolved",
+                    code=ReportWarningCode.NAMES_UNRESOLVED,
                     mgmt_name=mgmt_name,
                     domain=dom_name or None,
                     session_uid=s_uid,
                     message=f"Error resolving object name for UID {u}: {safe_err}",
-                    details={"uid": u},
+                    details=sanitize_mapping({"uid": u}, known_sids=known_sids),
                 )
             )
             continue
@@ -360,12 +327,12 @@ async def _resolve_session_bare_uids(
             else:
                 warnings.append(
                     ReportWarning(
-                        code="names_unresolved",
+                        code=ReportWarningCode.NAMES_UNRESOLVED,
                         mgmt_name=mgmt_name,
                         domain=dom_name or None,
                         session_uid=s_uid,
                         message=f"show-object returned no name for UID {u}.",
-                        details={"uid": u},
+                        details=sanitize_mapping({"uid": u}, known_sids=known_sids),
                     )
                 )
         else:
@@ -375,12 +342,12 @@ async def _resolve_session_bare_uids(
             )
             warnings.append(
                 ReportWarning(
-                    code="names_unresolved",
+                    code=ReportWarningCode.NAMES_UNRESOLVED,
                     mgmt_name=mgmt_name,
                     domain=dom_name or None,
                     session_uid=s_uid,
                     message=f"Failed to resolve object name for UID {u}: {err_txt}",
-                    details={"uid": u},
+                    details=sanitize_mapping({"uid": u}, known_sids=known_sids),
                 )
             )
 
@@ -397,6 +364,7 @@ async def collect_change_report(
     max_uid_lookups: int = MAX_UID_LOOKUPS,
     now_fn: Callable[[], datetime] = utc_now,
     refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None,
+    known_sids: Sequence[str] | None = None,
 ) -> ChangeReport:
     """Collect read-only session change evidence across `SessionScope` and `RangeScope` definitions."""
     if not scopes:
@@ -418,7 +386,7 @@ async def collect_change_report(
 
     warnings: list[ReportWarning] = []
     raw_responses: list[RawResponse] = []
-    scope_sids = _collect_scope_known_sids(validated_scopes)
+    scope_sids = _collect_scope_known_sids(validated_scopes, extra_known_sids=known_sids)
     target_sessions, session_order = await _discover_target_sessions(
         api,
         validated_scopes,
@@ -441,8 +409,9 @@ async def collect_change_report(
             dom_name=dom_name,
             s_uid=s_uid,
             warnings=warnings,
+            known_sids=scope_sids,
         )
-        known_sids = owned_ctx.known_sids
+        eff_known_sids = owned_ctx.known_sids
 
         session_meta: dict[str, Any] | None = preloaded_meta
         if session_meta is None:
@@ -468,10 +437,10 @@ async def collect_change_report(
                 operation_label=f"show-session for {s_uid}",
             )
             if s_exc is not None:
-                safe_err = redact_sid(str(s_exc), known_sids=known_sids)
+                safe_err = redact_sid(str(s_exc), known_sids=eff_known_sids)
                 warnings.append(
                     ReportWarning(
-                        code="session_fetch_failed",
+                        code=ReportWarningCode.SESSION_FETCH_FAILED,
                         mgmt_name=mgmt_name,
                         domain=dom_name or None,
                         session_uid=s_uid,
@@ -488,7 +457,7 @@ async def collect_change_report(
                         session_uid=s_uid,
                         command="show-session",
                         payload={"uid": s_uid},
-                        response=sanitize_mapping(s_res.data, known_sids=known_sids),
+                        response=sanitize_mapping(s_res.data, known_sids=eff_known_sids),
                     )
                 )
             else:
@@ -496,11 +465,11 @@ async def collect_change_report(
                     (s_res.error_message or s_res.error_code or "show-session failed")
                     if s_res is not None
                     else "show-session failed",
-                    known_sids=known_sids,
+                    known_sids=eff_known_sids,
                 )
                 warnings.append(
                     ReportWarning(
-                        code="session_fetch_failed",
+                        code=ReportWarningCode.SESSION_FETCH_FAILED,
                         mgmt_name=mgmt_name,
                         domain=dom_name or None,
                         session_uid=s_uid,
@@ -538,10 +507,10 @@ async def collect_change_report(
             operation_label=f"show-changes for {s_uid}",
         )
         if ch_exc is not None:
-            safe_err = redact_sid(str(ch_exc), known_sids=known_sids)
+            safe_err = redact_sid(str(ch_exc), known_sids=eff_known_sids)
             warnings.append(
                 ReportWarning(
-                    code="changes_fetch_failed",
+                    code=ReportWarningCode.CHANGES_FETCH_FAILED,
                     mgmt_name=mgmt_name,
                     domain=dom_name or None,
                     session_uid=s_uid,
@@ -549,7 +518,7 @@ async def collect_change_report(
                 )
             )
         elif ch_res is not None and ch_res.success and isinstance(ch_res.data, dict):
-            sanitized_ch_data = sanitize_mapping(ch_res.data, known_sids=known_sids)
+            sanitized_ch_data = sanitize_mapping(ch_res.data, known_sids=eff_known_sids)
             raw_responses.append(
                 RawResponse(
                     mgmt_name=mgmt_name,
@@ -567,11 +536,11 @@ async def collect_change_report(
                 (ch_res.error_message or ch_res.error_code or "show-changes failed")
                 if ch_res is not None
                 else "show-changes failed",
-                known_sids=known_sids,
+                known_sids=eff_known_sids,
             )
             warnings.append(
                 ReportWarning(
-                    code="changes_fetch_failed",
+                    code=ReportWarningCode.CHANGES_FETCH_FAILED,
                     mgmt_name=mgmt_name,
                     domain=dom_name or None,
                     session_uid=s_uid,
@@ -581,7 +550,7 @@ async def collect_change_report(
 
         session_user_name = redact_sid(
             str(s_meta_dict.get("user-name") or s_meta_dict.get("user") or changes_user_name or ""),
-            known_sids=known_sids,
+            known_sids=eff_known_sids,
         )
         known_names: dict[str, str] = {}
         bare_uids: set[str] = set()
@@ -591,6 +560,7 @@ async def collect_change_report(
             bare_uids,
             session_user_name=session_user_name,
             include_system_objects=eff_opts.include_system_objects,
+            known_sids=eff_known_sids,
         )
         if filtered_sys_cnt > 0:
             logger.debug(
@@ -621,28 +591,30 @@ async def collect_change_report(
         last_mod = parse_cp_publish_timestamp(s_meta_dict.get("last-modify-time"))
         session_state = str(s_meta_dict.get("state") or ("published" if pub_at is not None else "open"))
         redacted_names = {
-            redact_sid(str(k), known_sids=known_sids): redact_sid(str(v), known_sids=known_sids)
+            redact_sid(str(k), known_sids=eff_known_sids): redact_sid(str(v), known_sids=eff_known_sids)
             for k, v in known_names.items()
         }
+        raw_changes_val = (
+            s_meta_dict.get("changes")
+            if s_meta_dict.get("changes") is not None
+            else s_meta_dict.get("number-of-published-changes")
+        )
+        default_changes = len(rule_changes) + len(object_changes)
         session_report = SessionChangeReport(
             mgmt_name=mgmt_name,
             domain_name=dom_name,
             session_uid=s_uid,
             session_name=redact_sid(
                 str(s_meta_dict.get("name") or s_meta_dict.get("session-name") or ""),
-                known_sids=known_sids,
+                known_sids=eff_known_sids,
             ),
-            description=redact_sid(str(s_meta_dict.get("description") or ""), known_sids=known_sids),
+            description=redact_sid(str(s_meta_dict.get("description") or ""), known_sids=eff_known_sids),
             user_name=session_user_name,
             state=session_state,
             published_at=pub_at,
             last_modify_time=last_mod,
-            locks=int(s_meta_dict.get("locks") or 0),
-            changes_count=int(
-                s_meta_dict.get("changes")
-                or s_meta_dict.get("number-of-published-changes")
-                or (len(rule_changes) + len(object_changes))
-            ),
+            locks=_parse_nonneg_int(s_meta_dict.get("locks"), default=0),
+            changes_count=_parse_nonneg_int(raw_changes_val, default=default_changes),
             rule_changes=rule_changes,
             object_changes=object_changes,
             resolved_names=redacted_names,
@@ -657,14 +629,15 @@ async def collect_change_report(
             warnings=warnings,
             now_fn=now_fn,
             refresh_rulebase_fn=refresh_rulebase_fn,
+            known_sids=eff_known_sids,
         )
 
         session_reports.append(session_report)
 
     return ChangeReport(
         generated_at=now_fn(),
-        title=eff_opts.title,
-        header_fields=dict(eff_opts.header_fields),
+        title=redact_sid(eff_opts.title, known_sids=scope_sids),
+        header_fields=sanitize_mapping(eff_opts.header_fields, known_sids=scope_sids),
         sessions=session_reports,
         warnings=warnings,
         raw_responses=raw_responses,
@@ -673,6 +646,11 @@ async def collect_change_report(
 
 __all__ = [
     "MAX_UID_LOOKUPS",
+    "_RANGE_EARLY_STOP_MARGIN",
+    "_RANGE_EARLY_STOP_PAGE_LIMIT",
+    "_build_range_stop_predicate",
+    "_collect_scope_known_sids",
+    "_supports_stop_when",
     "collect_change_report",
     "is_bare_uid",
 ]

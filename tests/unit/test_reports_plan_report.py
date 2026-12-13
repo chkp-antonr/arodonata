@@ -280,3 +280,28 @@ def test_build_change_report_preserves_prior_on_noop_delta_and_redacts_warnings(
     assert rc.destination == ["Net_D", "Net_C"]
     assert len(report.warnings) == 1
     assert "abcdef1234567890" not in report.warnings[0].message
+
+
+@pytest.mark.spec("SCN-REPORT-016-3")
+def test_plan_report_destination_not_nat_and_string_false_bool_flags() -> None:
+    """SCN-REPORT-016-3: object_type='destination-rule' stays 'access' and string 'false' parses to False."""
+    plan = Plan(
+        actions=[
+            PlannedAction(
+                action_id="act-dest-1",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                operation="add",
+                object_type="destination-rule",
+                name="DestRule",
+                outcome=Outcome.CREATE,
+                desired_spec={"enabled": "false", "source-negate": "false", "destination-negate": "true"},
+            )
+        ]
+    )
+    rep = build_change_report_from_plan(plan)
+    rc = rep.sessions[0].rule_changes[0]
+    assert rc.rulebase_type == "access"
+    assert rc.enabled is False
+    assert rc.source_negate is False
+    assert rc.destination_negate is True

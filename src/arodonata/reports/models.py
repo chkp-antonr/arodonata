@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -32,7 +33,62 @@ def _sanitize_report_value(val: Any) -> Any:
     return val
 
 
+def _normalize_known_sids(known_sids: Sequence[str] | None) -> tuple[str, ...]:
+    """Strip, deduplicate longest-first, and drop empty or short (< 4 char) SID tokens."""
+    if not known_sids:
+        return ()
+    cleaned = {s.strip() for s in known_sids if isinstance(s, str) and len(s.strip()) >= 4}
+    return tuple(sorted(cleaned, key=len, reverse=True))
+
+
 CURRENT_FORMAT_VERSION = 1
+
+
+class ChangeOp(StrEnum):
+    """Closed enumeration of change report entry operations."""
+
+    ADDED = "added"
+    MODIFIED = "modified"
+    DELETED = "deleted"
+    MOVED = "moved"
+
+
+class ReportFormatKind(StrEnum):
+    """Closed enumeration of supported offline report output formats."""
+
+    HTML = "html"
+    JSON = "json"
+    MARKDOWN = "markdown"
+    PDF = "pdf"
+
+
+class NumberingSource(StrEnum):
+    """Closed enumeration of SmartConsole rulebase numbering provenance."""
+
+    OWNED_SESSION = "owned_session"
+    LIVE_PUBLISHED = "live_published"
+    CACHE = "cache"
+    UNNUMBERED = "unnumbered"
+    NOT_APPLICABLE = "not_applicable"
+
+
+class ReportWarningCode(StrEnum):
+    """Closed enumeration of structured `ReportWarning` codes."""
+
+    SESSION_FETCH_FAILED = "session_fetch_failed"
+    CHANGES_FETCH_FAILED = "changes_fetch_failed"
+    RANGE_SESSION_NOT_FOUND = "range_session_not_found"
+    RANGE_SESSION_TIMESTAMP_MISSING = "range_session_timestamp_missing"
+    RANGE_BOUNDS_INVERTED = "range_bounds_inverted"
+    NAMES_UNRESOLVED = "names_unresolved"
+    OWNED_SESSION_NOT_USED = "owned_session_not_used"
+    OWNED_SESSION_ERROR = "owned_session_error"
+    RULEBASE_NUMBERING_WARNING = "rulebase_numbering_warning"
+    RULEBASE_REFRESH_FAILED = "rulebase_refresh_failed"
+    RULEBASE_FALLBACK_FAILED = "rulebase_fallback_failed"
+    SYSTEM_OBJECTS_FILTERED = "system_objects_filtered"
+    PARTIAL_FAILURE = "partial_failure"
+
 
 ChangeOperation = Literal["added", "modified", "deleted", "moved"]
 ReportFormat = Literal["html", "json", "markdown", "pdf"]
@@ -41,6 +97,7 @@ WarningCode = Literal[
     "changes_fetch_failed",
     "range_session_not_found",
     "range_session_timestamp_missing",
+    "range_bounds_inverted",
     "names_unresolved",
     "owned_session_not_used",
     "owned_session_error",
@@ -233,7 +290,7 @@ class RuleChangeEntry(BaseModel):
 
     uid: str
     name: str = ""
-    operation: ChangeOperation = "modified"
+    operation: ChangeOperation | ChangeOp = ChangeOp.MODIFIED
     rulebase_type: RulebaseType = "access"
     package_uid: str | None = None
     package_name: str | None = None
@@ -303,7 +360,7 @@ class ObjectChangeEntry(BaseModel):
     uid: str
     name: str = ""
     object_type: str = "object"
-    operation: ChangeOperation = "modified"
+    operation: ChangeOperation | ChangeOp = ChangeOp.MODIFIED
     summary: str = ""
     summary_fields: dict[str, Any] = Field(default_factory=dict)
     field_diffs: list[FieldDiff] = Field(default_factory=list)
@@ -325,7 +382,7 @@ class ReportWarning(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    code: WarningCode | str
+    code: ReportWarningCode | WarningCode | str
     message: str
     mgmt_name: str | None = None
     domain: str | None = None
@@ -375,7 +432,9 @@ class SessionChangeReport(BaseModel):
     locks: int = 0
     changes_count: int = 0
     numbering_basis: str = "Numbering from cached rulebase snapshot"
-    numbering_source: Literal["owned_session", "live_published", "cache", "unnumbered", "not_applicable"] = "cache"
+    numbering_source: (
+        NumberingSource | Literal["owned_session", "live_published", "cache", "unnumbered", "not_applicable"]
+    ) = NumberingSource.CACHE
     rule_changes: list[RuleChangeEntry] = Field(default_factory=list)
     object_changes: list[ObjectChangeEntry] = Field(default_factory=list)
     resolved_names: dict[str, str] = Field(default_factory=dict)
@@ -480,9 +539,11 @@ class RenderedReportBundle(BaseModel):
 
 __all__ = [
     "CURRENT_FORMAT_VERSION",
+    "ChangeOp",
     "ChangeOperation",
     "ChangeReport",
     "FieldDiff",
+    "NumberingSource",
     "ObjectChangeEntry",
     "OwnedSession",
     "RangeScope",
@@ -490,8 +551,10 @@ __all__ = [
     "RenderOptions",
     "RenderedReportBundle",
     "ReportFormat",
+    "ReportFormatKind",
     "ReportScope",
     "ReportWarning",
+    "ReportWarningCode",
     "RuleChangeEntry",
     "SessionChangeReport",
     "SessionScope",

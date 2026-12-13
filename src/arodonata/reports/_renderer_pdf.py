@@ -13,7 +13,7 @@ Renders a `ChangeReport` strictly offline into single-file Landscape A4 PDF byte
 from __future__ import annotations
 
 import io
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -39,10 +39,11 @@ from reportlab.platypus import (
 
 from arodonata.core.errors import redact_sid
 from arodonata.reports._renderer_formatting import (
+    _ASCII_TRANSLITERATIONS,
     _CellFormatter,
-    _esc_pdf,
     _format_dt_utc,
     _make_pdf_formatter,
+    _prepare_pdf_text,
     _prepare_report_header,
     _render_object_details,
     _render_rule_row_cells,
@@ -55,6 +56,7 @@ from arodonata.reports.models import (
     RenderOptions,
     RuleChangeEntry,
     SessionChangeReport,
+    _normalize_known_sids,
 )
 
 _PAGE_SIZE = landscape(A4)
@@ -80,17 +82,7 @@ _COLOR_TEXT = colors.HexColor("#1f2937")
 _COLOR_MUTED = colors.HexColor("#4b5563")
 _COLOR_HEADING = colors.HexColor("#111827")
 
-_ASCII_TRANSLITERATIONS: tuple[tuple[str, str], ...] = (
-    ("→", "->"),
-    ("✓", "YES"),
-    ("✗", "NO"),
-    ("▾", ">"),
-    ("●", "*"),
-    ("•", "-"),
-    ("—", "-"),
-    ("–", "-"),
-    ("…", "..."),
-)
+_ = _ASCII_TRANSLITERATIONS  # re-exported compatibility symbol
 
 _UNICODE_FONT_CANDIDATES: tuple[tuple[str, str, str, str, str, str], ...] = (
     (
@@ -222,15 +214,6 @@ def _resolve_pdf_fonts(*, force_builtin: bool = False) -> _PdfFontFamily:
     if force_builtin:
         return _BUILTIN_FONT_FAMILY
     return _discover_unicode_font_family()
-
-
-def _prepare_pdf_text(text: str, *, is_unicode: bool, unicode_symbols: bool) -> str:
-    if not unicode_symbols:
-        for src, dst in _ASCII_TRANSLITERATIONS:
-            text = text.replace(src, dst)
-    if not is_unicode:
-        text = text.encode("latin-1", errors="replace").decode("latin-1")
-    return text
 
 
 @dataclass(frozen=True)
@@ -390,17 +373,15 @@ class _NumberedCanvas(canvas.Canvas):
         self.restoreState()
 
 
-def _p(xml_markup: str, style: ParagraphStyle, fonts: _PdfFontFamily) -> Paragraph:
-    return Paragraph(
-        _prepare_pdf_text(xml_markup, is_unicode=fonts.is_unicode, unicode_symbols=fonts.unicode_symbols), style
-    )
+def _p(xml_markup: str, style: ParagraphStyle, _fonts: _PdfFontFamily | None = None) -> Paragraph:
+    return Paragraph(xml_markup, style)
 
 
 def _badge_markup(label: str, *, bg: str, fg: str) -> str:
     return f'<font backColor="{bg}" color="{fg}"><b> {label} </b></font>'
 
 
-def _operation_badge_pdf(rc: RuleChangeEntry) -> str:
+def _operation_badge_pdf(rc: RuleChangeEntry, esc_fn: Callable[[Any], str]) -> str:
     badges: list[str] = []
     if rc.operation == "added":
         badges.append(_badge_markup("NEW", bg="#dcfce7", fg="#166534"))
@@ -412,14 +393,14 @@ def _operation_badge_pdf(rc: RuleChangeEntry) -> str:
         badges.append(_badge_markup("MODIFIED", bg="#fef9c3", fg="#854d0e"))
 
     if rc.moved and rc.operation != "moved":
-        move_lbl = f"MOVED (from #{_esc_pdf(rc.old_rule_number)})" if rc.old_rule_number else "MOVED"
+        move_lbl = f"MOVED (from #{esc_fn(rc.old_rule_number)})" if rc.old_rule_number else "MOVED"
         badges.append(_badge_markup(move_lbl, bg="#e0e7ff", fg="#3730a3"))
     return " ".join(badges)
 
 
-def _format_action_token_pdf(action_val: str, *, unicode_symbols: bool) -> str:
+def _format_action_token_pdf(action_val: str, *, unicode_symbols: bool, esc_fn: Callable[[Any], str]) -> str:
     low = action_val.strip().lower()
-    escaped = _esc_pdf(action_val)
+    escaped = esc_fn(action_val)
     dot = "●" if unicode_symbols else "*"
     if low == "accept":
         return f'<font color="#16a34a"><b>{dot}</b></font> {escaped}'
@@ -437,8 +418,32 @@ def _render_action_cell_pdf(
 ) -> tuple[str, bool]:
     curr_str = str(current_val) if current_val is not None else ""
     if diff is None:
-        return _format_action_token_pdf(curr_str, unicode_symbols=unicode_symbols), False
+        return _format_action_token_pdf(curr_str, unicode_symbols=unicode_symbols, esc_fn=pdf_fmt.esc), False
     return _render_scalar_cell(curr_str, diff, pdf_fmt)
+
+
+def _can_keep_field_diffs_together(diffs: Sequence[FieldDiff]) -> bool:
+    """Keep small `FieldDiff` blocks together without risking single-page Landscape A4 overflow."""
+    if len(diffs) > 8:
+        return False
+    total_chars = 0
+    for d in diffs:
+        if len(d.added_items) + len(d.removed_items) > 15:
+            return False
+        old_txt = "" if d.old_value is None else str(d.old_value)
+        new_txt = "" if d.new_value is None else str(d.new_value)
+        if old_txt.count("\n") > 3 or new_txt.count("\n") > 3:
+            return False
+        total_chars += (
+            len(d.field_name)
+            + len(old_txt)
+            + len(new_txt)
+            + sum(len(x) for x in d.added_items)
+            + sum(len(x) for x in d.removed_items)
+        )
+        if total_chars > 800:
+            return False
+    return True
 
 
 def _build_field_diffs_flowables(
@@ -446,7 +451,9 @@ def _build_field_diffs_flowables(
     diffs: Sequence[FieldDiff],
     styles: _PdfStyles,
     fonts: _PdfFontFamily,
+    pdf_fmt: _CellFormatter,
 ) -> list[Flowable]:
+    esc = pdf_fmt.esc
     heading = _p(heading_xml, styles.h4, fonts)
     col_widths = [w * _USABLE_WIDTH for w in (0.14, 0.24, 0.24, 0.19, 0.19)]
     rows: list[list[Paragraph]] = [
@@ -461,11 +468,11 @@ def _build_field_diffs_flowables(
     for d in diffs:
         rows.append(
             [
-                _p(f'<font backColor="#fef08a">{_esc_pdf(d.field_name)}</font>', styles.cell, fonts),
-                _p(_esc_pdf(d.old_value), styles.cell, fonts),
-                _p(f'<font backColor="#fef08a">{_esc_pdf(d.new_value)}</font>', styles.cell, fonts),
-                _p(_esc_pdf(d.added_items), styles.cell, fonts),
-                _p(_esc_pdf(d.removed_items), styles.cell, fonts),
+                _p(f'<font backColor="#fef08a">{esc(d.field_name)}</font>', styles.cell, fonts),
+                _p(esc(d.old_value), styles.cell, fonts),
+                _p(f'<font backColor="#fef08a">{esc(d.new_value)}</font>', styles.cell, fonts),
+                _p(esc(d.added_items), styles.cell, fonts),
+                _p(esc(d.removed_items), styles.cell, fonts),
             ]
         )
     table = Table(rows, colWidths=col_widths, repeatRows=1, splitByRow=1, splitInRow=1)
@@ -485,7 +492,7 @@ def _build_field_diffs_flowables(
         )
     )
     spacer = Spacer(1, 4)
-    if len(diffs) <= 12:
+    if _can_keep_field_diffs_together(diffs):
         return [KeepTogether([heading, table, spacer])]
     return [heading, table, spacer]
 
@@ -497,6 +504,7 @@ def _build_rule_changes_flowables(
     fonts: _PdfFontFamily,
     pdf_fmt: _CellFormatter,
 ) -> list[Flowable]:
+    esc = pdf_fmt.esc
     out: list[Flowable] = [_p("Rule Changes", styles.h3, fonts)]
     col_widths = [w * _USABLE_WIDTH for w in (0.045, 0.088, 0.048, 0.115, 0.164, 0.164, 0.144, 0.068, 0.064, 0.100)]
     rows: list[list[Paragraph]] = [
@@ -525,8 +533,8 @@ def _build_rule_changes_flowables(
     ]
 
     last_section_key: tuple[str, str, str] | None = None
-    arrow = "→" if fonts.unicode_symbols else "->"
-    caret = "▾" if fonts.unicode_symbols else ">"
+    arrow = "→" if fonts.unicode_symbols else "-&gt;"
+    caret = "▾" if fonts.unicode_symbols else "&gt;"
 
     for rc in s.rule_changes:
         layer_label = rc.layer_name or rc.package_name or rc.layer_uid or "Policy"
@@ -534,12 +542,10 @@ def _build_rule_changes_flowables(
         if section_key != last_section_key:
             sec_idx = len(rows)
             if rc.section_name:
-                sec_r = f" ({_esc_pdf(rc.section_range)})" if rc.section_range else ""
-                sec_xml = (
-                    f'{caret} {_esc_pdf(rc.section_name)}{sec_r} <font color="#57534e">[{_esc_pdf(layer_label)}]</font>'
-                )
+                sec_r = f" ({esc(rc.section_range)})" if rc.section_range else ""
+                sec_xml = f'{caret} {esc(rc.section_name)}{sec_r} <font color="#57534e">[{esc(layer_label)}]</font>'
             else:
-                sec_xml = f"{caret} {_esc_pdf(layer_label)}"
+                sec_xml = f"{caret} {esc(layer_label)}"
             empty_p = _p("", styles.section_row, fonts)
             rows.append([_p(sec_xml, styles.section_row, fonts)] + [empty_p] * 9)
             style_cmds.extend(
@@ -578,8 +584,8 @@ def _build_rule_changes_flowables(
         row_idx = len(rows)
         rows.append(
             [
-                _p(_esc_pdf(rc.rule_number or "—"), styles.cell_center, fonts),
-                _p(_operation_badge_pdf(rc), styles.cell, fonts),
+                _p(esc(rc.rule_number or "—"), styles.cell_center, fonts),
+                _p(_operation_badge_pdf(rc, esc), styles.cell, fonts),
                 _p(_hl(en_cell, en_ann, "enabled"), styles.cell_center, fonts),
                 _p(_hl(name_str, name_ann, "name"), styles.cell, fonts),
                 _p(
@@ -619,10 +625,8 @@ def _build_rule_changes_flowables(
     if options.include_field_diffs:
         for rc in s.rule_changes:
             if rc.field_diffs:
-                heading_xml = (
-                    f"Field Diffs for Rule #{_esc_pdf(rc.rule_number or rc.uid)} ({_esc_pdf(rc.name or rc.uid)})"
-                )
-                out.extend(_build_field_diffs_flowables(heading_xml, rc.field_diffs, styles, fonts))
+                heading_xml = f"Field Diffs for Rule #{esc(rc.rule_number or rc.uid)} ({esc(rc.name or rc.uid)})"
+                out.extend(_build_field_diffs_flowables(heading_xml, rc.field_diffs, styles, fonts, pdf_fmt))
     return out
 
 
@@ -633,6 +637,7 @@ def _build_object_changes_flowables(
     fonts: _PdfFontFamily,
     pdf_fmt: _CellFormatter,
 ) -> list[Flowable]:
+    esc = pdf_fmt.esc
     out: list[Flowable] = [_p("Object Changes", styles.h3, fonts)]
     col_widths = [w * _USABLE_WIDTH for w in (0.09, 0.12, 0.17, 0.22, 0.40)]
     rows: list[list[Paragraph]] = [
@@ -658,10 +663,10 @@ def _build_object_changes_flowables(
         rows.append(
             [
                 _p(op_badge, styles.cell, fonts),
-                _p(_esc_pdf(oc.object_type), styles.cell, fonts),
+                _p(esc(oc.object_type), styles.cell, fonts),
                 _p(oc_name_xml, styles.cell, fonts),
                 _p(
-                    f'<font name="{_esc_pdf(fonts.mono)}" backColor="#f3f4f6">{_esc_pdf(oc.uid)}</font>',
+                    f'<font name="{esc(fonts.mono)}" backColor="#f3f4f6">{esc(oc.uid)}</font>',
                     styles.cell,
                     fonts,
                 ),
@@ -689,8 +694,8 @@ def _build_object_changes_flowables(
     if options.include_field_diffs:
         for oc in s.object_changes:
             if oc.field_diffs:
-                heading_xml = f"Field Diffs for Object {_esc_pdf(oc.name or oc.uid)} ({_esc_pdf(oc.object_type)})"
-                out.extend(_build_field_diffs_flowables(heading_xml, oc.field_diffs, styles, fonts))
+                heading_xml = f"Field Diffs for Object {esc(oc.name or oc.uid)} ({esc(oc.object_type)})"
+                out.extend(_build_field_diffs_flowables(heading_xml, oc.field_diffs, styles, fonts, pdf_fmt))
     return out
 
 
@@ -701,29 +706,30 @@ def _render_session_flowables(
     fonts: _PdfFontFamily,
     pdf_fmt: _CellFormatter,
 ) -> list[Flowable]:
+    esc = pdf_fmt.esc
     dom_str = s.domain_name or "default"
     out: list[Flowable] = [
         _p(
-            f"Session: {_esc_pdf(s.session_name or s.session_uid)} ({_esc_pdf(s.mgmt_name)} / {_esc_pdf(dom_str)})",
+            f"Session: {esc(s.session_name or s.session_uid)} ({esc(s.mgmt_name)} / {esc(dom_str)})",
             styles.h2,
             fonts,
         )
     ]
     meta_parts = [
-        f'<b>UID:</b> <font name="{_esc_pdf(fonts.mono)}" backColor="#f3f4f6">{_esc_pdf(s.session_uid)}</font>',
-        f"<b>Admin:</b> {_esc_pdf(s.user_name or 'N/A')}",
-        f"<b>State:</b> {_esc_pdf(s.state)}",
-        f"<b>Published:</b> {_esc_pdf(_format_dt_utc(s.published_at))}",
+        f'<b>UID:</b> <font name="{esc(fonts.mono)}" backColor="#f3f4f6">{esc(s.session_uid)}</font>',
+        f"<b>Admin:</b> {esc(s.user_name or 'N/A')}",
+        f"<b>State:</b> {esc(s.state)}",
+        f"<b>Published:</b> {esc(_format_dt_utc(s.published_at))}",
     ]
     meta_xml = " | ".join(meta_parts)
     if s.description:
-        meta_xml += f"<br/><b>Description:</b> {_esc_pdf(s.description)}"
+        meta_xml += f"<br/><b>Description:</b> {esc(s.description)}"
     out.append(_p(meta_xml, styles.meta, fonts))
     out.append(Spacer(1, 4))
 
     if s.rule_changes and s.numbering_basis:
         banner_tbl = Table(
-            [[_p(_esc_pdf(s.numbering_basis), styles.banner, fonts)]],
+            [[_p(esc(s.numbering_basis), styles.banner, fonts)]],
             colWidths=[_USABLE_WIDTH],
             splitByRow=1,
             splitInRow=1,
@@ -755,24 +761,49 @@ def _render_pdf_document(
     options: RenderOptions,
     *,
     force_builtin_fonts: bool = False,
+    known_sids: Sequence[str] | None = None,
 ) -> bytes:
     """Render `report` strictly offline into Landscape A4 PDF bytes using ReportLab."""
+    norm_sids = _normalize_known_sids(known_sids)
     fonts = _resolve_pdf_fonts(force_builtin=force_builtin_fonts)
     styles = _build_styles(fonts)
-    pdf_fmt = _make_pdf_formatter(unicode_symbols=fonts.unicode_symbols)
+    pdf_fmt = _make_pdf_formatter(
+        is_unicode=fonts.is_unicode,
+        unicode_symbols=fonts.unicode_symbols,
+        known_sids=norm_sids,
+    )
+    esc = pdf_fmt.esc
 
-    eff_title_raw, eff_headers = _prepare_report_header(report, options)
+    eff_title_raw, eff_headers = _prepare_report_header(report, options, known_sids=norm_sids)
 
-    story: list[Flowable] = [_p(render_safe_inline_markdown_pdf(eff_title_raw, mono_font=fonts.mono), styles.h1, fonts)]
+    story: list[Flowable] = [
+        _p(
+            render_safe_inline_markdown_pdf(
+                eff_title_raw,
+                mono_font=fonts.mono,
+                is_unicode=fonts.is_unicode,
+                unicode_symbols=fonts.unicode_symbols,
+                known_sids=norm_sids,
+            ),
+            styles.h1,
+            fonts,
+        )
+    ]
 
     meta_items: list[str] = [
-        f"<b>Generated At:</b> {_esc_pdf(_format_dt_utc(report.generated_at))}",
-        f"<b>Format Version:</b> {_esc_pdf(report.format_version)}",
+        f"<b>Generated At:</b> {esc(_format_dt_utc(report.generated_at))}",
+        f"<b>Format Version:</b> {esc(report.format_version)}",
         f"<b>Sessions:</b> {len(report.sessions)}",
     ]
     for k, v in eff_headers.items():
-        safe_k = _esc_pdf(redact_sid(str(k)))
-        safe_v = render_safe_inline_markdown_pdf(redact_sid(str(v)), mono_font=fonts.mono)
+        safe_k = esc(redact_sid(str(k), known_sids=norm_sids))
+        safe_v = render_safe_inline_markdown_pdf(
+            redact_sid(str(v), known_sids=norm_sids),
+            mono_font=fonts.mono,
+            is_unicode=fonts.is_unicode,
+            unicode_symbols=fonts.unicode_symbols,
+            known_sids=norm_sids,
+        )
         meta_items.append(f"<b>{safe_k}:</b> {safe_v}")
 
     cols = 3
@@ -800,11 +831,12 @@ def _render_pdf_document(
     story.append(Spacer(1, 8))
 
     if options.include_warnings and report.warnings:
+        bullet = "•" if fonts.unicode_symbols else "-"
         warn_rows: list[list[Paragraph]] = [[_p("<b>Warnings</b>", styles.warning, fonts)]]
         for w in report.warnings:
             ctx_bits = [b for b in (w.mgmt_name, w.domain, w.session_uid) if b]
-            prefix = f"[{_esc_pdf(':'.join(ctx_bits))}] " if ctx_bits else ""
-            warn_rows.append([_p(f"• <b>{_esc_pdf(w.code)}</b>: {prefix}{_esc_pdf(w.message)}", styles.warning, fonts)])
+            prefix = f"[{esc(':'.join(ctx_bits))}] " if ctx_bits else ""
+            warn_rows.append([_p(f"{bullet} <b>{esc(w.code)}</b>: {prefix}{esc(w.message)}", styles.warning, fonts)])
         warn_tbl = Table(warn_rows, colWidths=[_USABLE_WIDTH], splitByRow=1, splitInRow=1)
         warn_tbl.setStyle(
             TableStyle(
@@ -828,13 +860,27 @@ def _render_pdf_document(
             story.append(PageBreak())
         story.extend(_render_session_flowables(sess, options, styles, fonts, pdf_fmt))
 
-    clean_title = _prepare_pdf_text(eff_title_raw, is_unicode=fonts.is_unicode, unicode_symbols=fonts.unicode_symbols)
+    clean_title = (
+        _prepare_pdf_text(
+            redact_sid(eff_title_raw, known_sids=norm_sids),
+            is_unicode=fonts.is_unicode,
+            unicode_symbols=fonts.unicode_symbols,
+        )
+        .replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
     gen_str = _format_dt_utc(report.generated_at)
     footer_title = clean_title if len(clean_title) <= 80 else f"{clean_title[:77]}..."
-    footer_left = _prepare_pdf_text(
-        f"{footer_title} | Generated: {gen_str}",
-        is_unicode=fonts.is_unicode,
-        unicode_symbols=fonts.unicode_symbols,
+    footer_left = (
+        _prepare_pdf_text(
+            f"{footer_title} | Generated: {gen_str}",
+            is_unicode=fonts.is_unicode,
+            unicode_symbols=fonts.unicode_symbols,
+        )
+        .replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
     )
 
     buf = io.BytesIO()

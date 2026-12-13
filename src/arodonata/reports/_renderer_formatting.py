@@ -15,11 +15,40 @@ from arodonata.core.primitives import escape_markdown_cell, escape_markdown_code
 from arodonata.reports._object_summary import (
     render_object_details_with_diffs,
 )
-from arodonata.reports.models import ChangeReport, FieldDiff, ObjectChangeEntry, RenderOptions, RuleChangeEntry
+from arodonata.reports.models import (
+    ChangeReport,
+    FieldDiff,
+    ObjectChangeEntry,
+    RenderOptions,
+    RuleChangeEntry,
+    _normalize_known_sids,
+)
 
 SUPPORTED_REPORT_FORMATS: frozenset[str] = frozenset({"html", "json", "markdown", "pdf"})
 
 _INLINE_TOKEN_RE = re.compile(r"(`[^`\r\n]+`|\*\*[^*\r\n]+\*\*|\*[^*\r\n]+\*|!?\[[^\]\r\n]+\]\([^)\r\n]+\))")
+
+_ASCII_TRANSLITERATIONS: tuple[tuple[str, str], ...] = (
+    ("→", "->"),
+    ("✓", "YES"),
+    ("✗", "NO"),
+    ("▾", ">"),
+    ("●", "*"),
+    ("•", "-"),
+    ("—", "-"),
+    ("–", "-"),
+    ("…", "..."),
+)
+
+
+def _prepare_pdf_text(text: str, *, is_unicode: bool, unicode_symbols: bool) -> str:
+    """Transliterate Unicode symbols and encode Latin-1 for Type1 fallback strictly BEFORE XML escaping."""
+    if not unicode_symbols:
+        for src, dst in _ASCII_TRANSLITERATIONS:
+            text = text.replace(src, dst)
+    if not is_unicode:
+        text = text.encode("latin-1", errors="replace").decode("latin-1")
+    return text
 
 
 def _is_safe_href(url: str) -> bool:
@@ -30,15 +59,19 @@ def _is_safe_href(url: str) -> bool:
     return clean.startswith(("http://", "https://", "mailto:"))
 
 
-def render_safe_inline_markdown_html(text: str) -> str:
+def render_safe_inline_markdown_html(text: str, *, known_sids: Sequence[str] | None = None) -> str:
     """Escape `text` for HTML while converting safe inline markdown (`**bold**`, `*italic*`, `` `code` ``, `[label](http/https/mailto)`)."""
     if not text:
         return ""
-    parts = _INLINE_TOKEN_RE.split(text)
+    norm_sids = _normalize_known_sids(known_sids)
+    sanitized = redact_sid(text, known_sids=norm_sids)
     out: list[str] = []
-    for part in parts:
-        if not part:
-            continue
+    pos = 0
+    for match in _INLINE_TOKEN_RE.finditer(sanitized):
+        if match.start() > pos:
+            out.append(html.escape(sanitized[pos : match.start()], quote=True))
+        part = match.group(0)
+        pos = match.end()
         if part.startswith("`") and part.endswith("`") and len(part) >= 2:
             out.append(f"<code>{html.escape(part[1:-1], quote=True)}</code>")
         elif part.startswith("**") and part.endswith("**") and len(part) >= 4:
@@ -58,9 +91,13 @@ def render_safe_inline_markdown_html(text: str) -> str:
                 )
             else:
                 out.append(html.escape(part, quote=True))
-        else:
-            out.append(html.escape(part, quote=True))
+    if pos < len(sanitized):
+        out.append(html.escape(sanitized[pos:], quote=True))
     return "".join(out)
+
+
+def _collapse_newlines(raw: str) -> str:
+    return raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
 
 
 def _escape_inline_md_fragment(raw: str, *, quote: bool) -> str:
@@ -68,94 +105,138 @@ def _escape_inline_md_fragment(raw: str, *, quote: bool) -> str:
     return html.escape(raw, quote=quote).replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
 
 
-def render_safe_inline_markdown_md(text: str) -> str:
+def render_safe_inline_markdown_md(text: str, *, known_sids: Sequence[str] | None = None) -> str:
     """Sanitize inline markdown for Markdown output (neutralizing HTML tags and unsafe link/image schemes)."""
     if not text:
         return ""
-    clean_text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    parts = _INLINE_TOKEN_RE.split(clean_text)
+    norm_sids = _normalize_known_sids(known_sids)
+    sanitized = redact_sid(text, known_sids=norm_sids)
+    # Match inline tokens BEFORE collapsing newlines so multiline code/link spans fall through as escaped text.
     out: list[str] = []
-    for part in parts:
-        if not part:
-            continue
+    pos = 0
+    for match in _INLINE_TOKEN_RE.finditer(sanitized):
+        if match.start() > pos:
+            out.append(_escape_inline_md_fragment(_collapse_newlines(sanitized[pos : match.start()]), quote=False))
+        part = match.group(0)
+        pos = match.end()
         if part.startswith("`") and part.endswith("`") and len(part) >= 2:
-            out.append(f"`{html.escape(part[1:-1], quote=False)}`")
+            out.append(f"`{escape_markdown_code(part[1:-1])}`")
         elif part.startswith("**") and part.endswith("**") and len(part) >= 4:
-            inner = _escape_inline_md_fragment(part[2:-2], quote=True)
+            inner = _escape_inline_md_fragment(_collapse_newlines(part[2:-2]), quote=True)
             out.append(f"**{inner}**")
         elif part.startswith("*") and part.endswith("*") and len(part) >= 2:
-            inner = _escape_inline_md_fragment(part[1:-1], quote=True)
+            inner = _escape_inline_md_fragment(_collapse_newlines(part[1:-1]), quote=True)
             out.append(f"*{inner}*")
         elif part.startswith("!["):
-            out.append(_escape_inline_md_fragment(part, quote=True))
+            out.append(_escape_inline_md_fragment(_collapse_newlines(part), quote=True))
         elif part.startswith("[") and "](" in part and part.endswith(")"):
             bracket_end = part.find("](")
-            label = _escape_inline_md_fragment(part[1:bracket_end], quote=False)
-            href = part[bracket_end + 2 : -1].strip()
+            label = _escape_inline_md_fragment(_collapse_newlines(part[1:bracket_end]), quote=False)
+            href = _collapse_newlines(part[bracket_end + 2 : -1]).strip()
             if _is_safe_href(href):
                 out.append(f"[{label}]({html.escape(href, quote=True)})")
             else:
-                out.append(_escape_inline_md_fragment(part, quote=True))
-        else:
-            out.append(_escape_inline_md_fragment(part, quote=False))
+                out.append(_escape_inline_md_fragment(_collapse_newlines(part), quote=True))
+    if pos < len(sanitized):
+        out.append(_escape_inline_md_fragment(_collapse_newlines(sanitized[pos:]), quote=False))
     return "".join(out)
 
 
-def _esc_html(val: Any) -> str:
+def _esc_html(val: Any, *, known_sids: Sequence[str] | None = None) -> str:
     if val is None:
         return ""
+    norm_sids = _normalize_known_sids(known_sids)
     if isinstance(val, list):
-        return ", ".join(html.escape(str(x), quote=True) for x in val)
-    return html.escape(str(val), quote=True)
+        return ", ".join(html.escape(redact_sid(str(x), known_sids=norm_sids), quote=True) for x in val)
+    return html.escape(redact_sid(str(val), known_sids=norm_sids), quote=True)
 
 
-def _esc_pdf(val: Any) -> str:
-    """Escape text for ReportLab `Paragraph` strict XML markup, normalizing line breaks to `<br/>`."""
+def _esc_pdf(
+    val: Any,
+    *,
+    is_unicode: bool = True,
+    unicode_symbols: bool = True,
+    known_sids: Sequence[str] | None = None,
+) -> str:
+    """Redacted, pre-transliterated XML escaping for ReportLab `Paragraph` markup."""
     if val is None:
         return ""
+    norm_sids = _normalize_known_sids(known_sids)
     if isinstance(val, list):
-        return ", ".join(_esc_pdf(x) for x in val)
-    escaped = _xml_escape(str(val), {'"': "&quot;"})
+        return ", ".join(
+            _esc_pdf(x, is_unicode=is_unicode, unicode_symbols=unicode_symbols, known_sids=norm_sids) for x in val
+        )
+    redacted = redact_sid(str(val), known_sids=norm_sids)
+    prepped = _prepare_pdf_text(redacted, is_unicode=is_unicode, unicode_symbols=unicode_symbols)
+    escaped = _xml_escape(prepped, {'"': "&quot;"})
     return escaped.replace("\r\n", "<br/>").replace("\r", "<br/>").replace("\n", "<br/>")
 
 
-def render_safe_inline_markdown_pdf(text: str, *, mono_font: str = "Courier") -> str:
+def render_safe_inline_markdown_pdf(
+    text: str,
+    *,
+    mono_font: str = "Courier",
+    is_unicode: bool = True,
+    unicode_symbols: bool = True,
+    known_sids: Sequence[str] | None = None,
+) -> str:
     """Escape `text` for ReportLab XML while converting safe inline markdown (`**bold**`, `*italic*`, `` `code` ``, `[label](http/https/mailto)`)."""
     if not text:
         return ""
-    parts = _INLINE_TOKEN_RE.split(text)
+    norm_sids = _normalize_known_sids(known_sids)
+    sanitized = redact_sid(text, known_sids=norm_sids)
     out: list[str] = []
-    safe_mono = _esc_pdf(mono_font)
-    for part in parts:
-        if not part:
-            continue
+
+    def _ep(raw_text: str) -> str:
+        return _esc_pdf(raw_text, is_unicode=is_unicode, unicode_symbols=unicode_symbols, known_sids=norm_sids)
+
+    safe_mono = _ep(mono_font)
+    pos = 0
+    for match in _INLINE_TOKEN_RE.finditer(sanitized):
+        if match.start() > pos:
+            out.append(_ep(sanitized[pos : match.start()]))
+        part = match.group(0)
+        pos = match.end()
         if part.startswith("`") and part.endswith("`") and len(part) >= 2:
-            out.append(f'<font name="{safe_mono}" backColor="#f3f4f6">{_esc_pdf(part[1:-1])}</font>')
+            out.append(f'<font name="{safe_mono}" backColor="#f3f4f6">{_ep(part[1:-1])}</font>')
         elif part.startswith("**") and part.endswith("**") and len(part) >= 4:
-            out.append(f"<b>{_esc_pdf(part[2:-2])}</b>")
+            out.append(f"<b>{_ep(part[2:-2])}</b>")
         elif part.startswith("*") and part.endswith("*") and len(part) >= 2:
-            out.append(f"<i>{_esc_pdf(part[1:-1])}</i>")
+            out.append(f"<i>{_ep(part[1:-1])}</i>")
         elif part.startswith("!["):
-            out.append(_esc_pdf(part))
+            out.append(_ep(part))
         elif part.startswith("[") and "](" in part and part.endswith(")"):
             bracket_end = part.find("](")
             label = part[1:bracket_end]
             href = part[bracket_end + 2 : -1].strip()
             if _is_safe_href(href):
-                out.append(f'<a href="{_esc_pdf(href)}" color="#1d4ed8"><u>{_esc_pdf(label)}</u></a>')
+                safe_href = _xml_escape(href, {'"': "&quot;"})
+                out.append(f'<a href="{safe_href}" color="#1d4ed8"><u>{_ep(label)}</u></a>')
             else:
-                out.append(_esc_pdf(part))
-        else:
-            out.append(_esc_pdf(part))
+                out.append(_ep(part))
+    if pos < len(sanitized):
+        out.append(_ep(sanitized[pos:]))
     return "".join(out)
 
 
-def _esc_md(val: Any) -> str:
-    return escape_markdown_cell(val)
+def _esc_md(val: Any, *, known_sids: Sequence[str] | None = None) -> str:
+    if val is None:
+        return ""
+    norm_sids = _normalize_known_sids(known_sids)
+    if not norm_sids:
+        return escape_markdown_cell(val)
+    if isinstance(val, list):
+        return escape_markdown_cell([redact_sid(str(x), known_sids=norm_sids) for x in val])
+    return escape_markdown_cell(redact_sid(str(val), known_sids=norm_sids))
 
 
-def _esc_md_code(val: Any) -> str:
-    return escape_markdown_code(val)
+def _esc_md_code(val: Any, *, known_sids: Sequence[str] | None = None) -> str:
+    if val is None:
+        return ""
+    norm_sids = _normalize_known_sids(known_sids)
+    if not norm_sids:
+        return escape_markdown_code(val)
+    return escape_markdown_code(redact_sid(str(val), known_sids=norm_sids))
 
 
 def _format_dt_utc(dt: datetime | None) -> str:
@@ -174,53 +255,82 @@ class _CellFormatter:
     same_highlight: Callable[[str], str]
     enabled_mark: Callable[[bool], str]
     enabled_transition: Callable[[bool, bool], str]
+    list_brackets: tuple[str, str] = ("[", "]")
 
 
-_HTML_FMT = _CellFormatter(
-    esc=_esc_html,
-    added_item=lambda s: f'<span class="diff-added">+ {_esc_html(s)}</span>',
-    removed_item=lambda s: f'<span class="diff-removed">- {_esc_html(s)}</span>',
-    transition=lambda old_s, new_s: (
-        f'<span class="diff-removed">{_esc_html(old_s)}</span>'
-        f'<span class="diff-arrow">→</span>'
-        f'<span class="diff-highlight">{_esc_html(new_s)}</span>'
-    ),
-    same_highlight=lambda s: f'<span class="diff-highlight">{_esc_html(s)}</span>',
-    enabled_mark=lambda en: "✓" if en else '<span class="disabled-marker" title="Disabled">✗</span>',
-    enabled_transition=lambda old_b, new_b: (
-        f'<span class="diff-removed">{"✓" if old_b else "✗"}</span>'
-        f'<span class="diff-arrow">→</span>'
-        f"{'✓' if new_b else '''<span class="disabled-marker" title="Disabled">✗</span>'''}"
-    ),
-)
+def _make_html_formatter(*, known_sids: Sequence[str] | None = None) -> _CellFormatter:
+    norm_sids = _normalize_known_sids(known_sids)
 
-_MD_FMT = _CellFormatter(
-    esc=_esc_md,
-    added_item=lambda s: f"[+{_esc_md(s)}]",
-    removed_item=lambda s: f"[-{_esc_md(s)}]",
-    transition=lambda old_s, new_s: f"{_esc_md(old_s)} -> {_esc_md(new_s)}",
-    same_highlight=_esc_md,
-    enabled_mark=lambda en: "✓" if en else "✗",
-    enabled_transition=lambda old_b, new_b: f"{'✓' if old_b else '✗'} -> {'✓' if new_b else '✗'}",
-)
+    def _eh(v: Any) -> str:
+        return _esc_html(v, known_sids=norm_sids)
+
+    return _CellFormatter(
+        esc=_eh,
+        added_item=lambda s: f'<span class="diff-added">+ {_eh(s)}</span>',
+        removed_item=lambda s: f'<span class="diff-removed">- {_eh(s)}</span>',
+        transition=lambda old_s, new_s: (
+            f'<span class="diff-removed">{_eh(old_s)}</span>'
+            f'<span class="diff-arrow">→</span>'
+            f'<span class="diff-highlight">{_eh(new_s)}</span>'
+        ),
+        same_highlight=lambda s: f'<span class="diff-highlight">{_eh(s)}</span>',
+        enabled_mark=lambda en: "✓" if en else '<span class="disabled-marker" title="Disabled">✗</span>',
+        enabled_transition=lambda old_b, new_b: (
+            f'<span class="diff-removed">{"✓" if old_b else "✗"}</span>'
+            f'<span class="diff-arrow">→</span>'
+            f"{'✓' if new_b else '''<span class="disabled-marker" title="Disabled">✗</span>'''}"
+        ),
+    )
 
 
-def _make_pdf_formatter(*, unicode_symbols: bool = True) -> _CellFormatter:
+def _make_md_formatter(*, known_sids: Sequence[str] | None = None) -> _CellFormatter:
+    norm_sids = _normalize_known_sids(known_sids)
+
+    def _em(v: Any) -> str:
+        return _esc_md(v, known_sids=norm_sids)
+
+    return _CellFormatter(
+        esc=_em,
+        added_item=lambda s: f"[+{_em(s)}]",
+        removed_item=lambda s: f"[-{_em(s)}]",
+        transition=lambda old_s, new_s: f"{_em(old_s)} -> {_em(new_s)}",
+        same_highlight=_em,
+        enabled_mark=lambda en: "✓" if en else "✗",
+        enabled_transition=lambda old_b, new_b: f"{'✓' if old_b else '✗'} -> {'✓' if new_b else '✗'}",
+        list_brackets=(r"\[", r"\]"),
+    )
+
+
+_HTML_FMT = _make_html_formatter()
+_MD_FMT = _make_md_formatter()
+
+
+def _make_pdf_formatter(
+    *,
+    is_unicode: bool = True,
+    unicode_symbols: bool = True,
+    known_sids: Sequence[str] | None = None,
+) -> _CellFormatter:
     """Build a ReportLab XML `_CellFormatter` using Unicode or ASCII fallback symbols."""
-    arrow = "→" if unicode_symbols else "->"
+    norm_sids = _normalize_known_sids(known_sids)
+
+    def _ep(v: Any) -> str:
+        return _esc_pdf(v, is_unicode=is_unicode, unicode_symbols=unicode_symbols, known_sids=norm_sids)
+
+    arrow = "→" if unicode_symbols else "-&gt;"
     yes_mark = "✓" if unicode_symbols else "YES"
     no_mark = "✗" if unicode_symbols else "NO"
     no_span = f'<font color="#dc2626"><b>{no_mark}</b></font>'
     return _CellFormatter(
-        esc=_esc_pdf,
-        added_item=lambda s: f'<font backColor="#dcfce7" color="#166534"><b>+ {_esc_pdf(s)}</b></font>',
-        removed_item=lambda s: f'<strike><font backColor="#fee2e2" color="#991b1b">- {_esc_pdf(s)}</font></strike>',
+        esc=_ep,
+        added_item=lambda s: f'<font backColor="#dcfce7" color="#166534"><b>+ {_ep(s)}</b></font>',
+        removed_item=lambda s: f'<strike><font backColor="#fee2e2" color="#991b1b">- {_ep(s)}</font></strike>',
         transition=lambda old_s, new_s: (
-            f'<strike><font backColor="#fee2e2" color="#991b1b">{_esc_pdf(old_s)}</font></strike>'
+            f'<strike><font backColor="#fee2e2" color="#991b1b">{_ep(old_s)}</font></strike>'
             f' <font color="#6b7280"><b>{arrow}</b></font> '
-            f'<font backColor="#fef08a">{_esc_pdf(new_s)}</font>'
+            f'<font backColor="#fef08a">{_ep(new_s)}</font>'
         ),
-        same_highlight=lambda s: f'<font backColor="#fef08a">{_esc_pdf(s)}</font>',
+        same_highlight=lambda s: f'<font backColor="#fef08a">{_ep(s)}</font>',
         enabled_mark=lambda en: yes_mark if en else no_span,
         enabled_transition=lambda old_b, new_b: (
             f'<strike><font backColor="#fee2e2" color="#991b1b">{yes_mark if old_b else no_mark}</font></strike>'
@@ -230,7 +340,7 @@ def _make_pdf_formatter(*, unicode_symbols: bool = True) -> _CellFormatter:
     )
 
 
-_PDF_FMT = _make_pdf_formatter(unicode_symbols=True)
+_PDF_FMT = _make_pdf_formatter(is_unicode=True, unicode_symbols=True)
 
 
 def _parse_bool_diff_val(val: Any, *, default: bool) -> bool:
@@ -368,6 +478,7 @@ def _render_object_details(oc: ObjectChangeEntry, fmt: _CellFormatter) -> str:
         render_scalar=lambda val, diff: _render_scalar_cell(val, diff, fmt)[0],
         render_list=lambda curr, diff: _render_list_cell(curr, diff, fmt, empty_fallback="")[0],
         esc=fmt.esc,
+        list_brackets=fmt.list_brackets,
     )
 
 
@@ -394,12 +505,18 @@ class _RenderedRuleRowCells:
     changed_f: set[str]
 
 
-def _prepare_report_header(report: ChangeReport, options: RenderOptions) -> tuple[str, dict[str, Any]]:
+def _prepare_report_header(
+    report: ChangeReport,
+    options: RenderOptions,
+    *,
+    known_sids: Sequence[str] | None = None,
+) -> tuple[str, dict[str, Any]]:
     """Resolve and SID-sanitize the effective report title and merged header fields."""
-    eff_title_raw = redact_sid(options.title if options.title else report.title)
+    norm_sids = _normalize_known_sids(known_sids)
+    eff_title_raw = redact_sid(options.title if options.title else report.title, known_sids=norm_sids)
     raw_headers = dict(report.header_fields)
     raw_headers.update(options.header_fields)
-    return eff_title_raw, sanitize_mapping(raw_headers)
+    return eff_title_raw, sanitize_mapping(raw_headers, known_sids=norm_sids)
 
 
 def _render_rule_row_cells(

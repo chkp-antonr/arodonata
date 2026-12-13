@@ -1890,7 +1890,7 @@ async def test_inline_cell_diffs_html_markdown_escaping_and_json_roundtrip(contr
         assert "| ✓ -> ✗ |" in md_str
         assert "| Accept -> Drop |" in md_str
         assert "Old comment -> Replaced with\\|Any" in md_str
-        assert "members=[t_grp_clients_G, [-t_h02_G]]" in md_str
+        assert r"members=\[t_grp_clients_G, [-t_h02_G]\]" in md_str
 
         # Offline JSON round-trip produces byte-for-byte identical HTML and Markdown
         reloaded = ChangeReport.model_validate_json(bundle.json_text)
@@ -3640,3 +3640,382 @@ def test_warning_codes_and_shared_rule_row_cells_isolate_duplicate_uids() -> Non
     assert '<span class="diff-highlight">Rule1StaticComment</span>' not in html_str
     assert bundle.markdown is not None and "ChangedComment" in bundle.markdown
     assert bundle.pdf is not None and bundle.pdf.startswith(b"%PDF-")
+
+
+@pytest.mark.spec("SCN-REPORT-015-1")
+@pytest.mark.spec("SCN-REPORT-015-2")
+@pytest.mark.spec("SCN-REPORT-017-1")
+@pytest.mark.asyncio
+async def test_report_algebraic_enums_unions_and_service_compatibility() -> None:
+    """SCN-REPORT-015-1/2 & SCN-REPORT-017-1: StrEnums, WarningCode parity, OwnedSession str subclass, and ChangeReportService."""
+    from typing import get_args
+
+    from arodonata.cpcrud.models import Outcome, Plan, PlannedAction
+    from arodonata.reports import (
+        CachedSnapshot,
+        ChangeOp,
+        ChangeReportService,
+        DateRange,
+        HybridRange,
+        LivePublishedFallback,
+        NumberingSource,
+        OwnedPostPublishClean,
+        OwnedSession,
+        OwnedUnpublishedLive,
+        ReportFormatKind,
+        ReportWarningCode,
+        SessionRange,
+        Unnumbered,
+    )
+    from arodonata.reports._collector_range import _classify_range_bounds
+    from arodonata.reports.models import WarningCode
+
+    # 1. Closed StrEnums compare equal to strings and match get_args(WarningCode) 1-to-1
+    assert ChangeOp.ADDED == "added"
+    assert ReportFormatKind.PDF == "pdf"
+    assert NumberingSource.OWNED_SESSION == "owned_session"
+    assert {w.value for w in ReportWarningCode} == set(get_args(WarningCode))
+    assert "range_bounds_inverted" in get_args(WarningCode)
+
+    # 2. OwnedSession.sid retains str-subclass compatibility for MMP patches
+    class _TaggedSid(str):
+        pass
+
+    owned = OwnedSession(sid=_TaggedSid("mmp-sid-9999"), server_ip="10.0.0.1")
+    assert isinstance(owned.sid, str)
+    assert "mmp-sid-9999" not in repr(owned)
+
+    # 3. RangeBounds & PlacementDecision unions classify cleanly
+    assert isinstance(
+        _classify_range_bounds(RangeScope(mgmt_name="m", from_date=datetime(2026, 1, 1, tzinfo=UTC))), DateRange
+    )
+    assert isinstance(_classify_range_bounds(RangeScope(mgmt_name="m", from_session="s1")), SessionRange)
+    assert isinstance(
+        _classify_range_bounds(RangeScope(mgmt_name="m", from_date=datetime(2026, 1, 1, tzinfo=UTC), to_session="s2")),
+        HybridRange,
+    )
+    _ = (
+        OwnedUnpublishedLive("s1", "t"),
+        OwnedPostPublishClean("s1", "t"),
+        CachedSnapshot("s1", None),
+        LivePublishedFallback("t"),
+        Unnumbered(),
+    )
+
+    # 4. ChangeReportService parity with module-level functions
+    svc = ChangeReportService()
+    plan = Plan(
+        actions=[
+            PlannedAction(
+                action_id="a1",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                operation="add",
+                object_type="host",
+                name="H1",
+                outcome=Outcome.CREATE,
+                payload={"ipv4-address": "10.0.0.1"},
+            )
+        ]
+    )
+    rep = svc.from_plan(plan)
+    rendered = svc.render(rep, formats=("json",))
+    assert rendered.json_text is not None
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = FakeReportsApi()
+    api.sessions_by_uid["s-svc"] = {
+        "uid": "s-svc",
+        "name": "SvcSess",
+        "state": "published",
+        "publish-time": {"iso-8601": "2026-12-13T10:00:00Z"},
+    }
+    api.changes_by_session["s-svc"] = {"changes": []}
+    try:
+        collected = await svc.collect(api, cache, [SessionScope(mgmt_name="mds1", session_uids=["s-svc"])])
+        built = await svc.build(
+            api, cache, [SessionScope(mgmt_name="mds1", session_uids=["s-svc"])], formats=("markdown",)
+        )
+        assert len(collected.sessions) == 1
+        assert built.markdown is not None
+        await svc.apply_placement(collected.sessions[0], api=api, cache=cache, warnings=collected.warnings)
+        assert collected.sessions[0].numbering_source == NumberingSource.NOT_APPLICABLE
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-REPORT-016-2")
+def test_markdown_inline_code_and_summary_brackets_escaping() -> None:
+    """SCN-REPORT-016-2: inline code escapes pipes without &amp; mangling and object summaries escape [ and ]."""
+    from arodonata.reports import (
+        ChangeReport,
+        FieldDiff,
+        ObjectChangeEntry,
+        RenderOptions,
+        SessionChangeReport,
+        render_change_report,
+    )
+    from arodonata.reports._renderer_formatting import render_safe_inline_markdown_md
+
+    assert render_safe_inline_markdown_md("`a | b & c <tag>`") == "`a \\| b & c <tag>`"
+    # Multiline backtick must still fall through and escape script tags
+    assert "<script>" not in render_safe_inline_markdown_md("`line1\n<script>alert(1)</script>`")
+
+    rep = ChangeReport(
+        sessions=[
+            SessionChangeReport(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                session_uid="s-md-brk",
+                object_changes=[
+                    ObjectChangeEntry(
+                        uid="app-1",
+                        name="App1",
+                        object_type="application-site",
+                        operation="modified",
+                        summary="url-list=[a.example], tags=[tag1]",
+                        summary_fields={"url-list": ["a.example"]},
+                        field_diffs=[
+                            FieldDiff(
+                                field_name="tags",
+                                old_value=["t0"],
+                                new_value=["t1"],
+                                added_items=["t1"],
+                                removed_items=["t0"],
+                            )
+                        ],
+                    )
+                ],
+            )
+        ]
+    )
+    bundle = render_change_report(rep, formats=("html", "markdown"), options=RenderOptions(title="`x | y & z`"))
+    assert bundle.markdown is not None and bundle.html is not None
+    assert "`x \\| y & z`" in bundle.markdown
+    assert r"url-list=\[a.example\]" in bundle.markdown
+    assert r"tags=\[\[-t0\], \[+t1\]\]" not in bundle.markdown
+    assert r"tags=\[[-t0], [+t1]\]" in bundle.markdown
+    assert "url-list=[a.example]" in bundle.html.decode("utf-8")
+
+
+@pytest.mark.spec("SCN-REPORT-016-3")
+@pytest.mark.asyncio
+async def test_collector_placement_range_and_bool_int_hardening() -> None:
+    """SCN-REPORT-016-3: non-monotone early-stop guard, inverted bounds warning, bool/int parsing, and placement filter."""
+    from arodonata.core.models.rulebase import AccessRuleEntry, DomainRulebaseSnapshot, RulebasePackageLayerEntry
+    from arodonata.reports import RangeScope, ReportWarningCode, RuleChangeEntry, collect_change_report
+    from arodonata.reports._collector_changes import _parse_rule_and_object_changes
+    from arodonata.reports._collector_diffs import _rulebase_type_from_obj_type
+    from arodonata.reports._collector_range import _build_range_stop_predicate, _parse_nonneg_int
+    from arodonata.reports.placement import _apply_snapshot_locations_to_rules
+    from arodonata.rulebase.models import RulebaseKind
+
+    # 1. Token rulebase classification prevents 'destination' -> 'nat'
+    assert _rulebase_type_from_obj_type("destination") == "access"
+    assert _rulebase_type_from_obj_type("nat-rule") == "nat"
+
+    # 2. Non-monotone page [T10, T12, T8] does NOT trigger early-stop
+    from_dt = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+    stop_when = _build_range_stop_predicate(RangeScope(mgmt_name="mds1", domain="Corp", from_date=from_dt))
+    assert stop_when is not None
+    jitter_page = [
+        {"uid": "s1", "publish-time": "2026-12-10T11:00:00Z"},
+        {"uid": "s2", "publish-time": "2026-12-10T13:00:00Z"},
+        {"uid": "s3", "publish-time": "2026-12-10T09:00:00Z"},
+    ]
+    assert stop_when(jitter_page) is False
+
+    # 3. Inverted session bounds & hybrid bounds emit range_bounds_inverted
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = FakeReportsApi()
+    api.sessions_list_by_domain["Corp"] = [
+        {"uid": "s-new", "publish-time": {"iso-8601": "2026-12-10T15:00:00Z"}},
+        {"uid": "s-old", "publish-time": {"iso-8601": "2026-12-10T10:00:00Z"}},
+    ]
+    try:
+        inv_rep = await collect_change_report(
+            api,
+            cache,
+            [RangeScope(mgmt_name="mds1", domain="Corp", from_session="s-new", to_session="s-old")],
+        )
+        assert inv_rep.sessions == []
+        assert any(w.code == ReportWarningCode.RANGE_BOUNDS_INVERTED for w in inv_rep.warnings)
+
+        hyb_rep = await collect_change_report(
+            api,
+            cache,
+            [
+                RangeScope(
+                    mgmt_name="mds1",
+                    domain="Corp",
+                    from_date=datetime(2026, 12, 10, 14, 0, 0, tzinfo=UTC),
+                    to_session="s-old",
+                )
+            ],
+        )
+        assert hyb_rep.sessions == []
+        assert any(w.code == ReportWarningCode.RANGE_BOUNDS_INVERTED for w in hyb_rep.warnings)
+    finally:
+        await db.close()
+
+    # 4. Safe bool-string parsing, case-insensitive Rule-Number move check, and non-bool locks
+    rules, _, _ = _parse_rule_and_object_changes(
+        [
+            {
+                "modified-rules": [
+                    {
+                        "new-object": {
+                            "uid": "r-bool-1",
+                            "type": "access-rule",
+                            "enabled": "false",
+                            "source-negate": "false",
+                            "destination-negate": "true",
+                        },
+                        "old-object": {"uid": "r-bool-1", "type": "access-rule", "enabled": True},
+                        "field-changes": [{"field-name": "Rule-Number", "old-value": "1", "new-value": "2"}],
+                    }
+                ]
+            }
+        ],
+        {},
+        set(),
+    )
+    assert len(rules) == 1
+    assert rules[0].enabled is False
+    assert rules[0].source_negate is False
+    assert rules[0].destination_negate is True
+    assert rules[0].moved is True
+    assert _parse_nonneg_int(True, default=0) == 0
+    assert _parse_nonneg_int("not-int", default=0) == 0
+    assert _parse_nonneg_int("5", default=0) == 5
+
+    # 5. Placement filters matched_locs by package_name/layer_uid and treats layer_uid="" as absent
+    snap = DomainRulebaseSnapshot(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        package_layers=[
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-a-uid",
+                package_name="PkgA",
+                rulebase_type=RulebaseKind.ACCESS,
+                layer_uid="layer-shared",
+                layer_name="Network",
+                position=1,
+            ),
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-b-uid",
+                package_name="PkgB",
+                rulebase_type=RulebaseKind.ACCESS,
+                layer_uid="layer-shared",
+                layer_name="Network",
+                position=1,
+            ),
+        ],
+        access_rules=[
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="layer-shared",
+                layer_name="Network",
+                uid="shared-rule-uid",
+                rule_number="1",
+                position=1,
+                name="SharedRule",
+            )
+        ],
+    )
+    rc_pkg_b = RuleChangeEntry(uid="shared-rule-uid", package_name="PkgB", layer_uid="")
+    _apply_snapshot_locations_to_rules([rc_pkg_b], snap)
+    assert rc_pkg_b.package_uid == "pkg-b-uid"
+    assert rc_pkg_b.layer_uid == "layer-shared"
+
+
+@pytest.mark.spec("SCN-REPORT-016-4")
+@pytest.mark.asyncio
+async def test_end_to_end_known_sids_redaction_across_all_formats() -> None:
+    """SCN-REPORT-016-4: scope and explicit known_sids are scrubbed across warnings, raw responses, and all 4 formats."""
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.reports import OwnedSession, RenderOptions, build_change_report
+
+    sid_a = "secret-sid-alpha-7711"
+    sid_b = "secret-sid-beta-8822"
+    extra_sid = "custom-sid-gamma-9933"
+
+    class _LeakyApi(FakeReportsApi):
+        async def api_call(
+            self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kw: Any
+        ) -> ApiCallResult:
+            if command == "show-session":
+                return ApiCallResult(success=False, error_message=f"failed with {sid_b} and {extra_sid}")
+            if command == "show-changes":
+                return ApiCallResult(
+                    success=True,
+                    data={
+                        "changes": [
+                            {
+                                "session": {"session-uid": "s-1", "user-name": f"op_{sid_b}"},
+                                "operations": {
+                                    "added-rules": [
+                                        {
+                                            "uid": "r-leak",
+                                            "type": "access-rule",
+                                            "name": f"Rule_{sid_a}_{extra_sid}",
+                                            "comments": f"note {sid_b}",
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    },
+                )
+            return await super().api_call(mgmt_name, command, payload, **kw)
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = _LeakyApi()
+    try:
+        scopes = [
+            SessionScope(
+                mgmt_name="mds1",
+                domain="Corp",
+                session_uids=["s-1"],
+                owned_sessions=OwnedSession(sid=sid_a, server_ip="10.0.0.1"),
+            ),
+            SessionScope(
+                mgmt_name="mds1",
+                domain="Corp",
+                session_uids=["s-2"],
+                owned_sessions=OwnedSession(sid=sid_b, server_ip="10.0.0.2"),
+            ),
+        ]
+        bundle = await build_change_report(
+            api,
+            cache,
+            scopes,
+            formats=("html", "markdown", "json", "pdf"),
+            options=RenderOptions(title=f"Report {sid_a}", header_fields={"Probe": extra_sid}),
+            known_sids=[extra_sid],
+        )
+        assert (
+            bundle.html is not None
+            and bundle.markdown is not None
+            and bundle.json_text is not None
+            and bundle.pdf is not None
+        )
+        for secret in (sid_a, sid_b, extra_sid):
+            assert secret not in bundle.html.decode("utf-8")
+            assert secret not in bundle.markdown
+            assert secret not in bundle.json_text
+            assert secret.encode("utf-8") not in bundle.pdf
+            assert all(secret not in w.message for w in bundle.report.warnings)
+    finally:
+        await db.close()

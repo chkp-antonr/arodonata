@@ -9,7 +9,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 33 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 9 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 24 module(s)
-- **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 13 module(s)
+- **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 15 module(s)
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
 - **client** — 8 module(s)
@@ -8912,6 +8912,51 @@ Field-diff synthesis, UID harvesting, and object summary builders (`arodonata.re
 
 Return `True` if `value` is a bare UUID string (`8-4-4-4-12` hex).
 
+### `arodonata/reports/_collector_range.py`
+
+Range-bound ADTs, pagination predicates, SID collection, and safe primitive parsers (`arodonata.reports._collector_range`).
+
+#### class `DateRange`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Published session range bounded purely by UTC datetimes.
+
+##### Fields / Class Variables
+
+```python
+from_date: datetime | None
+to_date: datetime | None
+```
+#### class `SessionRange`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Published session range bounded purely by reference session UIDs.
+
+##### Fields / Class Variables
+
+```python
+from_session: str | None
+to_session: str | None
+```
+#### class `HybridRange`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Published session range combining datetime bounds and session UID bounds.
+
+##### Fields / Class Variables
+
+```python
+from_date: datetime | None
+to_date: datetime | None
+from_session: str | None
+to_session: str | None
+```
 ### `arodonata/reports/_object_summary.py`
 
 Canonical Check Point object summary field registry, parser, and unified formatter (`arodonata.reports._object_summary`).
@@ -8930,7 +8975,7 @@ Format canonical `summary_fields` into plain text.
 
 Extract `summary_fields` from `oc.summary_fields` or by splitting `oc.summary`.
 
-##### `def render_object_details_with_diffs(oc: ObjectChangeEntry, *, render_scalar: Callable[[Any, FieldDiff | None], str], render_list: Callable[[list[str], FieldDiff | None], str], esc: Callable[[Any], str]) -> str`
+##### `def render_object_details_with_diffs(oc: ObjectChangeEntry, *, render_scalar: Callable[[Any, FieldDiff | None], str], render_list: Callable[[list[str], FieldDiff | None], str], esc: Callable[[Any], str], list_brackets: tuple[str, str] = ('[', ']')) -> str`
 
 Render an object's canonical summary fields + extra field diffs for HTML/Markdown cells.
 
@@ -8940,15 +8985,15 @@ Safe inline markdown, cell formatters, and object detail renderers (`arodonata.r
 
 #### Module-Level Functions
 
-##### `def render_safe_inline_markdown_html(text: str) -> str`
+##### `def render_safe_inline_markdown_html(text: str, *, known_sids: Sequence[str] | None = None) -> str`
 
 Escape `text` for HTML while converting safe inline markdown (`**bold**`, `*italic*`, `` `code` ``, `[label](http/https/mailto)`).
 
-##### `def render_safe_inline_markdown_md(text: str) -> str`
+##### `def render_safe_inline_markdown_md(text: str, *, known_sids: Sequence[str] | None = None) -> str`
 
 Sanitize inline markdown for Markdown output (neutralizing HTML tags and unsafe link/image schemes).
 
-##### `def render_safe_inline_markdown_pdf(text: str, *, mono_font: str = 'Courier') -> str`
+##### `def render_safe_inline_markdown_pdf(text: str, *, mono_font: str = 'Courier', is_unicode: bool = True, unicode_symbols: bool = True, known_sids: Sequence[str] | None = None) -> str`
 
 Escape `text` for ReportLab XML while converting safe inline markdown (`**bold**`, `*italic*`, `` `code` ``, `[label](http/https/mailto)`).
 
@@ -8996,7 +9041,7 @@ Implements `collect_change_report`:
 
 #### Module-Level Functions
 
-##### `async def collect_change_report(api: ApiPort, cache: _ReportCachePort, scopes: Sequence[ReportScope | dict[str, Any]], *, options: RenderOptions | None = None, max_uid_lookups: int = MAX_UID_LOOKUPS, now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None) -> ChangeReport`
+##### `async def collect_change_report(api: ApiPort, cache: _ReportCachePort, scopes: Sequence[ReportScope | dict[str, Any]], *, options: RenderOptions | None = None, max_uid_lookups: int = MAX_UID_LOOKUPS, now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None, known_sids: Sequence[str] | None = None) -> ChangeReport`
 
 ```python
 @traced
@@ -9006,6 +9051,22 @@ Collect read-only session change evidence across `SessionScope` and `RangeScope`
 ### `arodonata/reports/models.py`
 
 Domain models for auditable session change reports (`arodonata.reports.models`).
+
+#### class `ChangeOp(StrEnum)`
+
+Closed enumeration of change report entry operations.
+
+#### class `ReportFormatKind(StrEnum)`
+
+Closed enumeration of supported offline report output formats.
+
+#### class `NumberingSource(StrEnum)`
+
+Closed enumeration of SmartConsole rulebase numbering provenance.
+
+#### class `ReportWarningCode(StrEnum)`
+
+Closed enumeration of structured `ReportWarning` codes.
 
 #### class `OwnedSession(BaseModel)`
 
@@ -9076,7 +9137,7 @@ A single added, modified, moved, or deleted rule within a session.
 ```python
 uid: str
 name: str = ''
-operation: ChangeOperation = 'modified'
+operation: ChangeOperation | ChangeOp = ChangeOp.MODIFIED
 rulebase_type: RulebaseType = 'access'
 package_uid: str | None = None
 package_name: str | None = None
@@ -9119,7 +9180,7 @@ A single added, modified, or deleted network/service/policy object in a session.
 uid: str
 name: str = ''
 object_type: str = 'object'
-operation: ChangeOperation = 'modified'
+operation: ChangeOperation | ChangeOp = ChangeOp.MODIFIED
 summary: str = ''
 summary_fields: dict[str, Any] = Field(default_factory=dict)
 field_diffs: list[FieldDiff] = Field(default_factory=list)
@@ -9132,7 +9193,7 @@ Structured warning recorded when a partial failure, fallback, or lookup cap occu
 ##### Fields / Class Variables
 
 ```python
-code: WarningCode | str
+code: ReportWarningCode | WarningCode | str
 message: str
 mgmt_name: str | None = None
 domain: str | None = None
@@ -9172,7 +9233,7 @@ last_modify_time: datetime | None = None
 locks: int = 0
 changes_count: int = 0
 numbering_basis: str = 'Numbering from cached rulebase snapshot'
-numbering_source: Literal['owned_session', 'live_published', 'cache', 'unnumbered', 'not_applicable'] = 'cache'
+numbering_source: NumberingSource | Literal['owned_session', 'live_published', 'cache', 'unnumbered', 'not_applicable'] = NumberingSource.CACHE
 rule_changes: list[RuleChangeEntry] = Field(default_factory=list)
 object_changes: list[ObjectChangeEntry] = Field(default_factory=list)
 resolved_names: dict[str, str] = Field(default_factory=dict)
@@ -9244,9 +9305,67 @@ Numbers added, modified, moved, and deleted rules according to SmartConsole hier
 
 #### Module-Level Functions
 
-##### `async def apply_session_rule_placement(session_report: SessionChangeReport, *, api: ApiPort, cache: _PlacementCachePort, owned_session: OwnedSession | None = None, warnings: list[ReportWarning], now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None) -> None`
+##### `async def apply_session_rule_placement(session_report: SessionChangeReport, *, api: ApiPort, cache: _PlacementCachePort, owned_session: OwnedSession | None = None, warnings: list[ReportWarning], now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None, known_sids: Sequence[str] | None = None) -> None`
 
 Populate SmartConsole rule numbers on `session_report.rule_changes` via `OwnedSession` or cached snapshot.
+
+#### class `OwnedUnpublishedLive`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Rulebase numbering read live inside an unpublished `OwnedSession`.
+
+##### Fields / Class Variables
+
+```python
+session_uid: str
+ts_str: str
+```
+#### class `OwnedPostPublishClean`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Rulebase numbering read live via a clean post-publish `OwnedSession`.
+
+##### Fields / Class Variables
+
+```python
+session_uid: str
+ts_str: str
+```
+#### class `CachedSnapshot`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Rulebase numbering resolved from the cached `DomainRulebaseSnapshot`.
+
+##### Fields / Class Variables
+
+```python
+last_session_uid: str | None
+last_published_at: datetime | None
+```
+#### class `LivePublishedFallback`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Rulebase numbering resolved via read-only live published rulebase fallback.
+
+##### Fields / Class Variables
+
+```python
+ts_str: str
+```
+#### class `Unnumbered`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Fallback state when neither live nor cached rulebase snapshots are available.
 
 ### `arodonata/reports/plan_report.py`
 
@@ -9277,7 +9396,7 @@ Implements `render_change_report` and `build_change_report`:
 
 #### Module-Level Functions
 
-##### `def render_change_report(report: ChangeReport, *, formats: Sequence[str] = ('html', 'markdown', 'json'), options: RenderOptions | None = None) -> RenderedReportBundle`
+##### `def render_change_report(report: ChangeReport, *, formats: Sequence[str] = ('html', 'markdown', 'json'), options: RenderOptions | None = None, known_sids: Sequence[str] | None = None) -> RenderedReportBundle`
 
 ```python
 @traced
@@ -9286,12 +9405,42 @@ Render `report` offline into any requested subset of `'html'`, `'json'`, `'markd
 
 Raises `UnsupportedFormat` if any unrecognized format is requested.
 
-##### `async def build_change_report(api: ApiPort, cache: _ReportCachePort, scopes: Sequence[ReportScope | dict[str, Any]], *, formats: Sequence[str] = ('html', 'markdown', 'json'), options: RenderOptions | None = None, max_uid_lookups: int = MAX_UID_LOOKUPS, now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None) -> RenderedReportBundle`
+##### `async def build_change_report(api: ApiPort, cache: _ReportCachePort, scopes: Sequence[ReportScope | dict[str, Any]], *, formats: Sequence[str] = ('html', 'markdown', 'json'), options: RenderOptions | None = None, max_uid_lookups: int = MAX_UID_LOOKUPS, now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None, known_sids: Sequence[str] | None = None) -> RenderedReportBundle`
 
 ```python
 @traced
 ```
 Collect a `ChangeReport` and render it into `formats` in a single call.
+
+### `arodonata/reports/service.py`
+
+Stateless `ChangeReportService` contract facade (`arodonata.reports.service`).
+
+#### class `ChangeReportService`
+
+Stateless contract facade for change-report collection, placement, plan conversion, and rendering.
+
+##### Methods
+
+###### `async def collect(self, api: ApiPort, cache: _ReportCachePort, scopes: Sequence[ReportScope | dict[str, Any]], *, options: RenderOptions | None = None, max_uid_lookups: int = MAX_UID_LOOKUPS, now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None, known_sids: Sequence[str] | None = None) -> ChangeReport`
+
+Collect read-only session change evidence across `SessionScope` and `RangeScope` definitions.
+
+###### `def render(self, report: ChangeReport, *, formats: Sequence[str] = ('html', 'markdown', 'json'), options: RenderOptions | None = None, known_sids: Sequence[str] | None = None) -> RenderedReportBundle`
+
+Render `report` offline into any subset of `'html'`, `'json'`, `'markdown'`, and `'pdf'`.
+
+###### `async def build(self, api: ApiPort, cache: _ReportCachePort, scopes: Sequence[ReportScope | dict[str, Any]], *, formats: Sequence[str] = ('html', 'markdown', 'json'), options: RenderOptions | None = None, max_uid_lookups: int = MAX_UID_LOOKUPS, now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None, known_sids: Sequence[str] | None = None) -> RenderedReportBundle`
+
+Collect a `ChangeReport` and render it into `formats` in a single call.
+
+###### `def from_plan(self, plan: Plan, *, title: str | None = None, header_fields: Mapping[str, str] | None = None, include_unchanged: bool = False) -> ChangeReport`
+
+Synthesize an offline `ChangeReport` directly from a CPCRUD `Plan` for dry-run previews.
+
+###### `async def apply_placement(self, session_report: SessionChangeReport, *, api: ApiPort, cache: _PlacementCachePort, owned_session: OwnedSession | None = None, warnings: list[ReportWarning], now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None, known_sids: Sequence[str] | None = None) -> None`
+
+Populate SmartConsole rule numbers on `session_report.rule_changes` via `OwnedSession` or cache.
 
 
 ---

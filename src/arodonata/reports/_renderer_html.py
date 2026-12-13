@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import html
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from arodonata.core.errors import redact_sid
 from arodonata.reports._renderer_formatting import (
-    _HTML_FMT,
+    _CellFormatter,
     _esc_html,
     _format_dt_utc,
+    _make_html_formatter,
     _prepare_report_header,
     _render_object_details,
     _render_rule_row_cells,
@@ -23,6 +24,7 @@ from arodonata.reports.models import (
     RenderOptions,
     RuleChangeEntry,
     SessionChangeReport,
+    _normalize_known_sids,
 )
 
 _INLINE_CSS = """
@@ -214,7 +216,7 @@ code {
 """.strip()
 
 
-def _operation_badge_html(rc: RuleChangeEntry) -> str:
+def _operation_badge_html(rc: RuleChangeEntry, esc_fn: Callable[[Any], str] = _esc_html) -> str:
     badges: list[str] = []
     if rc.operation == "added":
         badges.append('<span class="badge badge-new">NEW</span>')
@@ -226,12 +228,12 @@ def _operation_badge_html(rc: RuleChangeEntry) -> str:
         badges.append('<span class="badge badge-modified">MODIFIED</span>')
 
     if rc.moved and rc.operation != "moved":
-        move_lbl = f"MOVED (from #{_esc_html(rc.old_rule_number)})" if rc.old_rule_number else "MOVED"
+        move_lbl = f"MOVED (from #{esc_fn(rc.old_rule_number)})" if rc.old_rule_number else "MOVED"
         badges.append(f'<span class="badge badge-moved">{move_lbl}</span>')
     return " ".join(badges)
 
 
-def _render_field_diffs_html(diffs: Sequence[FieldDiff]) -> str:
+def _render_field_diffs_html(diffs: Sequence[FieldDiff], esc_fn: Callable[[Any], str] = _esc_html) -> str:
     if not diffs:
         return ""
     rows: list[str] = [
@@ -242,20 +244,20 @@ def _render_field_diffs_html(diffs: Sequence[FieldDiff]) -> str:
     for d in diffs:
         rows.append(
             "<tr>"
-            f'<td><span class="diff-highlight">{_esc_html(d.field_name)}</span></td>'
-            f"<td>{_esc_html(d.old_value)}</td>"
-            f'<td><span class="diff-highlight">{_esc_html(d.new_value)}</span></td>'
-            f"<td>{_esc_html(d.added_items)}</td>"
-            f"<td>{_esc_html(d.removed_items)}</td>"
+            f'<td><span class="diff-highlight">{esc_fn(d.field_name)}</span></td>'
+            f"<td>{esc_fn(d.old_value)}</td>"
+            f'<td><span class="diff-highlight">{esc_fn(d.new_value)}</span></td>'
+            f"<td>{esc_fn(d.added_items)}</td>"
+            f"<td>{esc_fn(d.removed_items)}</td>"
             "</tr>"
         )
     rows.append("</tbody></table>")
     return "\n".join(rows)
 
 
-def _format_action_token_html(action_val: str) -> str:
+def _format_action_token_html(action_val: str, esc_fn: Callable[[Any], str] = _esc_html) -> str:
     low = action_val.strip().lower()
-    escaped = _esc_html(action_val)
+    escaped = esc_fn(action_val)
     if low == "accept":
         return f'<span class="action-accept">●</span>{escaped}'
     if low in ("drop", "reject"):
@@ -263,42 +265,54 @@ def _format_action_token_html(action_val: str) -> str:
     return escaped
 
 
-def _render_action_cell_html(current_val: Any, diff: FieldDiff | None) -> tuple[str, bool]:
+def _render_action_cell_html(
+    current_val: Any,
+    diff: FieldDiff | None,
+    html_fmt: _CellFormatter | None = None,
+) -> tuple[str, bool]:
+    fmt = html_fmt or _make_html_formatter()
     curr_str = str(current_val) if current_val is not None else ""
     if diff is None:
-        return _format_action_token_html(curr_str), False
-    return _render_scalar_cell(curr_str, diff, _HTML_FMT)
+        return _format_action_token_html(curr_str, fmt.esc), False
+    return _render_scalar_cell(curr_str, diff, fmt)
 
 
-def _render_section_banner_html(rc: RuleChangeEntry) -> str:
+def _render_section_banner_html(rc: RuleChangeEntry, esc_fn: Callable[[Any], str] = _esc_html) -> str:
     layer_label = rc.layer_name or rc.package_name or rc.layer_uid or "Policy"
     if rc.section_name:
-        sec_r = f" ({_esc_html(rc.section_range)})" if rc.section_range else ""
+        sec_r = f" ({esc_fn(rc.section_range)})" if rc.section_range else ""
         title_html = (
-            f'<span class="section-caret">▾</span>{_esc_html(rc.section_name)}{sec_r}'
-            f'<span class="section-layer">[{_esc_html(layer_label)}]</span>'
+            f'<span class="section-caret">▾</span>{esc_fn(rc.section_name)}{sec_r}'
+            f'<span class="section-layer">[{esc_fn(layer_label)}]</span>'
         )
     else:
-        title_html = f'<span class="section-caret">▾</span>{_esc_html(layer_label)}'
+        title_html = f'<span class="section-caret">▾</span>{esc_fn(layer_label)}'
     return f'<tr class="section-row"><td colspan="10">{title_html}</td></tr>'
 
 
-def _render_session_html(s: SessionChangeReport, options: RenderOptions) -> str:
+def _render_session_html(
+    s: SessionChangeReport,
+    options: RenderOptions,
+    *,
+    known_sids: Sequence[str] = (),
+) -> str:
+    html_fmt = _make_html_formatter(known_sids=known_sids)
+    esc = html_fmt.esc
     dom_str = s.domain_name or "default"
     lines: list[str] = [
         '<div class="session-card">',
-        f"<h2>Session: {_esc_html(s.session_name or s.session_uid)} ({_esc_html(s.mgmt_name)} / {_esc_html(dom_str)})</h2>",
+        f"<h2>Session: {esc(s.session_name or s.session_uid)} ({esc(s.mgmt_name)} / {esc(dom_str)})</h2>",
         '<div class="session-meta">',
-        f"<strong>UID:</strong> <code>{_esc_html(s.session_uid)}</code> | "
-        f"<strong>Admin:</strong> {_esc_html(s.user_name or 'N/A')} | "
-        f"<strong>State:</strong> {_esc_html(s.state)} | "
-        f"<strong>Published:</strong> {_esc_html(_format_dt_utc(s.published_at))}",
+        f"<strong>UID:</strong> <code>{esc(s.session_uid)}</code> | "
+        f"<strong>Admin:</strong> {esc(s.user_name or 'N/A')} | "
+        f"<strong>State:</strong> {esc(s.state)} | "
+        f"<strong>Published:</strong> {esc(_format_dt_utc(s.published_at))}",
     ]
     if s.description:
-        lines.append(f"<br><strong>Description:</strong> {_esc_html(s.description)}")
+        lines.append(f"<br><strong>Description:</strong> {esc(s.description)}")
     lines.append("</div>")
     if s.rule_changes and s.numbering_basis:
-        lines.append(f'<div class="basis-banner">{_esc_html(s.numbering_basis)}</div>')
+        lines.append(f'<div class="basis-banner">{esc(s.numbering_basis)}</div>')
 
     if s.rule_changes:
         lines.append("<h3>Rule Changes</h3>")
@@ -315,10 +329,15 @@ def _render_session_html(s: SessionChangeReport, options: RenderOptions) -> str:
             layer_label = rc.layer_name or rc.package_name or rc.layer_uid or "Policy"
             section_key = (layer_label, rc.section_name or "", rc.section_range or "")
             if section_key != last_section_key:
-                lines.append(_render_section_banner_html(rc))
+                lines.append(_render_section_banner_html(rc, esc))
                 last_section_key = section_key
 
-            cells = _render_rule_row_cells(rc, _HTML_FMT, nat_arrow="→", render_action=_render_action_cell_html)
+            cells = _render_rule_row_cells(
+                rc,
+                html_fmt,
+                nat_arrow="→",
+                render_action=lambda val, diff: _render_action_cell_html(val, diff, html_fmt),
+            )
             changed_f = cells.changed_f
             en_cell, en_ann = cells.en_cell, cells.en_ann
             src_str, src_ann = cells.src_str, cells.src_ann
@@ -334,11 +353,11 @@ def _render_session_html(s: SessionChangeReport, options: RenderOptions) -> str:
                     return f'<span class="diff-highlight">{cell_html}</span>'
                 return cell_html
 
-            num_display = _esc_html(rc.rule_number or "—")
+            num_display = esc(rc.rule_number or "—")
             lines.append(
                 "<tr>"
                 f'<td class="col-num">{num_display}</td>'
-                f"<td>{_operation_badge_html(rc)}</td>"
+                f"<td>{_operation_badge_html(rc, esc)}</td>"
                 f"<td>{_hl(en_cell, en_ann, 'enabled')}</td>"
                 f"<td>{_hl(name_str, name_ann, 'name')}</td>"
                 f"<td>{_hl(src_str, src_ann, 'source', 'source-negate', 'original-source', 'translated-source')}</td>"
@@ -355,10 +374,9 @@ def _render_session_html(s: SessionChangeReport, options: RenderOptions) -> str:
             for rc in s.rule_changes:
                 if rc.field_diffs:
                     lines.append(
-                        f"<h4>Field Diffs for Rule #{_esc_html(rc.rule_number or rc.uid)} "
-                        f"({_esc_html(rc.name or rc.uid)})</h4>"
+                        f"<h4>Field Diffs for Rule #{esc(rc.rule_number or rc.uid)} ({esc(rc.name or rc.uid)})</h4>"
                     )
-                    lines.append(_render_field_diffs_html(rc.field_diffs))
+                    lines.append(_render_field_diffs_html(rc.field_diffs, esc))
 
     if options.include_object_changes and s.object_changes:
         lines.append("<h3>Object Changes</h3>")
@@ -379,24 +397,22 @@ def _render_session_html(s: SessionChangeReport, options: RenderOptions) -> str:
             oc_diffs_map: dict[str, FieldDiff] = (
                 {d.field_name.strip().lower(): d for d in oc.field_diffs} if oc.operation == "modified" else {}
             )
-            oc_name_html, _ = _render_scalar_cell(oc.name, oc_diffs_map.get("name"), _HTML_FMT)
+            oc_name_html, _ = _render_scalar_cell(oc.name, oc_diffs_map.get("name"), html_fmt)
             lines.append(
                 "<tr>"
                 f"<td>{op_badge}</td>"
-                f"<td>{_esc_html(oc.object_type)}</td>"
+                f"<td>{esc(oc.object_type)}</td>"
                 f"<td>{oc_name_html}</td>"
-                f"<td><code>{_esc_html(oc.uid)}</code></td>"
-                f"<td>{_render_object_details(oc, _HTML_FMT)}</td>"
+                f"<td><code>{esc(oc.uid)}</code></td>"
+                f"<td>{_render_object_details(oc, html_fmt)}</td>"
                 "</tr>"
             )
         lines.append("</tbody></table>")
         if options.include_field_diffs:
             for oc in s.object_changes:
                 if oc.field_diffs:
-                    lines.append(
-                        f"<h4>Field Diffs for Object {_esc_html(oc.name or oc.uid)} ({_esc_html(oc.object_type)})</h4>"
-                    )
-                    lines.append(_render_field_diffs_html(oc.field_diffs))
+                    lines.append(f"<h4>Field Diffs for Object {esc(oc.name or oc.uid)} ({esc(oc.object_type)})</h4>")
+                    lines.append(_render_field_diffs_html(oc.field_diffs, esc))
 
     lines.append("</div>")
     return "\n".join(lines)
@@ -405,11 +421,14 @@ def _render_session_html(s: SessionChangeReport, options: RenderOptions) -> str:
 def _render_html_document(
     report: ChangeReport,
     options: RenderOptions,
+    *,
+    known_sids: Sequence[str] | None = None,
 ) -> bytes:
     """Render a self-contained UTF-8 HTML document (`bytes`) with inline CSS and zero `<script>` tags."""
-    eff_title_raw, eff_headers = _prepare_report_header(report, options)
+    norm_sids = _normalize_known_sids(known_sids)
+    eff_title_raw, eff_headers = _prepare_report_header(report, options, known_sids=norm_sids)
 
-    title_html = render_safe_inline_markdown_html(eff_title_raw)
+    title_html = render_safe_inline_markdown_html(eff_title_raw, known_sids=norm_sids)
     plain_title = html.escape(eff_title_raw, quote=True)
 
     parts: list[str] = [
@@ -430,8 +449,8 @@ def _render_html_document(
     ]
 
     for k, v in eff_headers.items():
-        safe_k = html.escape(redact_sid(str(k)), quote=True)
-        safe_v = render_safe_inline_markdown_html(redact_sid(str(v)))
+        safe_k = html.escape(redact_sid(str(k), known_sids=norm_sids), quote=True)
+        safe_v = render_safe_inline_markdown_html(redact_sid(str(v), known_sids=norm_sids), known_sids=norm_sids)
         parts.append(f"<div><strong>{safe_k}:</strong> {safe_v}</div>")
     parts.append("</div>")
 
@@ -439,12 +458,15 @@ def _render_html_document(
         parts.append('<div class="warning-box"><h3>Warnings</h3><ul>')
         for w in report.warnings:
             ctx_bits = [b for b in (w.mgmt_name, w.domain, w.session_uid) if b]
-            prefix = f"[{_esc_html(':'.join(ctx_bits))}] " if ctx_bits else ""
-            parts.append(f"<li><strong>{_esc_html(w.code)}</strong>: {prefix}{_esc_html(w.message)}</li>")
+            prefix = f"[{_esc_html(':'.join(ctx_bits), known_sids=norm_sids)}] " if ctx_bits else ""
+            parts.append(
+                f"<li><strong>{_esc_html(w.code, known_sids=norm_sids)}</strong>: "
+                f"{prefix}{_esc_html(w.message, known_sids=norm_sids)}</li>"
+            )
         parts.append("</ul></div>")
 
     for s in report.sessions:
-        parts.append(_render_session_html(s, options))
+        parts.append(_render_session_html(s, options, known_sids=norm_sids))
 
     parts.append("</div></body></html>")
     return "\n".join(parts).encode("utf-8")

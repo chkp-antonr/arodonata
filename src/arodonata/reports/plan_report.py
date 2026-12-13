@@ -12,13 +12,18 @@ from arodonata.core.errors import redact_sid, sanitize_mapping
 from arodonata.core.models.rulebase import RulebaseType
 from arodonata.core.telemetry import span_attrs, traced
 from arodonata.cpcrud.models import FieldChange, Outcome, Plan, PlannedAction
+from arodonata.reports._collector_diffs import _rulebase_type_from_obj_type
+from arodonata.reports._collector_range import _parse_bool_flag
 from arodonata.reports._object_summary import build_object_summary_fields, format_plain_object_summary
 from arodonata.reports.models import (
+    ChangeOp,
     ChangeOperation,
     ChangeReport,
     FieldDiff,
+    NumberingSource,
     ObjectChangeEntry,
     ReportWarning,
+    ReportWarningCode,
     RuleChangeEntry,
     SessionChangeReport,
     _sanitize_report_value,
@@ -81,12 +86,12 @@ def _convert_field_change(fc: FieldChange) -> FieldDiff:
     )
 
 
-def _map_outcome_to_op(outcome: Outcome) -> ChangeOperation:
+def _map_outcome_to_op(outcome: Outcome) -> ChangeOperation | ChangeOp:
     if outcome == Outcome.CREATE:
-        return "added"
+        return ChangeOp.ADDED
     if outcome == Outcome.DELETE:
-        return "deleted"
-    return "modified"
+        return ChangeOp.DELETED
+    return ChangeOp.MODIFIED
 
 
 def _is_rule_action(act: PlannedAction) -> bool:
@@ -95,14 +100,7 @@ def _is_rule_action(act: PlannedAction) -> bool:
 
 
 def _rulebase_type_from_action(act: PlannedAction) -> RulebaseType:
-    low = act.object_type.strip().lower()
-    if "nat" in low:
-        return "nat"
-    if "https" in low:
-        return "https"
-    if "threat" in low:
-        return "threat"
-    return "access"
+    return _rulebase_type_from_obj_type(act.object_type)
 
 
 def _as_str_list(val: Any) -> list[str]:
@@ -251,15 +249,19 @@ def _action_to_rule_entry(act: PlannedAction, field_diffs: list[FieldDiff]) -> R
         package_name=package_name,
         layer_name=layer_name,
         rule_number=rule_number,
-        enabled=bool(merged.get("enabled", True)),
+        enabled=_parse_bool_flag(merged.get("enabled", True), default=True),
         action=str(raw_act) if raw_act is not None else None,
         method=str(merged["method"]) if merged.get("method") is not None else None,
         source=_cell_list("source", default_any=(rb_type != "nat")),
         destination=_cell_list("destination", default_any=(rb_type != "nat")),
         service=_cell_list("service", default_any=(rb_type != "nat")),
-        source_negate=bool(merged.get("source-negate", merged.get("source_negate", False))),
-        destination_negate=bool(merged.get("destination-negate", merged.get("destination_negate", False))),
-        service_negate=bool(merged.get("service-negate", merged.get("service_negate", False))),
+        source_negate=_parse_bool_flag(merged.get("source-negate", merged.get("source_negate", False)), default=False),
+        destination_negate=_parse_bool_flag(
+            merged.get("destination-negate", merged.get("destination_negate", False)), default=False
+        ),
+        service_negate=_parse_bool_flag(
+            merged.get("service-negate", merged.get("service_negate", False)), default=False
+        ),
         original_source=str(merged["original-source"]) if merged.get("original-source") is not None else None,
         original_destination=(
             str(merged["original-destination"]) if merged.get("original-destination") is not None else None
@@ -316,7 +318,7 @@ def build_change_report_from_plan(
                 )
                 warnings.append(
                     ReportWarning(
-                        code="partial_failure",
+                        code=ReportWarningCode.PARTIAL_FAILURE,
                         message=warn_msg,
                         mgmt_name=mgmt_name or None,
                         domain=dom_name or None,
@@ -360,7 +362,7 @@ def build_change_report_from_plan(
                     session_name="Dry-Run Plan Preview",
                     state="dry-run",
                     changes_count=len(rule_changes) + len(object_changes),
-                    numbering_source="not_applicable",
+                    numbering_source=NumberingSource.NOT_APPLICABLE,
                     numbering_basis="Dry-run preview synthesized offline from CPCRUD Plan (no Check Point write session opened)",
                     rule_changes=rule_changes,
                     object_changes=object_changes,

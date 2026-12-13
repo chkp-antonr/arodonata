@@ -621,3 +621,53 @@ def test_pdf_large_first_rule_and_many_warnings_paginate_without_layout_error() 
     builtin_text = "\n".join(builtin_pages)
     assert "\u2022" not in builtin_text
     assert "- changes_fetch_failed:" in builtin_text
+
+
+@pytest.mark.spec("SCN-REPORT-016-1")
+def test_pdf_pre_escape_transliteration_keep_together_guard_and_footer_newlines() -> None:
+    """SCN-REPORT-016-1: transliteration runs pre-XML, oversized FieldDiff skips KeepTogether, footer strips CR/LF."""
+    # 1. Pre-escape transliteration keeps <a href="..."> intact under unicode_symbols=False
+    link_xml = render_safe_inline_markdown_pdf(
+        "[▾ Go →](https://example.test/x?a=1&b=2)",
+        is_unicode=False,
+        unicode_symbols=False,
+    )
+    assert '<a href="https://example.test/x?a=1&amp;b=2"' in link_xml
+    assert "&gt; Go -&gt;" in link_xml
+
+    # 2. Single 150-item FieldDiff + multiline title/footer renders cleanly under force_builtin_fonts=True
+    big_items = [f"Host_Item_{i:03d}" for i in range(150)]
+    rep = ChangeReport(
+        title="Line1\r\nLine2 ▾ → [safe](https://example.test)",
+        sessions=[
+            SessionChangeReport(
+                session_uid="sess-kt-1",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                rule_changes=[
+                    RuleChangeEntry(
+                        uid="r-kt-1",
+                        name="Rule_KT",
+                        operation="modified",
+                        rule_number="1",
+                        source=big_items,
+                        field_diffs=[
+                            FieldDiff(
+                                field_name="source",
+                                old_value=["Any"],
+                                new_value=big_items,
+                                added_items=big_items,
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    opts = RenderOptions(title="Title\r\nWith\rNewlines ▾ → [docs](https://example.test/a?x=1&y=2)")
+    pdf_bytes = pdf_mod._render_pdf_document(rep, opts, force_builtin_fonts=True)
+    assert pdf_bytes.startswith(b"%PDF-")
+    _, pages = _extract_pages_text(pdf_bytes)
+    assert len(pages) >= 1
+    assert "Host_Item_149" in "\n".join(pages).replace("\n", "")
+    assert not pdf_mod._can_keep_field_diffs_together(rep.sessions[0].rule_changes[0].field_diffs)

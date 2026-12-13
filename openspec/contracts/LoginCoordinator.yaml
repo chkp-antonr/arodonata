@@ -14,6 +14,9 @@ lifecycle:
   states: [absent, cached_fresh, active_dedicated, logged_out]
   forbidden_transitions:
     - logged_out -> active_dedicated   # never resurrect an evicted SID
+concurrency:
+  model: per-server LoginGate asyncio.Lock without holding lock across backoff sleeps
+  cancel_cleanup: mid-flight login cancellation leaves no half-registered SID in cache or dedicated map
 invariants:
   - id: INV-LOGIN-001
     statement: Logins against one MDS member are serialized through LoginGate; backoff sleeps never hold the gate.
@@ -30,9 +33,13 @@ invariants:
 public_contracts:
   - method: get_readonly_session
     forbids: [stale SID past freshness window, silent fallback to an unpinned server_ip]
+    guarantees: [serializes login per MDS member and redacts all SIDs from logs and errors]
+    enforces: [INV-LOGIN-001, INV-LOGIN-002, INV-LOGIN-003, INV-LOGIN-004]
     fail_mode: raise
   - method: create_dedicated_session
     forbids: [sharing a dedicated SID across principals, caching write SIDs as read-only]
+    guarantees: [returns an isolated dedicated SID or cleans up cleanly on cancellation]
+    enforces: [INV-LOGIN-002, INV-LOGIN-003, INV-LOGIN-004]
     fail_mode: raise
   - method: logout_sid
     forbids: [implicit discard of uncommitted changes]
