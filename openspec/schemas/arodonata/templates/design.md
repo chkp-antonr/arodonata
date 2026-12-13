@@ -23,6 +23,14 @@
 | ID | Statement | Status | Evidence |
 | --- | --- | --- | --- |
 
+## Red-Zone Threat Model
+
+<!-- Required when touching auth, secrets, TLS, SSRF, RBAC, or gateway execution; otherwise write "Not applicable". -->
+
+- **Assets:** <!-- Credentials, SIDs, private keys, or internal endpoints at stake -->
+- **Trust Boundaries:** <!-- Caller/transport/server/DB transitions crossed -->
+- **Top 2 Abuse Cases:** <!-- Concrete multi-step exploit chains and their fail-closed mitigations -->
+
 ## Adversarial Checklist
 
 <!-- Answer every axis in one line. ADR Trigger: "Not required" or one or more ADR-NNN identifiers (free-text notes allowed), each existing under docs/adr/. -->
