@@ -1,0 +1,54 @@
+component: ChangeReportService
+symbol: arodonata.reports.service.ChangeReportService
+intent: Read-only Check Point session change evidence collection, SmartConsole hierarchical rule placement, dry-run Plan conversion, and multi-format offline rendering facade.
+adr: [ADR-005, ADR-008]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # API and cache I/O strictly through ApiPort and CachePort sub-protocols
+    - arodonata.client             # High-level client sits above reports
+    - arodonata.mcp                # MCP transport adapters sit outside reports domain layer
+    - sqlalchemy                   # No direct ORM/SQL coupling in change reports
+    - aiohttp                      # No direct HTTP client coupling in change reports
+concurrency:
+  model: stateless async facade delegating strictly read-only without CachePort writes
+  cancel_cleanup: no persistent locks, sessions, or sockets held across awaits
+invariants:
+  - id: INV-REP-001
+    statement: HTML, Markdown, JSON, and Landscape A4 PDF renderers escape hostile markup/table delimiters, keep PDF free of XML/KeepTogether LayoutError and multiline footers, and preserve idempotent JSON round-trips without mutating caller ChangeReport instances.
+    check_kind: property
+  - id: INV-REP-002
+    statement: Under EA-025 cross-page descending order, RangeScope early-stop pagination matches a full-scan oracle; non-monotone, equal, and missing-timestamp pages continue full pagination; and inverted range bounds emit range_bounds_inverted rather than silent empty lists.
+    check_kind: property
+  - id: INV-REP-003
+    statement: Exact/token rulebase classification, snapshot diff synthesis, safe bool/int parsing, and truthiness-filtered contextual placement preserve SmartConsole semantics without substring misclassification.
+    check_kind: property
+  - id: INV-REP-004
+    statement: Known and pattern-matched Check Point session identifiers (known_sids) never leak into ChangeReport models, ReportWarning, RawResponse, HTML, Markdown, JSON, PDF, or logs.
+    check_kind: property
+public_contracts:
+  - method: collect
+    forbids: [mutating CachePort rulebase tables, dropping valid sessions on non-monotone pages, misclassifying destination as nat, leaking known_sids]
+    guarantees: [read-only collection, explicit range_bounds_inverted warnings on inverted bounds, end-to-end SID redaction]
+    enforces: [INV-REP-002, INV-REP-003, INV-REP-004]
+    fail_mode: raise
+  - method: render
+    forbids: [network I/O during rendering, unescaped script/link injection, PDF XML corruption or KeepTogether LayoutError, mutating input ChangeReport]
+    guarantees: [offline deterministic HTML/Markdown/JSON/PDF output with escaped delimiters and redacted known_sids]
+    enforces: [INV-REP-001, INV-REP-004]
+    fail_mode: raise
+  - method: build
+    forbids: [performing API calls for unsupported formats, leaking scope or caller known_sids across formats]
+    guarantees: [pre-validates formats and propagates merged known_sids across collect and render]
+    enforces: [INV-REP-001, INV-REP-002, INV-REP-003, INV-REP-004]
+    fail_mode: raise
+  - method: from_plan
+    forbids: [opening Check Point sessions during dry-run conversion, misclassifying rulebase types via substrings]
+    guarantees: [offline Plan-to-ChangeReport synthesis with safe bool parsing and SID redaction]
+    enforces: [INV-REP-003, INV-REP-004]
+    fail_mode: raise
+  - method: apply_placement
+    forbids: [mutating CachePort rulebases, ignoring package/layer context on duplicate UIDs, leaking owned SIDs]
+    guarantees: [closed PlacementDecision numbering with truthiness-filtered locations and SID redaction]
+    enforces: [INV-REP-003, INV-REP-004]
+    fail_mode: best_effort
+assumptions: [EA-009, EA-010, EA-025, EA-S5]

@@ -21,11 +21,13 @@ ALLOWED_CONTRACT_KEYS: frozenset[str] = frozenset(
         "adr",
         "boundaries",
         "lifecycle",
+        "concurrency",
         "invariants",
         "public_contracts",
         "assumptions",
     }
 )
+ALLOWED_CONCURRENCY_KEYS: frozenset[str] = frozenset({"model", "cancel_cleanup"})
 REQUIRED_CONTRACT_KEYS: frozenset[str] = frozenset(
     {"component", "symbol", "intent", "boundaries", "invariants", "public_contracts"}
 )
@@ -301,6 +303,7 @@ def _validate_single_contract(
     known_adrs: set[str],
     known_assumptions: set[str],
     declared_invs: dict[str, str],
+    declared_inv_kinds: dict[str, str],
 ) -> list[str]:
     label = f"openspec/contracts/{contract_path.name}"
     errors: list[str] = []
@@ -357,6 +360,47 @@ def _validate_single_contract(
                         f"at {_format_loc(root, mod_path, lineno)}"
                     )
 
+    concurrency = data.get("concurrency")
+    if concurrency is not None:
+        if not isinstance(concurrency, Mapping):
+            errors.append(f"{label}: 'concurrency' must be a mapping with 'model' and 'cancel_cleanup'")
+        else:
+            unknown_conc = sorted(set(concurrency.keys()) - ALLOWED_CONCURRENCY_KEYS)
+            if unknown_conc:
+                errors.append(f"{label}: unknown 'concurrency' key(s): {', '.join(unknown_conc)}")
+            for ck in ("model", "cancel_cleanup"):
+                val = concurrency.get(ck)
+                if not isinstance(val, str) or not val.strip():
+                    errors.append(f"{label}: 'concurrency.{ck}' must be a non-empty string")
+
+    invariants = data.get("invariants")
+    local_inv_ids: set[str] = set()
+    if not isinstance(invariants, list) or not invariants:
+        errors.append(f"{label}: 'invariants' must be a non-empty list")
+    else:
+        for idx, entry in enumerate(invariants):
+            if not isinstance(entry, Mapping):
+                errors.append(f"{label}: invariants[{idx}] must be a mapping")
+                continue
+            inv_id = str(entry.get("id") or "").strip()
+            if not INV_ID_RE.match(inv_id):
+                errors.append(f"{label}: invariants[{idx}] invalid id {inv_id!r} (expected INV-<COMP>-NNN)")
+            elif inv_id in declared_invs:
+                errors.append(f"{label}: duplicate invariant ID {inv_id} (already in {declared_invs[inv_id]})")
+            else:
+                declared_invs[inv_id] = contract_path.name
+                local_inv_ids.add(inv_id)
+            if not str(entry.get("statement") or "").strip():
+                errors.append(f"{label}: invariant {inv_id or idx} missing 'statement'")
+            check_kind = str(entry.get("check_kind") or "").strip()
+            if check_kind not in VALID_CHECK_KINDS:
+                errors.append(
+                    f"{label}: invariant {inv_id or idx} invalid check_kind {check_kind!r} "
+                    f"(expected one of {sorted(VALID_CHECK_KINDS)})"
+                )
+            elif inv_id and inv_id in local_inv_ids:
+                declared_inv_kinds[inv_id] = check_kind
+
     public_contracts = data.get("public_contracts")
     if not isinstance(public_contracts, list) or not public_contracts:
         errors.append(f"{label}: 'public_contracts' must be a non-empty list")
@@ -384,30 +428,31 @@ def _validate_single_contract(
             forbids = entry.get("forbids")
             if not isinstance(forbids, list) or not all(isinstance(x, str) and x.strip() for x in forbids):
                 errors.append(f"{label}: public_contracts[{idx}].forbids must be a list of non-empty strings")
-
-    invariants = data.get("invariants")
-    if not isinstance(invariants, list) or not invariants:
-        errors.append(f"{label}: 'invariants' must be a non-empty list")
-    else:
-        for idx, entry in enumerate(invariants):
-            if not isinstance(entry, Mapping):
-                errors.append(f"{label}: invariants[{idx}] must be a mapping")
-                continue
-            inv_id = str(entry.get("id") or "").strip()
-            if not INV_ID_RE.match(inv_id):
-                errors.append(f"{label}: invariants[{idx}] invalid id {inv_id!r} (expected INV-<COMP>-NNN)")
-            elif inv_id in declared_invs:
-                errors.append(f"{label}: duplicate invariant ID {inv_id} (already in {declared_invs[inv_id]})")
-            else:
-                declared_invs[inv_id] = contract_path.name
-            if not str(entry.get("statement") or "").strip():
-                errors.append(f"{label}: invariant {inv_id or idx} missing 'statement'")
-            check_kind = str(entry.get("check_kind") or "").strip()
-            if check_kind not in VALID_CHECK_KINDS:
-                errors.append(
-                    f"{label}: invariant {inv_id or idx} invalid check_kind {check_kind!r} "
-                    f"(expected one of {sorted(VALID_CHECK_KINDS)})"
-                )
+            if "guarantees" in entry:
+                guarantees = entry.get("guarantees")
+                if (
+                    not isinstance(guarantees, list)
+                    or not guarantees
+                    or not all(isinstance(x, str) and x.strip() for x in guarantees)
+                ):
+                    errors.append(
+                        f"{label}: public_contracts[{idx}].guarantees must be a non-empty list of non-empty strings"
+                    )
+            if "enforces" in entry:
+                enforces = entry.get("enforces")
+                if (
+                    not isinstance(enforces, list)
+                    or not enforces
+                    or not all(isinstance(x, str) and x.strip() for x in enforces)
+                ):
+                    errors.append(f"{label}: public_contracts[{idx}].enforces must be a non-empty list of INV-* IDs")
+                else:
+                    for inv_ref_raw in enforces:
+                        inv_ref = inv_ref_raw.strip()
+                        if inv_ref not in local_inv_ids:
+                            errors.append(
+                                f"{label}: public_contracts[{idx}].enforces references undeclared invariant {inv_ref!r}"
+                            )
 
     assumptions = data.get("assumptions")
     if assumptions is not None:
@@ -440,6 +485,7 @@ def run_checks(root: Path | None = None) -> list[str]:
 
     contracts_dir = repo_root / "openspec" / "contracts"
     declared_invs: dict[str, str] = {}
+    declared_inv_kinds: dict[str, str] = {}
     if not contracts_dir.is_dir():
         errors.append("Missing contracts directory: openspec/contracts/")
     else:
@@ -448,11 +494,19 @@ def run_checks(root: Path | None = None) -> list[str]:
             errors.append("No contract YAML files found under openspec/contracts/")
         for contract_path in contract_files:
             errors.extend(
-                _validate_single_contract(repo_root, contract_path, known_adrs, known_assumptions, declared_invs)
+                _validate_single_contract(
+                    repo_root,
+                    contract_path,
+                    known_adrs,
+                    known_assumptions,
+                    declared_invs,
+                    declared_inv_kinds,
+                )
             )
 
     usages = _scan_invariant_markers(repo_root, errors)
     covered_invs: set[str] = set()
+    inv_locations: dict[str, set[Path]] = {}
     for usage in usages:
         if usage.inv_id is None:
             continue
@@ -463,12 +517,31 @@ def run_checks(root: Path | None = None) -> list[str]:
             )
         else:
             covered_invs.add(usage.inv_id)
+            try:
+                rel_path = usage.file_path.relative_to(repo_root)
+            except ValueError:
+                rel_path = usage.file_path
+            inv_locations.setdefault(usage.inv_id, set()).add(rel_path)
 
     for inv_id in sorted(set(declared_invs) - covered_invs):
         errors.append(
             f"openspec/contracts/{declared_invs[inv_id]}: uncovered invariant {inv_id} "
             "requires a @pytest.mark.invariant test"
         )
+
+    for inv_id in sorted(covered_invs):
+        kind = declared_inv_kinds.get(inv_id)
+        locs = inv_locations.get(inv_id, set())
+        if kind == "property" and not any(len(p.parts) >= 2 and p.parts[:2] == ("tests", "property") for p in locs):
+            errors.append(
+                f"openspec/contracts/{declared_invs[inv_id]}: property invariant {inv_id} "
+                "requires at least one @pytest.mark.invariant test under tests/property/"
+            )
+        elif kind == "canary" and Path("tests/property/test_secret_canary.py") not in locs:
+            errors.append(
+                f"openspec/contracts/{declared_invs[inv_id]}: canary invariant {inv_id} "
+                "requires a @pytest.mark.invariant test in tests/property/test_secret_canary.py"
+            )
 
     return errors
 

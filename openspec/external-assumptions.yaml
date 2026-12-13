@@ -355,3 +355,12 @@
     note: Trailing empty sections, split section headers (keyed by uid or contiguous from/to split signals), and fragmented objects-dictionary payloads are designed against Check Point R81.x/R82.x rulebase pagination behavior and verified offline by tests/property/test_rulebase_pager_oracle.py; live malformed 2xx non-dict payloads are not injected against shared labs.
   quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
   refs: [REQ-RULE-001, REQ-RULE-019]
+
+- id: EA-025
+  statement: Check Point show-sessions returns published sessions sorted in descending publish-time order across paginated offsets by default (the order parameter only accepts name).
+  status: unverified
+  evidence:
+    none: true
+    note: Bundled schema v1.9..v2.2 confirms show-sessions.order accepts only name in AscEnum while documenting 'By default the results are sorted in the descending order by the session publish time'; cross-page descending ordering is verified offline by tests/property/test_reports_range_oracle.py while live MDSM pagination runs in integration bucket b1.
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-REPORT-001, REQ-REPORT-014, REQ-REPORT-016, REQ-REPORT-017]

@@ -1,5 +1,11 @@
 """Auditable session change report collection, placement numbering, and rendering (`arodonata.reports`)."""
 
+from arodonata.reports._collector_range import (
+    DateRange,
+    HybridRange,
+    RangeBounds,
+    SessionRange,
+)
 from arodonata.reports.collector import (
     MAX_UID_LOOKUPS,
     collect_change_report,
@@ -7,9 +13,11 @@ from arodonata.reports.collector import (
 )
 from arodonata.reports.models import (
     CURRENT_FORMAT_VERSION,
+    ChangeOp,
     ChangeOperation,
     ChangeReport,
     FieldDiff,
+    NumberingSource,
     ObjectChangeEntry,
     OwnedSession,
     RangeScope,
@@ -17,14 +25,24 @@ from arodonata.reports.models import (
     RenderedReportBundle,
     RenderOptions,
     ReportFormat,
+    ReportFormatKind,
     ReportScope,
     ReportWarning,
+    ReportWarningCode,
     RuleChangeEntry,
     SessionChangeReport,
     SessionScope,
     WarningCode,
 )
-from arodonata.reports.placement import apply_session_rule_placement
+from arodonata.reports.placement import (
+    CachedSnapshot,
+    LivePublishedFallback,
+    OwnedPostPublishClean,
+    OwnedUnpublishedLive,
+    PlacementDecision,
+    Unnumbered,
+    apply_session_rule_placement,
+)
 from arodonata.reports.plan_report import build_change_report_from_plan
 from arodonata.reports.renderer import (
     SUPPORTED_REPORT_FORMATS,
@@ -34,26 +52,42 @@ from arodonata.reports.renderer import (
     render_safe_inline_markdown_md,
     render_safe_inline_markdown_pdf,
 )
+from arodonata.reports.service import ChangeReportService
 
 __all__ = [
     "CURRENT_FORMAT_VERSION",
+    "CachedSnapshot",
+    "ChangeOp",
     "ChangeOperation",
     "ChangeReport",
+    "ChangeReportService",
+    "DateRange",
     "FieldDiff",
+    "HybridRange",
+    "LivePublishedFallback",
     "MAX_UID_LOOKUPS",
+    "NumberingSource",
     "ObjectChangeEntry",
+    "OwnedPostPublishClean",
     "OwnedSession",
+    "OwnedUnpublishedLive",
+    "PlacementDecision",
+    "RangeBounds",
     "RangeScope",
     "RawResponse",
     "RenderOptions",
     "RenderedReportBundle",
     "ReportFormat",
+    "ReportFormatKind",
     "ReportScope",
     "ReportWarning",
+    "ReportWarningCode",
     "RuleChangeEntry",
     "SUPPORTED_REPORT_FORMATS",
     "SessionChangeReport",
+    "SessionRange",
     "SessionScope",
+    "Unnumbered",
     "WarningCode",
     "apply_session_rule_placement",
     "build_change_report",

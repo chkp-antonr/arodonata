@@ -3049,6 +3049,84 @@ PDF change report rendering SHALL avoid `NOSPLIT` + `splitInRow=1` layout deadlo
 - **THEN** `WarningCode` SHALL include `'rulebase_refresh_failed'` and `'rulebase_fallback_failed'`
 - **AND** shared formatting helpers SHALL compute `changed_f` per rule change without cross-rule UID dict collisions
 
+### Requirement: Closed Report Algebraic Types, Decision Unions, and ChangeReportService Facade
+
+**ID**: REQ-REPORT-015\
+**Intent**: Replace unconstrained report string literals and implicit placement/range states with closed algebraic types and a contract-checked `ChangeReportService` facade while preserving 100% downstream compatibility.\
+**Non-goals**: Changing `OwnedSession.sid` `str` compatibility or removing existing module-level report functions (`REQ-REPORT-001`, `REQ-REPORT-003`).
+
+Report operations (`ChangeOp`), output formats (`ReportFormatKind`), numbering sources (`NumberingSource`), and warning codes (`ReportWarningCode`, including `range_bounds_inverted`) SHALL be modeled as closed `StrEnum`s alongside flat `Literal` aliases, `PlacementDecision` and `RangeBounds` unions SHALL dispatch via exhaustive `match` + `assert_never`, and `ChangeReportService` SHALL expose the same report API with full backward compatibility.
+
+#### Scenario: SCN-REPORT-015-1 — Closed report StrEnums preserve str/Literal compatibility and flat get_args(WarningCode)
+
+- **GIVEN** `ChangeOp`, `ReportFormatKind`, `NumberingSource`, and `ReportWarningCode` exported from `arodonata.reports` alongside `ChangeOperation`, `ReportFormat`, and `WarningCode`
+- **WHEN** callers construct `ChangeReport`, `RuleChangeEntry`, `ObjectChangeEntry`, `SessionChangeReport`, or `ReportWarning` using either enum members or legacy string literals, or inspect `typing.get_args(WarningCode)`
+- **THEN** enum members SHALL compare equal to their string values, `get_args(WarningCode)` SHALL retain all 13 flat warning code literals including `"range_bounds_inverted"`, and `OwnedSession.sid` SHALL remain compatible with `str` subclasses used by downstream patches
+
+#### Scenario: SCN-REPORT-015-2 — PlacementDecision, RangeBounds, and ChangeReportService dispatch cleanly with module-level parity
+
+- **GIVEN** `PlacementDecision` (`OwnedUnpublishedLive | OwnedPostPublishClean | CachedSnapshot | LivePublishedFallback | Unnumbered`), `RangeBounds` (`DateRange | SessionRange | HybridRange`), and `ChangeReportService`
+- **WHEN** callers invoke `ChangeReportService` methods (`collect`, `render`, `build`, `from_plan`, `apply_placement`) or existing module-level functions (`collect_change_report`, `render_change_report`, `build_change_report`, `build_change_report_from_plan`, `apply_session_rule_placement`)
+- **THEN** `PlacementDecision` and `RangeBounds` SHALL resolve every case via exhaustive `match` + `assert_never`
+- **AND** `ChangeReportService` SHALL produce identical outputs and preserve existing `@traced` span names and function signatures on module-level entry points
+
+### Requirement: PDF/Markdown Hardening, Accurate Collector/Placement Logic, and End-to-End known_sids Hygiene
+
+**ID**: REQ-REPORT-016\
+**Intent**: Eliminate ReportLab XML corruption, PDF layout crashes, Markdown inline-code/table escapes, false NAT classifications, premature range early-stops, silent inverted range bounds, unsafe bool/int coercions, ambiguous rule placement, and incomplete SID redaction.\
+**Non-goals**: Splitting the PDF renderer module or changing Check Point `show-changes` polling intervals (`REQ-REPORT-013`, `REQ-REPORT-014`).
+
+PDF rendering SHALL transliterate symbols strictly before XML escaping, omit unsafe `KeepTogether` on overflowing diff blocks, and strip footer newlines; Markdown rendering SHALL split inline tokens before flattening newlines and escape pipe/bracket delimiters; collectors and placement SHALL use exact rulebase tokens, monotone full-page early-stop, explicit `range_bounds_inverted` warnings, safe bool/int parsing, package/layer-filtered placement, and end-to-end `known_sids` redaction.
+
+#### Scenario: SCN-REPORT-016-1 — PDF renderer preserves valid XML markup, avoids KeepTogether LayoutError, and strips footer newlines
+
+- **GIVEN** a `ChangeReport` with safe inline links (`[link](https://example.test)`), `▾`/`→` symbols, multi-line titles/headers, and a `FieldDiff` containing 120+ items or many rows rendered with `force_builtin_fonts=True` or Unicode fonts
+- **WHEN** `render_change_report(report, formats=["pdf"], options=...)` generates Landscape A4 PDF bytes
+- **THEN** ASCII symbol transliteration SHALL run strictly before XML escaping so `<a href="...">` and ReportLab tags never fail parsing
+- **AND** oversized `FieldDiff` blocks SHALL NOT trigger `KeepTogether` `LayoutError`, and PDF footer text SHALL strip `\r`/`\n` characters
+
+#### Scenario: SCN-REPORT-016-2 — Markdown inline code and object-summary cells escape pipes and brackets safely without entity mangling
+
+- **GIVEN** `RenderOptions.title` / `header_fields` containing single-line code spans with pipes and ampersands (`` `a | b & c` ``) or multiline backticks, plus `ObjectChangeEntry` summaries with `members` or `url-list`
+- **WHEN** `render_safe_inline_markdown_md()` or Markdown report rendering formats the document
+- **THEN** inline tokens SHALL be split before newline flattening so multiline backticks are escaped as plain text while single-line code spans use `escape_markdown_code` (`\|` escaped, no `&amp;`/`&lt;` mangling)
+- **AND** Markdown object-summary lists (`members=\[...\]`, `url-list=\[...\]`, and extra list diffs) SHALL escape `[` and `]` delimiters
+
+#### Scenario: SCN-REPORT-016-3 — Collector, plan_report, and placement fix NAT misclassification, non-monotone early-stop, inverted bounds, bool/int parsing, and location filtering
+
+- **GIVEN** objects/rules named `"destination"`, non-monotone `show-sessions` pages (`[T10, T12, T8]`), inverted `RangeScope` bounds (`from_session` newer than `to_session`), string `"false"` or `bool` `locks`, uppercase `"Rule-Number"` diffs, or multi-package `locate_rules_in_snapshot` matches
+- **WHEN** `collect_change_report()`, `build_change_report_from_plan()`, or `apply_session_rule_placement()` executes
+- **THEN** exact/token rulebase matching SHALL classify `"destination"` as `"access"` (never `"nat"`), `_build_range_stop_predicate()` SHALL require non-increasing timestamps across the whole page before stopping early, and inverted `RangeScope` bounds SHALL emit a `range_bounds_inverted` warning on all internal collection paths
+- **AND** string booleans (`"false"`) SHALL parse to `False`, non-numeric/`bool` `locks` SHALL default safely without crashing, move detection SHALL match `rule-number`/`position` case-insensitively, and placement SHALL filter `matched_locs` using truthiness checks on `package_uid`/`package_name`/`layer_uid` (treating `""` as absent) when present
+
+#### Scenario: SCN-REPORT-016-4 — End-to-end known_sids redaction covers warnings, raw responses, placement, and all 4 output formats
+
+- **GIVEN** caller-supplied `known_sids` (via `SessionScope.owned_sessions` or explicit `known_sids=...`) embedded inside session errors, `RawResponse` payloads, placement errors, `RenderOptions`, or `ChangeReport` fields
+- **WHEN** `collect_change_report()`, `apply_session_rule_placement()`, `render_change_report()`, or `build_change_report()` runs across `"html"`, `"markdown"`, `"json"`, and `"pdf"`
+- **THEN** none of the `known_sids` values SHALL appear in `ChangeReport` models, `ReportWarning`, `RawResponse`, HTML, Markdown, JSON, PDF bytes/text, or logs
+
+### Requirement: ChangeReportService Class Contract and Hypothesis Renderer/Range Oracles
+
+**ID**: REQ-REPORT-017\
+**Intent**: Lock down `ChangeReportService` boundaries and safety/correctness invariants with a machine-checked class contract and Hypothesis property/oracle suites.\
+**Non-goals**: Modifying `ApiTransport` runtime semantics outside stabilizing the transport property test (`REQ-TRANS-019`).
+
+`ChangeReportService` SHALL declare `openspec/contracts/ChangeReportService.yaml` (`INV-REP-001..004`) checked by `scripts/check_contracts.py`, `collector.py` SHALL remain `<= 700 LOC`, and Hypothesis property/oracle suites SHALL verify all 4 renderers under adversarial inputs, `RangeScope` early-stop equivalence against a full-scan oracle, and deterministic pooled-socket expiry in transport property tests.
+
+#### Scenario: SCN-REPORT-017-1 — ChangeReportService contract and Wave-5 LOC bounds pass gate checks
+
+- **GIVEN** `openspec/contracts/ChangeReportService.yaml` (`INV-REP-001..004` with `enforces` and `guarantees`) and `src/arodonata/reports/`
+- **WHEN** `scripts/check_contracts.py` and Wave-5 LOC assertions run
+- **THEN** `ChangeReportService` SHALL satisfy all forbidden-import boundaries and invariant marker checks (`INV-REP-001..004`)
+- **AND** `src/arodonata/reports/collector.py` and all Wave-5 report modules SHALL remain `<= 700 LOC`
+
+#### Scenario: SCN-REPORT-017-2 — Hypothesis renderer, range early-stop oracle, and transport property suites pass deterministically
+
+- **GIVEN** adversarial `ChangeReport` / `RenderOptions` inputs (`<script>`, `|`, `\r\n`, `\`, `[x](javascript:...)`, `▾`, `→`, Cyrillic, 120+ diffs, `CANARY_SID`) and `show-sessions` page sequences (cross-page descending per `EA-025` with equal/missing/single-item pages, plus single-page non-monotone jitter and `from_session`/`to_session` bounds)
+- **WHEN** Hypothesis property suites execute across HTML/Markdown/JSON/PDF renderers, `RangeScope` early-stop vs. full-scan oracle, and `test_transport_invariants.py` (with deterministic pool expiry before `connect_refused`)
+- **THEN** renderers SHALL emit 0 unescaped HTML/JS outside inline code, exact Markdown table column counts, valid `%PDF-` bytes without `LayoutError`/`ParseError`, idempotent JSON round-trips without mutating caller models, and 0 `CANARY_SID` leaks
+- **AND** under `EA-025` cross-page descending order, early-stop range collection SHALL never drop any valid session relative to the full-scan oracle while non-monotone/equal/missing pages continue full pagination, and `test_transport_invariants.py` SHALL run 100% deterministically
+
 
 ---
 
@@ -7126,6 +7204,28 @@ Every library model that carries a secret, identified by secret field markers or
 - **THEN** it SHALL verify `isinstance(..., SshHostKeyVerifier)`, acceptance of trusted keys (`verify(...) is None`), and fail-closed `ServerIdentityError` rejection on mismatched keys, mismatched key types, and unknown hosts (in `strict` mode) or host-key drift after first contact (in `tofu` mode)
 - **AND** permissive verifiers that silently accept unknown or mismatched keys SHALL fail the conformance check with `AssertionError`
 
+### Requirement: Contract Schema v2 Guarantees, Enforces, Concurrency, and Check-Kind Placement Gate
+
+**ID**: REQ-ITEST-049\
+**Intent**: Ensure class contracts can bind public methods to specific invariants (`enforces`/`guarantees`), document async concurrency cleanup models, and enforce that `property` and `canary` invariants live in property/canary test suites.\
+**Non-goals**: Breaking backward compatibility with existing Wave 1/2A contract YAMLs that omit optional v2 fields (`REQ-ITEST-045`).
+
+`scripts/check_contracts.py` SHALL support optional `public_contracts[].guarantees`, `public_contracts[].enforces` (verifying every referenced `INV-*` ID is declared in that contract's `invariants`), and optional `concurrency` metadata (`model`, `cancel_cleanup`), and SHALL enforce `check_kind: property` markers in `tests/property/` and `check_kind: canary` markers in `tests/property/test_secret_canary.py`, with 100% backward compatibility.
+
+#### Scenario: SCN-ITEST-049-1 — Contract validator checks optional guarantees, enforces, and concurrency while keeping legacy contracts valid
+
+- **GIVEN** class contracts omitting v2 fields alongside contracts declaring `public_contracts[].guarantees`, `public_contracts[].enforces`, and `concurrency: {model: ..., cancel_cleanup: ...}` (such as `ChangeReportService.yaml`, `LoginCoordinator.yaml`, and `ApiTransport.yaml`)
+- **WHEN** `scripts/check_contracts.py` validates `openspec/contracts/*.yaml`
+- **THEN** legacy contracts omitting optional v2 keys SHALL pass unchanged
+- **AND** contracts referencing an undeclared `INV-*` ID inside `enforces` or specifying malformed `guarantees`/`concurrency` schemas SHALL fail the gate naming the contract and offending key
+
+#### Scenario: SCN-ITEST-049-2 — Contract validator enforces property and canary invariant marker placement
+
+- **GIVEN** a contract invariant declaring `check_kind: property` or `check_kind: canary`
+- **WHEN** `scripts/check_contracts.py` scans `@pytest.mark.invariant(...)` markers across `tests/`
+- **THEN** `check_kind: property` invariants SHALL have at least one marker inside `tests/property/`, and `check_kind: canary` invariants SHALL have at least one marker inside `tests/property/test_secret_canary.py`
+- **AND** invariants whose `check_kind` only appears under `tests/unit/` SHALL fail the gate naming the invariant and required test location
+
 
 ---
 
@@ -9467,6 +9567,40 @@ Enforce closed algebraic rulebase types, fail-closed pagination and cache refres
 
 ---
 
+### `ADR-008-reports-hardening-and-contract-schema-v2.md`
+
+# ADR-008: Change Reports Hardening, Algebraic Types, `known_sids` Hygiene, and Contract Schema v2
+
+**Status:** Accepted · **Date:** 2026-12-13 · **Related:** REQ-REPORT-015, REQ-REPORT-016, REQ-REPORT-017, REQ-ITEST-049, EA-009, EA-010, EA-025, EA-S5, ADR-005
+
+## Context
+
+Audit of `src/arodonata/reports/` uncovered unconstrained literal strings (`ChangeOperation`, `ReportFormat`, `WarningCode`, `numbering_source`) and implicit state unions in `placement.py` and `collector.py`, post-escape ReportLab XML transliteration corrupting markup (`_renderer_pdf.py`), unbounded `KeepTogether` wrapping (`LayoutError` on large single diffs), unstripped newlines in PDF footers, Markdown inline-code `|`/`&` escaping mismatches and unescaped `[`/`]` in object summaries, `"nat" in low` substring misclassification (e.g. `"destination"`) in both `_collector_diffs.py` and `plan_report.py`, non-monotone `RangeScope` early-stop pagination checks, silent empty returns on inverted session/date bounds, unsafe `bool("false")` coercion and unguarded `int(locks)` parsing, uncontextualized `placement.py` rule location selection, incomplete `known_sids` propagation across scope sessions and renderers, and tight Wave-5 `<= 700 LOC` headroom in `collector.py` (678 LOC). Additionally, `scripts/check_contracts.py` lacked v2 verification fields (`guarantees`, `enforces`, `concurrency`, and `check_kind` test-directory matching).
+
+## Decision
+
+Adopt closed algebraic report types, end-to-end `known_sids` hygiene, a thin `ChangeReportService` contract facade, and backward-compatible v2 class-contract validation:
+
+- **Closed `StrEnum`s and union ADTs with 100% downstream compatibility**: Define `ChangeOp(StrEnum)`, `ReportFormatKind(StrEnum)`, `NumberingSource(StrEnum)`, and `ReportWarningCode(StrEnum)` (including a 13th code `range_bounds_inverted`) in `arodonata.reports.models`. Keep `WarningCode = Literal[...]` as a flat `Literal` alias (with `"range_bounds_inverted"` added) so `typing.get_args(WarningCode)` and downstream `MMP`/`MMP_v2`/`FPCR_v2` monkey-patches (`OwnedSession.__init__`, `SessionScope.__init__`, `OwnedSession.sid`) remain 100% compatible. Introduce closed dataclass unions `PlacementDecision` and `RangeBounds` dispatched via exhaustive `match` + `typing.assert_never`.
+- **`ChangeReportService` facade & Wave-5 helper split**: Expose a thin `ChangeReportService` facade in `src/arodonata/reports/service.py` (re-exported in `arodonata.reports` and `arodonata`) as the contract anchor for `openspec/contracts/ChangeReportService.yaml` while preserving all module-level functions (`collect_change_report`, `render_change_report`, `build_change_report`, `build_change_report_from_plan`, `apply_session_rule_placement`), `@traced` `__module__`/`__qualname__`, and `ArodonataClient` delegation unchanged. Extract range-bounds / safe-parsing helpers into a private `reports/_collector_range.py` module so `collector.py` stays well below `<= 700 LOC`, while keeping `_renderer_pdf.py` (outside the Wave-5 gate) as a single file.
+- **End-to-end `known_sids` & renderer/collector hardening**: Accept optional keyword-only `known_sids: Sequence[str] | None = None` across collection, placement, `ChangeReportService`, and all 4 renderers (including JSON output sanitization). Transliterate PDF text strictly before XML escaping, drop unsafe `KeepTogether` on multi-item/oversized `FieldDiff` blocks, strip `\r`/`\n` from PDF footers, split Markdown inline tokens before newline flattening using `escape_markdown_code` inside single-line backticks and `\[`/`\]` for Markdown summary lists, and close all collector/diff/placement bugs.
+- **Backward-compatible Contract Schema v2 (`scripts/check_contracts.py`)**: Support optional `public_contracts[].guarantees`, `public_contracts[].enforces` (validating every `INV-*` ID against the contract's `invariants`), optional top-level `concurrency` (`model`, `cancel_cleanup`), and `check_kind` test-location enforcement (`property` in `tests/property/`, `canary` strictly in `tests/property/test_secret_canary.py`), demonstrated in `ChangeReportService.yaml`, `LoginCoordinator.yaml`, and `ApiTransport.yaml`.
+
+## Rejected Alternatives
+
+- **Replacing `WarningCode` with `ReportWarningCode | Literal[...]`**: Breaks `typing.get_args(WarningCode)` assertions in existing tests (`test_change_reports.py:2947`) and downstream consumers inspecting `WarningCode`.
+- **Rewriting `ArodonataClient` or replacing module-level report functions with `ChangeReportService` only**: Risks breaking `test_wave5_domain_engines.py` `@traced` span identity checks and downstream `MMP` monkey-patches on `ChangeReport` / `OwnedSession` / module functions.
+- **Making `guarantees`, `enforces`, and `concurrency` mandatory across all existing contracts**: Causes churn across 8 existing Wave 1/2A contracts; optional fields with exemplar adoption preserve 100% backward compatibility while tightening validation incrementally.
+- **Splitting `_renderer_pdf.py` during Wave 2B**: `_renderer_pdf.py` is excluded from the Wave-5 `<= 700 LOC` gate, and splitting it would inflate diff surface without safety benefit.
+
+## Consequences
+
+- Downstream consumers (`MMP`, `MMP_v2`, `FPCR_v2`) retain full signature, `str`-subclass `OwnedSession.sid`, and `get_args(WarningCode)` compatibility while gaining algebraic safety, complete `known_sids` redaction, and clean PDF/Markdown/range behavior.
+- Enforced by `openspec/contracts/ChangeReportService.yaml` (`INV-REP-001..004`), updated `scripts/check_contracts.py`, `tests/unit/test_check_contracts.py`, `tests/property/test_reports_renderer_invariants.py`, and `tests/property/test_reports_range_oracle.py`.
+
+
+---
+
 ## Part 6: Class Contracts (`openspec/contracts/`)
 
 
@@ -9489,6 +9623,9 @@ boundaries:
 lifecycle:
   states: [initialized, open, closed]
   forbidden_transitions: []
+concurrency:
+  model: keep-alive pooling isolated by PoolKey(host, port, scope, tls_sni_host)
+  cancel_cleanup: closes leased socket on CancelledError and closes all pooled entries on close()
 invariants:
   - id: INV-TRANS-001
     statement: Non-login requests are never resent by ApiTransport or AMgmtClient mutating callers after bytes leave the socket (including 5xx, read timeouts, connection resets, oversized bodies, 3xx redirects, and non-JSON 2xx responses).
@@ -9505,9 +9642,13 @@ invariants:
 public_contracts:
   - method: execute
     forbids: [resending after request_sent=True, following 3xx redirects, silent success on non-empty non-JSON 2xx, leaking SIDs in errors or raw_text]
+    guarantees: [at-most-once wire send after request_sent=True, fail-closed 3xx/PeerAddressPolicy, zero SID leakage]
+    enforces: [INV-TRANS-001, INV-TRANS-002, INV-TRANS-003, INV-TRANS-004]
     fail_mode: raise
   - method: close
     forbids: [leaving pooled sockets open after transport close]
+    guarantees: [releases and closes all pooled sockets idempotently]
+    enforces: [INV-TRANS-004]
     fail_mode: best_effort
 assumptions: [EA-002, EA-T1, EA-T3]
 ```
@@ -9616,6 +9757,67 @@ assumptions: [EA-015, EA-019, EA-022]
 
 ---
 
+### `ChangeReportService.yaml`
+
+```yaml
+component: ChangeReportService
+symbol: arodonata.reports.service.ChangeReportService
+intent: Read-only Check Point session change evidence collection, SmartConsole hierarchical rule placement, dry-run Plan conversion, and multi-format offline rendering facade.
+adr: [ADR-005, ADR-008]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # API and cache I/O strictly through ApiPort and CachePort sub-protocols
+    - arodonata.client             # High-level client sits above reports
+    - arodonata.mcp                # MCP transport adapters sit outside reports domain layer
+    - sqlalchemy                   # No direct ORM/SQL coupling in change reports
+    - aiohttp                      # No direct HTTP client coupling in change reports
+concurrency:
+  model: stateless async facade delegating strictly read-only without CachePort writes
+  cancel_cleanup: no persistent locks, sessions, or sockets held across awaits
+invariants:
+  - id: INV-REP-001
+    statement: HTML, Markdown, JSON, and Landscape A4 PDF renderers escape hostile markup/table delimiters, keep PDF free of XML/KeepTogether LayoutError and multiline footers, and preserve idempotent JSON round-trips without mutating caller ChangeReport instances.
+    check_kind: property
+  - id: INV-REP-002
+    statement: Under EA-025 cross-page descending order, RangeScope early-stop pagination matches a full-scan oracle; non-monotone, equal, and missing-timestamp pages continue full pagination; and inverted range bounds emit range_bounds_inverted rather than silent empty lists.
+    check_kind: property
+  - id: INV-REP-003
+    statement: Exact/token rulebase classification, snapshot diff synthesis, safe bool/int parsing, and truthiness-filtered contextual placement preserve SmartConsole semantics without substring misclassification.
+    check_kind: property
+  - id: INV-REP-004
+    statement: Known and pattern-matched Check Point session identifiers (known_sids) never leak into ChangeReport models, ReportWarning, RawResponse, HTML, Markdown, JSON, PDF, or logs.
+    check_kind: property
+public_contracts:
+  - method: collect
+    forbids: [mutating CachePort rulebase tables, dropping valid sessions on non-monotone pages, misclassifying destination as nat, leaking known_sids]
+    guarantees: [read-only collection, explicit range_bounds_inverted warnings on inverted bounds, end-to-end SID redaction]
+    enforces: [INV-REP-002, INV-REP-003, INV-REP-004]
+    fail_mode: raise
+  - method: render
+    forbids: [network I/O during rendering, unescaped script/link injection, PDF XML corruption or KeepTogether LayoutError, mutating input ChangeReport]
+    guarantees: [offline deterministic HTML/Markdown/JSON/PDF output with escaped delimiters and redacted known_sids]
+    enforces: [INV-REP-001, INV-REP-004]
+    fail_mode: raise
+  - method: build
+    forbids: [performing API calls for unsupported formats, leaking scope or caller known_sids across formats]
+    guarantees: [pre-validates formats and propagates merged known_sids across collect and render]
+    enforces: [INV-REP-001, INV-REP-002, INV-REP-003, INV-REP-004]
+    fail_mode: raise
+  - method: from_plan
+    forbids: [opening Check Point sessions during dry-run conversion, misclassifying rulebase types via substrings]
+    guarantees: [offline Plan-to-ChangeReport synthesis with safe bool parsing and SID redaction]
+    enforces: [INV-REP-003, INV-REP-004]
+    fail_mode: raise
+  - method: apply_placement
+    forbids: [mutating CachePort rulebases, ignoring package/layer context on duplicate UIDs, leaking owned SIDs]
+    guarantees: [closed PlacementDecision numbering with truthiness-filtered locations and SID redaction]
+    enforces: [INV-REP-003, INV-REP-004]
+    fail_mode: best_effort
+assumptions: [EA-009, EA-010, EA-025, EA-S5]
+```
+
+---
+
 ### `GatewayExecutionService.yaml`
 
 ```yaml
@@ -9715,6 +9917,9 @@ lifecycle:
   states: [absent, cached_fresh, active_dedicated, logged_out]
   forbidden_transitions:
     - logged_out -> active_dedicated   # never resurrect an evicted SID
+concurrency:
+  model: per-server LoginGate asyncio.Lock without holding lock across backoff sleeps
+  cancel_cleanup: mid-flight login cancellation leaves no half-registered SID in cache or dedicated map
 invariants:
   - id: INV-LOGIN-001
     statement: Logins against one MDS member are serialized through LoginGate; backoff sleeps never hold the gate.
@@ -9731,9 +9936,13 @@ invariants:
 public_contracts:
   - method: get_readonly_session
     forbids: [stale SID past freshness window, silent fallback to an unpinned server_ip]
+    guarantees: [serializes login per MDS member and redacts all SIDs from logs and errors]
+    enforces: [INV-LOGIN-001, INV-LOGIN-002, INV-LOGIN-003, INV-LOGIN-004]
     fail_mode: raise
   - method: create_dedicated_session
     forbids: [sharing a dedicated SID across principals, caching write SIDs as read-only]
+    guarantees: [returns an isolated dedicated SID or cleans up cleanly on cancellation]
+    enforces: [INV-LOGIN-002, INV-LOGIN-003, INV-LOGIN-004]
     fail_mode: raise
   - method: logout_sid
     forbids: [implicit discard of uncommitted changes]
@@ -10187,4 +10396,13 @@ assumptions: [EA-011, EA-T2]
     note: Trailing empty sections, split section headers (keyed by uid or contiguous from/to split signals), and fragmented objects-dictionary payloads are designed against Check Point R81.x/R82.x rulebase pagination behavior and verified offline by tests/property/test_rulebase_pager_oracle.py; live malformed 2xx non-dict payloads are not injected against shared labs.
   quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
   refs: [REQ-RULE-001, REQ-RULE-019]
+
+- id: EA-025
+  statement: Check Point show-sessions returns published sessions sorted in descending publish-time order across paginated offsets by default (the order parameter only accepts name).
+  status: unverified
+  evidence:
+    none: true
+    note: Bundled schema v1.9..v2.2 confirms show-sessions.order accepts only name in AscEnum while documenting 'By default the results are sorted in the descending order by the session publish time'; cross-page descending ordering is verified offline by tests/property/test_reports_range_oracle.py while live MDSM pagination runs in integration bucket b1.
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-REPORT-001, REQ-REPORT-014, REQ-REPORT-016, REQ-REPORT-017]
 ```

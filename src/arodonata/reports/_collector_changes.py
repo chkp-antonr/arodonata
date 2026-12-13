@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-from datetime import datetime
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from arodonata.core.errors import ServerIdentityError, is_not_found_error, redact_sid, sanitize_mapping
-from arodonata.core.models.common import ApiCallResult, parse_cp_publish_timestamp, to_naive_utc
+from arodonata.core.models.common import ApiCallResult
 from arodonata.reports._collector_diffs import (
     RULE_OBJECT_TYPES,
     _build_object_summary_fields,
@@ -23,16 +22,19 @@ from arodonata.reports._collector_diffs import (
     _synthesize_rule_snapshot_diffs,
     is_bare_uid,
 )
+from arodonata.reports._collector_range import _filter_range_sessions, _parse_bool_flag
 from arodonata.reports.models import (
+    ChangeOp,
     ChangeOperation,
     FieldDiff,
     ObjectChangeEntry,
     OwnedSession,
-    RangeScope,
     ReportWarning,
+    ReportWarningCode,
     RuleChangeEntry,
     SessionChangeReport,
     WarningCode,
+    _normalize_known_sids,
 )
 
 
@@ -47,19 +49,21 @@ class _OwnedSessionContext:
         dom_name: str,
         s_uid: str,
         warnings: list[ReportWarning],
+        known_sids: Sequence[str] = (),
     ) -> None:
         self._mgmt_name = mgmt_name
         self._dom_name = dom_name
         self._s_uid = s_uid
         self._warnings = warnings
-        self.known_sids: list[str] = [owned.sid] if owned is not None else []
+        extra = [owned.sid] if owned is not None else []
+        self.known_sids: list[str] = list(_normalize_known_sids([*known_sids, *extra]))
         self.owned: OwnedSession | None = owned
         self.sid: str | None = owned.sid if owned is not None else None
         self.server_ip: str | None = owned.server_ip if (owned is not None and owned.server_ip) else None
 
         if owned is not None and owned.domain and dom_name and owned.domain.strip().lower() != dom_name.strip().lower():
             self.disable(
-                code="owned_session_not_used",
+                code=ReportWarningCode.OWNED_SESSION_NOT_USED,
                 message=(
                     f"OwnedSession domain {owned.domain!r} does not match target domain {dom_name!r}; "
                     "falling back to shared read-only session."
@@ -70,7 +74,12 @@ class _OwnedSessionContext:
     def active_owned(self) -> OwnedSession | None:
         return self.owned if self.sid is not None else None
 
-    def disable(self, *, message: str, code: WarningCode = "owned_session_error") -> None:
+    def disable(
+        self,
+        *,
+        message: str,
+        code: ReportWarningCode | WarningCode = ReportWarningCode.OWNED_SESSION_ERROR,
+    ) -> None:
         self.owned = None
         self.sid = None
         self.server_ip = None
@@ -80,7 +89,7 @@ class _OwnedSessionContext:
                 mgmt_name=self._mgmt_name,
                 domain=self._dom_name or None,
                 session_uid=self._s_uid,
-                message=message,
+                message=redact_sid(message, known_sids=self.known_sids),
             )
         )
 
@@ -217,8 +226,8 @@ def _parse_change_containers(
 
 def _resolve_raw_change_core(
     raw: dict[str, Any],
-    bucket_op: ChangeOperation,
-) -> tuple[dict[str, Any], dict[str, Any], ChangeOperation, str, str, str]:
+    bucket_op: ChangeOperation | ChangeOp,
+) -> tuple[dict[str, Any], dict[str, Any], ChangeOperation | ChangeOp, str, str, str]:
     """Resolve effective `(core, old_core, op, uid, name, obj_type)` from a raw change item."""
     old_core = raw.get("old-object") if isinstance(raw.get("old-object"), dict) else {}
     if isinstance(raw.get("new-object"), dict):
@@ -229,8 +238,10 @@ def _resolve_raw_change_core(
         core = raw
     assert isinstance(core, dict)
     assert isinstance(old_core, dict)
-    op: ChangeOperation = (
-        "added" if (bucket_op == "modified" and isinstance(raw.get("new-object"), dict) and not old_core) else bucket_op
+    op: ChangeOperation | ChangeOp = (
+        ChangeOp.ADDED
+        if (bucket_op == "modified" and isinstance(raw.get("new-object"), dict) and not old_core)
+        else bucket_op
     )
     uid = str(core.get("uid") or raw.get("uid") or old_core.get("uid") or "")
     name = str(core.get("name") or raw.get("name") or old_core.get("name") or "")
@@ -281,12 +292,37 @@ def _extract_layer_and_package_refs(
     return layer_uid, layer_name, pkg_uid, pkg_name
 
 
+def _redact_field_diffs(diffs: list[FieldDiff], known_sids: Sequence[str]) -> list[FieldDiff]:
+    """Redact any `known_sids` across `FieldDiff` values and item lists."""
+    norm = _normalize_known_sids(known_sids)
+    if not norm:
+        return diffs
+    for fd in diffs:
+        if isinstance(fd.old_value, str):
+            fd.old_value = redact_sid(fd.old_value, known_sids=norm)
+        elif isinstance(fd.old_value, dict):
+            fd.old_value = sanitize_mapping(fd.old_value, known_sids=norm)
+        elif isinstance(fd.old_value, list):
+            fd.old_value = [redact_sid(str(x), known_sids=norm) if isinstance(x, str) else x for x in fd.old_value]
+        if isinstance(fd.new_value, str):
+            fd.new_value = redact_sid(fd.new_value, known_sids=norm)
+        elif isinstance(fd.new_value, dict):
+            fd.new_value = sanitize_mapping(fd.new_value, known_sids=norm)
+        elif isinstance(fd.new_value, list):
+            fd.new_value = [redact_sid(str(x), known_sids=norm) if isinstance(x, str) else x for x in fd.new_value]
+        if fd.added_items:
+            fd.added_items = [redact_sid(x, known_sids=norm) for x in fd.added_items]
+        if fd.removed_items:
+            fd.removed_items = [redact_sid(x, known_sids=norm) for x in fd.removed_items]
+    return diffs
+
+
 def _build_rule_change_entry(
     raw: dict[str, Any],
     core: dict[str, Any],
     old_core: dict[str, Any],
     *,
-    op: ChangeOperation,
+    op: ChangeOperation | ChangeOp,
     uid: str,
     name: str,
     obj_type: str,
@@ -295,12 +331,15 @@ def _build_rule_change_entry(
     known_names: dict[str, str],
     bare_uids_out: set[str],
     fallback_index: int,
+    known_sids: Sequence[str] = (),
 ) -> RuleChangeEntry:
     """Build a single `RuleChangeEntry` from a normalized change item."""
     if op == "modified" and old_core:
         f_diffs.extend(
             _synthesize_rule_snapshot_diffs(old_core, core, existing_diff_fields, known_names, bare_uids_out)
         )
+    norm_sids = _normalize_known_sids(known_sids)
+    _redact_field_diffs(f_diffs, norm_sids)
     rb_type = _rulebase_type_from_obj_type(obj_type)
     layer_uid, layer_name, pkg_uid, pkg_name = _extract_layer_and_package_refs(
         raw, core, old_core, known_names, bare_uids_out
@@ -310,47 +349,59 @@ def _build_rule_change_entry(
     rule_num = str(rule_num_raw) if rule_num_raw is not None else None
     old_rule_num = str(old_num_raw) if old_num_raw is not None else None
     moved = bool(
-        raw.get("moved", False)
+        _parse_bool_flag(raw.get("moved"), default=False)
         or (rule_num and old_rule_num and rule_num != old_rule_num)
-        or any(d.field_name in ("rule-number", "position") for d in f_diffs)
+        or any(d.field_name.strip().lower() in ("rule-number", "position") for d in f_diffs)
     )
-    non_move_diffs = [d for d in f_diffs if d.field_name.lower() not in ("rule-number", "position")]
-    eff_op: ChangeOperation = "moved" if (op == "modified" and moved and not non_move_diffs) else op
+    non_move_diffs = [d for d in f_diffs if d.field_name.strip().lower() not in ("rule-number", "position")]
+    eff_op: ChangeOperation | ChangeOp = ChangeOp.MOVED if (op == "modified" and moved and not non_move_diffs) else op
+
+    def _r(val: str | None) -> str | None:
+        if val is None or not norm_sids:
+            return val
+        return redact_sid(val, known_sids=norm_sids)
+
+    def _r_list(items: list[str]) -> list[str]:
+        if not norm_sids or not items:
+            return items
+        return [redact_sid(x, known_sids=norm_sids) for x in items]
 
     return RuleChangeEntry(
         uid=uid or f"rule:{fallback_index}",
-        name=name,
+        name=_r(name) or "",
         operation=eff_op,
         rulebase_type=rb_type,
         package_uid=pkg_uid,
-        package_name=pkg_name,
+        package_name=_r(pkg_name),
         layer_uid=layer_uid,
-        layer_name=layer_name,
+        layer_name=_r(layer_name) or "",
         section_uid=str(core["section-uid"]) if core.get("section-uid") else None,
-        section_name=str(core["section-name"]) if core.get("section-name") else None,
+        section_name=_r(str(core["section-name"])) if core.get("section-name") else None,
         rule_number=rule_num,
         old_rule_number=old_rule_num,
         moved=moved,
-        enabled=bool(core.get("enabled", True)),
-        action=_extract_ref_str_or_uid(core.get("action"), known_names, bare_uids_out),
+        enabled=_parse_bool_flag(core.get("enabled", True), default=True),
+        action=_r(_extract_ref_str_or_uid(core.get("action"), known_names, bare_uids_out)),
         method=str(core["method"]) if core.get("method") is not None else None,
-        source=_extract_ref_list(core.get("source"), known_names, bare_uids_out),
-        destination=_extract_ref_list(core.get("destination"), known_names, bare_uids_out),
-        service=_extract_ref_list(core.get("service"), known_names, bare_uids_out),
-        source_negate=bool(core.get("source-negate", False)),
-        destination_negate=bool(core.get("destination-negate", False)),
-        service_negate=bool(core.get("service-negate", False)),
-        original_source=_extract_ref_str_or_uid(core.get("original-source"), known_names, bare_uids_out),
-        original_destination=_extract_ref_str_or_uid(core.get("original-destination"), known_names, bare_uids_out),
-        original_service=_extract_ref_str_or_uid(core.get("original-service"), known_names, bare_uids_out),
-        translated_source=_extract_ref_str_or_uid(core.get("translated-source"), known_names, bare_uids_out),
-        translated_destination=_extract_ref_str_or_uid(core.get("translated-destination"), known_names, bare_uids_out),
-        translated_service=_extract_ref_str_or_uid(core.get("translated-service"), known_names, bare_uids_out),
-        track=_extract_track_str(core.get("track"), known_names, bare_uids_out),
-        install_on=_extract_ref_list(core.get("install-on"), known_names, bare_uids_out),
-        comments=str(core.get("comments") or ""),
+        source=_r_list(_extract_ref_list(core.get("source"), known_names, bare_uids_out)),
+        destination=_r_list(_extract_ref_list(core.get("destination"), known_names, bare_uids_out)),
+        service=_r_list(_extract_ref_list(core.get("service"), known_names, bare_uids_out)),
+        source_negate=_parse_bool_flag(core.get("source-negate", False), default=False),
+        destination_negate=_parse_bool_flag(core.get("destination-negate", False), default=False),
+        service_negate=_parse_bool_flag(core.get("service-negate", False), default=False),
+        original_source=_r(_extract_ref_str_or_uid(core.get("original-source"), known_names, bare_uids_out)),
+        original_destination=_r(_extract_ref_str_or_uid(core.get("original-destination"), known_names, bare_uids_out)),
+        original_service=_r(_extract_ref_str_or_uid(core.get("original-service"), known_names, bare_uids_out)),
+        translated_source=_r(_extract_ref_str_or_uid(core.get("translated-source"), known_names, bare_uids_out)),
+        translated_destination=_r(
+            _extract_ref_str_or_uid(core.get("translated-destination"), known_names, bare_uids_out)
+        ),
+        translated_service=_r(_extract_ref_str_or_uid(core.get("translated-service"), known_names, bare_uids_out)),
+        track=_r(_extract_track_str(core.get("track"), known_names, bare_uids_out)),
+        install_on=_r_list(_extract_ref_list(core.get("install-on"), known_names, bare_uids_out)),
+        comments=_r(str(core.get("comments") or "")) or "",
         field_diffs=f_diffs,
-        raw_data=sanitize_mapping(dict(raw)),
+        raw_data=sanitize_mapping(dict(raw), known_sids=norm_sids),
     )
 
 
@@ -359,7 +410,7 @@ def _build_object_change_entry(
     core: dict[str, Any],
     old_core: dict[str, Any],
     *,
-    op: ChangeOperation,
+    op: ChangeOperation | ChangeOp,
     uid: str,
     name: str,
     obj_type: str,
@@ -368,12 +419,15 @@ def _build_object_change_entry(
     known_names: dict[str, str],
     bare_uids_out: set[str],
     fallback_index: int,
+    known_sids: Sequence[str] = (),
 ) -> ObjectChangeEntry:
     """Build a single `ObjectChangeEntry` from a normalized change item."""
     if op == "modified" and old_core:
         f_diffs.extend(
             _synthesize_object_snapshot_diffs(old_core, core, existing_diff_fields, known_names, bare_uids_out)
         )
+    norm_sids = _normalize_known_sids(known_sids)
+    _redact_field_diffs(f_diffs, norm_sids)
     members = _extract_ref_list(core.get("members"), known_names, bare_uids_out)
     nat_settings = core.get("nat-settings") or core.get("nat_settings")
     if isinstance(nat_settings, dict):
@@ -381,16 +435,20 @@ def _build_object_change_entry(
             if nk in nat_settings:
                 _extract_ref_str_or_uid(nat_settings[nk], known_names, bare_uids_out)
 
-    summary_fields = _build_object_summary_fields(core, members)
+    summary_fields = sanitize_mapping(_build_object_summary_fields(core, members), known_sids=norm_sids)
+    summary_text = _format_object_summary_from_fields(summary_fields)
+    if norm_sids:
+        summary_text = redact_sid(summary_text, known_sids=norm_sids)
+        name = redact_sid(name, known_sids=norm_sids)
     return ObjectChangeEntry(
         uid=uid or f"obj:{fallback_index}",
         name=name,
         object_type=obj_type,
         operation=op,
-        summary=_format_object_summary_from_fields(summary_fields),
+        summary=summary_text,
         summary_fields=summary_fields,
         field_diffs=f_diffs,
-        raw_data=sanitize_mapping(dict(raw)),
+        raw_data=sanitize_mapping(dict(raw), known_sids=norm_sids),
     )
 
 
@@ -401,6 +459,7 @@ def _parse_rule_and_object_changes(
     *,
     session_user_name: str = "",
     include_system_objects: bool = False,
+    known_sids: Sequence[str] = (),
 ) -> tuple[list[RuleChangeEntry], list[ObjectChangeEntry], int]:
     """Parse `RuleChangeEntry` and `ObjectChangeEntry` models from `show-changes` operation buckets."""
     _collect_known_names_from_operations(ops_list, known_names)
@@ -409,19 +468,19 @@ def _parse_rule_and_object_changes(
     objects: list[ObjectChangeEntry] = []
     filtered_system_count = 0
 
-    bucket_specs: list[tuple[str, ChangeOperation, bool]] = [
-        ("added-rules", "added", True),
-        ("added_rules", "added", True),
-        ("modified-rules", "modified", True),
-        ("modified_rules", "modified", True),
-        ("deleted-rules", "deleted", True),
-        ("deleted_rules", "deleted", True),
-        ("added-objects", "added", False),
-        ("added_objects", "added", False),
-        ("modified-objects", "modified", False),
-        ("modified_objects", "modified", False),
-        ("deleted-objects", "deleted", False),
-        ("deleted_objects", "deleted", False),
+    bucket_specs: list[tuple[str, ChangeOperation | ChangeOp, bool]] = [
+        ("added-rules", ChangeOp.ADDED, True),
+        ("added_rules", ChangeOp.ADDED, True),
+        ("modified-rules", ChangeOp.MODIFIED, True),
+        ("modified_rules", ChangeOp.MODIFIED, True),
+        ("deleted-rules", ChangeOp.DELETED, True),
+        ("deleted_rules", ChangeOp.DELETED, True),
+        ("added-objects", ChangeOp.ADDED, False),
+        ("added_objects", ChangeOp.ADDED, False),
+        ("modified-objects", ChangeOp.MODIFIED, False),
+        ("modified_objects", ChangeOp.MODIFIED, False),
+        ("deleted-objects", ChangeOp.DELETED, False),
+        ("deleted_objects", ChangeOp.DELETED, False),
     ]
 
     for ops in ops_list:
@@ -459,6 +518,7 @@ def _parse_rule_and_object_changes(
                             known_names=known_names,
                             bare_uids_out=bare_uids_out,
                             fallback_index=len(rules) + 1,
+                            known_sids=known_sids,
                         )
                     )
                 else:
@@ -476,6 +536,7 @@ def _parse_rule_and_object_changes(
                             known_names=known_names,
                             bare_uids_out=bare_uids_out,
                             fallback_index=len(objects) + 1,
+                            known_sids=known_sids,
                         )
                     )
 
@@ -540,39 +601,11 @@ def _replace_resolved_uids_in_session(
             fd.removed_items = _sub_list(fd.removed_items)
 
 
-def _filter_range_sessions(
-    sessions: list[dict[str, Any]],
-    scope: RangeScope,
-) -> list[dict[str, Any]]:
-    """Filter `show-sessions` objects by exact UTC publish timestamp and optional `from_session` / `to_session`."""
-    with_ts: list[tuple[datetime | None, int, dict[str, Any]]] = []
-    for idx, s in enumerate(sessions):
-        pub_dt = parse_cp_publish_timestamp(s.get("publish-time") or s.get("last-modify-time"))
-        with_ts.append((pub_dt, idx, s))
-
-    uid_to_dt: dict[str, datetime] = {str(s.get("uid")): dt for dt, _, s in with_ts if dt is not None and s.get("uid")}
-    from_bound_dt = to_naive_utc(scope.from_date)
-    to_bound_dt = to_naive_utc(scope.to_date)
-
-    # Fail closed if a requested session bound is missing or lacks a parseable timestamp.
-    if scope.from_session and scope.from_session not in uid_to_dt:
-        return []
-    if scope.to_session and scope.to_session not in uid_to_dt:
-        return []
-
-    if scope.from_session:
-        s_dt = uid_to_dt[scope.from_session]
-        from_bound_dt = max(from_bound_dt, s_dt) if from_bound_dt is not None else s_dt
-    if scope.to_session:
-        s_dt = uid_to_dt[scope.to_session]
-        to_bound_dt = min(to_bound_dt, s_dt) if to_bound_dt is not None else s_dt
-
-    filtered: list[dict[str, Any]] = []
-    for pub_dt, _idx, s in with_ts:
-        if from_bound_dt is not None and (pub_dt is None or pub_dt < from_bound_dt):
-            continue
-        if to_bound_dt is not None and (pub_dt is None or pub_dt > to_bound_dt):
-            continue
-        filtered.append(s)
-
-    return filtered
+__all__ = [
+    "_OwnedSessionContext",
+    "_extract_session_user_from_changes",
+    "_filter_range_sessions",
+    "_parse_change_containers",
+    "_parse_rule_and_object_changes",
+    "_replace_resolved_uids_in_session",
+]

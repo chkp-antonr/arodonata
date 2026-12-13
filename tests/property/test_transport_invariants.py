@@ -219,6 +219,10 @@ def test_transport_no_resend_redirects_and_sid_hygiene_property(
             for cmd, fault in steps:
                 current_fault = fault
                 connect_refused = fault == "connect_refused"
+                if connect_refused:
+                    # Expire any idle keep-alive entry in VerifiedConnectionPool (> max_idle_seconds=10.0)
+                    # so connect_refused deterministically reaches _cert_getter -> PreConnectFailure.
+                    now_box[0] += 11.0
                 before_calls = sender_invocations
 
                 if fault == "cancelled":

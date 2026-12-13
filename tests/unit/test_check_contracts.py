@@ -26,6 +26,7 @@ def _write_fixture_repo(
     source_code: str | None = None,
     contract_overrides: dict[str, Any] | None = None,
     test_code: str | None = None,
+    test_rel_path: str = "tests/unit/test_sample.py",
     adr_status: str = "Accepted",
     assumptions: list[dict[str, Any]] | None = None,
 ) -> None:
@@ -72,7 +73,7 @@ def _write_fixture_repo(
     contract_file.parent.mkdir(parents=True, exist_ok=True)
     contract_file.write_text(yaml.safe_dump(contract, sort_keys=False), encoding="utf-8")
 
-    test_file = root / "tests" / "unit" / "test_sample.py"
+    test_file = root / test_rel_path
     test_file.parent.mkdir(parents=True, exist_ok=True)
     test_file.write_text(
         test_code
@@ -194,3 +195,112 @@ def test_assumption_and_adr_references_must_resolve(tmp_path: Path) -> None:
     _write_fixture_repo(tmp_path, contract_overrides={"adr": ["ADR-099"]})
     findings_adr = _MOD.run_checks(tmp_path)
     assert any("SampleService.yaml" in f and "ADR-099" in f for f in findings_adr)
+
+
+@pytest.mark.spec("SCN-ITEST-049-1")
+def test_contract_schema_v2_guarantees_enforces_and_concurrency(tmp_path: Path) -> None:
+    """SCN-ITEST-049-1: optional v2 fields (guarantees, enforces, concurrency) validate cleanly."""
+    _write_fixture_repo(
+        tmp_path,
+        contract_overrides={
+            "concurrency": {
+                "model": "stateless async facade",
+                "cancel_cleanup": "releases transient buffers cleanly",
+            },
+            "public_contracts": [
+                {
+                    "method": "run",
+                    "forbids": ["silent drop"],
+                    "guarantees": ["always returns or raises explicitly"],
+                    "enforces": ["INV-SAMPLE-001"],
+                    "fail_mode": "raise",
+                }
+            ],
+        },
+    )
+    assert _MOD.run_checks(tmp_path) == []
+
+    # Undeclared invariant in enforces must fail
+    _write_fixture_repo(
+        tmp_path,
+        contract_overrides={
+            "public_contracts": [
+                {
+                    "method": "run",
+                    "forbids": ["silent drop"],
+                    "enforces": ["INV-SAMPLE-999"],
+                    "fail_mode": "raise",
+                }
+            ],
+        },
+    )
+    findings_enforces = _MOD.run_checks(tmp_path)
+    assert any("enforces" in f and "INV-SAMPLE-999" in f for f in findings_enforces)
+
+    # Malformed guarantees and concurrency must fail
+    _write_fixture_repo(
+        tmp_path,
+        contract_overrides={
+            "concurrency": {"model": "", "extra_key": "bad"},
+            "public_contracts": [
+                {
+                    "method": "run",
+                    "forbids": ["silent drop"],
+                    "guarantees": [],
+                    "fail_mode": "raise",
+                }
+            ],
+        },
+    )
+    findings_bad = _MOD.run_checks(tmp_path)
+    assert any("concurrency.model" in f for f in findings_bad)
+    assert any("concurrency.cancel_cleanup" in f for f in findings_bad)
+    assert any("unknown 'concurrency' key" in f for f in findings_bad)
+    assert any("guarantees" in f for f in findings_bad)
+
+
+@pytest.mark.spec("SCN-ITEST-049-2")
+def test_contract_schema_v2_check_kind_location_enforcement(tmp_path: Path) -> None:
+    """SCN-ITEST-049-2: property invariants require tests/property/ and canary invariants require test_secret_canary.py."""
+    # check_kind=property marked only in tests/unit/ must fail
+    _write_fixture_repo(
+        tmp_path,
+        contract_overrides={
+            "invariants": [{"id": "INV-SAMPLE-001", "statement": "Must hold.", "check_kind": "property"}],
+        },
+        test_rel_path="tests/unit/test_sample.py",
+    )
+    findings_prop = _MOD.run_checks(tmp_path)
+    assert any("INV-SAMPLE-001" in f and "tests/property/" in f for f in findings_prop)
+
+    # Moving marker to tests/property/ passes
+    _write_fixture_repo(
+        tmp_path,
+        contract_overrides={
+            "invariants": [{"id": "INV-SAMPLE-001", "statement": "Must hold.", "check_kind": "property"}],
+        },
+        test_rel_path="tests/property/test_sample_prop.py",
+    )
+    assert _MOD.run_checks(tmp_path) == []
+
+    # check_kind=canary marked in tests/property/test_other.py (not test_secret_canary.py) must fail
+    (tmp_path / "tests" / "property" / "test_sample_prop.py").unlink()
+    _write_fixture_repo(
+        tmp_path,
+        contract_overrides={
+            "invariants": [{"id": "INV-SAMPLE-001", "statement": "Must hold.", "check_kind": "canary"}],
+        },
+        test_rel_path="tests/property/test_other.py",
+    )
+    findings_canary = _MOD.run_checks(tmp_path)
+    assert any("INV-SAMPLE-001" in f and "tests/property/test_secret_canary.py" in f for f in findings_canary)
+
+    # Marking in tests/property/test_secret_canary.py passes
+    _write_fixture_repo(
+        tmp_path,
+        contract_overrides={
+            "invariants": [{"id": "INV-SAMPLE-001", "statement": "Must hold.", "check_kind": "canary"}],
+        },
+        test_rel_path="tests/property/test_secret_canary.py",
+    )
+    assert _MOD.run_checks(tmp_path) == []

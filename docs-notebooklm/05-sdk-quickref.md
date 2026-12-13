@@ -401,7 +401,7 @@ last_modify_time: datetime | None = None
 locks: int = 0
 changes_count: int = 0
 numbering_basis: str = 'Numbering from cached rulebase snapshot'
-numbering_source: Literal['owned_session', 'live_published', 'cache', 'unnumbered', 'not_applicable'] = 'cache'
+numbering_source: NumberingSource | Literal['owned_session', 'live_published', 'cache', 'unnumbered', 'not_applicable'] = NumberingSource.CACHE
 rule_changes: list[RuleChangeEntry] = []
 object_changes: list[ObjectChangeEntry] = []
 resolved_names: dict[str, str] = {}
@@ -430,10 +430,10 @@ RenderOptions.include_warnings: bool = True
 RenderOptions.include_system_objects: bool = False
 
 # Report Functions
-async def collect_change_report(api: ApiPort, cache: _ReportCachePort, scopes: Sequence[ReportScope | dict[str, Any]], *, options: RenderOptions | None = None, max_uid_lookups: int = MAX_UID_LOOKUPS, now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None) -> ChangeReport
+async def collect_change_report(api: ApiPort, cache: _ReportCachePort, scopes: Sequence[ReportScope | dict[str, Any]], *, options: RenderOptions | None = None, max_uid_lookups: int = MAX_UID_LOOKUPS, now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None, known_sids: Sequence[str] | None = None) -> ChangeReport
 def build_change_report_from_plan(plan: Plan, *, title: str | None = None, header_fields: Mapping[str, str] | None = None, include_unchanged: bool = False) -> ChangeReport
-async def build_change_report(api: ApiPort, cache: _ReportCachePort, scopes: Sequence[ReportScope | dict[str, Any]], *, formats: Sequence[str] = ('html', 'markdown', 'json'), options: RenderOptions | None = None, max_uid_lookups: int = MAX_UID_LOOKUPS, now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None) -> RenderedReportBundle
-def render_change_report(report: ChangeReport, *, formats: Sequence[str] = ('html', 'markdown', 'json'), options: RenderOptions | None = None) -> RenderedReportBundle
+async def build_change_report(api: ApiPort, cache: _ReportCachePort, scopes: Sequence[ReportScope | dict[str, Any]], *, formats: Sequence[str] = ('html', 'markdown', 'json'), options: RenderOptions | None = None, max_uid_lookups: int = MAX_UID_LOOKUPS, now_fn: Callable[[], datetime] = utc_now, refresh_rulebase_fn: Callable[[str, str], Awaitable[Any]] | None = None, known_sids: Sequence[str] | None = None) -> RenderedReportBundle
+def render_change_report(report: ChangeReport, *, formats: Sequence[str] = ('html', 'markdown', 'json'), options: RenderOptions | None = None, known_sids: Sequence[str] | None = None) -> RenderedReportBundle
 ```
 
 ## 8. `arodonata.testing` Replay & Mock Helpers

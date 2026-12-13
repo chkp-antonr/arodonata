@@ -1,0 +1,28 @@
+# ADR-008: Change Reports Hardening, Algebraic Types, `known_sids` Hygiene, and Contract Schema v2
+
+**Status:** Accepted · **Date:** 2026-12-13 · **Related:** REQ-REPORT-015, REQ-REPORT-016, REQ-REPORT-017, REQ-ITEST-049, EA-009, EA-010, EA-025, EA-S5, ADR-005
+
+## Context
+
+Audit of `src/arodonata/reports/` uncovered unconstrained literal strings (`ChangeOperation`, `ReportFormat`, `WarningCode`, `numbering_source`) and implicit state unions in `placement.py` and `collector.py`, post-escape ReportLab XML transliteration corrupting markup (`_renderer_pdf.py`), unbounded `KeepTogether` wrapping (`LayoutError` on large single diffs), unstripped newlines in PDF footers, Markdown inline-code `|`/`&` escaping mismatches and unescaped `[`/`]` in object summaries, `"nat" in low` substring misclassification (e.g. `"destination"`) in both `_collector_diffs.py` and `plan_report.py`, non-monotone `RangeScope` early-stop pagination checks, silent empty returns on inverted session/date bounds, unsafe `bool("false")` coercion and unguarded `int(locks)` parsing, uncontextualized `placement.py` rule location selection, incomplete `known_sids` propagation across scope sessions and renderers, and tight Wave-5 `<= 700 LOC` headroom in `collector.py` (678 LOC). Additionally, `scripts/check_contracts.py` lacked v2 verification fields (`guarantees`, `enforces`, `concurrency`, and `check_kind` test-directory matching).
+
+## Decision
+
+Adopt closed algebraic report types, end-to-end `known_sids` hygiene, a thin `ChangeReportService` contract facade, and backward-compatible v2 class-contract validation:
+
+- **Closed `StrEnum`s and union ADTs with 100% downstream compatibility**: Define `ChangeOp(StrEnum)`, `ReportFormatKind(StrEnum)`, `NumberingSource(StrEnum)`, and `ReportWarningCode(StrEnum)` (including a 13th code `range_bounds_inverted`) in `arodonata.reports.models`. Keep `WarningCode = Literal[...]` as a flat `Literal` alias (with `"range_bounds_inverted"` added) so `typing.get_args(WarningCode)` and downstream `MMP`/`MMP_v2`/`FPCR_v2` monkey-patches (`OwnedSession.__init__`, `SessionScope.__init__`, `OwnedSession.sid`) remain 100% compatible. Introduce closed dataclass unions `PlacementDecision` and `RangeBounds` dispatched via exhaustive `match` + `typing.assert_never`.
+- **`ChangeReportService` facade & Wave-5 helper split**: Expose a thin `ChangeReportService` facade in `src/arodonata/reports/service.py` (re-exported in `arodonata.reports` and `arodonata`) as the contract anchor for `openspec/contracts/ChangeReportService.yaml` while preserving all module-level functions (`collect_change_report`, `render_change_report`, `build_change_report`, `build_change_report_from_plan`, `apply_session_rule_placement`), `@traced` `__module__`/`__qualname__`, and `ArodonataClient` delegation unchanged. Extract range-bounds / safe-parsing helpers into a private `reports/_collector_range.py` module so `collector.py` stays well below `<= 700 LOC`, while keeping `_renderer_pdf.py` (outside the Wave-5 gate) as a single file.
+- **End-to-end `known_sids` & renderer/collector hardening**: Accept optional keyword-only `known_sids: Sequence[str] | None = None` across collection, placement, `ChangeReportService`, and all 4 renderers (including JSON output sanitization). Transliterate PDF text strictly before XML escaping, drop unsafe `KeepTogether` on multi-item/oversized `FieldDiff` blocks, strip `\r`/`\n` from PDF footers, split Markdown inline tokens before newline flattening using `escape_markdown_code` inside single-line backticks and `\[`/`\]` for Markdown summary lists, and close all collector/diff/placement bugs.
+- **Backward-compatible Contract Schema v2 (`scripts/check_contracts.py`)**: Support optional `public_contracts[].guarantees`, `public_contracts[].enforces` (validating every `INV-*` ID against the contract's `invariants`), optional top-level `concurrency` (`model`, `cancel_cleanup`), and `check_kind` test-location enforcement (`property` in `tests/property/`, `canary` strictly in `tests/property/test_secret_canary.py`), demonstrated in `ChangeReportService.yaml`, `LoginCoordinator.yaml`, and `ApiTransport.yaml`.
+
+## Rejected Alternatives
+
+- **Replacing `WarningCode` with `ReportWarningCode | Literal[...]`**: Breaks `typing.get_args(WarningCode)` assertions in existing tests (`test_change_reports.py:2947`) and downstream consumers inspecting `WarningCode`.
+- **Rewriting `ArodonataClient` or replacing module-level report functions with `ChangeReportService` only**: Risks breaking `test_wave5_domain_engines.py` `@traced` span identity checks and downstream `MMP` monkey-patches on `ChangeReport` / `OwnedSession` / module functions.
+- **Making `guarantees`, `enforces`, and `concurrency` mandatory across all existing contracts**: Causes churn across 8 existing Wave 1/2A contracts; optional fields with exemplar adoption preserve 100% backward compatibility while tightening validation incrementally.
+- **Splitting `_renderer_pdf.py` during Wave 2B**: `_renderer_pdf.py` is excluded from the Wave-5 `<= 700 LOC` gate, and splitting it would inflate diff surface without safety benefit.
+
+## Consequences
+
+- Downstream consumers (`MMP`, `MMP_v2`, `FPCR_v2`) retain full signature, `str`-subclass `OwnedSession.sid`, and `get_args(WarningCode)` compatibility while gaining algebraic safety, complete `known_sids` redaction, and clean PDF/Markdown/range behavior.
+- Enforced by `openspec/contracts/ChangeReportService.yaml` (`INV-REP-001..004`), updated `scripts/check_contracts.py`, `tests/unit/test_check_contracts.py`, `tests/property/test_reports_renderer_invariants.py`, and `tests/property/test_reports_range_oracle.py`.

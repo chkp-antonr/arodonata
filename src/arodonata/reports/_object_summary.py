@@ -172,6 +172,7 @@ def render_object_details_with_diffs(
     render_scalar: Callable[[Any, FieldDiff | None], str],
     render_list: Callable[[list[str], FieldDiff | None], str],
     esc: Callable[[Any], str],
+    list_brackets: tuple[str, str] = ("[", "]"),
 ) -> str:
     """Render an object's canonical summary fields + extra field diffs for HTML/Markdown cells."""
     diffs_by_name: dict[str, FieldDiff] = (
@@ -223,6 +224,7 @@ def render_object_details_with_diffs(
         if k in sfields or k in diffs_by_name:
             parts.append(f"{esc(k)}={_scalar_val(k)}")
 
+    open_b, close_b = list_brackets
     for list_k in ("url-list", "members"):
         if list_k in sfields or list_k in diffs_by_name:
             ldiff = diffs_by_name.get(list_k)
@@ -232,7 +234,7 @@ def render_object_details_with_diffs(
                 if (ldiff is not None and isinstance(ldiff.new_value, list))
                 else ([str(x) for x in raw_l] if isinstance(raw_l, list) else [])
             )
-            parts.append(f"{list_k}=[{render_list(curr_l, ldiff)}]")
+            parts.append(f"{list_k}={open_b}{render_list(curr_l, ldiff)}{close_b}")
             rendered_fields.add(list_k)
 
     for text_k in ("description", "comments"):
@@ -249,7 +251,7 @@ def render_object_details_with_diffs(
         rendered_fields.add(low_f)
         if low_f in ("members", "groups", "tags", "url-list") or d.added_items or d.removed_items:
             curr_l = [str(x) for x in d.new_value] if isinstance(d.new_value, list) else []
-            parts.append(f"{esc(d.field_name)}=[{render_list(curr_l, d)}]")
+            parts.append(f"{esc(d.field_name)}={open_b}{render_list(curr_l, d)}{close_b}")
         else:
             parts.append(f"{esc(d.field_name)}={render_scalar(d.new_value, d)}")
 
