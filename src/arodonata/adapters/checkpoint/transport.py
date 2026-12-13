@@ -34,6 +34,11 @@ from arodonata.adapters.checkpoint.connector import (
     extract_peer_der_cert,
     verify_transport_peer_certificate,
 )
+from arodonata.adapters.checkpoint.peer_policy import (
+    PeerAddressPolicy,
+    is_normalized_ip_literal,
+    resolve_peer_address_policy,
+)
 from arodonata.adapters.checkpoint.tls import TrustPolicy, format_host_attr_for_url
 from arodonata.core.config import ArodonataSettings
 from arodonata.core.errors import (
@@ -44,7 +49,7 @@ from arodonata.core.errors import (
     redact_sid,
 )
 from arodonata.core.models.common import ApiCallResult
-from arodonata.core.primitives import validate_command_name
+from arodonata.core.primitives import canonicalize_host, validate_command_name
 from arodonata.core.telemetry import span_attrs, traced
 
 
@@ -148,13 +153,25 @@ class ApiTransport:
         settings: ArodonataSettings | None = None,
         *,
         trust_policy: TrustPolicy | None = None,
+        peer_address_policy: PeerAddressPolicy | None = None,
         connection_pool: VerifiedConnectionPool | None = None,
         peer_cert_getter: Callable[[str, int], bytes | Awaitable[bytes | None] | None] | None = None,
         request_sender: RequestSenderProtocol | None = None,
     ) -> None:
         self._settings = settings or ArodonataSettings()
         self._max_response_bytes = max(1024, int(getattr(self._settings, "max_response_bytes", 67_108_864)))
-        self._trust_policy = trust_policy or TrustPolicy.from_settings(self._settings)
+        if trust_policy is not None:
+            self._peer_address_policy = resolve_peer_address_policy(
+                trust_policy.peer_address_policy,
+                peer_address_policy,
+            )
+            self._trust_policy = trust_policy
+        else:
+            self._peer_address_policy = resolve_peer_address_policy(peer_address_policy)
+            self._trust_policy = TrustPolicy.from_settings(
+                self._settings,
+                peer_address_policy=self._peer_address_policy,
+            )
         self._pool = connection_pool or VerifiedConnectionPool(
             max_idle_seconds=KEEPALIVE_IDLE_LIMIT_SECONDS,
         )
@@ -179,6 +196,11 @@ class ApiTransport:
         return self._trust_policy
 
     @property
+    def peer_address_policy(self) -> PeerAddressPolicy | None:
+        """Active `PeerAddressPolicy`, if configured."""
+        return self._peer_address_policy
+
+    @property
     def connection_pool(self) -> VerifiedConnectionPool:
         """Active `VerifiedConnectionPool`."""
         return self._pool
@@ -188,6 +210,7 @@ class ApiTransport:
             self._connector = FingerprintTCPConnector(
                 trust_policy=self._trust_policy,
                 connection_pool=self._pool,
+                peer_address_policy=self._peer_address_policy,
             )
             self._session = aiohttp.ClientSession(connector=self._connector, trust_env=False)
         return self._session
@@ -284,12 +307,37 @@ class ApiTransport:
     ) -> ApiCallResult:
         """Execute request through the injected `request_sender` while enforcing all pool/TLS/timeout rules."""
         assert self._request_sender is not None
+        sni_host = self._resolve_sni_host(host, tls_identity_host)
+        if self._peer_address_policy is not None:
+            logical_host = tls_identity_host or host
+            pinned = self._peer_address_policy.check_hostname_pin_requirement(
+                host,
+                port=port,
+                known_sids=known_sids,
+            )
+            if pinned is not None:
+                for cand_ip in pinned:
+                    self._peer_address_policy.validate_peer_ip(
+                        cand_ip,
+                        host=logical_host,
+                        port=port,
+                        known_sids=known_sids,
+                    )
+            elif is_normalized_ip_literal(host):
+                self._peer_address_policy.validate_peer_ip(
+                    host,
+                    host=logical_host,
+                    port=port,
+                    known_sids=known_sids,
+                )
+
         pooled_entry = self._pool.acquire_for_command(
             host,
             port,
             command,
             session_scope=session_scope or None,
             force_fresh=force_fresh_connection,
+            tls_sni_host=sni_host or "",
         )
 
         # Step 1: If no pooled connection was reused, perform pre-request TLS verification
@@ -332,12 +380,16 @@ class ApiTransport:
                     request_sent=False,
                     known_sids=known_sids,
                 ) from exc
-            verified_fp = await self._trust_policy.verify_der_async(
-                host,
-                port,
-                der_cert,
-                identity_host=tls_identity_host,
-            )
+            try:
+                verified_fp = await self._trust_policy.verify_der_async(
+                    host,
+                    port,
+                    der_cert,
+                    identity_host=tls_identity_host,
+                )
+            except ServerIdentityError:
+                self._pool.close_host(host, port)
+                raise
 
         # Step 2: Send request and await response WITHOUT any retry after write
         try:
@@ -406,6 +458,7 @@ class ApiTransport:
                 protocol=object(),
                 last_used_at=self._pool._monotonic(),
                 pool_scope=session_scope,
+                tls_sni_host=sni_host or "",
             )
         should_close = force_fresh_connection or raw_resp.headers.get("Connection", "").lower() == "close"
         self._pool.release_after_command(
@@ -413,6 +466,7 @@ class ApiTransport:
             command,
             should_close=should_close,
             session_scope=session_scope,
+            tls_sni_host=sni_host or "",
         )
         return _parse_cp_json_response(raw_resp.status, raw_resp.body, known_sids=known_sids)
 
@@ -537,6 +591,15 @@ class ApiTransport:
             known_sids=known_sids,
         )
 
+    @staticmethod
+    def _resolve_sni_host(host: str, tls_identity_host: str | None) -> str | None:
+        """Return canonical non-IP hostname to transmit in TLS SNI (`server_hostname`), or `None`."""
+        if tls_identity_host and tls_identity_host.strip() and not is_normalized_ip_literal(tls_identity_host):
+            return canonicalize_host(tls_identity_host)
+        if host and host.strip() and not is_normalized_ip_literal(host):
+            return canonicalize_host(host)
+        return None
+
     async def _execute_with_aiohttp(
         self,
         *,
@@ -560,6 +623,7 @@ class ApiTransport:
             sock_connect=connect_timeout,
             sock_read=read_timeout,
         )
+        sni_host = self._resolve_sni_host(host, tls_identity_host)
 
         loop = asyncio.get_running_loop()
         pool_ctx_token: Any = None
@@ -577,15 +641,18 @@ class ApiTransport:
                         tls_identity_host=tls_identity_host,
                         on_connected=_arm_read_deadline,
                         force_fresh=force_fresh_connection,
+                        tls_sni_host=sni_host or "",
                     )
                 )
-                async with session.post(
-                    url,
-                    data=body_bytes,
-                    headers=headers,
-                    timeout=client_timeout,
-                    allow_redirects=False,
-                ) as response:
+                post_kwargs: dict[str, Any] = {
+                    "data": body_bytes,
+                    "headers": headers,
+                    "timeout": client_timeout,
+                    "allow_redirects": False,
+                }
+                if sni_host is not None:
+                    post_kwargs["server_hostname"] = sni_host
+                async with session.post(url, **post_kwargs) as response:
                     _arm_read_deadline()
                     status_code = response.status
                     if 300 <= status_code < 400:

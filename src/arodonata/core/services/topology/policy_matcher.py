@@ -389,10 +389,19 @@ async def find_affected_gateways(
     min_confidence: float = 0.0,
     include_standby: bool = True,
     include_policy_inferred: bool = True,
+    min_internal_prefix_len: int | None = None,
     cache_mode: CacheMode = "smart",
     cache_ttl: float | None = None,
 ) -> list[AffectedGatewayCandidate]:
     """Locate all policy-enforcing gateways where `sources` and `destinations` resolve to distinct interfaces (`src_interface != dst_interface`), or via explicit installed policy rules when `include_policy_inferred=True`."""
+    if min_internal_prefix_len is not None and (
+        isinstance(min_internal_prefix_len, bool)
+        or not isinstance(min_internal_prefix_len, int)
+        or not (0 <= min_internal_prefix_len <= 32)
+    ):
+        raise ValidationError(
+            f"min_internal_prefix_len must be an integer between 0 and 32 (or None), got {min_internal_prefix_len!r}."
+        )
     src_list = normalize_str_sequence(sources)
     dst_list = normalize_str_sequence(destinations)
     if not src_list:
@@ -464,6 +473,15 @@ async def find_affected_gateways(
         exclusions = await load_enabled_network_exclusions(cache, mgmt_name=mgmt_name, domain_name=domain)
         if exclusions:
             topo_entries = filter_excluded_topology_entries(topo_entries, exclusions)
+        if min_internal_prefix_len is not None:
+            max_internal_span = 1 << (32 - min_internal_prefix_len)
+            topo_entries = [
+                entry
+                for entry in topo_entries
+                if str(entry.topology_zone).lower() != "internal"
+                or entry.ip_version != 4
+                or (entry.ip_last_int - entry.ip_first_int + 1) <= max_internal_span
+            ]
 
     endpoint_object_terms = [
         raw_term

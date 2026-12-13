@@ -31,6 +31,11 @@ else:
 import arlogi
 from pydantic import BaseModel, ConfigDict, Field
 
+from arodonata.adapters.checkpoint.peer_policy import (
+    PeerAddressPolicy,
+    PeerIpValidator,
+    resolve_peer_address_policy,
+)
 from arodonata.core.config import DEFAULT_TLS_KNOWN_HOSTS_PATH, TlsTrustMode, parse_host_port
 from arodonata.core.errors import (
     CertificateMismatchError,
@@ -604,9 +609,15 @@ class TrustPolicy:
         pinned_fingerprints: str | dict[str, str] | None = None,
         default_port: int = 443,
         lab_env: str | None = None,
+        peer_address_policy: PeerAddressPolicy | None = None,
     ) -> None:
         if mode not in ("pinned", "tofu", "lab-memory"):
             raise ConfigurationError(f"Unsupported tls_trust mode: {mode!r}.")
+        if peer_address_policy is not None and not isinstance(peer_address_policy, PeerAddressPolicy):
+            raise ConfigurationError(
+                f"TrustPolicy 'peer_address_policy' must be a PeerAddressPolicy or None, "
+                f"got {type(peer_address_policy).__name__}."
+            )
 
         resolved_lab = lab_env if lab_env is not None else os.environ.get("ARODONATA_LAB", "").strip()
         if mode == "lab-memory" and (not resolved_lab or resolved_lab.lower() in ("0", "false", "no", "off")):
@@ -624,6 +635,7 @@ class TrustPolicy:
             pinned_fingerprints if pinned_fingerprints is not None else os.environ.get("ARODONATA_TLS_FINGERPRINTS", "")
         )
         self._pinned = parse_tls_fingerprints(raw_pins, default_port=default_port)
+        self._peer_address_policy: PeerAddressPolicy | None = peer_address_policy
         self._ssl_context: PolicyBoundSSLContext | None = None
 
     @classmethod
@@ -632,6 +644,7 @@ class TrustPolicy:
         settings: ArodonataSettings,
         *,
         environ: Mapping[str, str] | None = None,
+        peer_address_policy: PeerAddressPolicy | None = None,
     ) -> TrustPolicy:
         """Construct a `TrustPolicy` from `ArodonataSettings`."""
         lab_env = environ.get("ARODONATA_LAB") if environ is not None else None
@@ -641,7 +654,13 @@ class TrustPolicy:
             pinned_fingerprints=settings.tls_fingerprints,
             default_port=settings.mgmt_port,
             lab_env=lab_env,
+            peer_address_policy=peer_address_policy,
         )
+
+    @property
+    def peer_address_policy(self) -> PeerAddressPolicy | None:
+        """Optional `PeerAddressPolicy` enforcing SSRF / peer-IP pinning rules."""
+        return self._peer_address_policy
 
     @property
     def mode(self) -> TlsTrustMode:
@@ -1031,6 +1050,8 @@ def create_verified_ssl_context(trust_policy: TrustPolicy) -> PolicyBoundSSLCont
 
 __all__ = [
     "KnownHostEntry",
+    "PeerAddressPolicy",
+    "PeerIpValidator",
     "PolicyBoundSSLContext",
     "TrustPolicy",
     "TrustStore",
@@ -1040,4 +1061,5 @@ __all__ = [
     "format_host_port",
     "normalize_fingerprint",
     "parse_tls_fingerprints",
+    "resolve_peer_address_policy",
 ]

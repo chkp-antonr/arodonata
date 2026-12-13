@@ -1,0 +1,31 @@
+# Tasks
+
+## 1. Public Peer-Address SSRF Policy and Transport Enforcement
+
+- [x] 1.1 Add `PeerAddressBlockedError(ServerIdentityError)` in `src/arodonata/core/errors.py` and frozen, hashable `PeerAddressPolicy` (`pinned_ips`, `peer_ip_validator`, `require_pinned_hostnames`, `require_pinned_ips`, IPv4-mapped IPv6 and `%scope` normalization) / `PeerIpValidator` / `resolve_peer_address_policy` in `src/arodonata/adapters/checkpoint/tls.py` (with `TrustPolicy.__init__(..., peer_address_policy=None)`); verify unit tests cover malformed `pinned_ips`, deep immutability and hashability, IPv4-mapped/scoped peers (`::ffff:127.0.0.1`, `fe80::1%eth0`), `require_pinned_ips`, validator rejection/exception wrapping, and `CancelledError` pass-through (`@pytest.mark.spec("SCN-TRANS-016-1")`, `@pytest.mark.spec("SCN-TRANS-016-5")`).
+- [x] 1.2 Wire `peer_address_policy` into `FingerprintTCPConnector` (`_resolve_host`, `connect` pooled reuse check, post-connect `peername` check, `use_dns_cache=False`), `VerifiedConnectionPool` (SNI-host pool keying via `tls_sni_host`), `ApiTransport` (`server_hostname` SNI propagation on `aiohttp` and policy enforcement on custom sender), `target_resolver.py`, `LoginCoordinator` (auditing every `except Exception` in `target_resolver.py` and `sessions.py` so `ServerIdentityError` is always re-raised first), `AMgmtClient`, and `ArodonataClient`; verify with unit tests using real local asyncio TLS sockets (including two pinned hostnames sharing one IP) and poisoned `show-domains` / MDS failover CMA IPs (`@pytest.mark.spec("SCN-TRANS-016-2")`, `@pytest.mark.spec("SCN-TRANS-016-3")`, `@pytest.mark.spec("SCN-TRANS-016-4")`, `@pytest.mark.spec("SCN-CLIENT-026-2")`, `@pytest.mark.spec("SCN-CLIENT-026-3")`).
+
+## 2. Public Downstream Re-Exports and Topology Supernet Filter
+
+- [x] 2.1 Officially re-export `ARODONATA_TABLE_NAMES`, `TaskWaiter`, `extract_task_ids`, `TrustPolicy`, `TrustStore`, `PeerAddressPolicy`, `PeerIpValidator`, and `PeerAddressBlockedError` from `src/arodonata/__init__.py` (and `PeerAddressPolicy`/`PeerIpValidator` from `src/arodonata/client/__init__.py` and `src/arodonata/adapters/checkpoint/__init__.py`); verify `__all__` and backward-compatible imports via unit test (`@pytest.mark.spec("SCN-CLIENT-026-1")`).
+- [x] 2.2 Add optional `min_internal_prefix_len: int | None = None` to `find_affected_gateways()` in `src/arodonata/client/topology.py`, `src/arodonata/core/services/topology/service.py`, and `src/arodonata/core/services/topology/policy_matcher.py` (filtering strictly on address span `(ip_last_int - ip_first_int + 1) > (1 << (32 - min_internal_prefix_len))` so both broad CIDRs and broad non-CIDR ranges are caught, preserving external `0.0.0.0/0` and IPv6 entries, and rejecting bool/out-of-range values with `ValidationError`); verify with unit tests (`@pytest.mark.spec("SCN-TOPO-036-1")`, `@pytest.mark.spec("SCN-TOPO-036-2")`).
+
+## 3. Consumer Testing Kit and Port Conformance Suite
+
+- [x] 3.1 Extend `FileReplayApiMock` (`replay_mock.py`, `_replay_dispatch.py`, `_replay_state.py`, `_emulator_models.py`) with `ReplayCallContext`, `CommandOverrideHandler`, `register_command_override()`, `clear_command_overrides()`, `seed_domain_object()`, immutable class-level default `_command_overrides = None`, and clean snapshot/restore/reset isolation; verify with unit tests including a legacy subclass skipping `super().__init__()` (`@pytest.mark.spec("SCN-ITEST-047-2")`, `@pytest.mark.spec("SCN-ITEST-047-3")`, `@pytest.mark.spec("SCN-ITEST-047-4")`).
+- [x] 3.2 Implement `make_replay_client(...)` and `replay_client(...)` in `src/arodonata/testing/kit.py` and re-export from `src/arodonata/testing/__init__.py`; verify across `MDSM_DEFAULT`, `STANDALONE_SMS`, and `MDSM_R82_CHANGES`, including exception cleanup and conflict rejection (`@pytest.mark.spec("SCN-ITEST-047-1")`).
+- [x] 3.3 Implement `SshHostKeyConformanceScenario`, `assert_gateway_transport_port_conformance(...)`, and `assert_ssh_host_key_verifier_conformance(...)` in `src/arodonata/testing/conformance.py` and re-export from `src/arodonata/testing/__init__.py`; verify self-conformance against built-in transports (`CliPortGatewayTransport`, `CpridGatewayTransport`), built-in SSH verifiers (`StrictSshHostKeyVerifier`, `KnownHostsSshVerifier`, `TofuSshHostKeyVerifier`), and negative defective fakes (`@pytest.mark.spec("SCN-ITEST-048-1")`, `@pytest.mark.spec("SCN-ITEST-048-2")`).
+
+## 4. Shared-DB Coexistence Test, ADR-005, and Knowledge Bundles
+
+- [x] 4.1 Add `tests/unit/test_shared_db_coexistence.py` exercising an external file-based SQLite WAL `AsyncEngine` with pre-populated `app_tenants`/`app_jobs` tables, verifying `ARODONATA_TABLE_NAMES` exact parity, untouched foreign tables, WAL preservation, and zero leaked SQLAlchemy `connect` listeners across repeated `ArodonataClient(engine=external_engine)` lifecycles (`@pytest.mark.spec("SCN-CACHE-035-1")`, `@pytest.mark.spec("SCN-CACHE-035-2")`).
+- [x] 4.2 Author `docs/adr/ADR-005-public-downstream-seams-and-testing-kit.md` (`Status: Accepted` with `## Rejected Alternatives`), register it in `docs/adr/README.md`, update relevant user/testing documentation, rebuild `docs-notebooklm/` and synced plugin references via `uv run python docs/scripts/build_notebooklm_docs.py`, and verify `uv run python scripts/check_contracts.py` passes with zero errors.
+
+## 5. Final Verification and Quality Gates
+
+- [x] 5.1 Run full repository quality gates: `uv run ruff check .`, `uv run ruff format --check .`, `npx markdownlint-cli "**/*.md" --ignore node_modules --ignore .venv --fix`, `uv run mypy src`, `uv run pytest`, branch coverage check (`uv run pytest --cov --cov-report=json && uv run python scripts/check_branch_coverage.py --json coverage.json`), `openspec validate --all --strict --no-interactive`, `uv run python scripts/check_spec_traceability.py`, `uv run python scripts/check_external_assumptions.py`, `uv run python scripts/check_contracts.py`, and clean `git diff --exit-code docs-notebooklm plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references`.
+
+## Workflow follow-up
+
+- Run `/openspec-gate pr` after implementation and resolve any confirmed blockers before archiving and opening a PR to `master_v2`.
+- Archive the change via `/opsx:archive` after review requirements are satisfied.

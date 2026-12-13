@@ -128,6 +128,13 @@ await client.publish_staged_session(mgmt, "Domain4", session_uid=staged_uid)
 - **Execution (`script-type="repository"`)**: `run_repository_script(mgmt_name, script_name_or_uid, targets, *, domain=None, args=None, ...)` forwards caller `args` verbatim (`str`) or space-joined (`Sequence[str]`) over a dedicated non-read-only session (without `publish` or `discard`) and Base64-decodes per-target `show-task` results into `RepositoryScriptExecutionOutcome`, mapping missing scripts or insufficient permissions to `RepositoryScriptNotFoundError` / `RepositoryScriptPermissionError`.
 - **Route collection consumer**: `TopologyService.collect_gateway_routes()` consumes this layer when `cprid_script_mode` is `"repository"` or `"auto"`, defaulting to `"inline"` for backward compatibility and providing `check_route_collection_script` / `ensure_route_collection_script`.
 
+### 3.6 Public Downstream Seams: SSRF Guard, Re-Exports & Consumer Testing Kit (`ADR-005`)
+
+- **Native SSRF / Peer-IP Pinning (`PeerAddressPolicy`, `PeerAddressBlockedError`)**: Pass `peer_address_policy=PeerAddressPolicy(peer_ip_validator=..., pinned_ips={...}, require_pinned_hostnames=True)` to `TrustPolicy` or `ArodonataClient`. Enforcement runs pre-connect (`_resolve_host`), on pooled reuse, and post-connect (`peername`) while preserving hostname SNI (`server_hostname`), per-SNI `VerifiedConnectionPool` isolation, `3xx` rejection, and fail-closed `PeerAddressBlockedError(ServerIdentityError)` blocking of poisoned dynamic CMA/failover IPs with zero retries.
+- **Top-Level Downstream Re-Exports**: Import `ARODONATA_TABLE_NAMES`, `TaskWaiter`, `extract_task_ids`, `TrustPolicy`, `TrustStore`, `PeerAddressPolicy`, `PeerIpValidator`, and `PeerAddressBlockedError` directly from `arodonata` instead of `arodonata.adapters.*`.
+- **Static Supernet Filtering**: Pass `min_internal_prefix_len=16` to `client.find_affected_gateways(...)` alongside `source_types=STATIC_TOPOLOGY_SOURCES, include_annotations=False, include_policy_inferred=False` to exclude broad internal IPv4 CIDRs and ranges while keeping external `0.0.0.0/0` intact.
+- **Consumer Testing Kit & Port Conformance (`arodonata.testing`)**: Use `make_replay_client(profile=...)` / `async with replay_client(profile=...) as client:` with `mock.register_command_override(...)` and `mock.seed_domain_object(...)` instead of hand-rolled `ArodonataClientLike` fakes, and validate custom `GatewayTransportPort` / `SshHostKeyVerifier` adapters via `assert_gateway_transport_port_conformance(...)` and `assert_ssh_host_key_verifier_conformance(...)`.
+
 ### 3.6 Unified Gateway Command Execution & Async SSH
 
 `GatewayExecutionService` (`client.collect_gateway_commands`, `client.run_gateway_script`, `client.compile_gateway_command_bundle`) compiles multi-command `GatewayCommandBundle` specs into zero-argument self-detecting bash scripts (`vsenv.sh` + `gexec -x <timeout>` + Base64 inner payloads) and cascades transports cleanly (`ssh` via optional `arodonata[ssh]` `AsyncSshGatewayCliAdapter`, custom `GatewayTransportPort` via `client.set_gateway_transport()`, or Management API `cprid`), with independent SSH/CPRID concurrency semaphores, cross-domain VSX/SMO coalescing, SGM deduplication (`dedupe_sgms=True`), non-SIC/raw SSH target support, and offline `mgmt_cli` bootstrap generation (`build_mgmt_cli_bootstrap_script`, `build_mgmt_cli_cleanup_script`).
@@ -2648,6 +2655,28 @@ For `DomainInfo`, `CPObject`, `CPService`, `Asset`, `GatewayTopologyEntry`, topo
 - **THEN** the typed query and `raw_filters` SHALL be forwarded and enforced consistently with `WriteSession` overlays
 - **AND** passing `query=...` together with any conflicting flat filter argument (such as `mgmt_name`, `domain`, `domains`, `types`, `names`, `uids`, `include_global`, `exclude_global`, `limit`, or `raw_filters`) SHALL raise `ValidationError`
 
+### Requirement: Shared-DB Coexistence with External SQLite WAL Engines and Listener Cleanup
+
+**ID**: REQ-CACHE-035\
+**Intent**: Guarantee that host applications sharing a SQLite WAL `AsyncEngine` with `ArodonataClient(engine=...)` can safely evolve foreign `app_*` tables alongside `ARODONATA_TABLE_NAMES` without schema interference or SQLAlchemy `connect` listener leaks across client lifecycles.\
+**Non-goals**: Managing or migrating host application tables outside `ARODONATA_TABLE_NAMES` (`REQ-CACHE-001`).
+
+When operating on a caller-supplied external SQLite WAL `AsyncEngine` with foreign `app_*` tables, `DatabaseManager.initialize()` SHALL manage strictly the tables in `ARODONATA_TABLE_NAMES`, leave foreign `app_*` tables and WAL mode untouched, and detach every SQLAlchemy `connect` listener it registered upon `close()` without disposing the caller's engine.
+
+#### Scenario: SCN-CACHE-035-1 — External SQLite WAL engine preserves foreign app_* tables and matches ARODONATA_TABLE_NAMES exactly
+
+- **GIVEN** a caller-owned file-based SQLite WAL `AsyncEngine` containing pre-existing foreign tables (`app_tenants`, `app_jobs`) populated with rows
+- **WHEN** `ArodonataClient(engine=external_engine)` initializes, executes cache writes/reads, and closes
+- **THEN** the set of `arodonata_*` tables created in the database SHALL equal `ARODONATA_TABLE_NAMES` exactly
+- **AND** `app_tenants` and `app_jobs` schemas, data rows, and SQLite WAL journal mode SHALL remain completely untouched
+
+#### Scenario: SCN-CACHE-035-2 — Closing ArodonataClient on an external SQLite engine leaves zero leaked SQLAlchemy connect listeners
+
+- **GIVEN** a caller-owned SQLite `AsyncEngine` with a recorded baseline count of SQLAlchemy `connect` event listeners on `external_engine.sync_engine`
+- **WHEN** one or more `ArodonataClient(engine=external_engine)` instances are created, initialized, and closed sequentially
+- **THEN** after every `await client.close()`, the SQLAlchemy `connect` listener count on `external_engine.sync_engine` SHALL return to the exact baseline count
+- **AND** `external_engine` SHALL remain open and usable for subsequent host-application queries
+
 
 ---
 
@@ -3533,6 +3562,32 @@ Top-level `import arodonata` MUST succeed in base installations lacking the opti
 - **GIVEN** `src/arodonata/core/ports/__init__.py`, `openspec/specs/client-and-facade/spec.md`, `openspec/config.yaml`, and `AGENTS.md`
 - **WHEN** hexagonal port inventories and README capability/extra counts are validated
 - **THEN** `GatewayTransportPort` and `SshHostKeyVerifier` SHALL be documented consistently alongside the existing core ports and README extras (`crypto`, `ssh`) and OpenSpec capability count (`14`)
+
+### Requirement: Top-Level Downstream Seam Re-Exports and PeerAddressPolicy Wiring
+
+**ID**: REQ-CLIENT-026\
+**Intent**: Eliminate downstream imports from private `arodonata.adapters.*` modules by exporting frequently needed storage, task-polling, and TLS/SSRF primitives from top-level `arodonata` and wiring `peer_address_policy` cleanly through the client composition root.\
+**Non-goals**: Removing existing imports from `arodonata.adapters.*` or `arodonata.client` (full backward compatibility for editable consumers MUST be preserved).
+
+Top-level `arodonata` (`src/arodonata/__init__.py` and `__all__`) SHALL officially export `ARODONATA_TABLE_NAMES`, `TaskWaiter`, `extract_task_ids`, `TrustPolicy`, `TrustStore`, `PeerAddressPolicy`, `PeerIpValidator`, and `PeerAddressBlockedError`. `ArodonataClient` and `AMgmtClient` SHALL accept keyword-only `peer_address_policy: PeerAddressPolicy | None = None`, inherit `trust_policy.peer_address_policy` when omitted, and reject conflicting policies with `ConfigurationError`.
+
+#### Scenario: SCN-CLIENT-026-1 — Top-level arodonata exports downstream primitives in `__all__` without adapter imports
+
+- **WHEN** a downstream consumer imports `ARODONATA_TABLE_NAMES`, `TaskWaiter`, `extract_task_ids`, `TrustPolicy`, `TrustStore`, `PeerAddressPolicy`, `PeerIpValidator`, and `PeerAddressBlockedError` directly from `arodonata`
+- **THEN** every symbol SHALL resolve to its canonical implementation and appear in `arodonata.__all__`
+- **AND** existing imports from `arodonata.client`, `arodonata.adapters.checkpoint`, and `arodonata.adapters.storage` SHALL remain unchanged and functional
+
+#### Scenario: SCN-CLIENT-026-2 — ArodonataClient propagates peer_address_policy into TrustPolicy, ApiTransport, and LoginCoordinator
+
+- **GIVEN** a `PeerAddressPolicy` passed either directly to `ArodonataClient(peer_address_policy=...)` or embedded in `TrustPolicy(peer_address_policy=...)`
+- **WHEN** `ArodonataClient` constructs its default `AMgmtClient` and `ApiTransport`
+- **THEN** the active `ApiTransport`, `FingerprintTCPConnector`, and `LoginCoordinator` SHALL share that exact `PeerAddressPolicy` instance without requiring callers to construct or inject a custom `ApiTransport`
+
+#### Scenario: SCN-CLIENT-026-3 — ArodonataClient rejects conflicting peer_address_policy between client, trust_policy, and transport
+
+- **GIVEN** two unequal `PeerAddressPolicy` instances `policy_a` and `policy_b`
+- **WHEN** a caller constructs `ArodonataClient(trust_policy=TrustPolicy(..., peer_address_policy=policy_a), peer_address_policy=policy_b)` or passes an explicit `transport` carrying a differing `peer_address_policy`
+- **THEN** `ArodonataClient.__init__()` SHALL raise `ConfigurationError` fail-closed
 
 
 ---
@@ -5835,6 +5890,26 @@ Live route parsing SHALL map Gaia Linux `proto 7` without misclassifying logical
 - **WHEN** topology normalizer and `_unpack_topology_raw_object()` process the payload
 - **THEN** the IPv6 static route and inline IPv6 object bounds SHALL be preserved accurately without being silently dropped
 
+### Requirement: Optional Internal Supernet Prefix-Length Filtering on find_affected_gateways
+
+**ID**: REQ-TOPO-036\
+**Intent**: Allow downstream topology predictors (such as `FPCR_v2`) to suppress overly broad internal IPv4 supernets during `find_affected_gateways()` without shallow-copying private `client._topology_service` or monkey-patching `_cache`.\
+**Non-goals**: Changing default `find_affected_gateways()` behavior when `min_internal_prefix_len` is `None` (`REQ-TOPO-007`) or introducing redundant overlapping boolean flags such as `static_only`.
+
+`ArodonataClient.find_affected_gateways()` and `TopologyService.find_affected_gateways()` SHALL accept an optional keyword-only `min_internal_prefix_len: int | None = None` (`0..32`, rejecting `bool` or out-of-range values with `ValidationError`). When set, internal IPv4 entries broader than `min_internal_prefix_len` SHALL be excluded prior to matching while `external` (`0.0.0.0/0`), non-internal zones, and IPv6 entries SHALL remain preserved.
+
+#### Scenario: SCN-TOPO-036-1 — min_internal_prefix_len filters broad internal IPv4 supernets while preserving external 0.0.0.0/0 and specific internal subnets
+
+- **GIVEN** a gateway with a broad internal IPv4 CIDR (`10.0.0.0/8`), a broad internal IPv4 range (`10.0.0.0-10.255.255.255`), a specific internal IPv4 subnet (`10.20.30.0/24`), and an external default entry (`0.0.0.0/0`, `topology_zone="external"`)
+- **WHEN** a caller invokes `client.find_affected_gateways(..., source_types=STATIC_TOPOLOGY_SOURCES, include_annotations=False, include_policy_inferred=False, min_internal_prefix_len=16)`
+- **THEN** both the `10.0.0.0/8` CIDR and the `10.0.0.0-10.255.255.255` range SHALL be excluded based on address span while `10.20.30.0/24` and `external` `0.0.0.0/0` SHALL remain eligible
+- **AND** calling `find_affected_gateways()` with `min_internal_prefix_len=None` (default) SHALL preserve prior behavior unchanged
+
+#### Scenario: SCN-TOPO-036-2 — Invalid min_internal_prefix_len values fail closed with ValidationError
+
+- **WHEN** a caller passes `min_internal_prefix_len=-1`, `min_internal_prefix_len=33`, or a boolean (`True`/`False`) to `find_affected_gateways()`
+- **THEN** the call SHALL raise `ValidationError` fail-closed before reading or matching topology entries
+
 
 ---
 
@@ -6992,6 +7067,64 @@ Every library model that carries a secret, identified by secret field markers or
 - **GIVEN** a library model with a field flagged by a secret marker or a secret-like field name such as `password`, `token`, or `sid`
 - **WHEN** the model is neither registered as a carrier nor exempted with a reason
 - **THEN** the discovery check SHALL fail naming the model and the field
+
+### Requirement: Consumer Testing Kit with Replay Client Factory and FileReplayApiMock Extension Hooks
+
+**ID**: REQ-ITEST-047\
+**Intent**: Give downstream consumers a three-line factory to instantiate a real `ArodonataClient` over `FileReplayApiMock` and in-memory SQLite with public command-override and object-seeding hooks, eliminating ad-hoc `ArodonataClientLike` fakes and private `_domain_data` mutation in mock subclasses.\
+**Non-goals**: Removing or breaking legacy `FileReplayApiMock` subclasses (such as `CustomDatasetReplayApiMock` that skip `super().__init__()`) or replacing `CheckPointReplayHttpServer` for full HTTPS wire tests.
+
+`arodonata.testing` SHALL export `make_replay_client`, async context manager `replay_client`, and `ReplayCallContext`. `FileReplayApiMock` SHALL provide `register_command_override`, `clear_command_overrides`, and `seed_domain_object` with an immutable `None` class-level default for override storage and clean isolation across `reset()`, `snapshot_state()`, and `restore_state()`.
+
+#### Scenario: SCN-ITEST-047-1 — make_replay_client and replay_client wire a real ArodonataClient over FileReplayApiMock with contract enforcement
+
+- **GIVEN** a selected `ServerProfile` (such as `MDSM_DEFAULT`, `STANDALONE_SMS`, or `MDSM_R82_CHANGES`) and optional `command_overrides`
+- **WHEN** a downstream test opens `async with replay_client(profile=...) as client:` or constructs `make_replay_client(profile=...)`
+- **THEN** the returned object SHALL be a real `ArodonataClient` backed by `FileReplayApiMock` (with `enforce_api_contract=True` by default) and in-memory SQLite
+- **AND** exiting `replay_client(...)` SHALL cleanly close the client and dispose its owned SQLite engine even when an exception occurs inside the block
+- **AND** passing both an explicit `mock` and conflicting `profile` or `enforce_api_contract` arguments SHALL raise `ValueError` fail-closed
+
+#### Scenario: SCN-ITEST-047-2 — register_command_override intercepts dispatch after contract validation and supports fallthrough
+
+- **GIVEN** a `FileReplayApiMock` with `enforce_api_contract=True` and a handler registered via `register_command_override(command, handler)`
+- **WHEN** `api_call()` executes that command with a valid vs. contract-violating payload
+- **THEN** contract-violating payloads SHALL still be rejected by `ApiContractChecker` before the override runs
+- **AND** valid payloads SHALL invoke `handler(ReplayCallContext(...))`, returning `ApiCallResult` directly, wrapping `Mapping` return values in `cp_ok(...)`, or falling through to built-in emulator dispatch when the handler returns `None`
+
+#### Scenario: SCN-ITEST-047-3 — command_overrides and seeded domain objects isolate cleanly across reset, snapshot_state, and restore_state
+
+- **GIVEN** a `FileReplayApiMock` where tests register command overrides via `register_command_override()` and add objects via `seed_domain_object()`
+- **WHEN** `snapshot_state()`, `restore_state(snapshot)`, `clear_command_overrides()`, or `reset()` is invoked
+- **THEN** `snapshot_state()` and `restore_state()` SHALL capture and restore active command overrides and seeded domain objects accurately
+- **AND** `reset()` SHALL clear runtime command overrides and revert seeded domain objects back to the clean dataset baseline so state never leaks across tests
+
+#### Scenario: SCN-ITEST-047-4 — Legacy FileReplayApiMock subclasses skipping `super().__init__()` remain fully compatible
+
+- **GIVEN** a subclass of `FileReplayApiMock` (like `FPCR_v2`'s `CustomDatasetReplayApiMock`) that skips `super().__init__()` and initializes legacy private attributes manually
+- **WHEN** `api_call()` executes or `register_command_override()` is called on that subclass instance
+- **THEN** class-level defaults (`_command_overrides = None`) SHALL prevent `AttributeError` and avoid sharing mutable override dictionaries across instances
+
+### Requirement: Provider-Supplied Port Conformance Suite for GatewayTransportPort and SshHostKeyVerifier
+
+**ID**: REQ-ITEST-048\
+**Intent**: Provide reusable conformance assertion helpers in `arodonata.testing` so third-party implementations of `GatewayTransportPort` and `SshHostKeyVerifier` verify exact runtime compatibility with `GatewayExecutionService` and fail-closed security contracts.\
+**Non-goals**: Testing proprietary downstream business logic outside the hexagonal port contracts.
+
+`arodonata.testing.conformance` (re-exported from `arodonata.testing`) SHALL provide `assert_gateway_transport_port_conformance(...)`, `assert_ssh_host_key_verifier_conformance(...)`, and `SshHostKeyConformanceScenario` to validate third-party `GatewayTransportPort` and `SshHostKeyVerifier` implementations.
+
+#### Scenario: SCN-ITEST-048-1 — assert_gateway_transport_port_conformance verifies protocol, fail-closed errors, cancellation, identity errors, and GatewayExecutionService integration
+
+- **GIVEN** a `GatewayTransportPort` implementation (built-in `CliPortGatewayTransport`, `CpridGatewayTransport`, or a downstream consumer adapter)
+- **WHEN** `await assert_gateway_transport_port_conformance(factory, ...)` runs
+- **THEN** it SHALL verify `isinstance(..., GatewayTransportPort)`, non-empty `name`, `supports_target()`, valid `GatewayCliResult` fields, fail-closed error handling, unmodified propagation of `asyncio.CancelledError` and `ServerIdentityError`, idempotent `await close()`, and end-to-end execution through `GatewayExecutionService`
+- **AND** defective implementations (such as one that swallows `CancelledError` or returns `success=True` on failure) SHALL fail the conformance check with `AssertionError`
+
+#### Scenario: SCN-ITEST-048-2 — assert_ssh_host_key_verifier_conformance verifies strict and TOFU fail-closed host-key contracts
+
+- **GIVEN** an `SshHostKeyVerifier` implementation (`StrictSshHostKeyVerifier`, `KnownHostsSshVerifier`, `TofuSshHostKeyVerifier`, or a downstream verifier)
+- **WHEN** `assert_ssh_host_key_verifier_conformance(factory, mode="strict" | "tofu")` runs
+- **THEN** it SHALL verify `isinstance(..., SshHostKeyVerifier)`, acceptance of trusted keys (`verify(...) is None`), and fail-closed `ServerIdentityError` rejection on mismatched keys, mismatched key types, and unknown hosts (in `strict` mode) or host-key drift after first contact (in `tofu` mode)
+- **AND** permissive verifiers that silently accept unknown or mismatched keys SHALL fail the conformance check with `AssertionError`
 
 
 ---
@@ -8898,6 +9031,46 @@ Explicit `ARODONATA_TLS_FINGERPRINTS` pins SHALL check unpinned counterpart keys
 - **THEN** `ApiTransport` SHALL close the response/socket and raise `TransportError(phase="post-send", retryable_readonly_read=False)` immediately before reading any body bytes
 - **AND** internal session calls (`server_ip=None`) SHALL reuse retained `PinnedTarget` / single-domain lookup metadata without calling `list_sids()` decryption or `getaddrinfo()` per page
 
+### Requirement: Public Peer-Address SSRF Policy, IP Pinning, and Hostname SNI Preservation
+
+**ID**: REQ-TRANS-016\
+**Intent**: Provide a supported, fail-closed peer-IP validation and hostname-to-IP pinning seam directly inside `ApiTransport`, `FingerprintTCPConnector`, and `LoginCoordinator` so downstream consumers never wrap private transport internals or bypass TLS pinning, `3xx` rejection, keep-alive pooling, or `ADR-001` no-resend invariants.\
+**Non-goals**: Replacing SHA-256 certificate fingerprint verification (`REQ-TRANS-002`) or permitting HTTP proxy connections (`REQ-TRANS-009`).
+
+`arodonata` SHALL expose frozen `PeerAddressPolicy` and `PeerAddressBlockedError(ServerIdentityError)` accepted by `TrustPolicy`, `ApiTransport`, `AMgmtClient`, and `ArodonataClient`. When configured, the policy SHALL validate `pinned_ips` at construction, resolve pinned hostnames without DNS, preserve hostname SNI (`server_hostname`), enforce `peer_ip_validator` pre-connect, on pooled reuse, and post-connect (`peername`), and fail closed with `PeerAddressBlockedError` without retry or failover.
+
+#### Scenario: SCN-TRANS-016-1 — PeerAddressPolicy validates pinned_ips at construction and enforces fail-closed pre-connect peer validation
+
+- **GIVEN** a `PeerAddressPolicy` configured with `pinned_ips` and/or `peer_ip_validator`
+- **WHEN** `PeerAddressPolicy` is constructed with malformed IP literals, string values instead of sequences, empty IP lists, or blank host keys, OR when `ApiTransport` / `FingerprintTCPConnector` resolves a host to a disallowed IP (including IPv4-mapped IPv6 `::ffff:127.0.0.1` or scoped IPv6 `fe80::1%eth0`)
+- **THEN** invalid `pinned_ips` inputs SHALL raise `ConfigurationError` at construction time and valid policies SHALL normalize IPv4-mapped IPv6 / `%scope` forms and remain deeply immutable and hashable
+- **AND** any disallowed peer IP (whether `peer_ip_validator` returns `False` or raises an `Exception`) SHALL raise `PeerAddressBlockedError` (a `ServerIdentityError` subclass) before any TCP socket is opened or any HTTP bytes are transmitted, while `asyncio.CancelledError` SHALL propagate unmodified
+
+#### Scenario: SCN-TRANS-016-2 — Pinned hostnames connect to pinned IPs without DNS lookup while preserving hostname SNI and TrustPolicy verification
+
+- **GIVEN** a `PeerAddressPolicy(pinned_ips={"mds.corp.local": ["10.20.30.40"]}, require_pinned_hostnames=True)` wired into `ArodonataClient`, `AMgmtClient`, or `ApiTransport`
+- **WHEN** a request targets `"mds.corp.local"` (with or without system DNS availability), or two distinct pinned hostnames share the same IP
+- **THEN** target resolution and `FingerprintTCPConnector` SHALL connect strictly to `"10.20.30.40"` without calling system DNS (`getaddrinfo`), pass `server_hostname="mds.corp.local"` for TLS SNI, isolate `VerifiedConnectionPool` reuse per SNI hostname, verify the peer certificate against `TrustPolicy` with `identity_host="mds.corp.local"`, and preserve `3xx` redirect rejection
+- **AND** targeting an unpinned non-IP hostname while `require_pinned_hostnames=True` (or any unpinned IP literal while `require_pinned_ips=True`) SHALL raise `PeerAddressBlockedError` before any DNS lookup or socket connection
+
+#### Scenario: SCN-TRANS-016-3 — Dynamic CMA or failover IP returned by show-domains is blocked fail-closed with zero retries
+
+- **GIVEN** an `AMgmtClient` configured with a `PeerAddressPolicy` whose `peer_ip_validator` rejects loopback and link-local metadata ranges (`127.0.0.1`, `169.254.169.254`)
+- **WHEN** MDS `show-domains` discovery or domain failover returns a CMA `active_ip` of `169.254.169.254` or `127.0.0.1`
+- **THEN** `LoginCoordinator` and `ApiTransport` SHALL reject the target with `PeerAddressBlockedError` before opening a TCP socket and SHALL NOT retry or trigger failover recovery
+
+#### Scenario: SCN-TRANS-016-4 — Post-connect peername check and pooled-socket reuse check enforce defense-in-depth
+
+- **GIVEN** an `ApiTransport` / `FingerprintTCPConnector` with an active `PeerAddressPolicy`
+- **WHEN** a newly established transport reports a `peername` rejected by `peer_ip_validator` (or missing `peername`), OR a previously pooled socket in `VerifiedConnectionPool` is subsequently rejected by a dynamic `peer_ip_validator`
+- **THEN** the connector SHALL close the transport or pooled socket immediately before sending any HTTP request bytes and raise `PeerAddressBlockedError`
+
+#### Scenario: SCN-TRANS-016-5 — Conflicting peer_address_policy configuration fails closed with ConfigurationError
+
+- **GIVEN** a `TrustPolicy` constructed with one `PeerAddressPolicy` instance
+- **WHEN** a caller constructs `ApiTransport`, `AMgmtClient`, or `ArodonataClient` with a different `peer_address_policy` instance (or passes both `transport` and a differing `peer_address_policy`)
+- **THEN** construction SHALL raise `ConfigurationError` fail-closed rather than silently discarding either security policy
+
 
 ---
 
@@ -9033,6 +9206,40 @@ Encapsulate cache read predicates behind frozen Pydantic value objects in `arodo
 - `core` and downstream consumers express complex cache queries without importing SQLAlchemy or storage tables.
 - SQLite parity, security fuzzing, and `WriteSession` overlay pagination are formally verified by Hypothesis differential oracle tests (`INV-CACHE-001..003` in `openspec/contracts/InventoryCacheMixin.yaml`) alongside PostgreSQL dialect compilation unit tests.
 - Rulebase cache queries remain intentionally out of scope for this ADR and will be addressed in a separate change.
+
+
+---
+
+### `ADR-005-public-downstream-seams-and-testing-kit.md`
+
+# ADR-005: Public Downstream Seams and Consumer Testing Kit
+
+**Status:** Accepted · **Date:** 2026-12-13 · **Related:** REQ-TRANS-016, REQ-CLIENT-026, REQ-TOPO-036, REQ-ITEST-047, REQ-ITEST-048, REQ-CACHE-035, ADR-001, ADR-002
+
+## Context
+
+Downstream Check Point automation consumers (`MMP`, `MMP_v2`, and `FPCR_v2`) repeatedly coupled to private `arodonata` internals and hand-rolled test doubles: wrapping internal `ApiTransport` with ad-hoc `httpx` / `open_connection` shims for SSRF IP pinning (losing `VerifiedConnectionPool` reuse, `3xx` redirect rejection, and `ADR-001` no-resend protection), importing operational primitives from `arodonata.adapters.*`, shallow-copying `client._topology_service` to filter broad internal supernets, and authoring `ArodonataClientLike` fakes or `FileReplayApiMock` subclasses that mutate private `_domain_data`.
+
+## Decision
+
+Provide narrow, strictly additive public seams and an official Consumer Testing Kit so downstream consumers never import or patch private `arodonata` internals:
+
+- **Native SSRF / Peer-IP Guard (`PeerAddressPolicy`, `PeerAddressBlockedError(ServerIdentityError)`)**: wired directly into `TrustPolicy`, `ArodonataClient`, `AMgmtClient`, `ApiTransport`, `FingerprintTCPConnector`, `VerifiedConnectionPool` (keyed per SNI host), and `LoginCoordinator` / `target_resolver`. Normalizes IPv4-mapped IPv6 and `%scope` suffixes, resolves `pinned_ips` with zero DNS lookup, preserves hostname SNI (`server_hostname`), enforces pre-connect (`_resolve_host`), pooled-reuse, and post-connect (`peername`) checks, and blocks poisoned dynamic CMA/failover IPs fail-closed with zero retries.
+- **Top-Level Downstream Re-Exports & Topology Supernet Filter**: officially export `ARODONATA_TABLE_NAMES`, `TaskWaiter`, `extract_task_ids`, `TrustPolicy`, `TrustStore`, `PeerAddressPolicy`, `PeerIpValidator`, and `PeerAddressBlockedError` from `arodonata`; add span-based `min_internal_prefix_len: int | None = None` to `find_affected_gateways()`.
+- **Consumer Testing Kit & Port Conformance Suite (`arodonata.testing`)**: export `make_replay_client()`, `replay_client()`, `ReplayCallContext`, `FileReplayApiMock.{register_command_override, clear_command_overrides, seed_domain_object}` (preserving `None` class-level defaults for legacy subclasses and clean isolation across `reset()` / `snapshot_state()` / `restore_state()`), and `arodonata.testing.conformance.{assert_gateway_transport_port_conformance, assert_ssh_host_key_verifier_conformance}`.
+- **Shared-DB Coexistence Verification**: formally lock in external SQLite WAL `AsyncEngine` coexistence (`ARODONATA_TABLE_NAMES` parity, untouched foreign `app_*` tables, zero leaked SQLAlchemy `connect` listeners on `close()`).
+
+## Rejected Alternatives
+
+- **Letting downstream consumers wrap private `ApiTransport` with custom `request_sender` / `httpx` shims**: duplicates TLS probing and connection management in every consumer, silently bypasses `VerifiedConnectionPool`, `max_response_bytes` streaming caps, `3xx` redirect rejection, and `ADR-001` no-resend invariants, and breaks whenever internal transport signatures evolve.
+- **Accepting hand-rolled `ArodonataClientLike` fakes and `_domain_data`-mutating mock subclasses in downstream test suites**: hides schema drift (`ADR-002`), session-isolation bugs, and `ServerProfile` quirks until live lab deployment, while creating brittle coupling to private emulator internals.
+- **Adding a `static_only` boolean shortcut alongside `source_types` / `include_annotations` / `include_policy_inferred`**: introduces overlapping flag combinations and conflict surface when `min_internal_prefix_len` alone closes the sole gap in `find_affected_gateways()`.
+
+## Consequences
+
+- Downstream consumers (starting with `MMP_v2`) can delete custom transport wrappers and `ArodonataClientLike` fakes while staying 100% on public `arodonata` APIs.
+- Existing editable consumers (`MMP`, `FPCR_v2`) remain unaffected because all additions are strictly backward-compatible and `FileReplayApiMock` keeps immutable class-level defaults.
+- Any third-party `GatewayTransportPort` or `SshHostKeyVerifier` adapter can now validate compatibility against `arodonata`'s own conformance suite in CI.
 
 
 ---

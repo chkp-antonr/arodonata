@@ -13,6 +13,7 @@ from ._emulator_lookup import delete_unused_objects
 from ._emulator_models import (
     CMD_TO_ENTITY_ACTION,
     MutationRecord,
+    ReplayCallContext,
     SidBinding,
     WorkSession,
     cp_error,
@@ -268,6 +269,28 @@ def dispatch_api_call(
         violations = checker.check(clean_cmd, req)
         if violations:
             return checker.to_mock_error(violations)
+
+    overrides = mock.__dict__.get("_command_overrides")
+    if overrides and clean_cmd in overrides:
+        ctx = ReplayCallContext(
+            mgmt_name=mgmt_name,
+            command=clean_cmd,
+            payload=copy.deepcopy(req),
+            domain=dom_name,
+            sid=sid,
+            wait_for_task=wait_for_task,
+            mock=mock,
+        )
+        override_out = overrides[clean_cmd](ctx)
+        if override_out is not None:
+            if isinstance(override_out, ApiCallResult):
+                return override_out
+            if isinstance(override_out, Mapping):
+                return cp_ok(dict(override_out))
+            raise TypeError(
+                f"Command override for {clean_cmd!r} must return ApiCallResult, Mapping, or None, "
+                f"got {type(override_out).__name__}."
+            )
 
     if clean_cmd == "login":
         return handle_login(mock, mgmt_name, req, dom_name=dom_name)

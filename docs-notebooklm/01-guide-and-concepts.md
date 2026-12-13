@@ -458,6 +458,13 @@ await client.publish_staged_session(mgmt, "Domain4", session_uid=staged_uid)
 - **Execution (`script-type="repository"`)**: `run_repository_script(mgmt_name, script_name_or_uid, targets, *, domain=None, args=None, ...)` forwards caller `args` verbatim (`str`) or space-joined (`Sequence[str]`) over a dedicated non-read-only session (without `publish` or `discard`) and Base64-decodes per-target `show-task` results into `RepositoryScriptExecutionOutcome`, mapping missing scripts or insufficient permissions to `RepositoryScriptNotFoundError` / `RepositoryScriptPermissionError`.
 - **Route collection consumer**: `TopologyService.collect_gateway_routes()` consumes this layer when `cprid_script_mode` is `"repository"` or `"auto"`, defaulting to `"inline"` for backward compatibility and providing `check_route_collection_script` / `ensure_route_collection_script`.
 
+### 3.6 Public Downstream Seams: SSRF Guard, Re-Exports & Consumer Testing Kit (`ADR-005`)
+
+- **Native SSRF / Peer-IP Pinning (`PeerAddressPolicy`, `PeerAddressBlockedError`)**: Pass `peer_address_policy=PeerAddressPolicy(peer_ip_validator=..., pinned_ips={...}, require_pinned_hostnames=True)` to `TrustPolicy` or `ArodonataClient`. Enforcement runs pre-connect (`_resolve_host`), on pooled reuse, and post-connect (`peername`) while preserving hostname SNI (`server_hostname`), per-SNI `VerifiedConnectionPool` isolation, `3xx` rejection, and fail-closed `PeerAddressBlockedError(ServerIdentityError)` blocking of poisoned dynamic CMA/failover IPs with zero retries.
+- **Top-Level Downstream Re-Exports**: Import `ARODONATA_TABLE_NAMES`, `TaskWaiter`, `extract_task_ids`, `TrustPolicy`, `TrustStore`, `PeerAddressPolicy`, `PeerIpValidator`, and `PeerAddressBlockedError` directly from `arodonata` instead of `arodonata.adapters.*`.
+- **Static Supernet Filtering**: Pass `min_internal_prefix_len=16` to `client.find_affected_gateways(...)` alongside `source_types=STATIC_TOPOLOGY_SOURCES, include_annotations=False, include_policy_inferred=False` to exclude broad internal IPv4 CIDRs and ranges while keeping external `0.0.0.0/0` intact.
+- **Consumer Testing Kit & Port Conformance (`arodonata.testing`)**: Use `make_replay_client(profile=...)` / `async with replay_client(profile=...) as client:` with `mock.register_command_override(...)` and `mock.seed_domain_object(...)` instead of hand-rolled `ArodonataClientLike` fakes, and validate custom `GatewayTransportPort` / `SshHostKeyVerifier` adapters via `assert_gateway_transport_port_conformance(...)` and `assert_ssh_host_key_verifier_conformance(...)`.
+
 ### 3.6 Unified Gateway Command Execution & Async SSH
 
 `GatewayExecutionService` (`client.collect_gateway_commands`, `client.run_gateway_script`, `client.compile_gateway_command_bundle`) compiles multi-command `GatewayCommandBundle` specs into zero-argument self-detecting bash scripts (`vsenv.sh` + `gexec -x <timeout>` + Base64 inner payloads) and cascades transports cleanly (`ssh` via optional `arodonata[ssh]` `AsyncSshGatewayCliAdapter`, custom `GatewayTransportPort` via `client.set_gateway_transport()`, or Management API `cprid`), with independent SSH/CPRID concurrency semaphores, cross-domain VSX/SMO coalescing, SGM deduplication (`dedupe_sgms=True`), non-SIC/raw SSH target support, and offline `mgmt_cli` bootstrap generation (`build_mgmt_cli_bootstrap_script`, `build_mgmt_cli_cleanup_script`).
@@ -2435,6 +2442,24 @@ Programmatic `CheckPointReplayHttpServer(..., enable_test_control=True)` (defaul
 - `assert_command_called(command, domain=..., times=...)`
 - `assert_command_not_called(command, domain=...)`
 
+## Consumer Testing Kit & Port Conformance Suite
+
+Downstream repositories can exercise a real `ArodonataClient` backed by `FileReplayApiMock`, in-memory SQLite, and `enforce_api_contract=True` in three lines:
+
+```python
+from arodonata.testing import MDSM_DEFAULT, replay_client
+
+async with replay_client(
+    profile=MDSM_DEFAULT,
+    command_overrides={"show-api-versions": lambda ctx: {"current-version": "2.2"}},
+) as client:
+    domains = await client.get_domains("mds")
+```
+
+- Use `make_replay_client(...)` for synchronous DI factories (`CPExecutionManager`) or `async with make_replay_client(...) as client:`.
+- Use `mock.register_command_override(command, handler)`, `mock.clear_command_overrides()`, and `mock.seed_domain_object(domain, collection_command, obj)` instead of mutating `_domain_data` or subclassing `FileReplayApiMock` (overrides run strictly after `ApiContractChecker` and isolate cleanly across `snapshot_state()`, `restore_state()`, and `reset()`).
+- Validate third-party hexagonal port adapters with `assert_gateway_transport_port_conformance(...)` and `assert_ssh_host_key_verifier_conformance(...)` from `arodonata.testing`.
+
 
 ---
 
@@ -3257,6 +3282,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **transport,client,topology,testing,cache,adr** (`REQ-TRANS-016`, `REQ-CLIENT-026`, `REQ-TOPO-036`, `REQ-ITEST-047`, `REQ-ITEST-048`, `REQ-CACHE-035`, `ADR-005`): Added frozen `PeerAddressPolicy`, `PeerIpValidator`, and `PeerAddressBlockedError(ServerIdentityError)` wired through `TrustPolicy`, `ApiTransport`, `FingerprintTCPConnector`, `VerifiedConnectionPool` (SNI-keyed pooling), `LoginCoordinator`, `AMgmtClient`, and `ArodonataClient` (`ConfigurationError` on conflict) with construction-time `pinned_ips` normalization, pre-connect/reuse/post-connect fail-closed validation, hostname SNI preservation without DNS lookup for pinned hosts, and zero-retry blocking of disallowed dynamic CMA/failover IPs; re-exported `ARODONATA_TABLE_NAMES`, `TaskWaiter`, `extract_task_ids`, `TrustPolicy`, `TrustStore`, `PeerAddressPolicy`, `PeerIpValidator`, and `PeerAddressBlockedError` from top-level `arodonata`; added keyword-only `min_internal_prefix_len: int | None = None` (`0..32`, span-based internal IPv4 filtering preserving `external 0.0.0.0/0` and IPv6) to `find_affected_gateways()`; added `make_replay_client()`, `replay_client()`, `ReplayCallContext` (redacted `__repr__`), `FileReplayApiMock.{register_command_override, clear_command_overrides, seed_domain_object}` (with `None` class-level default for legacy subclass compatibility and clean `reset()`/`snapshot_state()`/`restore_state()` isolation), and port conformance helpers `assert_gateway_transport_port_conformance()`, `assert_ssh_host_key_verifier_conformance()`, and `SshHostKeyConformanceScenario` in `arodonata.testing`; added shared-DB external SQLite WAL coexistence and listener-cleanup tests (`tests/unit/test_shared_db_coexistence.py`); and published accepted `ADR-005`.
 - **cache,storage,client,adr** (`REQ-CACHE-032`, `REQ-CACHE-033`, `REQ-CACHE-034`, `ADR-004`): Added frozen `RawFilter`, `CacheQueryBase`, `ObjectQuery`, and `ServiceQuery` models in `arodonata.core.models.query` (re-exported from `arodonata`) with strict Check Point JSON path allow-list validation (`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`, max length 128, max depth 8) and nine fail-closed operators (`eq`, `ne`, `contains`, `icontains`, `in`, `exists`, `any_eq`, `any_contains`, `any_icontains`); isolated SQLite JSON1 (`json_type` + `json_extract` + `instr`) and PostgreSQL JSONB (`CAST(raw_data AS JSONB)` / `jsonb_extract_path` with zero DDL changes) compilation inside `adapters/storage/cache/query_compiler.py`; added backward-compatible `query` / `raw_filters` support to `ObjectCachePort`, `ServiceCachePort`, `ObjectService`, `ServiceCacheService`, `SearchService.query_objects`, and `ArodonataClient.{get_objects, get_services, query_objects}` preserving `DA-021` `WriteSession` overlay pagination parity; promoted `ADR-004` to `Accepted`; and added `openspec/contracts/InventoryCacheMixin.yaml` (`INV-CACHE-001..003`) backed by Hypothesis differential oracle and fuzzing tests (`tests/property/test_cache_query_oracle.py`).
 - **openspec,contracts,adr,testing** (`REQ-ITEST-043`, `REQ-ITEST-044`, `REQ-ITEST-045`, `REQ-ITEST-046`): Added five-axis `## Adversarial Checklist` and four-question ADR trigger to OpenSpec `design.md` template, schema instructions, `openspec/config.yaml`, and `scripts/check_external_assumptions.py`; added lightweight ADR registry under `docs/adr/` (template + `ADR-001`..`ADR-003` `Accepted`, `ADR-004` `Proposed`) with accepted-only bundling into `docs-notebooklm/04-capabilities-db-mcp-and-openspec.md`; added pilot class contracts under `openspec/contracts/` (`LoginCoordinator`, `GatewayExecutionService`, `CPCRUDService`), `@pytest.mark.invariant`, and `scripts/check_contracts.py` enforced in CI; added registry-driven Secret Canary discovery and leak tests in `tests/property/test_secret_canary.py`; and added the five-axis `docs/development/pr-validator-checklist.md`.
 - **testing,openspec** (`REQ-ITEST-040`, `REQ-ITEST-041`, `REQ-ITEST-042`): Added `openspec/external-assumptions.yaml` seeded with `EA-001`..`EA-024`, `EA-A1`..`EA-A3`, `EA-P1`..`EA-P2`, and `EA-S1`..`EA-S5`, plus `scripts/check_external_assumptions.py` enforced in CI; added `arodonata.testing.profiles` (`ServerKind`, `ServerQuirk`, `ServerProfile`, `MDSM_DEFAULT`, `STANDALONE_SMS`, `STANDALONE_SMS_NO_SHOW_DOMAINS`, `MDSM_NO_SHOW_OBJECTS`, `MDSM_R82_CHANGES`, `ALL_PROFILES`), `FileReplayApiMock(profile=...)` wiring, and `tests/unit/test_server_profile_matrix.py`.

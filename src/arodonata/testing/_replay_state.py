@@ -5,12 +5,14 @@ from __future__ import annotations
 import copy
 import json
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from arodonata.api_reference.engine import DEFAULT_API_VERSION
+from arodonata.core.primitives import validate_command_name
 
 from ._emulator_models import (
+    CommandOverrideHandler,
     ReplayStateSnapshot,
     SidBinding,
     WorkSession,
@@ -39,6 +41,7 @@ def initialize_mock_runtime(
     mock._contract_checker = ApiContractChecker(api_version=resolved_profile.api_version)
     mock._api_version = mock._contract_checker.api_version
     mock._enforce_api_contract = bool(enforce_api_contract)
+    mock._command_overrides = {}
     mock._initial_allow_one_time_script = mock.allow_one_time_script
     mock._initial_allow_repository_script = mock.allow_repository_script
     mock._initial_manage_repository_scripts = mock._manage_repository_scripts
@@ -147,6 +150,7 @@ def capture_snapshot(mock: FileReplayApiMock) -> ReplayStateSnapshot:
         encode_repository_script_body_base64=mock.encode_repository_script_body_base64,
         api_version=mock.api_version,
         enforce_api_contract=mock.enforce_api_contract,
+        command_overrides=dict(mock.__dict__.get("_command_overrides") or {}),
     )
 
 
@@ -175,6 +179,7 @@ def apply_snapshot(mock: FileReplayApiMock, snapshot: ReplayStateSnapshot) -> No
         mock._api_version = restored_ver
         mock._contract_checker = ApiContractChecker(api_version=restored_ver)
     mock._enforce_api_contract = bool(getattr(snapshot, "enforce_api_contract", True))
+    mock._command_overrides = dict(getattr(snapshot, "command_overrides", None) or {})
 
     mock._sid_seq = snapshot.counters.get("sid_seq", mock._sid_seq)
     mock._task_seq = snapshot.counters.get("task_seq", mock._task_seq)
@@ -238,6 +243,7 @@ def reset_mock_state(mock: FileReplayApiMock) -> None:
         mock._api_version = init_ver
         mock._contract_checker = ApiContractChecker(api_version=init_ver)
     mock._enforce_api_contract = bool(getattr(mock, "_initial_enforce_api_contract", True))
+    mock._command_overrides = {}
     mock.reset_counters()
 
 
@@ -472,3 +478,80 @@ def normalize_mock_domain(mock: FileReplayApiMock, domain: str | None) -> str:
     if clean.lower() == "global" or mock._show_global_domain.get("uid") == clean:
         return "Global"
     return clean
+
+
+def register_command_override(mock: FileReplayApiMock, command: str, handler: CommandOverrideHandler) -> None:
+    """Register a handler intercepting `command` after API contract validation and before built-in dispatch."""
+    clean_cmd = validate_command_name(command)
+    if not callable(handler):
+        raise TypeError(f"Command override handler for {clean_cmd!r} must be callable.")
+    overrides = mock.__dict__.get("_command_overrides")
+    if overrides is None:
+        overrides = {}
+        mock._command_overrides = overrides
+    overrides[clean_cmd] = handler
+
+
+def clear_command_overrides(mock: FileReplayApiMock, command: str | None = None) -> None:
+    """Clear a single command override or all registered command overrides."""
+    overrides = mock.__dict__.get("_command_overrides")
+    if not overrides:
+        return
+    if command is None:
+        overrides.clear()
+        return
+    overrides.pop(validate_command_name(command), None)
+
+
+def seed_domain_object(
+    mock: FileReplayApiMock,
+    domain: str,
+    collection_command: str,
+    obj: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Insert or replace an object in `domain`'s `collection_command` fixture bucket cleanly."""
+    clean_cmd = validate_command_name(collection_command)
+    if not clean_cmd.startswith("show-"):
+        raise ValueError(f"collection_command must be a 'show-*' listing command, got {collection_command!r}.")
+    if not isinstance(obj, Mapping):
+        raise TypeError(f"seed_domain_object expects a mapping object, got {type(obj).__name__}.")
+    dom_name = mock._normalize_domain(domain)
+    if dom_name == "System Data" or dom_name not in mock._domain_data:
+        raise ValueError(f"Cannot seed object into unsupported or unknown domain {domain!r} (resolved {dom_name!r}).")
+
+    mock._mark_domain_mutated(dom_name)
+    dom_files = mock._domain_data[dom_name]
+    bucket = dom_files.get(clean_cmd)
+    if not isinstance(bucket, dict):
+        bucket = {"objects": [], "from": 0, "to": 0, "total": 0}
+        dom_files[clean_cmd] = bucket
+    items = bucket.get("objects")
+    if not isinstance(items, list):
+        items = []
+        bucket["objects"] = items
+
+    stored = copy.deepcopy(dict(obj))
+    if not stored.get("uid"):
+        stored["uid"] = mock._allocate_uid(str(stored.get("type") or clean_cmd.removeprefix("show-")))
+    uid_val = str(stored["uid"])
+    replaced = False
+    for idx, existing in enumerate(items):
+        if isinstance(existing, dict) and str(existing.get("uid") or "") == uid_val:
+            items[idx] = stored
+            replaced = True
+            break
+    if not replaced:
+        items.append(stored)
+    bucket["total"] = len(items)
+    bucket["to"] = len(items)
+    if items and not bucket.get("from"):
+        bucket["from"] = 1
+
+    if clean_cmd == "show-gateways-and-servers" and stored.get("name"):
+        mock._node_uid_to_name[uid_val] = str(stored["name"])
+        members = stored.get("cluster-member-names")
+        if isinstance(members, list):
+            for member in members:
+                if isinstance(member, dict) and member.get("uid") and member.get("name"):
+                    mock._node_uid_to_name[str(member["uid"])] = str(member["name"])
+    return copy.deepcopy(stored)

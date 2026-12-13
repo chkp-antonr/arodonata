@@ -25,6 +25,8 @@ from arodonata.adapters.checkpoint.task_waiter import (
 )
 from arodonata.adapters.checkpoint.tls import (
     KnownHostEntry,
+    PeerAddressPolicy,
+    PeerIpValidator,
     PolicyBoundSSLContext,
     TrustPolicy,
     TrustStore,
@@ -33,6 +35,7 @@ from arodonata.adapters.checkpoint.tls import (
     format_host_port,
     normalize_fingerprint,
     parse_tls_fingerprints,
+    resolve_peer_address_policy,
 )
 from arodonata.adapters.checkpoint.transport import (
     KEEPALIVE_IDLE_LIMIT_SECONDS,
@@ -68,6 +71,8 @@ __all__ = [
     "KnownHostEntry",
     "LoginCoordinator",
     "LoginGate",
+    "PeerAddressPolicy",
+    "PeerIpValidator",
     "PolicyBoundSSLContext",
     "PooledSocketEntry",
     "RateLimiter",
@@ -90,5 +95,6 @@ __all__ = [
     "paginate_objects",
     "parse_domain_entry",
     "parse_tls_fingerprints",
+    "resolve_peer_address_policy",
     "verify_transport_peer_certificate",
 ]

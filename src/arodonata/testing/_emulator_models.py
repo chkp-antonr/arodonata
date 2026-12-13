@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arodonata.testing.replay_mock import FileReplayApiMock
 
 from arodonata.api_reference.engine import DEFAULT_API_VERSION
 from arodonata.core.errors import REDACTED_PLACEHOLDER, is_sensitive_key, redact_sid, sanitize_mapping
@@ -331,6 +334,30 @@ class SidBinding:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ReplayCallContext:
+    """Immutable context passed to `FileReplayApiMock` command override handlers."""
+
+    mgmt_name: str
+    command: str
+    payload: dict[str, Any] = field(repr=False)
+    domain: str
+    sid: str | None = field(default=None, repr=False)
+    wait_for_task: bool = True
+    mock: FileReplayApiMock | None = field(default=None, repr=False)
+
+    def __repr__(self) -> str:
+        known = (self.sid,) if self.sid else None
+        safe_payload = sanitize_call_payload(self.payload, known_sids=known)
+        return (
+            f"ReplayCallContext(mgmt_name={self.mgmt_name!r}, command={self.command!r}, "
+            f"domain={self.domain!r}, wait_for_task={self.wait_for_task!r}, payload={safe_payload!r})"
+        )
+
+
+CommandOverrideHandler = Callable[[ReplayCallContext], ApiCallResult | Mapping[str, Any] | None]
+
+
 @dataclass
 class ReplayStateSnapshot:
     """In-memory snapshot of full emulator state for fast test isolation."""
@@ -356,6 +383,7 @@ class ReplayStateSnapshot:
     enforce_api_contract: bool = True
     bundle_overrides: dict[str, str] = field(default_factory=dict)
     sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = field(default_factory=dict)
+    command_overrides: dict[str, CommandOverrideHandler] = field(default_factory=dict)
 
 
 def sanitize_call_payload(
@@ -490,9 +518,11 @@ __all__ = [
     "SINGULAR_SHOW_TO_SPEC",
     "TRACK_NAME_TO_UID",
     "TRACK_UID_TO_NAME",
+    "CommandOverrideHandler",
     "EntitySpec",
     "MutationRecord",
     "PublishedDelta",
+    "ReplayCallContext",
     "ReplayStateSnapshot",
     "SidBinding",
     "WorkSession",

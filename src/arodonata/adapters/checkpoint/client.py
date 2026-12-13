@@ -35,7 +35,11 @@ from arodonata.adapters.checkpoint.sessions import (
 )
 from arodonata.adapters.checkpoint.target_resolver import resolve_tls_identity_host
 from arodonata.adapters.checkpoint.task_waiter import TaskWaiter, extract_task_ids
-from arodonata.adapters.checkpoint.tls import TrustPolicy
+from arodonata.adapters.checkpoint.tls import (
+    PeerAddressPolicy,
+    TrustPolicy,
+    resolve_peer_address_policy,
+)
 from arodonata.adapters.checkpoint.transport import (
     ApiTransport,
     VerifiedConnectionPool,
@@ -136,6 +140,7 @@ class AMgmtClient:
         lock_port: LockPort | None = None,
         transport: ApiTransport | None = None,
         trust_policy: TrustPolicy | None = None,
+        peer_address_policy: PeerAddressPolicy | None = None,
         connection_pool: VerifiedConnectionPool | None = None,
         task_waiter: TaskWaiter | None = None,
         rate_limiter: RateLimiter | None = None,
@@ -171,7 +176,21 @@ class AMgmtClient:
         )
         self._lock_port: LockPort = lock_port if lock_port is not None else SqlLockAdapter(self._db)
 
-        self._trust_policy = trust_policy or TrustPolicy.from_settings(self._settings)
+        eff_peer_policy = resolve_peer_address_policy(
+            getattr(trust_policy, "peer_address_policy", None),
+            getattr(transport, "peer_address_policy", None),
+            peer_address_policy,
+        )
+        self._peer_address_policy = eff_peer_policy
+        if trust_policy is not None:
+            self._trust_policy = trust_policy
+        elif transport is not None and isinstance(getattr(transport, "trust_policy", None), TrustPolicy):
+            self._trust_policy = transport.trust_policy
+        else:
+            self._trust_policy = TrustPolicy.from_settings(
+                self._settings,
+                peer_address_policy=eff_peer_policy,
+            )
         if transport is not None:
             self._transport = transport
             self._connection_pool = connection_pool or transport.connection_pool
@@ -180,6 +199,7 @@ class AMgmtClient:
             self._transport = ApiTransport(
                 settings=self._settings,
                 trust_policy=self._trust_policy,
+                peer_address_policy=eff_peer_policy,
                 connection_pool=self._connection_pool,
             )
         self._task_waiter = task_waiter or TaskWaiter(

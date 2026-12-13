@@ -15,7 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from arodonata.adapters.checkpoint import AMgmtClient
 from arodonata.adapters.checkpoint.rate_limiter import LoginGate, RateLimiter
 from arodonata.adapters.checkpoint.task_waiter import TaskWaiter
-from arodonata.adapters.checkpoint.tls import TrustPolicy
+from arodonata.adapters.checkpoint.tls import (
+    PeerAddressPolicy,
+    PeerIpValidator,
+    TrustPolicy,
+    resolve_peer_address_policy,
+)
 from arodonata.adapters.checkpoint.transport import ApiTransport, VerifiedConnectionPool
 from arodonata.adapters.storage import DatabaseManager, SqlCacheAdapter, SqlLockAdapter
 from arodonata.api_reference import ApiReferenceEngine, get_api_reference
@@ -57,6 +62,7 @@ class ClientBase:
         api: ApiPort | None = None,
         transport: ApiTransport | None = None,
         trust_policy: TrustPolicy | None = None,
+        peer_address_policy: PeerAddressPolicy | None = None,
         connection_pool: VerifiedConnectionPool | None = None,
         task_waiter: TaskWaiter | None = None,
         rate_limiter: RateLimiter | None = None,
@@ -96,6 +102,11 @@ class ClientBase:
         )
         self._lock_port: LockPort = lock_port if lock_port is not None else SqlLockAdapter(self._db)
 
+        eff_peer_policy = resolve_peer_address_policy(
+            getattr(trust_policy, "peer_address_policy", None),
+            getattr(transport, "peer_address_policy", None),
+            peer_address_policy,
+        )
         if api is not None:
             self._api: ApiPort = api
             self._amgmt: AMgmtClient | None = api if isinstance(api, AMgmtClient) else None
@@ -108,6 +119,7 @@ class ClientBase:
                 lock_port=self._lock_port,
                 transport=transport,
                 trust_policy=trust_policy,
+                peer_address_policy=eff_peer_policy,
                 connection_pool=connection_pool,
                 task_waiter=task_waiter,
                 rate_limiter=rate_limiter,
@@ -426,4 +438,11 @@ def build_validated_trust_policy(
     return trust_policy
 
 
-__all__ = ["ClientBase", "TrustPolicy", "build_validated_trust_policy", "logger"]
+__all__ = [
+    "ClientBase",
+    "PeerAddressPolicy",
+    "PeerIpValidator",
+    "TrustPolicy",
+    "build_validated_trust_policy",
+    "logger",
+]

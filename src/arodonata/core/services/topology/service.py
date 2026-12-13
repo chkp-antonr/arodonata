@@ -661,6 +661,7 @@ class TopologyService:
         min_confidence: float = 0.0,
         include_standby: bool = True,
         include_policy_inferred: bool = True,
+        min_internal_prefix_len: int | None = None,
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
     ) -> list[AffectedGatewayCandidate]:
@@ -681,6 +682,7 @@ class TopologyService:
             min_confidence=min_confidence,
             include_standby=include_standby,
             include_policy_inferred=include_policy_inferred,
+            min_internal_prefix_len=min_internal_prefix_len,
             cache_mode=cache_mode,
             cache_ttl=cache_ttl,
         )
