@@ -23,9 +23,11 @@ from arodonata.reports._collector_range import (
     _parse_bool_flag,
     _parse_nonneg_int,
 )
+from arodonata.testing.contract import ApiContractChecker, ContractCheckingApiPort
 from tests.property.strategies import run_async_isolated
 
 _BASE_TS = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+_API_CONTRACT_CHECKER = ApiContractChecker()
 
 
 def _fmt_iso(dt: datetime) -> str:
@@ -181,7 +183,8 @@ def test_inverted_session_range_bounds_emit_explicit_warning_property(
             async def get_sync_state(self, *_a: Any, **_kw: Any) -> None:
                 return None
 
-        rep = await collect_change_report(_RangeApi(), _NullCache(), [scope])  # type: ignore[arg-type]
+        api = ContractCheckingApiPort(_RangeApi(), checker=_API_CONTRACT_CHECKER)
+        rep = await collect_change_report(api, _NullCache(), [scope])  # type: ignore[arg-type]
         assert rep.sessions == []
         assert any(w.code == ReportWarningCode.RANGE_BOUNDS_INVERTED for w in rep.warnings)
 
