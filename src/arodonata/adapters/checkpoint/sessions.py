@@ -25,6 +25,7 @@ from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import Protocol, assert_never
 
+from arodonata.adapters.checkpoint.peer_policy import PeerAddressPolicy
 from arodonata.adapters.checkpoint.rate_limiter import LoginGate, RateLimiter
 from arodonata.adapters.checkpoint.response_classifiers import (
     is_failover_or_unreachable_result,
@@ -297,6 +298,11 @@ class LoginCoordinator:
             list_sid_server_ips_fn=self._list_known_sid_server_ips,
         )
 
+    def _peer_address_policy(self) -> PeerAddressPolicy | None:
+        """Return active `PeerAddressPolicy` from the bound transport, if any."""
+        policy = getattr(self._transport, "peer_address_policy", None)
+        return policy if isinstance(policy, PeerAddressPolicy) else None
+
     async def resolve_target_ips(
         self,
         mgmt_name: str,
@@ -306,6 +312,7 @@ class LoginCoordinator:
     ) -> tuple[str, str, int]:
         """Resolve `(server_ip, active_mds_ip, port)` for `(mgmt_name, domain)`."""
         endpoint = self.get_server_endpoint(mgmt_name)
+        peer_policy = self._peer_address_policy()
         if explicit_server_ip:
             return await validate_explicit_server_ip(
                 mgmt_name=mgmt_name,
@@ -314,6 +321,7 @@ class LoginCoordinator:
                 endpoint=endpoint,
                 collect_hosts_fn=self._collect_trusted_hosts,
                 refresh_domain_fn=self.refresh_domain_active_ip,
+                peer_address_policy=peer_policy,
             )
 
         dom_key = normalize_domain_key(domain)
@@ -325,7 +333,12 @@ class LoginCoordinator:
                 raw_target = cached_dom.active_ip or endpoint.host
                 raw_mds = resolve_domain_mds_host(cached_dom, endpoint.host)
 
-        return await resolve_default_target_ips(raw_target, raw_mds, endpoint.port)
+        return await resolve_default_target_ips(
+            raw_target,
+            raw_mds,
+            endpoint.port,
+            peer_address_policy=peer_policy,
+        )
 
     async def resolve_pinned_target(
         self,
@@ -339,6 +352,7 @@ class LoginCoordinator:
         """Resolve pinned target IP, MDS rate-limit IP, port, TLS identity host, and default-endpoint flag."""
         endpoint = self.get_server_endpoint(mgmt_name)
         dom_key = normalize_domain_key(domain)
+        peer_policy = self._peer_address_policy()
 
         if explicit_server_ip:
             target_ip, mds_ip, port = await self.resolve_target_ips(
@@ -359,7 +373,12 @@ class LoginCoordinator:
                         raw_target = cached_dom.active_ip
                         used_default_endpoint = canonicalize_host(raw_target) == canonicalize_host(endpoint.host)
                     raw_mds = resolve_domain_mds_host(cached_dom, endpoint.host)
-            target_ip, mds_ip, port = await resolve_default_target_ips(raw_target, raw_mds, endpoint.port)
+            target_ip, mds_ip, port = await resolve_default_target_ips(
+                raw_target,
+                raw_mds,
+                endpoint.port,
+                peer_address_policy=peer_policy,
+            )
             tls_identity_host = resolve_tls_identity_host(raw_target, target_ip)
 
         if tls_identity_host is None and sid:
@@ -441,6 +460,7 @@ class LoginCoordinator:
             if cached_dom is not None:
                 raw_mds = resolve_domain_mds_host(cached_dom, endpoint.host)
 
+        peer_policy = self._peer_address_policy()
         if _is_ip_literal(raw_target):
             target_ip = canonicalize_host(raw_target)
             cleaned_mds = raw_mds.strip()
@@ -456,10 +476,20 @@ class LoginCoordinator:
             ):
                 mds_ip = cached_pinned.mds_ip
             else:
-                _, mds_ip, _ = await resolve_default_target_ips(target_ip, raw_mds, endpoint.port)
+                _, mds_ip, _ = await resolve_default_target_ips(
+                    target_ip,
+                    raw_mds,
+                    endpoint.port,
+                    peer_address_policy=peer_policy,
+                )
             port = endpoint.port
         else:
-            target_ip, mds_ip, port = await resolve_default_target_ips(raw_target, raw_mds, endpoint.port)
+            target_ip, mds_ip, port = await resolve_default_target_ips(
+                raw_target,
+                raw_mds,
+                endpoint.port,
+                peer_address_policy=peer_policy,
+            )
 
         tls_identity_host = self.get_tls_identity_host(mgmt_name, sid) if sid else None
         if tls_identity_host is not None:
@@ -468,6 +498,18 @@ class LoginCoordinator:
             tls_identity_host = cached_pinned.tls_identity_host
         elif not _is_ip_literal(raw_target):
             tls_identity_host = resolve_tls_identity_host(raw_target, target_ip)
+
+        if peer_policy is not None:
+            target_ip = peer_policy.validate_peer_ip(
+                target_ip,
+                host=tls_identity_host or raw_target,
+                port=port,
+            )
+            mds_ip = peer_policy.validate_peer_ip(
+                mds_ip,
+                host=raw_mds,
+                port=port,
+            )
 
         return PinnedTarget(
             target_ip=target_ip,

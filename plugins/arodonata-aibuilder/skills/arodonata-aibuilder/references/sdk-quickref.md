@@ -11,7 +11,7 @@ Streaming variants (`AsyncIterator[SyncProgressEvent | CPCRUDEvent]`): `stream_r
 ### Initialization & Lifecycle
 
 ```python
-def __init__(self, settings: ArodonataSettings | None = None, *, engine: AsyncEngine | str | None = None, db_manager: DatabaseManager | None = None, cache: CachePort | None = None, lock_port: LockPort | None = None, api: ApiPort | None = None, transport: ApiTransport | None = None, trust_policy: TrustPolicy | None = None, connection_pool: VerifiedConnectionPool | None = None, task_waiter: TaskWaiter | None = None, rate_limiter: RateLimiter | None = None, login_gate: LoginGate | None = None, auth_provider: AuthProvider | None = None, domain_tracker: DomainListRefreshTracker | None = None, cluster_manager: ClusterRelationshipManager | None = None, vsx_manager: VSXRelationshipManager | None = None, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, monotonic_fn: Callable[[], float] = time.monotonic, now_fn: Callable[[], datetime] = utc_now, sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep, **settings_kwargs: Any) -> None
+def __init__(self, settings: ArodonataSettings | None = None, *, engine: AsyncEngine | str | None = None, db_manager: DatabaseManager | None = None, cache: CachePort | None = None, lock_port: LockPort | None = None, api: ApiPort | None = None, transport: ApiTransport | None = None, trust_policy: TrustPolicy | None = None, peer_address_policy: PeerAddressPolicy | None = None, connection_pool: VerifiedConnectionPool | None = None, task_waiter: TaskWaiter | None = None, rate_limiter: RateLimiter | None = None, login_gate: LoginGate | None = None, auth_provider: AuthProvider | None = None, domain_tracker: DomainListRefreshTracker | None = None, cluster_manager: ClusterRelationshipManager | None = None, vsx_manager: VSXRelationshipManager | None = None, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, monotonic_fn: Callable[[], float] = time.monotonic, now_fn: Callable[[], datetime] = utc_now, sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep, **settings_kwargs: Any) -> None
 def invalidate_domain(self, mgmt_name: str, domain: str | None = None) -> None
 def get_active_dedicated_sids(self, mgmt_name: str | None = None) -> list[str]
 async def list_known_sids(self, mgmt_name: str | None = None) -> list[str]
@@ -95,7 +95,7 @@ async def run_repository_script(self, mgmt_name: str, script_name_or_uid: str, t
 def set_gateway_cli(self, gateway_cli: GatewayCliPort | GatewayCliCallable | None) -> None
 async def refresh_topology(self, *, mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, collect_routes: bool = False, include_global: bool = False, mode: CacheMode = 'smart', cache_ttl: float | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, repository_script_args_fn: RepositoryScriptArgsCallable | None = None) -> RefreshOutcome
 async def get_gateway_topology(self, mgmt_name: str | None = None, domain: str | None = None, *, gateway: str | None = None, topology_zone: TopologyZone | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_excluded: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[GatewayTopologyEntry]
-async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]
+async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_internal_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]
 async def collect_gateway_routes(self, *, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, include_global: bool = False, gateways: Sequence[str] | str | None = None, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 45.0, concurrency: int | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, repository_script_args_fn: RepositoryScriptArgsCallable | None = None) -> RouteCollectionOutcome
 async def check_route_collection_script(self, mgmt_name: str, domain: str | None = None, *, script_name: str | None = None) -> RepositoryScriptStatus
 async def ensure_route_collection_script(self, mgmt_name: str, domain: str | None = None, *, script_name: str | None = None, comments: str | None = None) -> EnsureRepositoryScriptResult
@@ -438,7 +438,7 @@ def render_change_report(report: ChangeReport, *, formats: Sequence[str] = ('htm
 
 ## 8. `arodonata.testing` Replay & Mock Helpers
 
-Exports (`__all__`): `ALL_DOMAINS, ALL_PROFILES, CONTRACT_WAIVERS, DATASET_VERSION, DEFAULT_DATASET_DIR, DEFAULT_SEED, MDSM_DEFAULT, MDSM_NO_SHOW_OBJECTS, MDSM_R82_CHANGES, MOCK_EXTENSION_COMMANDS, STANDALONE_SMS, STANDALONE_SMS_NO_SHOW_DOMAINS, USER_DOMAINS, ApiContractChecker, ApiContractViolation, ApiContractViolationError, CheckPointReplayHttpServer, ContractCheckingApiPort, FileReplayApiMock, FileReplayCliMock, ReplayStateSnapshot, ServerKind, ServerProfile, ServerQuirk, ensure_enterprise_raw_dataset, generate_enterprise_raw_dataset`.
+Exports (`__all__`): `ALL_DOMAINS, ALL_PROFILES, CONTRACT_WAIVERS, DATASET_VERSION, DEFAULT_DATASET_DIR, DEFAULT_SEED, MDSM_DEFAULT, MDSM_NO_SHOW_OBJECTS, MDSM_R82_CHANGES, MOCK_EXTENSION_COMMANDS, STANDALONE_SMS, STANDALONE_SMS_NO_SHOW_DOMAINS, USER_DOMAINS, ApiContractChecker, ApiContractViolation, ApiContractViolationError, CheckPointReplayHttpServer, CommandOverrideHandler, ContractCheckingApiPort, FileReplayApiMock, FileReplayCliMock, GatewayTransportFactory, ReplayCallContext, ReplayStateSnapshot, ServerKind, ServerProfile, ServerQuirk, SshHostKeyConformanceScenario, assert_gateway_transport_port_conformance, assert_ssh_host_key_verifier_conformance, ensure_enterprise_raw_dataset, generate_enterprise_raw_dataset, make_replay_client, replay_client`.
 
 ```python
 # FileReplayApiMock
@@ -456,6 +456,9 @@ def get_active_sid_binding(self, sid: str | None) -> SidBinding | None
 def snapshot_state(self) -> ReplayStateSnapshot
 def restore_state(self, snapshot: ReplayStateSnapshot) -> None
 def reset(self) -> None
+def register_command_override(self, command: str, handler: CommandOverrideHandler) -> None
+def clear_command_overrides(self, command: str | None = None) -> None
+def seed_domain_object(self, domain: str, collection_command: str, obj: Mapping[str, Any]) -> dict[str, Any]
 def get_calls(self, *, domain: str | None = None, command: str | None = None, mutating_only: bool = False) -> list[dict[str, Any]]
 def assert_no_global_mutations(self) -> None
 def assert_no_full_object_scans(self, commands: Iterable[str] = ('show-hosts', 'show-networks', 'show-address-ranges', 'show-groups')) -> None
@@ -518,6 +521,7 @@ api_version: str = DEFAULT_API_VERSION
 enforce_api_contract: bool = True
 bundle_overrides: dict[str, str] = field(default_factory=dict)
 sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = field(default_factory=dict)
+command_overrides: dict[str, CommandOverrideHandler] = field(default_factory=dict)
 
 # Dataset Generators
 def generate_enterprise_raw_dataset(output_dir: Path | str | None = None, *, seed: int = DEFAULT_SEED) -> dict[str, Any]

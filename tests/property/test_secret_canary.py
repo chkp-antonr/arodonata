@@ -24,6 +24,7 @@ from arodonata.core.models.domains import SIDCacheEntry
 from arodonata.cpcrud.models import StagedSessionInfo
 from arodonata.mcp.config import ArodonataMCPSettings
 from arodonata.reports.models import OwnedSession, SessionScope
+from arodonata.testing import ReplayCallContext
 
 CANARY_SECRET = "canary-secret-9f4e2a7c1b8d"
 _CANARY_LOG = arlogi.get_logger("arodonata.property.test_secret_canary")
@@ -148,6 +149,13 @@ SECRET_CARRIERS: dict[type[Any], Callable[[str], object]] = {
                 server_ip="10.0.0.1",
             )
         ],
+    ),
+    ReplayCallContext: lambda c: ReplayCallContext(
+        mgmt_name="mds1",
+        command="login",
+        payload={"user": "admin", "password": c, "api-key": c},
+        domain="Corp",
+        sid=c,
     ),
 }
 

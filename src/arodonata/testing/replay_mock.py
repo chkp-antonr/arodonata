@@ -31,7 +31,9 @@ from arodonata.core.models.common import ApiCallResult, ApiQueryResult
 from arodonata.core.ports import ApiPort
 from arodonata.core.primitives import validate_command_name
 from arodonata.core.telemetry import span_attrs, traced
+from arodonata.testing import _replay_state as _rs
 from arodonata.testing._emulator_models import (
+    CommandOverrideHandler,
     PublishedDelta,
     ReplayStateSnapshot,
     SidBinding,
@@ -41,24 +43,6 @@ from arodonata.testing._emulator_models import (
 from arodonata.testing._emulator_projection import paginate_items, project_replay_details_level
 from arodonata.testing._replay_cli import FileReplayCliMock
 from arodonata.testing._replay_dispatch import apply_domain_mutation, dispatch_api_call
-from arodonata.testing._replay_state import (
-    apply_snapshot,
-    assert_command_called,
-    assert_command_not_called,
-    assert_no_full_object_scans,
-    assert_no_global_mutations,
-    build_call_log_entry,
-    build_dedicated_login_payload,
-    bump_published_session,
-    capture_snapshot,
-    create_work_session,
-    filter_calls,
-    initialize_mock_runtime,
-    load_domain_files,
-    normalize_mock_domain,
-    reset_mock_state,
-    update_gateway_interfaces,
-)
 from arodonata.testing.dataset_generator import (
     DEFAULT_DATASET_DIR,
     ensure_enterprise_raw_dataset,
@@ -92,6 +76,7 @@ class FileReplayApiMock(ApiPort):
     _contract_checker: ApiContractChecker | None = None
     _api_version: str = MDSM_DEFAULT.api_version
     _enforce_api_contract: bool = True
+    _command_overrides: dict[str, CommandOverrideHandler] | None = None
     _initial_allow_one_time_script: bool
     _initial_allow_repository_script: bool
     _initial_manage_repository_scripts: str
@@ -129,7 +114,7 @@ class FileReplayApiMock(ApiPort):
         self.command_counts: Counter[str]
         self.gateway_detail_queries: list[tuple[str, str, str]]
         self.call_log: list[dict[str, Any]]
-        initialize_mock_runtime(
+        _rs.initialize_mock_runtime(
             self,
             profile=profile,
             api_version=api_version,
@@ -214,7 +199,7 @@ class FileReplayApiMock(ApiPort):
         return binding
 
     def _load_domain_files(self, dom_name: str) -> dict[str, Any]:
-        return load_domain_files(self, dom_name)
+        return _rs.load_domain_files(self, dom_name)
 
     def _get_clean_domain_baseline(self, dom_name: str) -> dict[str, Any]:
         baseline = self._initial_domain_data.get(dom_name)
@@ -233,15 +218,27 @@ class FileReplayApiMock(ApiPort):
 
     def snapshot_state(self) -> ReplayStateSnapshot:
         """Capture an in-memory snapshot of modified domains, sessions, locks, tasks, and CLI overrides."""
-        return capture_snapshot(self)
+        return _rs.capture_snapshot(self)
 
     def restore_state(self, snapshot: ReplayStateSnapshot) -> None:
         """Restore emulator state rapidly from a previously captured `ReplayStateSnapshot`."""
-        apply_snapshot(self, snapshot)
+        _rs.apply_snapshot(self, snapshot)
 
     def reset(self) -> None:
         """Reset all in-memory domain data, sessions, locks, tasks, counters, and CLI overrides to baseline."""
-        reset_mock_state(self)
+        _rs.reset_mock_state(self)
+
+    def register_command_override(self, command: str, handler: CommandOverrideHandler) -> None:
+        """Register a handler intercepting `command` after API contract validation and before built-in dispatch."""
+        _rs.register_command_override(self, command, handler)
+
+    def clear_command_overrides(self, command: str | None = None) -> None:
+        """Clear a single command override or all registered command overrides."""
+        _rs.clear_command_overrides(self, command)
+
+    def seed_domain_object(self, domain: str, collection_command: str, obj: Mapping[str, Any]) -> dict[str, Any]:
+        """Insert or replace an object in `domain`'s `collection_command` fixture bucket cleanly."""
+        return _rs.seed_domain_object(self, domain, collection_command, obj)
 
     def get_calls(
         self,
@@ -251,26 +248,26 @@ class FileReplayApiMock(ApiPort):
         mutating_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Return recorded `call_log` entries matching optional `domain`, `command`, and `mutating_only` filters."""
-        return filter_calls(self, domain=domain, command=command, mutating_only=mutating_only)
+        return _rs.filter_calls(self, domain=domain, command=command, mutating_only=mutating_only)
 
     def assert_no_global_mutations(self) -> None:
         """Fail if any mutating API command targeted the `Global` domain."""
-        assert_no_global_mutations(self)
+        _rs.assert_no_global_mutations(self)
 
     def assert_no_full_object_scans(
         self,
         commands: Iterable[str] = ("show-hosts", "show-networks", "show-address-ranges", "show-groups"),
     ) -> None:
         """Fail if any command in `commands` was invoked (e.g., to guard against uncached full-table scans)."""
-        assert_no_full_object_scans(self, commands)
+        _rs.assert_no_full_object_scans(self, commands)
 
     def assert_command_called(self, command: str, *, domain: str | None = None, times: int | None = None) -> None:
         """Assert that `command` was called (optionally within `domain` and exact `times` count)."""
-        assert_command_called(self, command, domain=domain, times=times)
+        _rs.assert_command_called(self, command, domain=domain, times=times)
 
     def assert_command_not_called(self, command: str, *, domain: str | None = None) -> None:
         """Assert that `command` was never called (optionally restricted to `domain`)."""
-        assert_command_not_called(self, command, domain=domain)
+        _rs.assert_command_not_called(self, command, domain=domain)
 
     # ------------------------------------------------------------------
     # Internal Session, Timestamp & Overlay Helpers
@@ -309,7 +306,7 @@ class FileReplayApiMock(ApiPort):
         application: str = "WEB_API",
         read_only: bool = False,
     ) -> WorkSession:
-        return create_work_session(
+        return _rs.create_work_session(
             self,
             domain,
             user_name=user_name,
@@ -351,7 +348,7 @@ class FileReplayApiMock(ApiPort):
         self, domain: str, gateway_name_or_uid: str, interfaces: list[dict[str, Any]]
     ) -> None:
         """Update the raw `interfaces` list for a single gateway across summary and detail payloads in memory."""
-        update_gateway_interfaces(self, domain, gateway_name_or_uid, interfaces)
+        _rs.update_gateway_interfaces(self, domain, gateway_name_or_uid, interfaces)
 
     def update_gateway_cli_stdout(self, node_name: str, stdout: str, *, vsid: int = 0) -> None:
         """Update the raw CLI routing stdout for `(node_name, vsid)` in the associated `FileReplayCliMock`."""
@@ -366,7 +363,7 @@ class FileReplayApiMock(ApiPort):
         new_posix_time: int = 1794225600000,
     ) -> None:
         """Simulate a new `publish` in `domain` by updating `show-last-published-session` and `show-sessions`."""
-        bump_published_session(
+        _rs.bump_published_session(
             self,
             domain,
             new_session_uid=new_session_uid,
@@ -379,7 +376,7 @@ class FileReplayApiMock(ApiPort):
     # ------------------------------------------------------------------
 
     def _normalize_domain(self, domain: str | None) -> str:
-        return normalize_mock_domain(self, domain)
+        return _rs.normalize_mock_domain(self, domain)
 
     @staticmethod
     def _paginate_list(
@@ -483,7 +480,7 @@ class FileReplayApiMock(ApiPort):
         is_mut = is_mutating_command(clean_cmd)
         self.api_call_counts[(dom_name, clean_cmd)] += 1
         self.command_counts[clean_cmd] += 1
-        log_entry = build_call_log_entry(
+        log_entry = _rs.build_call_log_entry(
             mgmt_name=mgmt_name,
             dom_name=dom_name,
             clean_cmd=clean_cmd,
@@ -590,7 +587,7 @@ class FileReplayApiMock(ApiPort):
     ) -> tuple[str, str]:
         """Open a registered stateful mock session and return `(sid, server_ip)`."""
         dom_name = self._normalize_domain(domain)
-        login_payload = build_dedicated_login_payload(
+        login_payload = _rs.build_dedicated_login_payload(
             dom_name,
             domain,
             auth=auth,

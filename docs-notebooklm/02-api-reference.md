@@ -6,14 +6,14 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
 - **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 76 module(s)
-- **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 32 module(s)
+- **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 33 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 24 module(s)
 - **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 13 module(s)
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
 - **client** — 8 module(s)
-- **testing** — 35 module(s)
+- **testing** — 37 module(s)
 
 
 ---
@@ -678,6 +678,16 @@ Raised when a server presents a certificate differing from its pinned/TOFU finge
 #### class `TrustStoreError(ServerIdentityError)`
 
 Raised when the TLS trust store file cannot be read, parsed, or safely written.
+
+#### class `PeerAddressBlockedError(ServerIdentityError)`
+
+Raised fail-closed when a target host or resolved peer IP is rejected by `PeerAddressPolicy`.
+
+##### Methods
+
+###### `def __init__(self, message: str = '', *, host: str | None = None, peer_ip: str | None = None, port: int | None = None, known_sids: Iterable[str] | None = None) -> None`
+
+_No docstring._
 
 #### class `TransportError(ArodonataError)`
 
@@ -4451,7 +4461,7 @@ Affected gateway LPM flow matching, policy rule evidence scoring, and one-arm ga
 
 #### Module-Level Functions
 
-##### `async def find_affected_gateways(*, api: ApiPort, cache: _TopologyServiceCachePort, rulebase_refresh: RulebaseRefreshPort | None, weights: TopologyConfidenceWeights, now_fn: Callable[[], datetime], refresh_topology_fn: _RefreshTopologyFn, sources: Sequence[str] | str, destinations: Sequence[str] | str, mgmt_name: str | None = None, domain: str | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
+##### `async def find_affected_gateways(*, api: ApiPort, cache: _TopologyServiceCachePort, rulebase_refresh: RulebaseRefreshPort | None, weights: TopologyConfidenceWeights, now_fn: Callable[[], datetime], refresh_topology_fn: _RefreshTopologyFn, sources: Sequence[str] | str, destinations: Sequence[str] | str, mgmt_name: str | None = None, domain: str | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, min_internal_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
 
 Locate all policy-enforcing gateways where `sources` and `destinations` resolve to distinct interfaces (`src_interface != dst_interface`), or via explicit installed policy rules when `include_policy_inferred=True`.
 
@@ -4783,7 +4793,7 @@ Compare SmartConsole static topology against live gateway routing tables (and op
 ```
 Export deduplicated gateway/interface prefixes with confidence scores and IPAM annotations.
 
-###### `async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
+###### `async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, min_internal_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
 
 ```python
 @traced
@@ -4880,7 +4890,7 @@ Low-level asynchronous Check Point Management API client implementing `ApiPort`.
 
 ##### Methods
 
-###### `def __init__(self, settings: ArodonataSettings | None = None, *, engine: AsyncEngine | str | None = None, db_manager: DatabaseManager | None = None, cache: CachePort | None = None, lock_port: LockPort | None = None, transport: ApiTransport | None = None, trust_policy: TrustPolicy | None = None, connection_pool: VerifiedConnectionPool | None = None, task_waiter: TaskWaiter | None = None, rate_limiter: RateLimiter | None = None, login_gate: LoginGate | None = None, auth_provider: AuthProvider | None = None, on_domain_invalidated: Callable[[str, str | None], None] | None = None, monotonic_fn: Callable[[], float] = time.monotonic, now_fn: Callable[[], datetime] = utc_now, sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep, **settings_kwargs: Any) -> None`
+###### `def __init__(self, settings: ArodonataSettings | None = None, *, engine: AsyncEngine | str | None = None, db_manager: DatabaseManager | None = None, cache: CachePort | None = None, lock_port: LockPort | None = None, transport: ApiTransport | None = None, trust_policy: TrustPolicy | None = None, peer_address_policy: PeerAddressPolicy | None = None, connection_pool: VerifiedConnectionPool | None = None, task_waiter: TaskWaiter | None = None, rate_limiter: RateLimiter | None = None, login_gate: LoginGate | None = None, auth_provider: AuthProvider | None = None, on_domain_invalidated: Callable[[str, str | None], None] | None = None, monotonic_fn: Callable[[], float] = time.monotonic, now_fn: Callable[[], datetime] = utc_now, sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep, **settings_kwargs: Any) -> None`
 
 _No docstring._
 
@@ -4932,6 +4942,13 @@ Underlying `ApiTransport`.
 @property
 ```
 Active `TrustPolicy`.
+
+###### `def peer_address_policy(self) -> PeerAddressPolicy | None`
+
+```python
+@property
+```
+Active `PeerAddressPolicy`, if configured.
 
 ###### `def connection_pool(self) -> VerifiedConnectionPool`
 
@@ -5088,6 +5105,7 @@ protocol: Any
 last_used_at: float
 request_count: int = 1
 pool_scope: str = ''
+tls_sni_host: str = ''
 ```
 ##### Methods
 
@@ -5138,20 +5156,20 @@ Total number of requests that opened a fresh connection.
 
 Close and remove any pooled connections idle for more than `max_idle_seconds`.
 
-###### `def acquire_for_command(self, host: str, port: int, command: str, *, session_scope: str | None = None, force_fresh: bool = False) -> PooledSocketEntry | None`
+###### `def acquire_for_command(self, host: str, port: int, command: str, *, session_scope: str | None = None, force_fresh: bool = False, tls_sni_host: str | None = None) -> PooledSocketEntry | None`
 
-Acquire a pooled verified connection for `(host, port, scope)` if eligible.
+Acquire a pooled verified connection for `(host, port, scope, tls_sni_host)` if eligible.
 
 Always evicts expired connections first. For non-pooled commands or when `force_fresh=True`,
 closes idle sockets before returning `None` so a fresh TLS-verified connection is established cleanly.
 
-###### `def release_after_command(self, entry: PooledSocketEntry, command: str, *, should_close: bool = False, session_scope: str | None = None) -> bool`
+###### `def release_after_command(self, entry: PooledSocketEntry, command: str, *, should_close: bool = False, session_scope: str | None = None, tls_sni_host: str | None = None) -> bool`
 
 Return a healthy verified connection to the pool if eligible, else close it.
 
-###### `def close_scope(self, host: str, port: int, session_scope: str = '') -> int`
+###### `def close_scope(self, host: str, port: int, session_scope: str = '', *, tls_sni_host: str | None = None) -> int`
 
-Close all pooled connections for `(host, port, session_scope)`.
+Close all pooled connections for `(host, port, session_scope)` (optionally filtered by `tls_sni_host`).
 
 ###### `def close_session_scope(self, session_scope: str) -> int`
 
@@ -5165,7 +5183,7 @@ Close all pooled connections across all scopes for `(host, port)`.
 
 Close all pooled connections across all hosts and scopes.
 
-###### `def pooled_count(self, host: str | None = None, port: int | None = None, *, session_scope: str | None = None) -> int`
+###### `def pooled_count(self, host: str | None = None, port: int | None = None, *, session_scope: str | None = None, tls_sni_host: str | None = None) -> int`
 
 Return the number of currently pooled idle connections.
 
@@ -5193,11 +5211,12 @@ Verify the peer certificate on `transport` off the event loop before any HTTP by
 #### class `FingerprintTCPConnector(aiohttp.TCPConnector)`
 
 Custom `aiohttp.TCPConnector` that verifies peer SHA-256 certificate fingerprints
-immediately after the TLS handshake and delegates keep-alive reuse to `VerifiedConnectionPool`.
+immediately after the TLS handshake, enforces `PeerAddressPolicy`, and delegates
+keep-alive reuse to `VerifiedConnectionPool`.
 
 ##### Methods
 
-###### `def __init__(self, *, trust_policy: TrustPolicy, connection_pool: VerifiedConnectionPool, ssl_context: ssl.SSLContext | None = None, **kwargs: Any) -> None`
+###### `def __init__(self, *, trust_policy: TrustPolicy, connection_pool: VerifiedConnectionPool, peer_address_policy: PeerAddressPolicy | None = None, ssl_context: ssl.SSLContext | None = None, **kwargs: Any) -> None`
 
 _No docstring._
 
@@ -5227,6 +5246,95 @@ Acquires and releases a `RateLimiter` slot per page (via `page_caller`), recover
 boundary-swapped duplicate UIDs via a single `±10` window re-read, and restarts
 the listing at most once on `from`/`to`/`total` discontinuity before returning
 `ApiQueryResult(success=False, code="paging_inconsistent")`.
+
+### `arodonata/adapters/checkpoint/peer_policy.py`
+
+Public SSRF / peer-IP validation and hostname-to-IP pinning policy (`PeerAddressPolicy`).
+
+#### Module-Level Functions
+
+##### `def normalize_peer_ip(raw_ip: str) -> str`
+
+Normalize an IPv4/IPv6 literal, stripping `%scope` suffixes and unwrapping IPv4-mapped IPv6.
+
+##### `def is_normalized_ip_literal(raw_host: str) -> bool`
+
+Return `True` if `raw_host` parses as a valid IPv4/IPv6 literal (including scoped/mapped forms).
+
+##### `def resolve_peer_address_policy(*policies: PeerAddressPolicy | None) -> PeerAddressPolicy | None`
+
+Resolve a single effective `PeerAddressPolicy` from multiple sources, raising `ConfigurationError` on conflict.
+
+#### class `PeerAddressPolicy`
+
+Immutable, hashable peer-IP SSRF guard and hostname-to-IP pinning policy.
+
+Enforces:
+- Construction-time validation and normalization of `pinned_ips` (stripping `%scope`
+  suffixes and unwrapping IPv4-mapped IPv6 addresses to IPv4).
+- Zero-DNS resolution for pinned hostnames (`resolve_pinned_ips`).
+- Optional fail-closed rejection of unpinned hostnames (`require_pinned_hostnames=True`)
+  and unpinned IP literals (`require_pinned_ips=True`).
+- Fail-closed `peer_ip_validator(peer_ip, host, port)` enforcement wrapping rejections
+  into `PeerAddressBlockedError(ServerIdentityError)` while propagating `BaseException`
+  (such as `asyncio.CancelledError`) unmodified.
+
+##### Fields / Class Variables
+
+```python
+_all_pinned_ips: frozenset[str]
+_peer_ip_validator: PeerIpValidator | None
+_pinned_entries: tuple[tuple[str, tuple[str, ...]], ...]
+_pinned_map: dict[str, tuple[str, ...]]
+_pinned_view: Mapping[str, tuple[str, ...]]
+_require_pinned_hostnames: bool
+_require_pinned_ips: bool
+```
+##### Methods
+
+###### `def __init__(self, *, peer_ip_validator: PeerIpValidator | None = None, pinned_ips: Mapping[str, Sequence[str]] | None = None, require_pinned_hostnames: bool = False, require_pinned_ips: bool = False) -> None`
+
+_No docstring._
+
+###### `def peer_ip_validator(self) -> PeerIpValidator | None`
+
+```python
+@property
+```
+Optional peer-IP validation callback `(peer_ip, host, port) -> bool | None`.
+
+###### `def pinned_ips(self) -> Mapping[str, tuple[str, ...]]`
+
+```python
+@property
+```
+Read-only mapping of canonical host keys to ordered canonical IP literal tuples.
+
+###### `def require_pinned_hostnames(self) -> bool`
+
+```python
+@property
+```
+When `True`, non-IP hostnames absent from `pinned_ips` fail closed before DNS resolution.
+
+###### `def require_pinned_ips(self) -> bool`
+
+```python
+@property
+```
+When `True`, every resolved or literal peer IP must appear in the union of `pinned_ips` values.
+
+###### `def resolve_pinned_ips(self, host: str) -> tuple[str, ...] | None`
+
+Return ordered canonical pinned IPs for `host`, or `None` if `host` has no explicit pin.
+
+###### `def check_hostname_pin_requirement(self, host: str, *, port: int = 443, known_sids: Sequence[str] | None = None) -> tuple[str, ...] | None`
+
+Return pinned IPs for `host`, or fail closed if `host` is an unpinned hostname under strict pinning.
+
+###### `def validate_peer_ip(self, peer_ip: str, *, host: str, port: int = 443, known_sids: Sequence[str] | None = None) -> str`
+
+Validate `peer_ip` for logical `(host, port)` and return canonicalized IP or raise `PeerAddressBlockedError`.
 
 ### `arodonata/adapters/checkpoint/rate_limiter.py`
 
@@ -5604,16 +5712,16 @@ Collect canonicalized trusted host/IP strings and cached `DomainInfo` rows for `
 
 Query the MDS system domain (`show-domains` / `show-global-domain` / `show-mdss`) to update `active_ip`.
 
-##### `async def validate_explicit_server_ip(*, mgmt_name: str, domain: str | None, explicit_server_ip: str, endpoint: ServerEndpointConfig, collect_hosts_fn: Callable[[str, str], Awaitable[tuple[set[str], list[DomainInfo]]]], refresh_domain_fn: Callable[[str, str], Awaitable[DomainInfo | None]]) -> tuple[str, str, int]`
+##### `async def validate_explicit_server_ip(*, mgmt_name: str, domain: str | None, explicit_server_ip: str, endpoint: ServerEndpointConfig, collect_hosts_fn: Callable[[str, str], Awaitable[tuple[set[str], list[DomainInfo]]]], refresh_domain_fn: Callable[[str, str], Awaitable[DomainInfo | None]], peer_address_policy: PeerAddressPolicy | None = None) -> tuple[str, str, int]`
 
 Validate `explicit_server_ip` against trusted endpoints and return `(pinned_ip, mds_ip, port)`.
 
 Explicit hostnames are resolved and pinned to a trusted IP literal; hostnames that cannot be resolved fail
 closed with `ValidationError` before any connection is attempted.
 
-##### `async def resolve_default_target_ips(raw_target: str, raw_mds: str, endpoint_port: int) -> tuple[str, str, int]`
+##### `async def resolve_default_target_ips(raw_target: str, raw_mds: str, endpoint_port: int, *, peer_address_policy: PeerAddressPolicy | None = None) -> tuple[str, str, int]`
 
-Resolve and pin default `raw_target` and `raw_mds` hosts to canonical IPs (failing closed on DNS miss).
+Resolve and pin default `raw_target` and `raw_mds` hosts to canonical IPs (failing closed on DNS miss or policy block).
 
 ##### `async def resolve_failover_domain_ip(*, mgmt_name: str, dom_key: str, target_ip: str, require_change: bool, reason: str, refresh_domain_fn: Callable[[str, str], Awaitable[DomainInfo | None]], default_mds_ip: str | None = None) -> tuple[str, str] | None`
 
@@ -5823,16 +5931,23 @@ Enforces Check Point server TLS certificate fingerprint verification (`pinned`, 
 
 ##### Methods
 
-###### `def __init__(self, mode: TlsTrustMode = 'tofu', *, trust_store: TrustStore | None = None, known_hosts_path: str | Path = DEFAULT_TLS_KNOWN_HOSTS_PATH, pinned_fingerprints: str | dict[str, str] | None = None, default_port: int = 443, lab_env: str | None = None) -> None`
+###### `def __init__(self, mode: TlsTrustMode = 'tofu', *, trust_store: TrustStore | None = None, known_hosts_path: str | Path = DEFAULT_TLS_KNOWN_HOSTS_PATH, pinned_fingerprints: str | dict[str, str] | None = None, default_port: int = 443, lab_env: str | None = None, peer_address_policy: PeerAddressPolicy | None = None) -> None`
 
 _No docstring._
 
-###### `def from_settings(cls, settings: ArodonataSettings, *, environ: Mapping[str, str] | None = None) -> TrustPolicy`
+###### `def from_settings(cls, settings: ArodonataSettings, *, environ: Mapping[str, str] | None = None, peer_address_policy: PeerAddressPolicy | None = None) -> TrustPolicy`
 
 ```python
 @classmethod
 ```
 Construct a `TrustPolicy` from `ArodonataSettings`.
+
+###### `def peer_address_policy(self) -> PeerAddressPolicy | None`
+
+```python
+@property
+```
+Optional `PeerAddressPolicy` enforcing SSRF / peer-IP pinning rules.
 
 ###### `def mode(self) -> TlsTrustMode`
 
@@ -5935,7 +6050,7 @@ Invariants:
 
 ##### Methods
 
-###### `def __init__(self, settings: ArodonataSettings | None = None, *, trust_policy: TrustPolicy | None = None, connection_pool: VerifiedConnectionPool | None = None, peer_cert_getter: Callable[[str, int], bytes | Awaitable[bytes | None] | None] | None = None, request_sender: RequestSenderProtocol | None = None) -> None`
+###### `def __init__(self, settings: ArodonataSettings | None = None, *, trust_policy: TrustPolicy | None = None, peer_address_policy: PeerAddressPolicy | None = None, connection_pool: VerifiedConnectionPool | None = None, peer_cert_getter: Callable[[str, int], bytes | Awaitable[bytes | None] | None] | None = None, request_sender: RequestSenderProtocol | None = None) -> None`
 
 _No docstring._
 
@@ -5952,6 +6067,13 @@ Active `ArodonataSettings`.
 @property
 ```
 Active `TrustPolicy`.
+
+###### `def peer_address_policy(self) -> PeerAddressPolicy | None`
+
+```python
+@property
+```
+Active `PeerAddressPolicy`, if configured.
 
 ###### `def connection_pool(self) -> VerifiedConnectionPool`
 
@@ -9722,7 +9844,7 @@ Base composition root wiring adapters, core services, and shared facade properti
 
 ##### Methods
 
-###### `def __init__(self, settings: ArodonataSettings | None = None, *, engine: AsyncEngine | str | None = None, db_manager: DatabaseManager | None = None, cache: CachePort | None = None, lock_port: LockPort | None = None, api: ApiPort | None = None, transport: ApiTransport | None = None, trust_policy: TrustPolicy | None = None, connection_pool: VerifiedConnectionPool | None = None, task_waiter: TaskWaiter | None = None, rate_limiter: RateLimiter | None = None, login_gate: LoginGate | None = None, auth_provider: AuthProvider | None = None, domain_tracker: DomainListRefreshTracker | None = None, cluster_manager: ClusterRelationshipManager | None = None, vsx_manager: VSXRelationshipManager | None = None, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, monotonic_fn: Callable[[], float] = time.monotonic, now_fn: Callable[[], datetime] = utc_now, sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep, **settings_kwargs: Any) -> None`
+###### `def __init__(self, settings: ArodonataSettings | None = None, *, engine: AsyncEngine | str | None = None, db_manager: DatabaseManager | None = None, cache: CachePort | None = None, lock_port: LockPort | None = None, api: ApiPort | None = None, transport: ApiTransport | None = None, trust_policy: TrustPolicy | None = None, peer_address_policy: PeerAddressPolicy | None = None, connection_pool: VerifiedConnectionPool | None = None, task_waiter: TaskWaiter | None = None, rate_limiter: RateLimiter | None = None, login_gate: LoginGate | None = None, auth_provider: AuthProvider | None = None, domain_tracker: DomainListRefreshTracker | None = None, cluster_manager: ClusterRelationshipManager | None = None, vsx_manager: VSXRelationshipManager | None = None, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, monotonic_fn: Callable[[], float] = time.monotonic, now_fn: Callable[[], datetime] = utc_now, sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep, **settings_kwargs: Any) -> None`
 
 _No docstring._
 
@@ -10442,7 +10564,7 @@ Stream `SyncProgressEvent` items while synchronizing gateway interface topology.
 ```
 Return cached `GatewayTopologyEntry` rows for policy-enforcing gateways.
 
-###### `async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
+###### `async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_internal_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
 
 ```python
 @traced
@@ -11106,6 +11228,24 @@ session_uid: str
 read_only: bool = False
 active: bool = True
 ```
+#### class `ReplayCallContext`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Immutable context passed to `FileReplayApiMock` command override handlers.
+
+##### Fields / Class Variables
+
+```python
+mgmt_name: str
+command: str
+payload: dict[str, Any] = field(repr=False)
+domain: str
+sid: str | None = field(default=None, repr=False)
+wait_for_task: bool = True
+mock: FileReplayApiMock | None = field(default=None, repr=False)
+```
 #### class `ReplayStateSnapshot`
 
 ```python
@@ -11137,6 +11277,7 @@ api_version: str = DEFAULT_API_VERSION
 enforce_api_contract: bool = True
 bundle_overrides: dict[str, str] = field(default_factory=dict)
 sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = field(default_factory=dict)
+command_overrides: dict[str, CommandOverrideHandler] = field(default_factory=dict)
 ```
 ### `arodonata/testing/_emulator_projection.py`
 
@@ -11580,6 +11721,72 @@ Build a sanitized `call_log` dictionary for `FileReplayApiMock.api_call`.
 
 Resolve `domain` string/UID to canonical mock domain name (`System Data`, `Global`, or CMA).
 
+##### `def register_command_override(mock: FileReplayApiMock, command: str, handler: CommandOverrideHandler) -> None`
+
+Register a handler intercepting `command` after API contract validation and before built-in dispatch.
+
+##### `def clear_command_overrides(mock: FileReplayApiMock, command: str | None = None) -> None`
+
+Clear a single command override or all registered command overrides.
+
+##### `def seed_domain_object(mock: FileReplayApiMock, domain: str, collection_command: str, obj: Mapping[str, Any]) -> dict[str, Any]`
+
+Insert or replace an object in `domain`'s `collection_command` fixture bucket cleanly.
+
+### `arodonata/testing/conformance.py`
+
+Provider-supplied port conformance suites for `GatewayTransportPort` and `SshHostKeyVerifier`.
+
+#### Module-Level Functions
+
+##### `async def assert_gateway_transport_port_conformance(factory: GatewayTransportFactory, *, supported_target: GatewayCliTarget | None = None, unsupported_target: GatewayCliTarget | None = None, failing_factory: GatewayTransportFactory | None = None, cancelling_factory: GatewayTransportFactory | None = None, identity_error_factory: GatewayTransportFactory | None = None) -> None`
+
+Verify that a `GatewayTransportPort` implementation satisfies Arodonata's runtime and security contract.
+
+Checks:
+1. `@runtime_checkable` `GatewayTransportPort` protocol compliance and non-empty `name`.
+2. `supports_target()` behavior for supported (and optional unsupported) targets.
+3. Valid `GatewayCliResult` structure returned by `execute()`.
+4. Fail-closed error behavior via `failing_factory` (never returning `success=True`).
+5. Unmodified propagation of `asyncio.CancelledError` via `cancelling_factory`.
+6. Unmodified propagation of `ServerIdentityError` via `identity_error_factory`.
+7. End-to-end execution compatibility with `GatewayExecutionService`.
+8. Idempotent `await close()`.
+
+##### `def assert_ssh_host_key_verifier_conformance(factory: Callable[[SshHostKeyConformanceScenario], SshHostKeyVerifier], *, mode: Literal['strict', 'tofu'] = 'strict', scenario: SshHostKeyConformanceScenario | None = None, check_key_type_binding: bool = True) -> None`
+
+Verify that an `SshHostKeyVerifier` enforces fail-closed host-key validation in `'strict'` or `'tofu'` mode.
+
+#### class `SshHostKeyConformanceScenario`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Deterministic SSH host-key test vectors for `assert_ssh_host_key_verifier_conformance`.
+
+##### Fields / Class Variables
+
+```python
+host: str
+port: int
+key_type: str
+trusted_fingerprint: str
+trusted_raw_key: bytes
+mismatched_fingerprint: str
+mismatched_raw_key: bytes
+other_key_type: str
+unknown_host: str
+unknown_port: int
+```
+##### Methods
+
+###### `def default(cls) -> SshHostKeyConformanceScenario`
+
+```python
+@classmethod
+```
+Create a deterministic default scenario with distinct trusted and mismatched OpenSSH keys.
+
 ### `arodonata/testing/contract.py`
 
 Check Point Management API request-contract validation for replay mocks and `ApiPort` doubles (`contract.py`).
@@ -11728,6 +11935,25 @@ Generate the complete raw Check Point MDSM API and CLI dataset on disk and retur
 ##### `def ensure_enterprise_raw_dataset(output_dir: Path | str | None = None, *, seed: int = DEFAULT_SEED, force: bool = False) -> Path`
 
 Ensure `tests/fixtures/enterprise_raw_dataset/` exists and matches `DATASET_VERSION` and `seed`.
+
+### `arodonata/testing/kit.py`
+
+Consumer testing kit factories (`make_replay_client`, `replay_client`) backed by `FileReplayApiMock`.
+
+#### Module-Level Functions
+
+##### `def make_replay_client(*, profile: ServerProfile | None = None, mgmt_name: str = 'mds', api_key: str = 'test-replay-key', dataset_dir: Path | str = DEFAULT_DATASET_DIR, mock: FileReplayApiMock | None = None, command_overrides: Mapping[str, CommandOverrideHandler] | None = None, enforce_api_contract: bool | None = None, engine: AsyncEngine | str | None = None, settings_overrides: Mapping[str, Any] | None = None) -> ArodonataClient`
+
+Build a real `ArodonataClient` backed by `FileReplayApiMock` and in-memory SQLite.
+
+Supports both synchronous DI factory injection and `async with make_replay_client(...) as client:`.
+
+##### `async def replay_client(*, profile: ServerProfile | None = None, mgmt_name: str = 'mds', api_key: str = 'test-replay-key', dataset_dir: Path | str = DEFAULT_DATASET_DIR, mock: FileReplayApiMock | None = None, command_overrides: Mapping[str, CommandOverrideHandler] | None = None, enforce_api_contract: bool | None = None, engine: AsyncEngine | str | None = None, settings_overrides: Mapping[str, Any] | None = None) -> AsyncIterator[ArodonataClient]`
+
+```python
+@asynccontextmanager
+```
+Async context manager yielding an initialized `ArodonataClient` over `FileReplayApiMock` with guaranteed `close()`.
 
 ### `arodonata/testing/mock_server.py`
 
@@ -11907,6 +12133,7 @@ _profile: ServerProfile = MDSM_DEFAULT
 _contract_checker: ApiContractChecker | None = None
 _api_version: str = MDSM_DEFAULT.api_version
 _enforce_api_contract: bool = True
+_command_overrides: dict[str, CommandOverrideHandler] | None = None
 _initial_allow_one_time_script: bool
 _initial_allow_repository_script: bool
 _initial_manage_repository_scripts: str
@@ -12000,6 +12227,18 @@ Restore emulator state rapidly from a previously captured `ReplayStateSnapshot`.
 ###### `def reset(self) -> None`
 
 Reset all in-memory domain data, sessions, locks, tasks, counters, and CLI overrides to baseline.
+
+###### `def register_command_override(self, command: str, handler: CommandOverrideHandler) -> None`
+
+Register a handler intercepting `command` after API contract validation and before built-in dispatch.
+
+###### `def clear_command_overrides(self, command: str | None = None) -> None`
+
+Clear a single command override or all registered command overrides.
+
+###### `def seed_domain_object(self, domain: str, collection_command: str, obj: Mapping[str, Any]) -> dict[str, Any]`
+
+Insert or replace an object in `domain`'s `collection_command` fixture bucket cleanly.
 
 ###### `def get_calls(self, *, domain: str | None = None, command: str | None = None, mutating_only: bool = False) -> list[dict[str, Any]]`
 

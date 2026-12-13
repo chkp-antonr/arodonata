@@ -222,6 +222,24 @@ class TrustStoreError(ServerIdentityError):
     """Raised when the TLS trust store file cannot be read, parsed, or safely written."""
 
 
+class PeerAddressBlockedError(ServerIdentityError):
+    """Raised fail-closed when a target host or resolved peer IP is rejected by `PeerAddressPolicy`."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        host: str | None = None,
+        peer_ip: str | None = None,
+        port: int | None = None,
+        known_sids: Iterable[str] | None = None,
+    ) -> None:
+        super().__init__(message, known_sids=known_sids)
+        self.host = host
+        self.peer_ip = peer_ip
+        self.port = port
+
+
 TransportPhase = Literal["connect", "post-send", "read"]
 
 

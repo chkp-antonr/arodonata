@@ -29,6 +29,7 @@ Validated in CI by `uv run python scripts/check_contracts.py`.
 | [ADR-002](ADR-002-replay-schema-contract-gate.md) | `FileReplayApiMock` Schema Contract Gate and `ApiPort` Double Ratchet | Accepted |
 | [ADR-003](ADR-003-server-kind-separate-from-domain-target.md) | Separating `ServerKind` from `DomainTarget` ADT | Accepted |
 | [ADR-004](ADR-004-cache-query-isolation.md) | Cache Query Isolation via `ObjectQuery`, `ServiceQuery`, and `RawFilter` | Accepted |
+| [ADR-005](ADR-005-public-downstream-seams-and-testing-kit.md) | Public Downstream Seams and Consumer Testing Kit | Accepted |
 
 ## Template (35–50 lines)
 

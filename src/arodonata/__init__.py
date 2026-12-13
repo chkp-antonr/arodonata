@@ -4,7 +4,16 @@ from typing import TYPE_CHECKING, Any
 
 __version__ = "2.9.1"
 
-from arodonata.adapters.checkpoint import AMgmtClient
+from arodonata.adapters.checkpoint import (
+    AMgmtClient,
+    PeerAddressPolicy,
+    PeerIpValidator,
+    TaskWaiter,
+    TrustPolicy,
+    TrustStore,
+    extract_task_ids,
+)
+from arodonata.adapters.storage.tables import ARODONATA_TABLE_NAMES
 from arodonata.api_reference import (
     DEFAULT_API_VERSION,
     ApiPayloadValidationResult,
@@ -52,6 +61,7 @@ from arodonata.core.errors import (
     InvalidCredentialsError,
     LockAcquisitionError,
     MissingConfigurationError,
+    PeerAddressBlockedError,
     RateLimitTimeoutError,
     RepositoryScriptError,
     RepositoryScriptNotFoundError,
@@ -307,6 +317,7 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "AMgmtClient",
     "APPLICATION_SITE_OBJECT_TYPES",
+    "ARODONATA_TABLE_NAMES",
     "ActionResult",
     "AffectedGatewayCandidate",
     "AmbiguousLayerName",
@@ -406,6 +417,9 @@ __all__ = [
     "OwnedSession",
     "POLICY_TARGET_ROLES",
     "PackageRulebase",
+    "PeerAddressBlockedError",
+    "PeerAddressPolicy",
+    "PeerIpValidator",
     "Plan",
     "PlannedAction",
     "Planner",
@@ -462,6 +476,7 @@ __all__ = [
     "TaskError",
     "TaskPollError",
     "TaskTimeoutError",
+    "TaskWaiter",
     "TlsTrustMode",
     "TofuSshHostKeyVerifier",
     "ToolFailure",
@@ -480,6 +495,8 @@ __all__ = [
     "TopologyZone",
     "TrafficFlowMatch",
     "TransportError",
+    "TrustPolicy",
+    "TrustStore",
     "TrustStoreError",
     "UnknownServerCertificateError",
     "UnsupportedFormat",
@@ -514,6 +531,7 @@ __all__ = [
     "describe_api_command",
     "ensure_command_bundle_script",
     "expand_group_expression",
+    "extract_task_ids",
     "fetch_paged_rulebase",
     "format_route_collection_repository_args",
     "get_api_reference",

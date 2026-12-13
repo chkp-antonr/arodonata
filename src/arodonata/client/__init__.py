@@ -9,6 +9,12 @@ auto-owned in-memory SQLite engine (`sqlite+aiosqlite:///:memory:`).
 from __future__ import annotations
 
 from arodonata.client._base import (
+    PeerAddressPolicy as PeerAddressPolicy,
+)
+from arodonata.client._base import (
+    PeerIpValidator as PeerIpValidator,
+)
+from arodonata.client._base import (
     TrustPolicy as TrustPolicy,
 )
 from arodonata.client._base import (
@@ -34,6 +40,8 @@ class ArodonataClient(
 
 __all__ = [
     "ArodonataClient",
+    "PeerAddressPolicy",
+    "PeerIpValidator",
     "TrustPolicy",
     "build_validated_trust_policy",
 ]

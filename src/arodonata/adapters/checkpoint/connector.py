@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import socket
 import ssl
 import weakref
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
+from aiohttp.abc import ResolveResult
 from aiohttp.client_proto import ResponseHandler
 from aiohttp.client_reqrep import ClientRequest, ConnectionKey
 from aiohttp.connector import Connection
@@ -20,11 +24,22 @@ from arodonata.adapters.checkpoint.connection_pool import (
     _transport_pool_ctx,
     is_poolable_command,
 )
+from arodonata.adapters.checkpoint.peer_policy import (
+    PeerAddressPolicy,
+    is_normalized_ip_literal,
+    resolve_peer_address_policy,
+)
 from arodonata.adapters.checkpoint.tls import (
     TrustPolicy,
     create_verified_ssl_context,
 )
-from arodonata.core.errors import ConfigurationError, ServerIdentityError, TransportError, TrustStoreError
+from arodonata.core.errors import (
+    ConfigurationError,
+    PeerAddressBlockedError,
+    ServerIdentityError,
+    TransportError,
+    TrustStoreError,
+)
 
 
 def extract_peer_der_cert(transport: asyncio.BaseTransport | None) -> bytes | None:
@@ -96,18 +111,20 @@ async def verify_transport_peer_certificate_async(
 
 @dataclass
 class _ProtoTrackEntry:
-    """Tracks per-protocol TLS fingerprint, last command, session scope, request count, and fresh-socket flag."""
+    """Tracks per-protocol TLS fingerprint, last command, session scope, SNI host, request count, and fresh-socket flag."""
 
     fingerprint: str
     command: str = ""
     pool_scope: str = ""
     request_count: int = 1
     force_fresh: bool = False
+    tls_sni_host: str = ""
 
 
 class FingerprintTCPConnector(aiohttp.TCPConnector):
     """Custom `aiohttp.TCPConnector` that verifies peer SHA-256 certificate fingerprints
-    immediately after the TLS handshake and delegates keep-alive reuse to `VerifiedConnectionPool`.
+    immediately after the TLS handshake, enforces `PeerAddressPolicy`, and delegates
+    keep-alive reuse to `VerifiedConnectionPool`.
     """
 
     def __init__(
@@ -115,18 +132,63 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
         *,
         trust_policy: TrustPolicy,
         connection_pool: VerifiedConnectionPool,
+        peer_address_policy: PeerAddressPolicy | None = None,
         ssl_context: ssl.SSLContext | None = None,
         **kwargs: Any,
     ) -> None:
         if not isinstance(trust_policy, TrustPolicy):
             raise ConfigurationError("FingerprintTCPConnector requires a valid TrustPolicy instance.")
+        eff_peer_policy = resolve_peer_address_policy(trust_policy.peer_address_policy, peer_address_policy)
         if ssl_context is None:
             ssl_context = create_verified_ssl_context(trust_policy)
+        if eff_peer_policy is not None:
+            kwargs["use_dns_cache"] = False
         super().__init__(ssl=ssl_context, keepalive_timeout=connection_pool.max_idle_seconds, **kwargs)
         self._trust_policy = trust_policy
         self._connection_pool = connection_pool
+        self._peer_address_policy = eff_peer_policy
         self._proto_fingerprints: weakref.WeakKeyDictionary[ResponseHandler, str] = weakref.WeakKeyDictionary()
         self._proto_state: weakref.WeakKeyDictionary[ResponseHandler, _ProtoTrackEntry] = weakref.WeakKeyDictionary()
+
+    async def _resolve_host(
+        self,
+        host: str,
+        port: int,
+        traces: Sequence[Trace] | None = None,
+    ) -> list[ResolveResult]:
+        """Resolve `host` honoring `PeerAddressPolicy.pinned_ips` and enforcing pre-connect peer validation."""
+        policy = self._peer_address_policy
+        if policy is None:
+            return await super()._resolve_host(host, port, traces=traces)
+
+        call_ctx = _transport_pool_ctx.get()
+        logical_host = call_ctx.tls_identity_host if (call_ctx is not None and call_ctx.tls_identity_host) else host
+        pinned = policy.check_hostname_pin_requirement(host, port=port)
+        if pinned is not None:
+            results: list[ResolveResult] = []
+            for ip_str in pinned:
+                canon_ip = policy.validate_peer_ip(ip_str, host=logical_host, port=port)
+                family = socket.AF_INET6 if ipaddress.ip_address(canon_ip).version == 6 else socket.AF_INET
+                results.append(
+                    {
+                        "hostname": host,
+                        "host": canon_ip,
+                        "port": port,
+                        "family": family,
+                        "proto": 0,
+                        "flags": socket.AI_NUMERICHOST,
+                    }
+                )
+            return results
+
+        resolved = await super()._resolve_host(host, port, traces=traces)
+        validated: list[ResolveResult] = []
+        for entry in resolved:
+            canon_ip = policy.validate_peer_ip(str(entry["host"]), host=logical_host, port=port)
+            updated = dict(entry)
+            updated["host"] = canon_ip
+            validated.append(updated)  # type: ignore[arg-type]
+        return validated
 
     async def _create_proxy_connection(
         self,
@@ -159,6 +221,22 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
         port = req.port or 443
         call_ctx = _transport_pool_ctx.get()
         identity_host = call_ctx.tls_identity_host if call_ctx is not None else None
+        sni_host = call_ctx.tls_sni_host if call_ctx is not None else ""
+        if self._peer_address_policy is not None:
+            logical_host = identity_host or host
+            peername = transp.get_extra_info("peername")
+            if not (isinstance(peername, tuple) and peername and isinstance(peername[0], str) and peername[0]):
+                transp.close()
+                raise PeerAddressBlockedError(
+                    f"Connected transport for {logical_host}:{port} did not report a peer address. No request was sent.",
+                    host=logical_host,
+                    port=port,
+                )
+            try:
+                self._peer_address_policy.validate_peer_ip(peername[0], host=logical_host, port=port)
+            except BaseException:
+                transp.close()
+                raise
         fp = await verify_transport_peer_certificate_async(
             transp,
             host=host,
@@ -167,7 +245,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
             identity_host=identity_host,
         )
         self._proto_fingerprints[proto] = fp
-        self._proto_state[proto] = _ProtoTrackEntry(fingerprint=fp, request_count=1)
+        self._proto_state[proto] = _ProtoTrackEntry(fingerprint=fp, request_count=1, tls_sni_host=sni_host)
         return transp, proto
 
     async def connect(
@@ -182,6 +260,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
         )
         session_scope = call_ctx.session_scope if call_ctx is not None else ""
         identity_host = call_ctx.tls_identity_host if call_ctx is not None else None
+        sni_host = call_ctx.tls_sni_host if call_ctx is not None else ""
         force_fresh = call_ctx.force_fresh if call_ctx is not None else False
         host = req.url.raw_host or req.host
         port = req.port or 443
@@ -194,8 +273,29 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
             command,
             session_scope=session_scope or None,
             force_fresh=force_fresh,
+            tls_sni_host=sni_host,
         )
         if pooled is not None and isinstance(pooled.protocol, ResponseHandler):
+            if self._peer_address_policy is not None:
+                logical_host = identity_host or host
+                pooled_transp = getattr(pooled.protocol, "transport", None)
+                peername = pooled_transp.get_extra_info("peername") if pooled_transp is not None else None
+                peer_ip = (
+                    peername[0]
+                    if isinstance(peername, tuple) and peername and isinstance(peername[0], str) and peername[0]
+                    else (host if is_normalized_ip_literal(host) else "")
+                )
+                try:
+                    if not peer_ip:
+                        raise PeerAddressBlockedError(
+                            f"Pooled connection for {logical_host}:{port} has no verifiable peer IP. No request was sent.",
+                            host=logical_host,
+                            port=port,
+                        )
+                    self._peer_address_policy.validate_peer_ip(peer_ip, host=logical_host, port=port)
+                except BaseException:
+                    pooled.close()
+                    raise
             if identity_host is not None:
                 try:
                     await self._trust_policy.verify_fingerprint_async(
@@ -213,6 +313,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
                 command=command,
                 pool_scope=pooled.pool_scope,
                 request_count=pooled.request_count,
+                tls_sni_host=sni_host,
             )
             self._acquired.add(proto)
             if self._limit_per_host:
@@ -222,7 +323,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
             return Connection(self, key, proto, self._loop)
 
         # Ensure aiohttp's internal `_conns` does not hand back a connection when `VerifiedConnectionPool`
-        # declined reuse (e.g. non-pooled command, different scope, or expired idle time)
+        # declined reuse (e.g. non-pooled command, different scope, different SNI, or expired idle time)
         if key in self._conns:
             while self._conns[key]:
                 old_proto, _ = self._conns[key].popleft()
@@ -240,6 +341,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
                 pool_scope=session_scope,
                 request_count=req_count,
                 force_fresh=force_fresh,
+                tls_sni_host=sni_host,
             )
         if call_ctx is not None and call_ctx.on_connected is not None:
             call_ctx.on_connected()
@@ -261,6 +363,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
         pool_scope = state.pool_scope if state is not None else ""
         req_count = state.request_count if state is not None else 1
         force_fresh = state.force_fresh if state is not None else False
+        tls_sni_host = state.tls_sni_host if state is not None else ""
         entry = PooledSocketEntry(
             host=key.host,
             port=key.port or 443,
@@ -269,6 +372,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
             last_used_at=self._connection_pool._monotonic(),
             request_count=req_count,
             pool_scope=pool_scope,
+            tls_sni_host=tls_sni_host,
         )
         if (
             should_close
@@ -285,6 +389,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
             command,
             should_close=False,
             session_scope=pool_scope,
+            tls_sni_host=tls_sni_host,
         )
         if not kept:
             self._proto_fingerprints.pop(protocol, None)

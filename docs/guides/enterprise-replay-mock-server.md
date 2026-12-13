@@ -122,3 +122,21 @@ Programmatic `CheckPointReplayHttpServer(..., enable_test_control=True)` (defaul
 - `assert_no_full_object_scans(...)`
 - `assert_command_called(command, domain=..., times=...)`
 - `assert_command_not_called(command, domain=...)`
+
+## Consumer Testing Kit & Port Conformance Suite
+
+Downstream repositories can exercise a real `ArodonataClient` backed by `FileReplayApiMock`, in-memory SQLite, and `enforce_api_contract=True` in three lines:
+
+```python
+from arodonata.testing import MDSM_DEFAULT, replay_client
+
+async with replay_client(
+    profile=MDSM_DEFAULT,
+    command_overrides={"show-api-versions": lambda ctx: {"current-version": "2.2"}},
+) as client:
+    domains = await client.get_domains("mds")
+```
+
+- Use `make_replay_client(...)` for synchronous DI factories (`CPExecutionManager`) or `async with make_replay_client(...) as client:`.
+- Use `mock.register_command_override(command, handler)`, `mock.clear_command_overrides()`, and `mock.seed_domain_object(domain, collection_command, obj)` instead of mutating `_domain_data` or subclassing `FileReplayApiMock` (overrides run strictly after `ApiContractChecker` and isolate cleanly across `snapshot_state()`, `restore_state()`, and `reset()`).
+- Validate third-party hexagonal port adapters with `assert_gateway_transport_port_conformance(...)` and `assert_ssh_host_key_verifier_conformance(...)` from `arodonata.testing`.

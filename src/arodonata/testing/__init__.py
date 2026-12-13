@@ -4,6 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from arodonata.testing._emulator_models import CommandOverrideHandler, ReplayCallContext
+from arodonata.testing.conformance import (
+    GatewayTransportFactory,
+    SshHostKeyConformanceScenario,
+    assert_gateway_transport_port_conformance,
+    assert_ssh_host_key_verifier_conformance,
+)
 from arodonata.testing.contract import (
     CONTRACT_WAIVERS,
     MOCK_EXTENSION_COMMANDS,
@@ -21,6 +28,7 @@ from arodonata.testing.dataset_generator import (
     ensure_enterprise_raw_dataset,
     generate_enterprise_raw_dataset,
 )
+from arodonata.testing.kit import make_replay_client, replay_client
 from arodonata.testing.profiles import (
     ALL_PROFILES,
     MDSM_DEFAULT,
@@ -32,7 +40,11 @@ from arodonata.testing.profiles import (
     ServerProfile,
     ServerQuirk,
 )
-from arodonata.testing.replay_mock import FileReplayApiMock, FileReplayCliMock, ReplayStateSnapshot
+from arodonata.testing.replay_mock import (
+    FileReplayApiMock,
+    FileReplayCliMock,
+    ReplayStateSnapshot,
+)
 
 if TYPE_CHECKING:
     from arodonata.testing.mock_server import CheckPointReplayHttpServer
@@ -64,13 +76,21 @@ __all__ = [
     "ApiContractViolation",
     "ApiContractViolationError",
     "CheckPointReplayHttpServer",
+    "CommandOverrideHandler",
     "ContractCheckingApiPort",
     "FileReplayApiMock",
     "FileReplayCliMock",
+    "GatewayTransportFactory",
+    "ReplayCallContext",
     "ReplayStateSnapshot",
     "ServerKind",
     "ServerProfile",
     "ServerQuirk",
+    "SshHostKeyConformanceScenario",
+    "assert_gateway_transport_port_conformance",
+    "assert_ssh_host_key_verifier_conformance",
     "ensure_enterprise_raw_dataset",
     "generate_enterprise_raw_dataset",
+    "make_replay_client",
+    "replay_client",
 ]

@@ -11,6 +11,7 @@ from typing import Any, Protocol, assert_never
 
 import arlogi
 
+from arodonata.adapters.checkpoint.peer_policy import PeerAddressPolicy, is_normalized_ip_literal
 from arodonata.adapters.checkpoint.rate_limiter import RateLimiter
 from arodonata.adapters.checkpoint.response_classifiers import (
     is_session_expired_result,
@@ -316,31 +317,85 @@ async def _resolve_target_pair(
     endpoint_host: str | None = None,
     endpoint_resolved: Collection[str] | None = None,
     pinned_target: str | None = None,
+    peer_address_policy: PeerAddressPolicy | None = None,
+    target_logical_host: str | None = None,
 ) -> tuple[str, str, int]:
-    """Resolve and pin `(target_ip, mds_ip, port)` to canonical IP literals, failing closed on DNS miss."""
+    """Resolve and pin `(target_ip, mds_ip, port)` to canonical IP literals, failing closed on DNS miss or policy block."""
     cleaned_target = raw_target.strip()
+    logical_target_host = target_logical_host or cleaned_target
     if pinned_target is not None:
         target_ip = pinned_target
-    elif _is_ip_literal(cleaned_target):
-        target_ip = canonicalize_host(cleaned_target)
+        if peer_address_policy is not None:
+            target_ip = peer_address_policy.validate_peer_ip(
+                target_ip,
+                host=logical_target_host,
+                port=endpoint_port,
+            )
+    elif _is_ip_literal(cleaned_target) or is_normalized_ip_literal(cleaned_target):
+        if peer_address_policy is not None:
+            target_ip = peer_address_policy.validate_peer_ip(
+                cleaned_target,
+                host=logical_target_host,
+                port=endpoint_port,
+            )
+        else:
+            target_ip = canonicalize_host(cleaned_target)
     else:
-        resolved_targets = await _resolve_hostname_ips(cleaned_target)
-        if not resolved_targets:
-            raise ValidationError(f"Unable to resolve management server hostname {raw_target!r} to an IP address.")
+        pinned_candidates = (
+            peer_address_policy.check_hostname_pin_requirement(cleaned_target, port=endpoint_port)
+            if peer_address_policy is not None
+            else None
+        )
+        if pinned_candidates is not None:
+            resolved_targets = [
+                peer_address_policy.validate_peer_ip(cand, host=cleaned_target, port=endpoint_port)  # type: ignore[union-attr]
+                for cand in pinned_candidates
+            ]
+        else:
+            resolved_targets = await _resolve_hostname_ips(cleaned_target)
+            if not resolved_targets:
+                raise ValidationError(f"Unable to resolve management server hostname {raw_target!r} to an IP address.")
+            if peer_address_policy is not None:
+                resolved_targets = [
+                    peer_address_policy.validate_peer_ip(cand, host=cleaned_target, port=endpoint_port)
+                    for cand in resolved_targets
+                ]
         target_ip = _select_preferred_ip(resolved_targets)
 
     cleaned_mds = raw_mds.strip()
     canonical_mds = canonicalize_host(cleaned_mds)
-    if _is_ip_literal(cleaned_mds):
-        mds_ip = canonical_mds
+    if _is_ip_literal(cleaned_mds) or is_normalized_ip_literal(cleaned_mds):
+        mds_ip = (
+            peer_address_policy.validate_peer_ip(cleaned_mds, host=cleaned_mds, port=endpoint_port)
+            if peer_address_policy is not None
+            else canonical_mds
+        )
     elif canonical_mds == canonicalize_host(cleaned_target):
         mds_ip = target_ip
     elif endpoint_host is not None and canonical_mds == canonicalize_host(endpoint_host) and endpoint_resolved:
         mds_ip = _select_preferred_ip(endpoint_resolved)
+        if peer_address_policy is not None:
+            mds_ip = peer_address_policy.validate_peer_ip(mds_ip, host=cleaned_mds, port=endpoint_port)
     else:
-        resolved_mds = await _resolve_hostname_ips(cleaned_mds)
-        if not resolved_mds:
-            raise ValidationError(f"Unable to resolve MDS hostname {raw_mds!r} to an IP address.")
+        pinned_mds = (
+            peer_address_policy.check_hostname_pin_requirement(cleaned_mds, port=endpoint_port)
+            if peer_address_policy is not None
+            else None
+        )
+        if pinned_mds is not None:
+            resolved_mds = [
+                peer_address_policy.validate_peer_ip(cand, host=cleaned_mds, port=endpoint_port)  # type: ignore[union-attr]
+                for cand in pinned_mds
+            ]
+        else:
+            resolved_mds = await _resolve_hostname_ips(cleaned_mds)
+            if not resolved_mds:
+                raise ValidationError(f"Unable to resolve MDS hostname {raw_mds!r} to an IP address.")
+            if peer_address_policy is not None:
+                resolved_mds = [
+                    peer_address_policy.validate_peer_ip(cand, host=cleaned_mds, port=endpoint_port)
+                    for cand in resolved_mds
+                ]
         mds_ip = _select_preferred_ip(resolved_mds)
     return target_ip, mds_ip, endpoint_port
 
@@ -353,6 +408,7 @@ async def validate_explicit_server_ip(
     endpoint: ServerEndpointConfig,
     collect_hosts_fn: Callable[[str, str], Awaitable[tuple[set[str], list[DomainInfo]]]],
     refresh_domain_fn: Callable[[str, str], Awaitable[DomainInfo | None]],
+    peer_address_policy: PeerAddressPolicy | None = None,
 ) -> tuple[str, str, int]:
     """Validate `explicit_server_ip` against trusted endpoints and return `(pinned_ip, mds_ip, port)`.
 
@@ -377,23 +433,43 @@ async def validate_explicit_server_ip(
             await refresh_domain_fn(mgmt_name, refresh_dom)
             trusted_ips, cached_domains = await collect_hosts_fn(mgmt_name, endpoint.host)
 
+    async def _resolve_endpoint_host() -> Collection[str]:
+        if peer_address_policy is not None:
+            ep_pinned = peer_address_policy.check_hostname_pin_requirement(endpoint.host, port=endpoint.port)
+            if ep_pinned is not None:
+                return ep_pinned
+        return await _resolve_hostname_ips(endpoint.host)
+
     endpoint_resolved: Collection[str] = ()
     pinned_target: str | None = None
-    if _is_ip_literal(cleaned_ip):
+    if _is_ip_literal(cleaned_ip) or is_normalized_ip_literal(cleaned_ip):
         if canonical_ip in trusted_ips:
             pinned_target = canonical_ip
         elif not _is_ip_literal(endpoint.host):
-            endpoint_resolved = await _resolve_hostname_ips(endpoint.host)
+            endpoint_resolved = await _resolve_endpoint_host()
             trusted_ips.update(endpoint_resolved)
             if canonical_ip in trusted_ips:
                 pinned_target = canonical_ip
     else:
         if not _is_ip_literal(endpoint.host):
-            endpoint_resolved = await _resolve_hostname_ips(endpoint.host)
+            endpoint_resolved = await _resolve_endpoint_host()
             trusted_ips.update(endpoint_resolved)
-        # Resolve explicit hostname: accept if the hostname itself is trusted or all resolved IPs are trusted.
-        explicit_resolved = await _resolve_hostname_ips(cleaned_ip)
+        # Resolve explicit hostname: honor pinned_ips first to prevent DNS rebinding.
+        explicit_pinned = (
+            peer_address_policy.check_hostname_pin_requirement(cleaned_ip, port=endpoint.port)
+            if peer_address_policy is not None
+            else None
+        )
+        if explicit_pinned is not None:
+            explicit_resolved: Collection[str] = explicit_pinned
+        else:
+            explicit_resolved = await _resolve_hostname_ips(cleaned_ip)
         if explicit_resolved and (canonical_ip in trusted_ips or set(explicit_resolved).issubset(trusted_ips)):
+            if peer_address_policy is not None:
+                explicit_resolved = [
+                    peer_address_policy.validate_peer_ip(cand, host=cleaned_ip, port=endpoint.port)
+                    for cand in explicit_resolved
+                ]
             pinned_target = _select_preferred_ip(explicit_resolved)
         # Unresolvable non-IP hostnames fail closed: forwarding a raw hostname would reintroduce connect-time DNS
         # resolution (TOCTOU), so `pinned_target` stays `None` and `ValidationError` is raised below.
@@ -411,6 +487,8 @@ async def validate_explicit_server_ip(
         endpoint_host=endpoint.host,
         endpoint_resolved=endpoint_resolved,
         pinned_target=pinned_target,
+        peer_address_policy=peer_address_policy,
+        target_logical_host=cleaned_ip,
     )
 
 
@@ -418,9 +496,16 @@ async def resolve_default_target_ips(
     raw_target: str,
     raw_mds: str,
     endpoint_port: int,
+    *,
+    peer_address_policy: PeerAddressPolicy | None = None,
 ) -> tuple[str, str, int]:
-    """Resolve and pin default `raw_target` and `raw_mds` hosts to canonical IPs (failing closed on DNS miss)."""
-    return await _resolve_target_pair(raw_target, raw_mds, endpoint_port)
+    """Resolve and pin default `raw_target` and `raw_mds` hosts to canonical IPs (failing closed on DNS miss or policy block)."""
+    return await _resolve_target_pair(
+        raw_target,
+        raw_mds,
+        endpoint_port,
+        peer_address_policy=peer_address_policy,
+    )
 
 
 async def resolve_failover_domain_ip(
