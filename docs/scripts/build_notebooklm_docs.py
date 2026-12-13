@@ -46,11 +46,15 @@ DOCS = REPO / "docs"
 SRC = REPO / "src" / "arodonata"
 EXAMPLES = REPO / "examples"
 OPENSPEC_SPECS = REPO / "openspec" / "specs"
+OPENSPEC_CONTRACTS = REPO / "openspec" / "contracts"
+EXTERNAL_ASSUMPTIONS = REPO / "openspec" / "external-assumptions.yaml"
+ADR_DIR = DOCS / "adr"
 OUT = REPO / "docs-notebooklm"
 BUNDLE_DIR = DOCS / "_build_bundle" / "arodonata-v2-docs"
 PLUGIN_REFS_DIR = REPO / "plugins" / "arodonata-aibuilder" / "skills" / "arodonata-aibuilder" / "references"
 
 SNIPPET_RE = re.compile(r'^--8<-- "(.+?)"\s*$', re.MULTILINE)
+ADR_STATUS_RE = re.compile(r"\*\*Status:\*\*\s*([^·\n]+)")
 
 
 def _read_package_version() -> str:
@@ -475,16 +479,33 @@ def build_examples() -> str:
 # ---------------------------------------------------------------------------
 
 
-def build_capabilities_and_specs() -> str:
+def _parse_adr_status(text: str) -> str | None:
+    """Extract normalized ADR status from the one-line metadata header."""
+    match = ADR_STATUS_RE.search(text)
+    return match.group(1).strip() if match else None
+
+
+def build_capabilities_and_specs(
+    *,
+    adr_dir: Path | None = None,
+    contracts_dir: Path | None = None,
+    assumptions_path: Path | None = None,
+) -> str:
     table_count = _count_sqlmodel_tables()
     spec_count = _count_openspec_specs()
+    resolved_adr_dir = adr_dir if adr_dir is not None else ADR_DIR
+    resolved_contracts_dir = contracts_dir if contracts_dir is not None else OPENSPEC_CONTRACTS
+    resolved_assumptions = assumptions_path if assumptions_path is not None else EXTERNAL_ASSUMPTIONS
+
     parts = [
         "# Arodonata v2 — Capabilities, DB Schema, MCP Surface & Canonical OpenSpec Specifications\n",
         "This bundle combines the Downstream Integration Guide (`docs/CAPABILITIES.md`), "
         f"the complete {table_count}-table SQLModel database schema (`docs/architecture/database-schema.md` + "
         "`src/arodonata/adapters/storage/tables.py`), the consolidated MCP Server specification "
-        f"(`docs/mcp/index.md`), and all {spec_count} canonical OpenSpec capability specifications "
-        "(`openspec/specs/*/spec.md`).\n",
+        f"(`docs/mcp/index.md`), all {spec_count} canonical OpenSpec capability specifications "
+        "(`openspec/specs/*/spec.md`), accepted Architecture Decision Records (`docs/adr/`), "
+        "class contracts (`openspec/contracts/*.yaml`), and the external-assumption registry "
+        "(`openspec/external-assumptions.yaml`).\n",
         "\n---\n\n## Part 1: Downstream Integration Guide (`docs/CAPABILITIES.md`)\n",
         _resolve_snippets((DOCS / "CAPABILITIES.md").read_text(encoding="utf-8")),
         f"\n---\n\n## Part 2: {table_count}-Table Database Schema (`docs/architecture/database-schema.md`)\n",
@@ -500,6 +521,24 @@ def build_capabilities_and_specs() -> str:
         cap_name = spec_path.parent.name
         parts.append(f"\n---\n\n### OpenSpec Capability: `{cap_name}` (`openspec/specs/{cap_name}/spec.md`)\n")
         parts.append(spec_path.read_text(encoding="utf-8"))
+
+    parts.append("\n---\n\n## Part 5: Accepted Architecture Decision Records (`docs/adr/`)\n")
+    if resolved_adr_dir.is_dir():
+        for adr_path in sorted(resolved_adr_dir.glob("ADR-[0-9][0-9][0-9]-*.md")):
+            adr_text = adr_path.read_text(encoding="utf-8")
+            if _parse_adr_status(adr_text) == "Accepted":
+                parts.append(f"\n---\n\n### `{adr_path.name}`\n")
+                parts.append(adr_text)
+
+    parts.append("\n---\n\n## Part 6: Class Contracts (`openspec/contracts/`)\n")
+    if resolved_contracts_dir.is_dir():
+        for contract_path in sorted(resolved_contracts_dir.glob("*.yaml")):
+            parts.append(f"\n---\n\n### `{contract_path.name}`\n")
+            parts.append(_code_block(contract_path.read_text(encoding="utf-8"), "yaml"))
+
+    parts.append("\n---\n\n## Part 7: External Assumption Registry (`openspec/external-assumptions.yaml`)\n")
+    if resolved_assumptions.is_file():
+        parts.append(_code_block(resolved_assumptions.read_text(encoding="utf-8"), "yaml"))
 
     return "\n".join(parts)
 

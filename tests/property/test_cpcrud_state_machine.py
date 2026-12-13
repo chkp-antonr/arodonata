@@ -284,6 +284,7 @@ class CpcrudLifecycleStateMachine(RuleBasedStateMachine):
 @pytest.mark.spec("SCN-CPCRUD-032-1")
 @pytest.mark.spec("SCN-CPCRUD-032-2")
 @pytest.mark.spec("SCN-CPCRUD-032-3")
+@pytest.mark.invariant("INV-CPCRUD-001")
 def test_cpcrud_state_machine_invariants() -> None:
     """Run stateful sequences checking lock release, publish/discard flags, and failure handling."""
     CpcrudLifecycleStateMachine.TestCase().runTest()
@@ -292,6 +293,7 @@ def test_cpcrud_state_machine_invariants() -> None:
 @pytest.mark.property
 @pytest.mark.spec("SCN-CPCRUD-032-2")
 @pytest.mark.spec("SCN-CPCRUD-032-3")
+@pytest.mark.invariant("INV-CPCRUD-002")
 @given(fail_mode=st.sampled_from(["none", "fail_publish", "fail_discard", "fail_both"]))
 def test_write_session_flags_and_single_discard_warning_under_failure(fail_mode: str) -> None:
     """Explicit WriteSession flags (`published`, `discarded`) always mirror mock server state."""

@@ -87,6 +87,7 @@ _REUSABLE_REPLAY_MOCK = FileReplayApiMock()
 
 @pytest.mark.property
 @pytest.mark.spec("SCN-GWEXEC-009-1")
+@pytest.mark.invariant("INV-GWEXEC-001")
 @given(bad_name=_FORBIDDEN_SAMPLES)
 def test_invalid_vs_names_raise_validation_error_before_transport(bad_name: str) -> None:
     """Names outside the allow-list raise ValidationError naming the value before any transport call."""

@@ -110,6 +110,7 @@ openspec schema validate arodonata
 openspec validate --all --strict --no-interactive
 uv run python scripts/check_spec_traceability.py
 uv run python scripts/check_external_assumptions.py
+uv run python scripts/check_contracts.py
 ```
 
 ### Markdown Standards & Mandatory Linting on Save

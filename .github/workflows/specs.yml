@@ -74,6 +74,9 @@ jobs:
       - name: Check external assumptions registry and active designs
         run: uv run python scripts/check_external_assumptions.py
 
+      - name: Check class contracts and ADR registry
+        run: uv run python scripts/check_contracts.py
+
       - name: Run unit test suite
         run: ./pytest.sh
 

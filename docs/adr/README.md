@@ -1,0 +1,56 @@
+# Architecture Decision Records (ADRs)
+
+**Status:** Active · **Scope:** Durable architectural decisions in Arodonata v2
+
+This directory records architectural decisions that are expensive to reverse, define isolation boundaries, or reject an obvious simpler alternative. OpenSpec specifications under `openspec/specs/` remain the source of truth for behavior; ADRs record *why* a design boundary was chosen over simpler options.
+
+## When to Write or Update an ADR
+
+Create or update `docs/adr/ADR-NNN-<slug>.md` (and cite it in the `ADR Trigger` row of `design.md`) whenever a change:
+
+1. Alters a public contract or architectural isolation boundary;
+2. Rejects the obvious simpler solution;
+3. Takes a decision that is expensive to roll back; or
+4. Reverses a prior ADR (mark the replaced record `Superseded by ADR-NNN`).
+
+## Status Grammar
+
+- `Proposed` – design intent recorded ahead of implementation; excluded from knowledge bundles.
+- `Accepted` – ratified and in force; automatically included in `docs-notebooklm/04-capabilities-db-mcp-and-openspec.md`.
+- `Superseded by ADR-NNN` – replaced by a newer record (must name an existing `ADR-NNN`); excluded from knowledge bundles.
+
+Validated in CI by `uv run python scripts/check_contracts.py`.
+
+## Index
+
+| ID | Title | Status |
+| --- | --- | --- |
+| [ADR-001](ADR-001-no-resend-after-request-sent.md) | No Resend After `request_sent=True` and the `LoginCoordinator` Exception | Accepted |
+| [ADR-002](ADR-002-replay-schema-contract-gate.md) | `FileReplayApiMock` Schema Contract Gate and `ApiPort` Double Ratchet | Accepted |
+| [ADR-003](ADR-003-server-kind-separate-from-domain-target.md) | Separating `ServerKind` from `DomainTarget` ADT | Accepted |
+| [ADR-004](ADR-004-cache-query-isolation.md) | Cache Query Isolation via `ObjectQuery` and `RawFilter` | Proposed |
+
+## Template (35–50 lines)
+
+```markdown
+# ADR-NNN: Short Decision Title
+
+**Status:** Proposed · **Date:** YYYY-MM-DD · **Related:** REQ-..., EA-...
+
+## Context
+
+One short paragraph on the problem, constraint, or failure mode.
+
+## Decision
+
+Concrete boundary or invariant adopted.
+
+## Rejected Alternatives
+
+- **Simpler option A**: why it fails or leaks a hazard.
+- **Simpler option B**: why it was rejected.
+
+## Consequences
+
+- Trade-offs, follow-up obligations, and enforcement gate.
+```

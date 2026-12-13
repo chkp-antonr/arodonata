@@ -110,6 +110,7 @@ def test_sid_visible_marker_without_reason_fails_collection(tmp_path: Path) -> N
 
 @pytest.mark.property
 @pytest.mark.spec("SCN-ITEST-038-3")
+@pytest.mark.invariant("INV-GWEXEC-004")
 @given(
     known_sids=st.lists(_safe_sid_strings(), min_size=1, max_size=5),
     chunks=st.lists(

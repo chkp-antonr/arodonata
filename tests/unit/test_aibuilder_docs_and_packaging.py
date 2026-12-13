@@ -745,3 +745,53 @@ def test_github_workflows_enforce_least_privilege_sha_pinning_and_locked_uv_sync
                         uv_sync_seen = True
                         assert "--locked" in line, f"Missing --locked in uv sync ({wf_name}:{job_name}): {line!r}"
         assert uv_sync_seen, f"Expected uv sync step in {wf_name}"
+
+
+@pytest.mark.spec("SCN-ITEST-044-3")
+def test_notebooklm_bundle_includes_only_accepted_adrs_contracts_and_assumptions(tmp_path: Path) -> None:
+    """SCN-ITEST-044-3: bundle 04 includes Accepted ADRs, contracts, and assumptions, excluding Proposed/Superseded/archive."""
+    mod = _load_build_docs_module()
+
+    adr_dir = tmp_path / "adr"
+    adr_dir.mkdir()
+    (adr_dir / "ADR-001-accepted.md").write_text(
+        "# ADR-001: Accepted Decision\n\n**Status:** Accepted · **Date:** 2026-12-13 · **Related:** REQ-TRANS-007\n\n"
+        "## Rejected Alternatives\n\n- Simpler option.\n",
+        encoding="utf-8",
+    )
+    (adr_dir / "ADR-002-proposed.md").write_text(
+        "# ADR-002: Proposed Decision\n\n**Status:** Proposed · **Date:** 2026-12-13 · **Related:** REQ-CACHE-001\n\n"
+        "## Rejected Alternatives\n\n- Simpler option.\n",
+        encoding="utf-8",
+    )
+    (adr_dir / "ADR-003-superseded.md").write_text(
+        "# ADR-003: Superseded Decision\n\n**Status:** Superseded by ADR-001 · **Date:** 2026-12-13 · **Related:** EA-001\n\n"
+        "## Rejected Alternatives\n\n- Simpler option.\n",
+        encoding="utf-8",
+    )
+
+    contracts_dir = tmp_path / "contracts"
+    contracts_dir.mkdir()
+    (contracts_dir / "SampleService.yaml").write_text("component: SampleService\n", encoding="utf-8")
+
+    assumptions_file = tmp_path / "external-assumptions.yaml"
+    assumptions_file.write_text("- id: EA-SAMPLE\n  statement: Sample\n", encoding="utf-8")
+
+    first = mod.build_capabilities_and_specs(
+        adr_dir=adr_dir,
+        contracts_dir=contracts_dir,
+        assumptions_path=assumptions_file,
+    )
+    second = mod.build_capabilities_and_specs(
+        adr_dir=adr_dir,
+        contracts_dir=contracts_dir,
+        assumptions_path=assumptions_file,
+    )
+
+    assert first == second
+    assert "ADR-001: Accepted Decision" in first
+    assert "ADR-002: Proposed Decision" not in first
+    assert "ADR-003: Superseded Decision" not in first
+    assert "component: SampleService" in first
+    assert "EA-SAMPLE" in first
+    assert "openspec/changes/archive/" not in first
