@@ -27,7 +27,7 @@ from arodonata.api_reference import ApiReferenceEngine, get_api_reference
 from arodonata.client.warmup import CacheWarmupCoordinator, logger
 from arodonata.core.config import ArodonataSettings
 from arodonata.core.context import AuthContext, UserContext, WriteSession, normalize_domain_key
-from arodonata.core.errors import TrustStoreError
+from arodonata.core.errors import ConfigurationError, TrustStoreError
 from arodonata.core.models.common import utc_now
 from arodonata.core.ports import ApiPort, AuthProvider, CachePort, GatewayCliCallable, GatewayCliPort, LockPort
 from arodonata.core.services import (
@@ -108,6 +108,12 @@ class ClientBase:
             peer_address_policy,
         )
         if api is not None:
+            api_peer_policy = getattr(api, "peer_address_policy", None)
+            if eff_peer_policy is not None and api_peer_policy != eff_peer_policy:
+                raise ConfigurationError(
+                    "Injected api adapter does not carry the configured peer_address_policy; "
+                    "configure peer_address_policy on the underlying AMgmtClient/ApiTransport or omit api."
+                )
             self._api: ApiPort = api
             self._amgmt: AMgmtClient | None = api if isinstance(api, AMgmtClient) else None
             self._amgmt_invalidation_wired = False

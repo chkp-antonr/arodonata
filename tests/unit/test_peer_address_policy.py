@@ -180,11 +180,10 @@ def test_peer_address_policy_validator_fail_closed_ipv4_mapped_and_cancelled_err
 
     wrap_policy = PeerAddressPolicy(peer_ip_validator=_raise_custom)
     with pytest.raises(PeerAddressBlockedError) as wrapped:
-        wrap_policy.validate_peer_ip(
-            "169.254.169.254", host="mds.local", port=443, known_sids=("SUPER_SECRET_SID_VALUE",)
-        )
+        wrap_policy.validate_peer_ip("169.254.169.254", host="mds.local", port=443)
     assert isinstance(wrapped.value.__cause__, CustomSSRFError)
     assert "SUPER_SECRET_SID_VALUE" not in str(wrapped.value)
+    assert "CustomSSRFError" in str(wrapped.value)
 
     # asyncio.CancelledError propagates unmodified
     def _raise_cancel(ip: str, host: str, port: int) -> None:
@@ -247,7 +246,40 @@ async def test_policy_wiring_inheritance_and_conflict_detection() -> None:
     tr_a = ApiTransport(settings=settings, trust_policy=tp_a)
     with pytest.raises(ConfigurationError):
         ArodonataClient(settings=settings, transport=tr_a, peer_address_policy=policy_b)
+
+    # Explicit transport with matching policy succeeds
+    client_matching_tr = ArodonataClient(settings=settings, transport=tr_a, peer_address_policy=policy_a)
+    assert client_matching_tr.amgmt is not None
+    assert client_matching_tr.amgmt.peer_address_policy == policy_a
+    await client_matching_tr.close()
     await tr_a.close()
+
+    # Injected transport with NO policy must fail closed when client/AMgmtClient/TrustPolicy carries a policy
+    tr_plain = ApiTransport(settings=settings, trust_policy=tp_plain)
+    with pytest.raises(ConfigurationError):
+        AMgmtClient(settings=settings, transport=tr_plain, peer_address_policy=policy_a)
+    with pytest.raises(ConfigurationError):
+        AMgmtClient(settings=settings, transport=tr_plain, trust_policy=tp_a)
+    with pytest.raises(ConfigurationError):
+        ArodonataClient(settings=settings, transport=tr_plain, peer_address_policy=policy_a)
+    with pytest.raises(ConfigurationError):
+        ArodonataClient(settings=settings, transport=tr_plain, trust_policy=tp_a)
+    await tr_plain.close()
+
+    # Injected custom api= without matching policy must also fail closed when peer_address_policy is requested
+    from arodonata.testing import FileReplayApiMock
+
+    with pytest.raises(ConfigurationError):
+        ArodonataClient(settings=settings, api=FileReplayApiMock(), peer_address_policy=policy_a)
+    with pytest.raises(ConfigurationError):
+        ArodonataClient(settings=settings, api=FileReplayApiMock(), trust_policy=tp_a)
+
+    # Injected AMgmtClient carrying the matching policy succeeds
+    amgmt_a = AMgmtClient(settings=settings, trust_policy=tp_a)
+    client_matching_api = ArodonataClient(settings=settings, api=amgmt_a, peer_address_policy=policy_a)
+    assert client_matching_api.amgmt is amgmt_a
+    await client_matching_api.close()
+    await amgmt_a.close()
 
 
 @pytest.mark.spec("SCN-TRANS-016-2", "SCN-TRANS-016-4")

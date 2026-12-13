@@ -263,8 +263,8 @@ class PeerAddressPolicy:
                 raise
             except Exception as exc:
                 raise PeerAddressBlockedError(
-                    f"Peer IP {canon_ip!r} for {canon_host}:{port} rejected by peer_ip_validator: {exc}. "
-                    "No request was sent.",
+                    f"Peer IP {canon_ip!r} for {canon_host}:{port} rejected by peer_ip_validator "
+                    f"({type(exc).__name__}). No request was sent.",
                     host=canon_host,
                     peer_ip=canon_ip,
                     port=port,

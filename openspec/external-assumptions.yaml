@@ -322,3 +322,11 @@
     none: true
     note: Offline pass without MDS domain creation test; if MDS rejects SMC User at creation, SCN-SESS-026-1 remains safe defensive behavior.
   refs: [REQ-SESS-026]
+
+- id: EA-T1
+  statement: Check Point Management API HTTPS servers and front-end proxies accept hostname TLS SNI (server_hostname) on pinned-IP connections and serve the certificate expected by TrustPolicy.
+  status: unverified
+  evidence:
+    none: true
+    note: Verified locally against Python asyncio TLS server in tests/unit/test_peer_address_policy.py; live Check Point Management API / reverse-proxy SNI certificate selection behavior should be verified when connecting via hostname-pinned IPs.
+  refs: [REQ-TRANS-016]

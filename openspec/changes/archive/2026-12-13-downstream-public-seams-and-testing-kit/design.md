@@ -117,7 +117,7 @@ See `proposal.md` for motivation and scope. Current codebase observations that s
 
 ## External Assumptions
 
-None – this change relies on no Check Point server behavior.
+- **`EA-T1` (unverified):** Check Point Management API HTTPS servers and front-end proxies accept hostname TLS SNI (`server_hostname`) on pinned-IP connections and present the certificate expected by `TrustPolicy`. Verified locally against a real asyncio TLS server (`tests/unit/test_peer_address_policy.py`); live reverse-proxy / Management API SNI certificate selection remains tracked in `openspec/external-assumptions.yaml`.
 
 ## Adversarial Checklist
 

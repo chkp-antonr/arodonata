@@ -73,6 +73,7 @@ from arodonata.core.domain_target import (
 )
 from arodonata.core.errors import (
     ApiTimeoutError,
+    ConfigurationError,
     RateLimitTimeoutError,
     ServerIdentityError,
     SessionStateError,
@@ -192,6 +193,12 @@ class AMgmtClient:
                 peer_address_policy=eff_peer_policy,
             )
         if transport is not None:
+            transport_peer_policy = getattr(transport, "peer_address_policy", None)
+            if eff_peer_policy is not None and transport_peer_policy != eff_peer_policy:
+                raise ConfigurationError(
+                    "Injected transport does not carry the configured peer_address_policy; "
+                    "configure peer_address_policy on the transport itself or omit transport."
+                )
             self._transport = transport
             self._connection_pool = connection_pool or transport.connection_pool
         else:
@@ -291,6 +298,11 @@ class AMgmtClient:
     def trust_policy(self) -> TrustPolicy:
         """Active `TrustPolicy`."""
         return self._trust_policy
+
+    @property
+    def peer_address_policy(self) -> PeerAddressPolicy | None:
+        """Active `PeerAddressPolicy`, if configured."""
+        return self._peer_address_policy
 
     @property
     def connection_pool(self) -> VerifiedConnectionPool:

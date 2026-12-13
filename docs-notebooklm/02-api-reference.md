@@ -4943,6 +4943,13 @@ Underlying `ApiTransport`.
 ```
 Active `TrustPolicy`.
 
+###### `def peer_address_policy(self) -> PeerAddressPolicy | None`
+
+```python
+@property
+```
+Active `PeerAddressPolicy`, if configured.
+
 ###### `def connection_pool(self) -> VerifiedConnectionPool`
 
 ```python
