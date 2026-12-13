@@ -117,7 +117,7 @@ See `proposal.md` for motivation and scope. Current codebase observations that s
 
 ## External Assumptions
 
-- **`EA-T1` (unverified):** Check Point Management API HTTPS servers and front-end proxies accept hostname TLS SNI (`server_hostname`) on pinned-IP connections and present the certificate expected by `TrustPolicy`. Verified locally against a real asyncio TLS server (`tests/unit/test_peer_address_policy.py`); live reverse-proxy / Management API SNI certificate selection remains tracked in `openspec/external-assumptions.yaml`.
+- **`EA-T1` (unverified):** When `PeerAddressPolicy` is active, Check Point Management API HTTPS servers and front-end proxies accept hostname TLS SNI (`server_hostname`) on pinned-IP connections and present the certificate expected by `TrustPolicy`. Hostname SNI on IP-targeted connections is gated strictly on `self._peer_address_policy is not None` so existing deployments without `PeerAddressPolicy` preserve prior wire TLS behavior; local client SNI handling is tested in `tests/unit/test_peer_address_policy.py`, while live Check Point / reverse-proxy SNI verification remains tracked as `EA-T1` in `openspec/external-assumptions.yaml`.
 
 ## Adversarial Checklist
 

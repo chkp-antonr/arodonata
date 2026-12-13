@@ -307,7 +307,7 @@ class ApiTransport:
     ) -> ApiCallResult:
         """Execute request through the injected `request_sender` while enforcing all pool/TLS/timeout rules."""
         assert self._request_sender is not None
-        sni_host = self._resolve_sni_host(host, tls_identity_host)
+        sni_host = self._resolve_sni_host(host, tls_identity_host) if self._peer_address_policy is not None else None
         if self._peer_address_policy is not None:
             logical_host = tls_identity_host or host
             pinned = self._peer_address_policy.check_hostname_pin_requirement(
@@ -623,7 +623,7 @@ class ApiTransport:
             sock_connect=connect_timeout,
             sock_read=read_timeout,
         )
-        sni_host = self._resolve_sni_host(host, tls_identity_host)
+        sni_host = self._resolve_sni_host(host, tls_identity_host) if self._peer_address_policy is not None else None
 
         loop = asyncio.get_running_loop()
         pool_ctx_token: Any = None

@@ -270,7 +270,7 @@ class PeerAddressPolicy:
                     port=port,
                     known_sids=known_sids,
                 ) from exc
-            if allowed is False:
+            if allowed is not None and allowed is not True:
                 raise PeerAddressBlockedError(
                     f"Peer IP {canon_ip!r} for {canon_host}:{port} rejected by peer_ip_validator. No request was sent.",
                     host=canon_host,

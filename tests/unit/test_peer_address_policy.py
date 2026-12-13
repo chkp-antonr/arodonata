@@ -193,6 +193,14 @@ def test_peer_address_policy_validator_fail_closed_ipv4_mapped_and_cancelled_err
     with pytest.raises(asyncio.CancelledError):
         cancel_policy.validate_peer_ip("10.1.2.3", host="mds.local", port=443)
 
+    # Non-boolean falsy or unexpected non-True/non-None return values fail closed
+    for bad_return in (0, "", [], "allow"):
+        bad_policy = PeerAddressPolicy(peer_ip_validator=lambda _ip, _h, _p, rv=bad_return: rv)  # type: ignore[misc]
+        with pytest.raises(PeerAddressBlockedError):
+            bad_policy.validate_peer_ip("10.1.2.3", host="mds.local", port=443)
+    none_policy = PeerAddressPolicy(peer_ip_validator=lambda _ip, _h, _p: None)
+    assert none_policy.validate_peer_ip("10.1.2.3", host="mds.local", port=443) == "10.1.2.3"
+
     # require_pinned_ips blocks unpinned IP literals even without a peer_ip_validator
     strict_ip_policy = PeerAddressPolicy(
         pinned_ips={"mds.local": ["10.20.30.40"]},
@@ -382,6 +390,26 @@ async def test_real_tls_pinned_ips_sni_preservation_pool_isolation_and_redirects
         allow_connections = True
         with pytest.raises(TransportError, match="redirect"):
             await transport.execute("127.0.0.1", "show-redirect", {}, port=port, tls_identity_host="mds.corp.local")
+
+        # 8. Legacy transport without PeerAddressPolicy does NOT transmit hostname SNI on IP-targeted calls (EA-T1)
+        seen_sni.clear()
+        legacy_trust = TrustPolicy(
+            mode="pinned",
+            pinned_fingerprints={f"mds.corp.local:{port}": fp},
+        )
+        legacy_transport = ApiTransport(trust_policy=legacy_trust)
+        try:
+            r_legacy = await legacy_transport.execute(
+                "127.0.0.1",
+                "show-domains",
+                {},
+                port=port,
+                tls_identity_host="mds.corp.local",
+            )
+            assert r_legacy.success
+            assert seen_sni == [None]
+        finally:
+            await legacy_transport.close()
     finally:
         await transport.close()
         await runner.cleanup()

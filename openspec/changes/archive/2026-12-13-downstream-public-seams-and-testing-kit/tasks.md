@@ -23,7 +23,7 @@
 
 ## 5. Final Verification and Quality Gates
 
-- [x] 5.1 Run full repository quality gates: `uv run ruff check .`, `uv run ruff format --check .`, `npx markdownlint-cli "**/*.md" --ignore node_modules --ignore .venv --fix`, `uv run mypy src`, `uv run pytest`, branch coverage check (`uv run pytest --cov --cov-report=json && uv run python scripts/check_branch_coverage.py --json coverage.json`), `openspec validate --all --strict --no-interactive`, `uv run python scripts/check_spec_traceability.py`, `uv run python scripts/check_external_assumptions.py`, `uv run python scripts/check_contracts.py`, and clean `git diff --exit-code docs-notebooklm plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references`.
+- [x] 5.1 Run full repository quality gates: `uv run ruff check .`, `uv run ruff format --check .`, `npx markdownlint-cli "**/*.md" --ignore node_modules --ignore .venv --fix`, `uv run mypy src`, `uv run pytest`, branch coverage check (`uv run pytest --cov --cov-report=json && uv run python scripts/check_branch_coverage.py --json coverage.json`), `openspec validate --all --strict --no-interactive`, `uv run python scripts/check_spec_traceability.py`, `uv run python scripts/check_external_assumptions.py` (verifying `EA-T1` registration and `PeerAddressPolicy`-gated SNI scope), `uv run python scripts/check_contracts.py`, and clean `git diff --exit-code docs-notebooklm plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references`.
 
 ## Workflow follow-up
 
