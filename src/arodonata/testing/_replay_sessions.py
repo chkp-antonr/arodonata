@@ -31,8 +31,8 @@ def handle_login(
     """Create or resume a stateful mock session and bind a fresh `sid`."""
     if mock.profile.kind == ServerKind.SMS:
         if req.get("domain") is not None:
-            msg = "Standalone SMS login does not accept a 'domain' parameter."
-            return cp_error("generic_err_invalid_parameter", msg, status_code=400)
+            msg = "Unable to connect to server. Please make sure that all processes of the server are up and running."
+            return cp_error("generic_server_error", msg, status_code=400)
         login_dom = mock.profile.backing_domain
     else:
         login_dom = mock._normalize_domain(req.get("domain") or dom_name)

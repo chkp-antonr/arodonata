@@ -1,4 +1,4 @@
-"""Unit and spec tests for `scripts/check_external_assumptions.py` (`SCN-ITEST-042-1..5`)."""
+"""Unit and spec tests for `scripts/check_external_assumptions.py` (`SCN-ITEST-042-1..7`)."""
 
 from __future__ import annotations
 
@@ -276,6 +276,131 @@ def test_archived_change_without_checklist_not_reported(tmp_path: Path) -> None:
     (archived / "design.md").write_text("# Design\n\n" + _NONE_ASSUMPTIONS, encoding="utf-8")
 
     assert _MOD.run_checks(tmp_path, quirk_names=()) == []
+
+
+def _write_spec_req(root: Path, req_id: str) -> None:
+    spec_dir = root / "openspec" / "specs" / "demo"
+    spec_dir.mkdir(parents=True, exist_ok=True)
+    (spec_dir / "spec.md").write_text(
+        f"# Demo\n\n### Requirement: Demo\n\n**ID**: {req_id}\\\n**Intent**: Demo.\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.spec("SCN-ITEST-042-6")
+def test_docs_verified_requires_valid_http_urls_and_skips_unverified_task_gate(tmp_path: Path) -> None:
+    """SCN-ITEST-042-6: `docs-verified` accepts valid URLs and rejects missing/invalid `evidence.docs`."""
+    ok_entry = {
+        "id": "EA-DOC-OK",
+        "statement": "Documented by Check Point.",
+        "status": "docs-verified",
+        "evidence": {
+            "docs": ["https://support.checkpoint.com/results/sk/sk40179"],
+            "note": "Official SK article.",
+        },
+    }
+    _write_registry(tmp_path, [ok_entry])
+    _write_change(
+        tmp_path,
+        "docs-change",
+        "## External Assumptions\n\n"
+        "| ID | Statement | Status | Evidence |\n"
+        "| --- | --- | --- | --- |\n"
+        "| EA-DOC-OK | Doc fact | docs-verified | sk40179 |\n" + _checklist(),
+    )
+    assert _MOD.run_checks(tmp_path, quirk_names=()) == []
+
+    _write_registry(
+        tmp_path,
+        [
+            ok_entry,
+            {
+                "id": "EA-DOC-BAD",
+                "statement": "Bad docs evidence.",
+                "status": "docs-verified",
+                "evidence": {"docs": ["not-a-url"]},
+            },
+        ],
+    )
+    findings = _MOD.run_checks(tmp_path, quirk_names=())
+    assert len(findings) == 1
+    assert "EA-DOC-BAD" in findings[0]
+
+    _write_registry(
+        tmp_path,
+        [
+            ok_entry,
+            {
+                "id": "EA-DOC-EMPTY",
+                "statement": "Missing docs list.",
+                "status": "docs-verified",
+                "evidence": {"note": "No docs field"},
+            },
+        ],
+    )
+    findings_empty = _MOD.run_checks(tmp_path, quirk_names=())
+    assert len(findings_empty) == 1
+    assert "EA-DOC-EMPTY" in findings_empty[0]
+
+
+@pytest.mark.spec("SCN-ITEST-042-7")
+def test_policy_status_requires_note_and_resolvable_adr_or_spec(tmp_path: Path) -> None:
+    """SCN-ITEST-042-7: `policy` resolves ADR and spec IDs and rejects missing notes or dangling refs."""
+    _write_adr(tmp_path, "001")
+    _write_spec_req(tmp_path, "REQ-CLIENT-006")
+    _write_registry(
+        tmp_path,
+        [
+            {
+                "id": "EA-POL-ADR",
+                "statement": "Internal ADR policy.",
+                "status": "policy",
+                "evidence": {"adr": ["ADR-001"], "note": "ADR-001 invariant."},
+            },
+            {
+                "id": "EA-POL-SPEC",
+                "statement": "Internal spec policy.",
+                "status": "policy",
+                "evidence": {"spec": ["REQ-CLIENT-006"], "note": "Spec invariant."},
+            },
+        ],
+    )
+    assert _MOD.run_checks(tmp_path, quirk_names=()) == []
+
+    _write_registry(
+        tmp_path,
+        [
+            {
+                "id": "EA-POL-MISSING-ADR",
+                "statement": "Dangling ADR.",
+                "status": "policy",
+                "evidence": {"adr": ["ADR-999"], "note": "Missing ADR."},
+            },
+            {
+                "id": "EA-POL-MISSING-REQ",
+                "statement": "Dangling spec.",
+                "status": "policy",
+                "evidence": {"spec": ["REQ-FAKE-999"], "note": "Missing spec."},
+            },
+            {
+                "id": "EA-POL-NO-NOTE",
+                "statement": "Missing note.",
+                "status": "policy",
+                "evidence": {"adr": ["ADR-001"]},
+            },
+            {
+                "id": "EA-POL-NO-REF",
+                "statement": "Missing refs.",
+                "status": "policy",
+                "evidence": {"note": "No adr or spec"},
+            },
+        ],
+    )
+    findings = _MOD.run_checks(tmp_path, quirk_names=())
+    assert any("EA-POL-MISSING-ADR" in f for f in findings)
+    assert any("EA-POL-MISSING-REQ" in f for f in findings)
+    assert any("EA-POL-NO-NOTE" in f for f in findings)
+    assert any("EA-POL-NO-REF" in f for f in findings)
 
 
 def test_repository_designs_pass_adversarial_checklist_gate() -> None:

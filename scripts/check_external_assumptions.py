@@ -17,9 +17,14 @@ from typing import Any
 
 import yaml
 
-VALID_STATUSES: frozenset[str] = frozenset({"schema-verified", "live-verified", "unverified"})
+VALID_STATUSES: frozenset[str] = frozenset(
+    {"schema-verified", "live-verified", "docs-verified", "policy", "unverified"}
+)
 DEFAULT_SCHEMA_VERSIONS: tuple[str, ...] = ("v1.9", "v2", "v2.1", "v2.2")
 EA_ID_RE = re.compile(r"\bEA-[A-Za-z0-9][A-Za-z0-9-]*\b")
+DOC_URL_RE = re.compile(r"^https?://\S+$")
+SPEC_REQ_ID_RE = re.compile(r"^REQ-[A-Z0-9]+-\d+$")
+SPEC_DEFINED_ID_RE = re.compile(r"^\*\*ID\*\*:\s*(REQ-[A-Z0-9]+-\d+)\\?\s*$", re.MULTILINE)
 SECTION_HEADING_RE = re.compile(r"^##\s+external\s+assumptions\s*$", re.IGNORECASE)
 ANY_H2_RE = re.compile(r"^##\s+")
 NONE_LINE_RE = re.compile(r"^none(?:\b|\s|[–—:-]|$)", re.IGNORECASE)
@@ -119,6 +124,80 @@ def _resolve_schema_evidence(entry_id: str, schema_spec: Mapping[str, Any], engi
     return errors
 
 
+def _collect_spec_req_ids(root: Path) -> set[str]:
+    """Return all canonical ``REQ-...`` identifiers defined under ``openspec/specs/``."""
+    specs_dir = root / "openspec" / "specs"
+    if not specs_dir.is_dir():
+        return set()
+    req_ids: set[str] = set()
+    for spec_file in specs_dir.rglob("*.md"):
+        text = spec_file.read_text(encoding="utf-8")
+        req_ids.update(SPEC_DEFINED_ID_RE.findall(text))
+    return req_ids
+
+
+def _resolve_docs_evidence(entry_id: str, evidence: Mapping[str, Any]) -> list[str]:
+    """Validate ``evidence.docs`` as a non-empty list of ``http(s)://`` URLs."""
+    raw_docs = evidence.get("docs")
+    if not isinstance(raw_docs, list) or not raw_docs:
+        return [f"{entry_id}: status 'docs-verified' requires a non-empty evidence.docs list of URLs"]
+    errors: list[str] = []
+    for item in raw_docs:
+        if not isinstance(item, str) or not DOC_URL_RE.fullmatch(item.strip()):
+            errors.append(f"{entry_id}: invalid docs URL {item!r} in evidence.docs (expected http(s)://...)")
+    return errors
+
+
+def _resolve_policy_evidence(
+    root: Path,
+    entry_id: str,
+    evidence: Mapping[str, Any],
+    spec_req_ids: set[str],
+) -> list[str]:
+    """Validate ``evidence.note`` and resolvable ``evidence.adr`` / ``evidence.spec`` references."""
+    errors: list[str] = []
+    note = str(evidence.get("note") or "").strip()
+    if not note:
+        errors.append(f"{entry_id}: status 'policy' requires a non-empty evidence.note")
+
+    raw_adr = evidence.get("adr")
+    raw_spec = evidence.get("spec")
+    has_adr = isinstance(raw_adr, list) and len(raw_adr) > 0
+    has_spec = isinstance(raw_spec, list) and len(raw_spec) > 0
+
+    if raw_adr is not None and not isinstance(raw_adr, list):
+        errors.append(f"{entry_id}: evidence.adr must be a list of ADR-NNN identifiers")
+    if raw_spec is not None and not isinstance(raw_spec, list):
+        errors.append(f"{entry_id}: evidence.spec must be a list of REQ-... identifiers")
+
+    if not has_adr and not has_spec:
+        errors.append(f"{entry_id}: status 'policy' requires a non-empty evidence.adr or evidence.spec list")
+        return errors
+
+    adr_dir = root / "docs" / "adr"
+    if isinstance(raw_adr, list) and raw_adr:
+        for item in raw_adr:
+            adr_str = str(item).strip()
+            match = ADR_ID_RE.fullmatch(adr_str)
+            if match is None:
+                errors.append(f"{entry_id}: invalid ADR reference {item!r} in evidence.adr (expected ADR-NNN)")
+                continue
+            number = match.group(1)
+            if not any(adr_dir.glob(f"ADR-{number}-*.md")):
+                errors.append(f"{entry_id}: evidence.adr cites {adr_str}, which has no record under docs/adr/")
+
+    if isinstance(raw_spec, list) and raw_spec:
+        for item in raw_spec:
+            req_str = str(item).strip()
+            if not SPEC_REQ_ID_RE.fullmatch(req_str):
+                errors.append(f"{entry_id}: invalid spec reference {item!r} in evidence.spec (expected REQ-...)")
+                continue
+            if req_str not in spec_req_ids:
+                errors.append(f"{entry_id}: evidence.spec cites {req_str}, which was not found in openspec/specs/")
+
+    return errors
+
+
 def _validate_registry_entries(
     raw_entries: Any,
     root: Path,
@@ -131,6 +210,8 @@ def _validate_registry_entries(
 
     if not isinstance(raw_entries, list):
         return by_id, referenced_quirks, ["Registry root must be a YAML list of assumption mappings."]
+
+    spec_req_ids = _collect_spec_req_ids(root)
 
     for idx, raw in enumerate(raw_entries, start=1):
         if not isinstance(raw, Mapping):
@@ -167,6 +248,16 @@ def _validate_registry_entries(
                     live_err = _resolve_live_test_node(root, entry_id, live_node.strip())
                     if live_err is not None:
                         errors.append(live_err)
+            elif status == "docs-verified":
+                errors.extend(_resolve_docs_evidence(entry_id, evidence))
+                schema_spec = evidence.get("schema")
+                if schema_spec is not None:
+                    if not isinstance(schema_spec, Mapping):
+                        errors.append(f"{entry_id}: optional evidence.schema must be a mapping")
+                    else:
+                        errors.extend(_resolve_schema_evidence(entry_id, schema_spec, engine))
+            elif status == "policy":
+                errors.extend(_resolve_policy_evidence(root, entry_id, evidence, spec_req_ids))
             elif status == "unverified":
                 if not evidence.get("none") or not str(evidence.get("note") or "").strip():
                     errors.append(f"{entry_id}: status 'unverified' requires evidence.none and non-empty note")

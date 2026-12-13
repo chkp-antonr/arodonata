@@ -141,11 +141,18 @@ def apply_profile_gate(
         )
 
     if prof.kind == ServerKind.SMS:
+        if clean_cmd == "show-global-domain":
+            target = str(req.get("name") or req.get("uid") or "Global")
+            return cp_error(
+                "generic_err_object_not_found",
+                f"Requested object [{target}] not found",
+                status_code=404,
+            )
         if clean_cmd in _SMS_UNSUPPORTED_MDS_COMMANDS:
             return cp_error(
-                "generic_err_command_not_recognized",
-                f"Command {clean_cmd!r} is not supported on a standalone SMS server",
-                status_code=400,
+                "generic_err_command_not_found",
+                "This command can work only on environments of type: MDS. Cannot execute it in the current environment.",
+                status_code=404,
             )
         if clean_cmd == "show-domains":
             if ServerQuirk.SMS_SHOW_DOMAINS_NOT_FOUND in prof.quirks:

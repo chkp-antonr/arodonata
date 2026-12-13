@@ -282,6 +282,7 @@ async def test_standalone_sms_rejects_domain_on_login() -> None:
     )
     assert not bad.success
     assert bad.status_code == 400
+    assert bad.error_code == "generic_server_error"
     assert not (isinstance(bad.data, dict) and bad.data.get("sid"))
     assert len(mock._sid_bindings) == 0
 
@@ -292,19 +293,20 @@ async def test_standalone_sms_rejects_domain_on_login() -> None:
 
 @pytest.mark.spec("SCN-ITEST-040-2")
 async def test_standalone_sms_rejects_mdsm_only_commands() -> None:
-    """SCN-ITEST-040-2: Standalone SMS returns command-not-recognized for `show-global-domain` and `show-mdss`."""
+    """SCN-ITEST-040-2: Standalone SMS returns live 404 codes for `show-global-domain` and `show-mdss`."""
     mock = FileReplayApiMock(profile=STANDALONE_SMS)
     login_res = await mock_login(mock, mgmt_name="sms", domain=None)
     assert login_res.success
     sid = str(login_res.data["sid"])
 
-    for cmd, payload in (
-        ("show-global-domain", {"name": "Global"}),
-        ("show-mdss", {"limit": 10}),
+    for cmd, payload, expected_code in (
+        ("show-global-domain", {"name": "Global"}, "generic_err_object_not_found"),
+        ("show-mdss", {"limit": 10}, "generic_err_command_not_found"),
     ):
         res = await mock.api_call("sms", cmd, payload, sid=sid)
         assert not res.success
-        assert res.error_code == "generic_err_command_not_recognized"
+        assert res.status_code == 404
+        assert res.error_code == expected_code
 
 
 @pytest.mark.spec("SCN-ITEST-040-3")

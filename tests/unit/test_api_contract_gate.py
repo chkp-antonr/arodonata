@@ -101,7 +101,7 @@ def test_checker_covers_all_issue_codes_waivers_and_lru_cache() -> None:
     assert v_unknown_field[0].code == "unknown_field"
     assert v_unknown_field[0].field == "from"
     err_unknown_field = checker_v22.to_mock_error(v_unknown_field)
-    assert err_unknown_field.error_code == "generic_err_invalid_parameter"
+    assert err_unknown_field.error_code == "generic_err_invalid_parameter_name"
     assert "Unrecognized parameter [from]" in (err_unknown_field.error_message or "")
 
     # 4. unsupported_field_version
