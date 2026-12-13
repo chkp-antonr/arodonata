@@ -139,6 +139,12 @@ Configured in `.ruff.toml`:
 - Known third-party imports: `arlogi`.
 - Strict typing with `mypy`.
 
+### Verification Rails v1.1 Discipline
+
+- **Post-Incident Loop (1 Bug Class = 1 Automated Barrier):** Every bug discovered in production or a live Check Point lab MUST produce: (1) an `openspec/external-assumptions.yaml` (`EA-*`) / quirks update if external, (2) a regression test reproducing the failure on a real seam or `FileReplayApiMock` profile, and (3) a class-level automated barrier (algebraic type, AST gate, contract invariant, or property oracle) or an ADR explaining why none applies.
+- **Time-Boxed Waivers:** Any exemption (`SECRET_EXEMPTIONS`, `CONTRACT_WAIVERS`, `api_contract_baseline.json`) MUST include a written justification and, for temporary waivers, an issue/review target – never comment out or disable CI gates under deadline pressure.
+- **Advisory LLM Gates:** `/openspec-gate` (`design` / `pr`) is a probabilistic advisory check; verify every finding against source and rely on deterministic CI barriers for hard merge guarantees.
+
 ---
 
 ## 5. Git Branching, Commit Discipline & PR Workflow
