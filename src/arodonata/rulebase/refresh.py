@@ -33,11 +33,14 @@ from arodonata.core.models.rulebase import RulebaseType
 from arodonata.core.ports import ApiPort, RulebaseCachePort, SyncStatePort
 from arodonata.core.services.sync_coordinator import DomainProbeResult, DomainSyncCoordinator
 from arodonata.core.telemetry import span_attrs, traced
-from arodonata.rulebase.collector import (
+from arodonata.rulebase._helpers import (
     _extract_ordered_layers_from_package,
-    _fetch_domain_packages_raw,
     _has_nat_policy,
     _is_global_layer,
+    failed_domain_key,
+)
+from arodonata.rulebase.collector import (
+    _fetch_domain_packages_raw,
     collect_domain_rulebase_snapshot,
     collect_package_rulebase_slice,
     extract_package_layer_entries,
@@ -457,7 +460,7 @@ class RulebaseRefreshService:
         )
 
         if matched_pkg is None:
-            dom_label = f"{mgmt_name}:{clean_dom}"
+            dom_label = failed_domain_key(mgmt_name, clean_dom)
             return RefreshOutcome(
                 scope="rulebase",
                 failed_domains={

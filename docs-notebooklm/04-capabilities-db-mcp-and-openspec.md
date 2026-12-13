@@ -8050,6 +8050,79 @@ Rulebase snapshot indexing and pruning SHALL preserve every distinct-UID layer s
 - **WHEN** `filter_rulebase()` filters by object/service UID without an object catalog
 - **THEN** `_rule_ref_values()` SHALL match the NAT rule against the target UID across both original and translated fields
 
+### Requirement: Algebraic Rulebase Enums, IP Filter Query Union, and Clean Context Typing
+
+**ID**: REQ-RULE-018\
+**Intent**: Eliminate unconstrained rulebase string literals, `# type: ignore` context overrides, and tuple-based IP filter dispatch while keeping full `str` / `Literal` compatibility.\
+**Non-goals**: Changing Check Point API wire payloads or SmartConsole hierarchical numbering syntax (`REQ-RULE-004`).
+
+Rulebase kinds (`RulebaseKind`), output formats (`RuleFormatKind`), location contexts (`LocationContext`), and IP filter queries (`IpFilterQuery`) SHALL be modeled as closed `StrEnum`s or algebraic unions dispatched via exhaustive `match` + `assert_never`, preserving 100% `str` / `Literal` backward compatibility and eliminating `type: ignore` context overrides.
+
+#### Scenario: SCN-RULE-018-1 — RulebaseKind, RuleFormatKind, and LocationContext preserve str/Literal compatibility without type-ignore overrides
+
+- **GIVEN** `RulebaseKind`, `RuleFormatKind`, and `LocationContext` exported alongside `RulebaseType` and `RuleFormat`
+- **WHEN** SDK callers or Pydantic models accept either enum members or legacy string literals (`"access"`, `"model_friendly"`, `"package"`, `"layer"`)
+- **THEN** enum members SHALL compare equal to their string values, serialize identically to JSON, and type-check cleanly in `locate_rules_in_snapshot()` without `# type: ignore[arg-type]` overrides
+- **AND** invalid format or kind strings SHALL fail Pydantic / enum validation rather than silently passing through
+
+#### Scenario: SCN-RULE-018-2 — Closed IpFilterQuery union parses IPv4/IPv6 addresses, bracketed IPv6 CIDRs, and ranges with strict AF isolation
+
+- **GIVEN** IP filter query terms including IPv4/IPv6 addresses, unbracketed or bracketed IPv6 CIDRs (`[2001:db8::]/32`, `[2001:db8::/32]`), and `first-last` IPv4/IPv6 ranges (including reversed bounds or mixed-AF inputs)
+- **WHEN** `filter_numbered_rulebase()` or `rule_matches_filter()` parses and evaluates IP queries via `IpFilterQuery` (`IpAddressQuery | IpCidrQuery | IpRangeQuery`)
+- **THEN** single addresses, CIDRs (including bracketed IPv6 forms), and same-family ranges (normalizing reversed bounds) SHALL match overlapping `CPObject` intervals via exhaustive `match` + `assert_never`
+- **AND** mixed-family ranges (`10.0.0.1-2001:db8::1`) SHALL fail to parse as `IpFilterQuery`, and IPv4 queries SHALL never cross-match IPv6 objects or vice versa
+
+### Requirement: Fail-Closed Rulebase Paging, Strict Metadata Normalization, and Precise Local Filter Semantics
+
+**ID**: REQ-RULE-019\
+**Intent**: Close confirmed bug classes across pagination, collector metadata parsing, synthetic Global-layer attribution, and local rulebase filtering.\
+**Non-goals**: Changing `RulebaseRefreshService` dirty-session abort semantics (`REQ-RULE-001`) or `rule_to_cpcrud_operation()` validation rules (`REQ-RULE-016`, `REQ-RULE-017`).
+
+`fetch_paged_rulebase()`, rulebase metadata parsers, and local rulebase filtering SHALL fail closed on boolean pagination limits, non-`dict` HTTP `2xx` responses, and cross-section `rule_uid` drift, merge split sections (by `uid` or positive contiguous split signals) and `objects-dictionary` non-destructively, normalize `nat-policy` / `position` / `is-global`, and eliminate IP substring false positives while normalizing `Any` and rendering negated model-friendly fields.
+
+#### Scenario: SCN-RULE-019-1 — Pager rejects bool limits, non-dict 2xx payloads, and cross-section rule drift while preserving trailing empty sections, split sections, and richer dictionary entries
+
+- **GIVEN** `fetch_paged_rulebase()` invoked with `limit=True`/`False`, a `2xx` response whose `res.data` is not a `dict`, a trailing-probe page (`offset >= total`) returning empty sections with `total: 0`, a duplicate `rule_uid` appearing under a second distinct section, split sections (including unnamed sections carrying `uid` or positive contiguous `from`/`to` split spans) crossing page boundaries, or sparse `objects-dictionary` stubs arriving after richer entries
+- **WHEN** `fetch_paged_rulebase()` accumulates and materializes pages
+- **THEN** `bool` `limit` values SHALL raise `ValidationError`, non-`dict` `2xx` `res.data` and cross-section `rule_uid` drift SHALL raise a SID-redacted `RuntimeError`, and `bool` `from` / `to` / `to_index` values SHALL be ignored
+- **AND** trailing-probe pages at `offset >= total` with empty section nodes and `total: 0` SHALL preserve those trailing section headers without false `total` drift, split sections matching by `uid` or positive split signals SHALL merge into one section without merging distinct adjacent unnamed sections, and sparse `objects-dictionary` stubs SHALL NOT erase richer cached attributes
+
+#### Scenario: SCN-RULE-019-2 — Collector and numbering normalize nat-policy, layer positions, and global-layer metadata consistently across package and synthetic layers
+
+- **GIVEN** raw `show-packages` entries with `nat-policy` set to `"false"` or `{"enabled": false}`, non-numeric or `bool` `position` fields, or `RulebasePackageLayerEntry` rows carrying `is-global` / `domain` metadata inside `raw_data` (or `"Global*"` names)
+- **WHEN** collector helpers extract package/layer entries or `_SnapshotNumberingIndex` / `number_package_rulebase()` indexes synthetic package layers
+- **THEN** `_has_nat_policy()` SHALL return `False` for `"false"` and `{"enabled": false}`, and layer `position` parsing SHALL ignore `bool` / non-numeric strings without raising `ValueError`
+- **AND** `_is_global_layer()` SHALL classify explicit `is-global` / `domain` metadata consistently across collector extraction, synthetic snapshot layers, and package numbering while preserving `"global*"` name-prefix fallback when metadata is absent
+
+#### Scenario: SCN-RULE-019-3 — Local rulebase filtering eliminates IP substring false positives, normalizes explicit Any queries, preserves SmartConsole reference semantics, and renders negated model-friendly output
+
+- **GIVEN** cached rules referencing `Host_10.0.0.10`, `10.0.0.10`, rules with `name="Allow 10.0.0.10"`, rules with empty `source=[]` or `ANY_UID`, and rules with `source_negate`/`destination_negate`/`service_negate=True`
+- **WHEN** `filter_numbered_rulebase()`, `rule_matches_filter()`, or `format_rules_model_friendly()` runs for `10.0.0.1`, `src:10.0.0.1`, `src:Any`, or negated rules
+- **THEN** IP queries (`10.0.0.1`, `src:10.0.0.1`, `dst:10.0.0.1`) SHALL NOT false-match `Host_10.0.0.10`, `10.0.0.10`, or rule name/comment substrings
+- **AND** explicit `Any` / `ANY_UID` queries SHALL match empty `[]` / `ANY_UID` traffic cells without matching `Any` rules on arbitrary IP queries or inverting `*_negate` reference matches, and `format_rules_model_friendly()` SHALL render `NOT (...)` for negated fields
+
+### Requirement: Fail-Closed CachedRulebaseSource Error Policy, Class Contracts, and Property Oracles
+
+**ID**: REQ-RULE-020\
+**Intent**: Prevent silent empty/stale rulebases when refresh fails under `force` or cold-cache `smart` modes, and lock down `rulebase` module boundaries and correctness with class contracts and Hypothesis oracles.\
+**Non-goals**: Changing `ObjectService` / `ServiceCacheService` refresh error handling (`REQ-CACHE-005`, `REQ-CACHE-007`).
+
+`CachedRulebaseSource` SHALL fail closed with a SID-redacted `RuntimeError` when `cache_mode="force"` or a cold cache receives `RefreshOutcome.failed_domains` and mark warm-cache fallbacks with `sync_status="failed"`, while `CachedRulebaseSource` and `RulebaseRefreshService` SHALL enforce hexagonal class contracts (`INV-RULE-001..003`, `INV-RREF-001..003`), Wave-5 LOC bounds (`<= 700 LOC`), and Hypothesis oracle suites.
+
+#### Scenario: SCN-RULE-020-1 — CachedRulebaseSource fails closed on force and cold-cache smart refresh errors while marking warm-cache fallback as failed
+
+- **GIVEN** `CachedRulebaseSource` invoking `RulebaseRefreshService` where `RefreshOutcome.failed_domains` is non-empty (e.g., dirty session, missing package, HTTP 500, or incomplete pagination) across `cache_mode="force"` or `cache_mode="smart"` / `"smart-fast"` on cold vs. warm caches
+- **WHEN** `get_policy_packages()`, `get_package_rulebase()`, `get_layer_rulebase()`, `locate_rules()`, `filter_rulebase()`, or `ensure_and_load_snapshot()` completes
+- **THEN** `cache_mode="force"` and cold-cache `"smart"` / `"smart-fast"` calls SHALL raise a SID-redacted `RuntimeError` rather than returning an empty or stale rulebase
+- **AND** warm-cache `"smart"` / `"smart-fast"` calls SHALL fall back to the previously synced local cache while surfacing `sync_status="failed"`
+
+#### Scenario: SCN-RULE-020-2 — CachedRulebaseSource and RulebaseRefreshService satisfy hexagonal class contracts, Wave-5 LOC limits, and Hypothesis oracle suites
+
+- **GIVEN** `openspec/contracts/CachedRulebaseSource.yaml`, `openspec/contracts/RulebaseRefreshService.yaml`, `src/arodonata/rulebase/collector.py`, `src/arodonata/rulebase/refresh.py`, and Hypothesis property oracle suites for `pager`, `numbering`, and `filter`
+- **WHEN** `scripts/check_contracts.py`, Wave-5 LOC assertions, and the Hypothesis oracle suites execute
+- **THEN** `CachedRulebaseSource` (`INV-RULE-001..003`) and `RulebaseRefreshService` (`INV-RREF-001..003`) SHALL satisfy all forbidden-import boundaries and invariant tests, and `collector.py` / `refresh.py` SHALL remain `<= 700 LOC`
+- **AND** randomized `page_size` pagination, hierarchical numbering / `locate_rules_in_snapshot` parity, and `filter_numbered_rulebase` / `rule_matches_filter` / IPv4-vs-IPv6 isolation properties SHALL hold across generated snapshots and object graphs
+
 
 ---
 
@@ -9361,6 +9434,39 @@ Enforce fail-closed public contracts across transport errors, `2xx` response par
 
 ---
 
+### `ADR-007-rulebase-hardening-and-cache-fail-closed.md`
+
+# ADR-007: Rulebase Algebraic Types, Fail-Closed Paging/Cache Policy, and Reference Filter Semantics
+
+**Status:** Accepted · **Date:** 2026-12-13 · **Related:** REQ-RULE-018, REQ-RULE-019, REQ-RULE-020, EA-008, EA-015, EA-019, EA-022, EA-R1, ADR-005
+
+## Context
+
+Audit of `src/arodonata/rulebase/` uncovered unconstrained literal strings and `# type: ignore` overrides (`RulebaseType`, `RuleFormat`, `LocationContext`), ad-hoc `(is_cidr, parsed)` IP query tuples, `bool`-as-`int` and non-`dict` HTTP `2xx` gaps in `pager.py`, false IP substring matches in `filter.py`, silent swallowing of `RefreshOutcome.failed_domains` in `CachedRulebaseSource`, and a 2-line margin below the Wave-5 `<= 700 LOC` cap in `collector.py` (698 LOC).
+
+## Decision
+
+Enforce closed algebraic rulebase types, fail-closed pagination and cache refresh semantics, SmartConsole reference-matching filter semantics, and Wave-5 module bounds:
+
+- **Closed `StrEnum`s and `IpFilterQuery` ADT**: Define `RulebaseKind(StrEnum)`, `RuleFormatKind(StrEnum)`, and `LocationContext(StrEnum)` alongside backward-compatible `Literal` union aliases (`RulebaseType`, `RuleFormat`), eliminating `# type: ignore[arg-type]` in `numbering.py`. Model IP filter queries as `IpFilterQuery = IpAddressQuery | IpCidrQuery | IpRangeQuery` dispatched via exhaustive `match` + `assert_never`.
+- **Fail-closed rulebase paging**: Reject `bool` `limit` with `ValidationError`, ignore `bool` pagination bounds, fail closed with SID-redacted `RuntimeError` on non-`dict` `2xx` responses, allow trailing-probe `total: 0` empty-section pages only when `offset >= total_reported` (still ingesting trailing headers), fail closed on cross-section `rule_uid` drift, stitch unnamed split sections strictly on server `uid` or positive contiguous `from`/`to` split signals, and preserve richer `objects-dictionary` records.
+- **`CachedRulebaseSource` Variant A failure policy**: Capture cache warmth (`pre_state.synced_at is not None`) before invoking refresh. Under `cache_mode="force"`, non-empty `RefreshOutcome.failed_domains` (or post-refresh `status == "failed"`) raises a SID-redacted `RuntimeError`. Under `cache_mode="smart"` or `"smart-fast"`, cold caches (including concurrent single-flight followers) fail closed with `RuntimeError`, while warm caches fall back to stale local data with `sync_status="failed"`.
+- **SmartConsole reference semantics & Wave-5 helper split**: Preserve reference search semantics in `rule_matches_filter` (`Any` does not match arbitrary IPs; `*_negate` does not invert reference search), normalize `[]` / `ANY_UID` for explicit `Any` queries, render `NOT (...)` in `format_rules_model_friendly`, eliminate all IP substring fallbacks when an IP query parses, and extract collector parsing helpers into `rulebase/_helpers.py` (`<= 700 LOC` in `collector.py` and `refresh.py`).
+
+## Rejected Alternatives
+
+- **Always raising in `smart`/`smart-fast` on warm caches**: Breaks graceful offline degradation parity with `ObjectService` when cached rulebases already exist.
+- **Switching `rule_matches_filter` to packet-evaluation semantics (`Any` matches all IPs; `*_negate` inverts matches)**: Floods every IP search with cleanup/`Any` rules and breaks SmartConsole parity (`SCN-RULE-014-1` and `test_rulebase_branch_coverage.py`).
+- **Keeping `CachedRulebaseSource` silent on `failed_domains` or expanding `collector.py` in place**: Either masks `force`/cold-cache failures as empty `idle` rulebases or violates the Wave-5 `<= 700 LOC` gate.
+
+## Consequences
+
+- Downstream consumers retain 100% `str` / `Literal` compatibility while gaining closed enum validation and precise IPv4/IPv6 CIDR and range filtering.
+- Enforced by `openspec/contracts/CachedRulebaseSource.yaml`, `openspec/contracts/RulebaseRefreshService.yaml`, `scripts/check_contracts.py`, Wave-5 LOC assertions, and three Hypothesis property oracle suites (`pager`, `numbering`, `filter`).
+
+
+---
+
 ## Part 6: Class Contracts (`openspec/contracts/`)
 
 
@@ -9453,6 +9559,59 @@ public_contracts:
     forbids: [retaining a logged-out SID as an active staged session]
     fail_mode: best_effort
 assumptions: [EA-003, EA-006, EA-015, EA-018, EA-019]
+```
+
+---
+
+### `CachedRulebaseSource.yaml`
+
+```yaml
+component: CachedRulebaseSource
+symbol: arodonata.rulebase.source.CachedRulebaseSource
+intent: Cached rulebase introspection, SmartConsole hierarchical numbering, rule location, and local rulebase filtering facade over domain rulebase snapshots.
+adr: [ADR-005, ADR-007]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # Cache I/O strictly through CachePort sub-protocols
+    - arodonata.client             # High-level client orchestrates source, never the reverse
+    - arodonata.cpcrud             # CPCRUD consumes rulebase exports, never imported by source
+    - arodonata.reports            # Change reporting layer sits downstream
+    - arodonata.mcp                # MCP transport adapters sit outside core/rulebase
+    - sqlalchemy                   # No direct ORM/SQL coupling in rulebase engine
+    - aiohttp                      # No direct HTTP client coupling in rulebase engine
+invariants:
+  - id: INV-RULE-001
+    statement: Variant A fail-closed error policy raises SID-redacted RuntimeError for cache_mode="force" or cold-cache "smart"/"smart-fast" on relevant refresh failures (including pre-refresh cold partial writes, concurrent single-flight followers, and System Data/__system__ discovery keys) while allowing warm-cache fallback with sync_status="failed".
+    check_kind: property
+  - id: INV-RULE-002
+    statement: SmartConsole numbering (number_layer_rulebase, number_package_rulebase, locate_rules_in_snapshot) and local filtering (filter_numbered_rulebase, rule_matches_filter) maintain cycle-safe inline traversal, EA-022 Global/Local parity, filter parity, strict AF isolation, and zero IP substring/name-spoofing false positives.
+    check_kind: property
+  - id: INV-RULE-003
+    statement: Error messages surfaced by CachedRulebaseSource never expose Check Point session identifiers (sid).
+    check_kind: property
+public_contracts:
+  - method: get_policy_packages
+    forbids: [silently returning an empty package list on force or cold-cache refresh failure]
+    fail_mode: raise
+  - method: get_package_rulebase
+    forbids: [returning stale/empty cold snapshot when refresh fails, mutating cached snapshots]
+    fail_mode: raise
+  - method: get_layer_rulebase
+    forbids: [ignoring failed_domains on cold cache or force mode, crashing on cyclic inline layers]
+    fail_mode: raise
+  - method: locate_rules
+    forbids: [returning ok status on warm fallback failure, diverging from full package numbering]
+    fail_mode: raise
+  - method: filter_rulebase
+    forbids: [matching IPv4/IPv6 queries via substring containment or unvalidated name matches]
+    fail_mode: raise
+  - method: ensure_and_load_snapshot
+    forbids: [treating a prior failed partial write with synced_at=None as a warm cache]
+    fail_mode: raise
+  - method: resolve_domain_for_target
+    forbids: [silently picking an arbitrary domain when multiple cached domains match a layer or package]
+    fail_mode: raise
+assumptions: [EA-015, EA-019, EA-022]
 ```
 
 ---
@@ -9583,6 +9742,53 @@ public_contracts:
     forbids: [aborting on first failure]
     fail_mode: best_effort
 assumptions: [EA-001, EA-002, EA-003, EA-020, EA-S1, EA-D1]
+```
+
+---
+
+### `RulebaseRefreshService.yaml`
+
+```yaml
+component: RulebaseRefreshService
+symbol: arodonata.rulebase.refresh.RulebaseRefreshService
+intent: Single-flight dirty-session-guarded Check Point policy package and rulebase collection and pagination service into domain snapshot caches.
+adr: [ADR-005, ADR-007]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # Persistence and API transport strictly via ports and coordinator
+    - arodonata.client             # High-level client invokes refresh service, never imported downward
+    - arodonata.cpcrud             # Write planner consumes rulebase output, not refresh internals
+    - arodonata.reports            # Change reports sit downstream
+    - arodonata.mcp                # MCP adapters sit outside rulebase domain layer
+    - sqlalchemy                   # No direct ORM/SQL coupling
+    - aiohttp                      # No direct HTTP client coupling
+invariants:
+  - id: INV-RREF-001
+    statement: Paged rulebase ingestion via fetch_paged_rulebase produces outputs invariant across all page_size values in 1..100 against an unpaginated oracle across arbitrary section trees, split sections, placeholder entries, and fragmented objects-dictionary payloads.
+    check_kind: property
+  - id: INV-RREF-002
+    statement: Dirty read sessions (changes != 0 or locks != 0), incomplete pagination totals, non-dict 2xx payloads, cross-section rule_uid drift, and bool pagination limits fail closed without overwriting cached domain rulebases.
+    check_kind: property
+  - id: INV-RREF-003
+    statement: Errors raised by RulebaseRefreshService/pager and persisted last_error fields redact all known and pattern-matched Check Point session identifiers (sid).
+    check_kind: property
+public_contracts:
+  - method: refresh_rulebases
+    forbids: [overwriting cached snapshots when show-session reports uncommitted changes or locks, leaking sid tokens in failed_domains]
+    fail_mode: typed_error
+  - method: stream_refresh_rulebases
+    forbids: [omitting failed domains from completion outcome or emitting sid secrets in error events]
+    fail_mode: typed_error
+  - method: refresh_policy_packages
+    forbids: [corrupting full rulebase snapshot metadata on package catalog failure]
+    fail_mode: typed_error
+  - method: stream_refresh_policy_packages
+    forbids: [dropping failed domain records from stream outcome]
+    fail_mode: typed_error
+  - method: refresh_package_rulebase
+    forbids: [raising unhandled exceptions instead of recording per-domain failures in RefreshOutcome.failed_domains]
+    fail_mode: typed_error
+assumptions: [EA-008, EA-R1]
 ```
 
 ---
@@ -9972,4 +10178,13 @@ assumptions: [EA-011, EA-T2]
     none: true
     note: Management API v1.9..v2.2 specifies JSON responses for /web_api commands; non-empty non-JSON 2xx bodies indicate an intervening proxy, firewall, or captive-portal page and fail closed with error_code='invalid_json_response' (REQ-TRANS-018).
   refs: [REQ-TRANS-018]
+
+- id: EA-R1
+  statement: Check Point show-*-rulebase pagination can return trailing-probe pages at offset==total carrying empty section headers with total==0, split section headers (including unnamed sections carrying server uid or contiguous from/to split spans) across consecutive pages, sparse objects-dictionary stubs on later pages, and non-dict error wrappers only when upstream proxies interfere.
+  status: unverified
+  evidence:
+    none: true
+    note: Trailing empty sections, split section headers (keyed by uid or contiguous from/to split signals), and fragmented objects-dictionary payloads are designed against Check Point R81.x/R82.x rulebase pagination behavior and verified offline by tests/property/test_rulebase_pager_oracle.py; live malformed 2xx non-dict payloads are not injected against shared labs.
+  quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
+  refs: [REQ-RULE-001, REQ-RULE-019]
 ```

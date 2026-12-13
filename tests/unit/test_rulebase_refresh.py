@@ -1029,3 +1029,55 @@ async def test_collector_and_refresh_record_rbac_partial_last_error_notice() -> 
         assert st.last_error == "rbac_partial: show-https-layers"
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-RULE-019-2")
+def test_collector_helpers_normalize_nat_policy_positions_and_global_metadata() -> None:
+    """SCN-RULE-019-2: _has_nat_policy, _parse_layer_position, and _is_global_layer handle string/dict/bool edge cases."""
+    from arodonata.core.models.common import utc_now
+    from arodonata.rulebase._helpers import _parse_layer_position
+    from arodonata.rulebase.collector import (
+        _extract_package_layers_and_seeds,
+        _has_nat_policy,
+        _is_global_layer,
+    )
+
+    assert _has_nat_policy({}) is False
+    assert _has_nat_policy({"nat-policy": False}) is False
+    assert _has_nat_policy({"nat-policy": "false"}) is False
+    assert _has_nat_policy({"nat-policy": "0"}) is False
+    assert _has_nat_policy({"nat-policy": {"enabled": False}}) is False
+    assert _has_nat_policy({"nat_policy": {"is-enabled": "false"}}) is False
+    assert _has_nat_policy({"nat-policy": "true"}) is True
+    assert _has_nat_policy({"nat-policy": {"enabled": True}}) is True
+    assert _has_nat_policy({"nat-policy": True}) is True
+
+    assert _parse_layer_position(True, 3) == 3
+    assert _parse_layer_position("not-a-number", 4) == 4
+    assert _parse_layer_position("0", 2) == 2
+    assert _parse_layer_position("-5", 2) == 2
+    assert _parse_layer_position("7", 2) == 7
+
+    assert _is_global_layer({"name": "GlobalNet", "is-global": "false"}, "Corp") is False
+    assert _is_global_layer({"name": "LocalNet", "is-global": "true"}, "Corp") is True
+    assert _is_global_layer({"name": "GlobalNet", "domain": "Corp"}, "Corp") is False
+    assert _is_global_layer({"name": "Net", "domain": "Global"}, "Corp") is True
+
+    pkg_layers, nat_pkgs, _, _ = _extract_package_layers_and_seeds(
+        "mds1",
+        "Corp",
+        [
+            {
+                "uid": "pkg-1",
+                "name": "Pkg1",
+                "nat-policy": "false",
+                "access-layers": [
+                    {"uid": "l-badpos", "name": "L1", "position": "bad"},
+                    {"uid": "l-boolpos", "name": "L2", "position": True},
+                ],
+            }
+        ],
+        now=utc_now(),
+    )
+    assert nat_pkgs == []
+    assert [(pl.layer_uid, pl.position) for pl in pkg_layers] == [("l-badpos", 1), ("l-boolpos", 2)]

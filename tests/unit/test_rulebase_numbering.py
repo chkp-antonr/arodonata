@@ -1773,3 +1773,326 @@ async def test_placeholder_with_inline_layer_metadata_stays_unexpanded_when_expa
     assert len(paged.access_rules) == 1
     assert paged.access_rules[0].inline_layer_uid is None
     assert paged.access_rules[0].inline_layer_name is None
+
+
+@pytest.mark.spec("SCN-RULE-018-1")
+def test_rulebase_algebraic_enums_preserve_str_literal_and_pydantic_validation() -> None:
+    """SCN-RULE-018-1: RulebaseKind, RuleFormatKind, and LocationContext preserve str/Literal parity and reject invalid values."""
+    from pydantic import ValidationError as PydanticValidationError
+
+    import arodonata
+    from arodonata.core.models import RulebaseKind as CoreRulebaseKind
+    from arodonata.rulebase import LocationContext, RulebaseKind, RuleFormatKind
+    from arodonata.rulebase.models import FilteredRulebaseResult, LayerPrefixLocation, RuleLocation
+
+    assert RulebaseKind is CoreRulebaseKind is arodonata.RulebaseKind
+    assert arodonata.RuleFormatKind is RuleFormatKind
+    assert arodonata.LocationContext is LocationContext
+
+    assert RulebaseKind.ACCESS == "access"
+    assert RuleFormatKind.MODEL_FRIENDLY == "model_friendly"
+    assert LocationContext.PACKAGE == "package"
+    assert LocationContext.LAYER == "layer"
+
+    loc = RuleLocation(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        rule_uid="r-1",
+        rule_number="1",
+        rulebase_type=RulebaseKind.NAT,
+        layer_uid="l-1",
+        layer_name="Nat",
+        context="layer",  # type: ignore[arg-type]  # runtime string literal coercion
+    )
+    assert loc.context is LocationContext.LAYER
+    assert loc.rulebase_type == "nat"
+    assert loc.model_dump(mode="json")["context"] == "layer"
+
+    pref = LayerPrefixLocation(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layer_uid="l-1",
+        layer_name="Network",
+        context=LocationContext.PACKAGE,
+    )
+    assert pref.context == "package"
+
+    filtered = FilteredRulebaseResult(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        target_name="Pkg",
+        target_uid="pkg-1",
+        rulebase_type="access",
+        format=RuleFormatKind.CPCRUD,
+    )
+    assert filtered.format == "cpcrud"
+    assert filtered.model_dump(mode="json")["format"] == "cpcrud"
+
+    with pytest.raises(PydanticValidationError):
+        FilteredRulebaseResult(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            target_name="Pkg",
+            target_uid="pkg-1",
+            rulebase_type="access",
+            format="invalid-format",  # type: ignore[arg-type]
+        )
+    with pytest.raises(PydanticValidationError):
+        RuleLocation(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            rule_uid="r-1",
+            rule_number="1",
+            rulebase_type="unknown-kind",  # type: ignore[arg-type]
+            layer_uid="l-1",
+            layer_name="Net",
+        )
+
+
+@pytest.mark.spec("SCN-RULE-019-2")
+def test_synthetic_package_layer_and_package_numbering_agree_on_global_classification() -> None:
+    """SCN-RULE-019-2 (EA-022): _ensure_synthetic_layer and number_package_rulebase classify same-named Global/Local layers identically."""
+    from arodonata.core.models.rulebase import AccessRuleEntry, RulebasePackageLayerEntry
+    from arodonata.rulebase.numbering import number_package_rulebase
+
+    # Only package_layers (no explicit snapshot.layers) with colliding "Network" name and raw_data metadata
+    pkg_raw = {
+        "uid": "pkg-1",
+        "name": "Standard",
+        "access-layers": [
+            {"uid": "l-glob-net", "name": "Network", "is-global": True},
+            {"uid": "l-loc-net", "name": "Network", "is-global": False},
+        ],
+    }
+    snap = DomainRulebaseSnapshot(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        package_layers=[
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-1",
+                package_name="Standard",
+                rulebase_type="access",
+                layer_uid="l-glob-net",
+                layer_name="Network",
+                position=1,
+                raw_data=pkg_raw,
+            ),
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-1",
+                package_name="Standard",
+                rulebase_type="access",
+                layer_uid="l-loc-net",
+                layer_name="Network",
+                position=2,
+                raw_data=pkg_raw,
+            ),
+        ],
+        access_rules=[
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-glob-net",
+                layer_name="Network",
+                uid="r-ph",
+                name="DomainPlaceholder",
+                rule_type="place-holder",
+                position=1,
+                placeholder_domain_layer_uid="l-loc-net",
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                layer_uid="l-loc-net",
+                layer_name="Network",
+                uid="r-loc-1",
+                name="LocalRule",
+                position=1,
+            ),
+        ],
+    )
+    pkg_rb = number_package_rulebase(snap, "Standard")
+    assert len(pkg_rb.layers) == 1
+    assert pkg_rb.layers[0].layer_uid == "l-glob-net"
+    assert pkg_rb.layers[0].is_global is True
+    assert [(r.uid, r.rule_number) for r in pkg_rb.flat_rules] == [("r-ph", "1"), ("r-loc-1", "1.1")]
+
+
+@pytest.mark.spec("SCN-RULE-020-1")
+@pytest.mark.asyncio
+async def test_cached_rulebase_source_variant_a_fail_closed_and_warm_fallback() -> None:
+    """SCN-RULE-020-1: force & cold-cache smart raise SID-redacted RuntimeError; warm smart falls back with sync_status='failed'."""
+    import asyncio
+    from datetime import datetime
+
+    from arodonata.adapters.storage import DatabaseManager, SqlCacheAdapter, SqlLockAdapter
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.models.common import ApiCallResult, ApiQueryResult
+    from arodonata.core.models.domains import DomainInfo, DomainSyncState, RefreshOutcome, SIDCacheEntry
+    from arodonata.core.models.rulebase import AccessRuleEntry, RulebaseLayerEntry, RulebasePackageLayerEntry
+    from arodonata.core.services.domain_service import DomainService
+    from arodonata.core.services.sync_coordinator import DomainSyncCoordinator
+    from arodonata.rulebase.refresh import RulebaseRefreshService
+    from arodonata.rulebase.source import CachedRulebaseSource
+
+    class _ControllableApi:
+        def __init__(self) -> None:
+            self.fail_session = True
+            self.dirty_sid = "sid-dirty-secret-42"
+            self.published_uid = "pub-1"
+
+        async def api_call(self, _m: str, cmd: str, payload: dict[str, Any] | None = None, **_kw: Any) -> ApiCallResult:
+            if cmd == "show-session":
+                if self.fail_session:
+                    return ApiCallResult(
+                        success=False,
+                        error_code="err_session",
+                        error_message=f"dirty session {self.dirty_sid}",
+                    )
+                return ApiCallResult(success=True, data={"locks": 0, "changes": 0})
+            if cmd == "show-last-published-session":
+                return ApiCallResult(
+                    success=True, data={"uid": self.published_uid, "publish-time": {"posix": 1700000000000}}
+                )
+            if cmd == "show-access-rulebase":
+                return ApiCallResult(
+                    success=True,
+                    data={
+                        "uid": "l-net",
+                        "name": "Network",
+                        "total": 1,
+                        "to": 1,
+                        "rulebase": [{"uid": "r-1", "name": "Allow", "type": "access-rule", "rule-number": 1}],
+                    },
+                )
+            return ApiCallResult(success=True, data={})
+
+        async def api_query(self, _m: str, cmd: str, **_kw: Any) -> ApiQueryResult:
+            if cmd == "show-packages":
+                return ApiQueryResult(
+                    success=True,
+                    total=1,
+                    objects=[
+                        {
+                            "uid": "pkg-1",
+                            "name": "Standard",
+                            "access-layers": [{"uid": "l-net", "name": "Network", "position": 1}],
+                        }
+                    ],
+                )
+            return ApiQueryResult(success=True, objects=[], total=0)
+
+    db = DatabaseManager(engine="sqlite+aiosqlite:///:memory:")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+    api = _ControllableApi()
+    ds = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)  # type: ignore[arg-type]
+    ds.tracker.mark_refreshed("mds1")
+    await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d-corp", name="Corp", active_ip="10.1.0.1")])
+    await cache.upsert_sid(
+        SIDCacheEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            sid=api.dirty_sid,
+            server_ip="10.1.0.1",
+            is_readonly=True,
+        )
+    )
+    coord = DomainSyncCoordinator(settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=ds)  # type: ignore[arg-type]
+    refresh_svc = RulebaseRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+    src = CachedRulebaseSource(cache=cache, refresh_service=refresh_svc)
+
+    try:
+        # 1. Concurrent cold-cache smart calls must BOTH fail closed (no silent empty follower)
+        results = await asyncio.gather(
+            src.get_layer_rulebase("mds1", "Corp", "Network", cache_mode="smart"),
+            src.get_layer_rulebase("mds1", "Corp", "Network", cache_mode="smart"),
+            return_exceptions=True,
+        )
+        assert all(isinstance(r, RuntimeError) for r in results)
+        for err in results:
+            assert api.dirty_sid not in str(err)
+
+        # 2. Cold-cache partial write before failure still counts as cold (pre-refresh warmth check)
+        await cache.replace_domain_rulebase(
+            DomainRulebaseSnapshot(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_layers=[
+                    RulebasePackageLayerEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        package_uid="pkg-1",
+                        package_name="Standard",
+                        rulebase_type="access",
+                        layer_uid="l-net",
+                        layer_name="Network",
+                        position=1,
+                    )
+                ],
+                layers=[
+                    RulebaseLayerEntry(
+                        mgmt_name="mds1", domain_name="Corp", uid="l-net", name="Network", rulebase_type="access"
+                    )
+                ],
+                access_rules=[
+                    AccessRuleEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        layer_uid="l-net",
+                        layer_name="Network",
+                        uid="r-partial",
+                        name="Partial",
+                        position=1,
+                    )
+                ],
+            ),
+            sync_state=DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                scope="rulebase",
+                item_type="*",
+                synced_at=None,
+                status="failed",
+                last_error="prior failed",
+            ),
+        )
+        with pytest.raises(RuntimeError, match="Rulebase refresh failed"):
+            await src.get_package_rulebase("mds1", "Corp", "Standard", cache_mode="smart")
+
+        # 3. Clean refresh warms cache -> subsequent failed smart falls back with sync_status='failed', while force raises!
+        api.fail_session = False
+        warm_pkg = await src.get_package_rulebase("mds1", "Corp", "Standard", cache_mode="smart")
+        assert warm_pkg.sync_status == "ok"
+        assert [r.uid for r in warm_pkg.flat_rules] == ["r-1"]
+
+        # Nonexistent package still raises on cold slice, wait: full snapshot is not stamped, package slice fails
+        with pytest.raises(RuntimeError, match="MissingPkg"):
+            await src.get_package_rulebase("mds1", "Corp", "MissingPkg", cache_mode="smart")
+
+        # Warm full snapshot fallback on smart error returns cached data with sync_status="failed"
+        await src.locate_rules("mds1", "Corp", cache_mode="smart")
+        api.published_uid = "pub-2"
+        api.fail_session = True
+        degraded_layer = await src.get_layer_rulebase("mds1", "Corp", "Network", cache_mode="smart", cache_ttl=0)
+        assert degraded_layer.sync_status == "failed"
+        assert [r.uid for r in degraded_layer.flat_rules] == ["r-1"]
+
+        # force ALWAYS fails closed even on warm cache
+        with pytest.raises(RuntimeError, match="Rulebase refresh failed"):
+            await src.get_layer_rulebase("mds1", "Corp", "Network", cache_mode="force")
+
+        # System Data discovery failure key also triggers fail-closed on cold smart
+        assert src._extract_relevant_failures(
+            RefreshOutcome(scope="rulebase", failed_domains={"mds1:System Data": "show-domains failed"}),
+            mgmt_name="mds1",
+            domains=["Corp"],
+        ) == {"mds1:System Data": "show-domains failed"}
+        assert datetime.now().year >= 2026
+    finally:
+        await db.close()

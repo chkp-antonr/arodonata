@@ -14,7 +14,7 @@ import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, assert_never
 
 from arodonata.core.errors import ValidationError
 from arodonata.core.models.objects import CPObject
@@ -25,11 +25,13 @@ from arodonata.core.models.rulebase import (
     ThreatRuleEntry,
 )
 from arodonata.core.models.sentinels import (
+    ANY_UID,
     normalize_any_sentinel,
     normalize_nat_original_sentinel,
 )
 from arodonata.core.models.services import CPService
 from arodonata.core.primitives import (
+    IPInterval,
     canonicalize_ipv6,
     escape_markdown_cell,
     escape_markdown_code,
@@ -47,47 +49,136 @@ from arodonata.rulebase.models import (
 _ICMP_FILTER_TOKEN_RE = re.compile(r"^(icmp6|icmpv6|icmp)(?:/(\d+))?$")
 
 
-def _parse_ip_query(
-    query_term: str,
-) -> tuple[bool, ipaddress.IPv4Network | ipaddress.IPv6Network | ipaddress.IPv4Address | ipaddress.IPv6Address] | None:
-    """Pre-parse an IPv4 or IPv6 address or CIDR filter term once."""
+@dataclass(frozen=True, slots=True)
+class IpAddressQuery:
+    """Exact IPv4 or IPv6 host address filter query."""
+
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+@dataclass(frozen=True, slots=True)
+class IpCidrQuery:
+    """IPv4 or IPv6 CIDR network filter query."""
+
+    network: ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+@dataclass(frozen=True, slots=True)
+class IpRangeQuery:
+    """Normalized same-family IPv4 or IPv6 inclusive integer range `[lo, hi]`."""
+
+    ip_version: Literal[4, 6]
+    lo: int
+    hi: int
+
+
+IpFilterQuery = IpAddressQuery | IpCidrQuery | IpRangeQuery
+
+
+def _unwrap_ipv6_brackets(token: str) -> str | None:
+    """Unwrap `[ipv6]`, `[ipv6]/prefix`, or `[ipv6/prefix]`, rejecting zone IDs."""
+    if "%" in token:
+        return None
+    if not token.startswith("["):
+        return token
+    if token.endswith("]"):
+        inner = token[1:-1].strip()
+        return inner if ":" in inner else None
+    if "]/" in token:
+        addr_part, prefix_part = token[1:].split("]/", 1)
+        addr_clean = addr_part.strip()
+        prefix_clean = prefix_part.strip()
+        if ":" in addr_clean and prefix_clean:
+            return f"{addr_clean}/{prefix_clean}"
+        return None
+    return None
+
+
+def _parse_ip_query(query_term: str) -> IpFilterQuery | None:
+    """Pre-parse an IPv4/IPv6 address, CIDR (including bracketed IPv6), or `first-last` range."""
     clean = query_term.strip()
-    if clean.startswith("[") and clean.endswith("]") and "/" not in clean:
-        clean = clean[1:-1].strip()
+    if not clean or "%" in clean:
+        return None
+
+    if "-" in clean and "/" not in clean:
+        left_raw, right_raw = clean.split("-", 1)
+        left = _unwrap_ipv6_brackets(left_raw.strip())
+        right = _unwrap_ipv6_brackets(right_raw.strip())
+        if left is None or right is None:
+            return None
+        try:
+            ip1 = ipaddress.ip_address(left)
+            ip2 = ipaddress.ip_address(right)
+        except ValueError:
+            return None
+        if ip1.version != ip2.version:
+            return None
+        lo = min(int(ip1), int(ip2))
+        hi = max(int(ip1), int(ip2))
+        ver: Literal[4, 6] = 6 if ip1.version == 6 else 4
+        return IpRangeQuery(ip_version=ver, lo=lo, hi=hi)
+
+    unwrapped = _unwrap_ipv6_brackets(clean)
+    if unwrapped is None:
+        return None
     try:
-        if "/" in clean:
-            return True, ipaddress.ip_network(clean, strict=False)
-        return False, ipaddress.ip_address(clean)
+        if "/" in unwrapped:
+            return IpCidrQuery(network=ipaddress.ip_network(unwrapped, strict=False))
+        return IpAddressQuery(address=ipaddress.ip_address(unwrapped))
     except ValueError:
         return None
+
+
+def _interval_matches_ip_query(iv: IPInterval, query: IpFilterQuery) -> bool:
+    """Return `True` if `iv` overlaps `query` strictly within the same address family."""
+    match query:
+        case IpAddressQuery(address=addr):
+            return iv.ip_version == addr.version and iv.lo <= int(addr) <= iv.hi
+        case IpCidrQuery(network=net):
+            q_first = int(net.network_address)
+            q_last = int(net.broadcast_address)
+            return iv.ip_version == net.version and iv.lo <= q_last and q_first <= iv.hi
+        case IpRangeQuery(ip_version=ver, lo=lo, hi=hi):
+            return iv.ip_version == ver and iv.lo <= hi and lo <= iv.hi
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def _cell_matches_ip_query(cell: str, query: IpFilterQuery) -> bool:
+    """Return `True` if a literal IP/CIDR/range token in a rule cell overlaps `query`."""
+    cell_q = _parse_ip_query(cell)
+    if cell_q is None:
+        return False
+    match cell_q:
+        case IpAddressQuery(address=addr):
+            ver: Literal[4, 6] = 6 if addr.version == 6 else 4
+            iv = IPInterval(ip_version=ver, lo=int(addr), hi=int(addr), prefix_len=128 if ver == 6 else 32)
+        case IpCidrQuery(network=net):
+            ver = 6 if net.version == 6 else 4
+            iv = IPInterval(
+                ip_version=ver,
+                lo=int(net.network_address),
+                hi=int(net.broadcast_address),
+                prefix_len=net.prefixlen,
+            )
+        case IpRangeQuery(ip_version=ver, lo=lo, hi=hi):
+            iv = IPInterval(ip_version=ver, lo=lo, hi=hi, prefix_len=0)
+        case _ as unreachable:
+            assert_never(unreachable)
+    return _interval_matches_ip_query(iv, query)
 
 
 def _object_matches_ip_or_subnet(
     obj: CPObject,
     query_term: str,
     *,
-    parsed_query: (
-        tuple[bool, ipaddress.IPv4Network | ipaddress.IPv6Network | ipaddress.IPv4Address | ipaddress.IPv6Address]
-        | None
-    ) = None,
+    parsed_query: IpFilterQuery | None = None,
 ) -> bool:
-    """Return `True` if `obj` matches an IPv4/IPv6 address or CIDR query within the same address family."""
+    """Return `True` if `obj` matches an IPv4/IPv6 address, CIDR, or range query within the same address family."""
     eff_query = parsed_query if parsed_query is not None else _parse_ip_query(query_term)
     if eff_query is None:
         return False
-    is_cidr, parsed = eff_query
-    target_ver = parsed.version
-    intervals = [iv for iv in object_ip_bounds(obj) if iv.ip_version == target_ver]
-    if not intervals:
-        return False
-    if is_cidr:
-        assert isinstance(parsed, (ipaddress.IPv4Network, ipaddress.IPv6Network))
-        q_first = int(parsed.network_address)
-        q_last = int(parsed.broadcast_address)
-        return any(iv.lo <= q_last and q_first <= iv.hi for iv in intervals)
-    assert isinstance(parsed, (ipaddress.IPv4Address, ipaddress.IPv6Address))
-    ip_int = int(parsed)
-    return any(iv.lo <= ip_int <= iv.hi for iv in intervals)
+    return any(_interval_matches_ip_query(iv, eff_query) for iv in object_ip_bounds(obj))
 
 
 def _port_matches_str(port_str: str, candidate: str) -> bool:
@@ -197,10 +288,8 @@ def _build_matching_object_identifiers(
 
     for obj in objects:
         if parsed_query is not None:
-            is_match = (
-                term_lower in obj.name.lower()
-                or term_lower == obj.uid.lower()
-                or _object_matches_ip_or_subnet(obj, term_clean, parsed_query=parsed_query)
+            is_match = term_lower == obj.uid.lower() or _object_matches_ip_or_subnet(
+                obj, term_clean, parsed_query=parsed_query
             )
         else:
             v6_candidates = (
@@ -386,6 +475,26 @@ def _rule_ref_values(rule: NumberedRule, field: str) -> list[str]:
                     values.append(item["uid"].lower())
                 if isinstance(item.get("name"), str):
                     values.append(item["name"].lower())
+
+    any_uid_low = ANY_UID.lower()
+    is_implicit_any = False
+    if field in ("source", "destination", "service"):
+        if rule.rulebase_type == "nat":
+            orig_val = getattr(rule, f"original_{field}", None)
+            raw_orig = rule.raw_data.get(f"original-{field}")
+            if (orig_val is None or not str(orig_val).strip()) and not raw_orig:
+                is_implicit_any = True
+        else:
+            cell_items = getattr(rule, field, ())
+            raw_cell = rule.raw_data.get(field)
+            if not cell_items and not raw_cell:
+                is_implicit_any = True
+
+    if is_implicit_any or "any" in values or any_uid_low in values:
+        if "any" not in values:
+            values.append("any")
+        if any_uid_low not in values:
+            values.append(any_uid_low)
     return values
 
 
@@ -442,12 +551,20 @@ def rule_matches_filter(
         elif qual in ("src", "source"):
             refs = _rule_ref_values(rule, "source")
             obj_ids = _obj_ids(val)
-            if not any(v_low in r or r in obj_ids for r in refs):
+            parsed_ip = _parse_ip_query(val)
+            if parsed_ip is not None:
+                if not any(r in obj_ids or _cell_matches_ip_query(r, parsed_ip) for r in refs):
+                    return False
+            elif not any(v_low in r or r in obj_ids for r in refs):
                 return False
         elif qual in ("dst", "destination"):
             refs = _rule_ref_values(rule, "destination")
             obj_ids = _obj_ids(val)
-            if not any(v_low in r or r in obj_ids for r in refs):
+            parsed_ip = _parse_ip_query(val)
+            if parsed_ip is not None:
+                if not any(r in obj_ids or _cell_matches_ip_query(r, parsed_ip) for r in refs):
+                    return False
+            elif not any(v_low in r or r in obj_ids for r in refs):
                 return False
         elif qual in ("svc", "service"):
             refs = _rule_ref_values(rule, "service")
@@ -460,7 +577,15 @@ def rule_matches_filter(
             elif not any(v_low in r or r in svc_ids for r in refs):
                 return False
         else:
-            # Unqualified token: match rule number, uid, name, comments, action/method, source, destination, service, or resolved objects/services
+            # Unqualified token: IP queries match strictly via catalog objects or literal cell IPs (no substring fallback)
+            parsed_ip = _parse_ip_query(val)
+            if parsed_ip is not None:
+                obj_ids = _obj_ids(val)
+                src_dst_refs = _rule_ref_values(rule, "source") + _rule_ref_values(rule, "destination")
+                if not any(r in obj_ids or _cell_matches_ip_query(r, parsed_ip) for r in src_dst_refs):
+                    return False
+                continue
+
             is_icmp_tok = _ICMP_FILTER_TOKEN_RE.fullmatch(v_low) is not None
             has_svc_catalog = bool(services) or (_precomputed is not None and bool(_precomputed.svc_matches_by_term))
             haystack_parts = [
@@ -574,6 +699,12 @@ def format_rules_model_friendly(
             src = ", ".join(r.source) if r.source else "Any"
             dst = ", ".join(r.destination) if r.destination else "Any"
             svc = ", ".join(r.service) if r.service else "Any"
+            if r.source_negate:
+                src = f"NOT ({src})"
+            if r.destination_negate:
+                dst = f"NOT ({dst})"
+            if r.service_negate:
+                svc = f"NOT ({svc})"
             lines.append(
                 f"#{r.rule_number}{status} {r.name!r} (uid={r.uid}){sec}: "
                 f"{src} -> {dst} [{svc}] => {r.action or r.rule_type}"
@@ -810,6 +941,10 @@ def filter_numbered_rulebase(
 
 
 __all__ = [
+    "IpAddressQuery",
+    "IpCidrQuery",
+    "IpFilterQuery",
+    "IpRangeQuery",
     "filter_numbered_rulebase",
     "format_rules_markdown",
     "format_rules_model_friendly",

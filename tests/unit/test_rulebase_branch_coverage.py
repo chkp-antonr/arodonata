@@ -247,25 +247,30 @@ async def test_cached_rulebase_source_domain_resolution_and_refresh_paths() -> N
             package_layers=[pl] if d == "Corp" else [],
         )
     )
-    cache.get_sync_state = AsyncMock(
-        side_effect=[
-            DomainSyncState(
+
+    def _get_sync_state(_m: str, d: str, _s: str, item_type: str) -> DomainSyncState | None:
+        if d == "Corp" and item_type == "*":
+            return DomainSyncState(
+                mgmt_name="mds1", domain_name="Corp", scope="rulebase", item_type="*", synced_at=now_dt, status="ok"
+            )
+        if d == "Corp":
+            return DomainSyncState(
                 mgmt_name="mds1",
                 domain_name="Corp",
                 scope="rulebase",
-                item_type="slice",
+                item_type=item_type,
                 synced_at=now_dt - timedelta(seconds=10),
                 status="ok",
-            ),
-            DomainSyncState(
-                mgmt_name="mds1", domain_name="Corp", scope="rulebase", item_type="*", synced_at=now_dt, status="ok"
-            ),
-        ]
-    )
+            )
+        return None
+
+    cache.get_sync_state = AsyncMock(side_effect=_get_sync_state)
+
+    from arodonata.core.models.domains import RefreshOutcome
 
     refresh_svc = MagicMock()
-    refresh_svc.refresh_policy_packages = AsyncMock()
-    refresh_svc.refresh_rulebases = AsyncMock()
+    refresh_svc.refresh_policy_packages = AsyncMock(return_value=RefreshOutcome(scope="rulebase"))
+    refresh_svc.refresh_rulebases = AsyncMock(return_value=RefreshOutcome(scope="rulebase"))
 
     src = CachedRulebaseSource(cache=cache, refresh_service=refresh_svc, now_fn=lambda: now_dt)
 
@@ -295,3 +300,18 @@ async def test_cached_rulebase_source_domain_resolution_and_refresh_paths() -> N
         "mds1", "Corp", "pkg-1", rulebase_type="access", cache_mode="cache"
     )
     assert st_status == "ok" and age == 0.0 and snap is not None
+
+    # resolve_domain_for_target fails closed on RefreshOutcome.failed_domains instead of DomainNotFoundError
+    # Also non-RefreshOutcome outcomes are treated as fail-closed contract violations.
+    assert "mds1:Corp" in src._extract_relevant_failures("unexpected", mgmt_name="mds1", domains=["Corp"])  # type: ignore[arg-type]
+
+    refresh_svc.refresh_policy_packages = AsyncMock(
+        return_value=RefreshOutcome(scope="rulebase", failed_domains={"mds1:System Data": "discovery error sid=leak_1"})
+    )
+    refresh_svc.refresh_rulebases = AsyncMock(
+        return_value=RefreshOutcome(scope="rulebase", failed_domains={"mds1:Corp": "session error"})
+    )
+    with pytest.raises(RuntimeError, match="Rulebase refresh failed"):
+        await src.resolve_domain_for_target("mds1", None, "MissingLayer", kind="layer", cache_mode="smart")
+    with pytest.raises(RuntimeError, match="Rulebase refresh failed"):
+        await src.get_policy_packages("mds1", "NewColdDom", cache_mode="smart")
