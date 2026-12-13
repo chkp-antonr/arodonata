@@ -950,7 +950,7 @@ Property-based tests SHALL run as part of the default unit gate with a fixed der
 
 - **GIVEN** a `FileReplayApiMock` with the standalone SMS profile
 - **WHEN** `show-global-domain` or `show-mdss` is sent
-- **THEN** each SHALL return a command-not-recognized error
+- **THEN** `show-global-domain` SHALL return `generic_err_object_not_found` (HTTP `404`) and `show-mdss` SHALL return `generic_err_command_not_found` (HTTP `404`)
 
 #### Scenario: SCN-ITEST-040-3 — SDK cold start succeeds against a standalone server
 
@@ -999,7 +999,7 @@ A server profile SHALL carry the Management API version and a set of named quirk
 **Intent**: Make every belief about live Check Point behavior that a change relies on explicit, classified by how it was verified, and checkable by tooling.\
 **Non-goals**: Proving assumptions automatically; the gate checks that evidence exists and resolves, not that the server behaves as stated.
 
-The repository SHALL keep a registry of external assumptions, each with a unique ID, a statement, a status of `schema-verified`, `live-verified`, or `unverified`, and evidence. A repository gate SHALL fail when evidence does not resolve, when an active change relies on an `unverified` assumption without a task naming it, when a change design lacks the assumptions section, or when a mock profile quirk cites no registry entry.
+The repository SHALL keep a registry of external assumptions, each with a unique ID, a statement, a status of `schema-verified`, `live-verified`, `docs-verified`, `policy`, or `unverified`, and evidence. A repository gate SHALL fail when evidence does not resolve, when an active change relies on an `unverified` assumption without a task naming it, when a change design lacks the assumptions section, or when a mock profile quirk cites no registry entry.
 
 #### Scenario: SCN-ITEST-042-1 — Schema evidence must resolve against the bundled API schema
 
@@ -1031,6 +1031,18 @@ The repository SHALL keep a registry of external assumptions, each with a unique
 - **GIVEN** the named quirks available to server profiles
 - **WHEN** a quirk exists that no registry entry references
 - **THEN** the gate SHALL exit non-zero naming the quirk
+
+#### Scenario: SCN-ITEST-042-6 — Docs evidence must cite official URLs
+
+- **GIVEN** a registry entry with status `docs-verified`
+- **WHEN** its `evidence.docs` is missing, empty, or contains a value that is not an `http(s)://` URL
+- **THEN** the gate SHALL exit non-zero naming the entry
+
+#### Scenario: SCN-ITEST-042-7 — Policy evidence must resolve ADR or spec references
+
+- **GIVEN** a registry entry with status `policy`
+- **WHEN** it lacks a non-empty `evidence.note` or lacks resolvable `evidence.adr` / `evidence.spec` references
+- **THEN** the gate SHALL exit non-zero naming the entry
 
 ### Requirement: Adversarial Design Checklist and ADR Trigger Gate
 

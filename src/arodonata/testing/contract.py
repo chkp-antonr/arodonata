@@ -225,11 +225,11 @@ class ApiContractChecker:
             named_fields = sorted(v.field for v in field_errs if v.field)
             if named_fields:
                 return cp_error(
-                    "generic_err_invalid_parameter",
+                    "generic_err_invalid_parameter_name",
                     f"Unrecognized parameter [{named_fields[0]}]",
                     status_code=400,
                 )
-            return cp_error("generic_err_invalid_parameter", field_errs[0].message, status_code=400)
+            return cp_error("generic_err_invalid_parameter_name", field_errs[0].message, status_code=400)
 
         missing_errs = [v for v in violations if v.code in _MISSING_REQUIRED_CODES]
         if missing_errs:

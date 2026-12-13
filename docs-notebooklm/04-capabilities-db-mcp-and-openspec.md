@@ -6945,7 +6945,7 @@ Property-based tests SHALL run as part of the default unit gate with a fixed der
 
 - **GIVEN** a `FileReplayApiMock` with the standalone SMS profile
 - **WHEN** `show-global-domain` or `show-mdss` is sent
-- **THEN** each SHALL return a command-not-recognized error
+- **THEN** `show-global-domain` SHALL return `generic_err_object_not_found` (HTTP `404`) and `show-mdss` SHALL return `generic_err_command_not_found` (HTTP `404`)
 
 #### Scenario: SCN-ITEST-040-3 — SDK cold start succeeds against a standalone server
 
@@ -6994,7 +6994,7 @@ A server profile SHALL carry the Management API version and a set of named quirk
 **Intent**: Make every belief about live Check Point behavior that a change relies on explicit, classified by how it was verified, and checkable by tooling.\
 **Non-goals**: Proving assumptions automatically; the gate checks that evidence exists and resolves, not that the server behaves as stated.
 
-The repository SHALL keep a registry of external assumptions, each with a unique ID, a statement, a status of `schema-verified`, `live-verified`, or `unverified`, and evidence. A repository gate SHALL fail when evidence does not resolve, when an active change relies on an `unverified` assumption without a task naming it, when a change design lacks the assumptions section, or when a mock profile quirk cites no registry entry.
+The repository SHALL keep a registry of external assumptions, each with a unique ID, a statement, a status of `schema-verified`, `live-verified`, `docs-verified`, `policy`, or `unverified`, and evidence. A repository gate SHALL fail when evidence does not resolve, when an active change relies on an `unverified` assumption without a task naming it, when a change design lacks the assumptions section, or when a mock profile quirk cites no registry entry.
 
 #### Scenario: SCN-ITEST-042-1 — Schema evidence must resolve against the bundled API schema
 
@@ -7026,6 +7026,18 @@ The repository SHALL keep a registry of external assumptions, each with a unique
 - **GIVEN** the named quirks available to server profiles
 - **WHEN** a quirk exists that no registry entry references
 - **THEN** the gate SHALL exit non-zero naming the quirk
+
+#### Scenario: SCN-ITEST-042-6 — Docs evidence must cite official URLs
+
+- **GIVEN** a registry entry with status `docs-verified`
+- **WHEN** its `evidence.docs` is missing, empty, or contains a value that is not an `http(s)://` URL
+- **THEN** the gate SHALL exit non-zero naming the entry
+
+#### Scenario: SCN-ITEST-042-7 — Policy evidence must resolve ADR or spec references
+
+- **GIVEN** a registry entry with status `policy`
+- **WHEN** it lacks a non-empty `evidence.note` or lacks resolvable `evidence.adr` / `evidence.spec` references
+- **THEN** the gate SHALL exit non-zero naming the entry
 
 ### Requirement: Adversarial Design Checklist and ADR Trigger Gate
 
@@ -10053,10 +10065,10 @@ assumptions: [EA-011, EA-T2]
 
 - id: EA-002
   statement: Non-login /web_api/<command> calls must never auto-resend after request bytes leave the socket, while login inside LoginCoordinator allows bounded retry alongside cooldown backoff.
-  status: unverified
+  status: policy
   evidence:
-    none: true
-    note: Transport idempotency invariant preserving non-idempotent Management API mutations after socket write.
+    adr: [ADR-001]
+    note: "Internal transport idempotency invariant preserving non-idempotent Management API mutations after socket write (ADR-001, REQ-TRANS-007)."
   quirks_doc: "1. Session Lifecycle & Login Throttling"
   refs: [REQ-TRANS-007]
 
@@ -10100,19 +10112,19 @@ assumptions: [EA-011, EA-T2]
 
 - id: EA-007
   statement: show-api-versions with sid=None responds either with success=True or generic_err_missing_required_header without consuming login rate-limit slots.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: Observed across MDSM releases (SCN-ITEST-004-2); schema confirms show-api-versions has no required fields across v1.9..v2.2.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_007_show_api_versions_unauthenticated
+    note: "Observed on R82+ MDSMs (10.192.11.200, 192.168.5.140): unauthenticated show-api-versions (sid=None) returns HTTP 400 generic_err_missing_required_header without consuming login rate-limit slots; schema confirms no required payload fields across v1.9..v2.2."
   quirks_doc: "1. Session Lifecycle & Login Throttling"
   refs: [SCN-ITEST-004-2]
 
 - id: EA-008
   statement: show-session exposes uncommitted change count in changes so DomainSyncCoordinator can fail closed when a read session is dirty.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: Server response field changes==0 verified during live read sync; integration suite does not leave dirty read sessions on shared MDSM.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_008_show_session_exposes_changes_count
+    note: "Observed on R82+ MDSMs (10.192.11.200, 192.168.5.140): show-session returns integer changes=0 on clean read sessions; fail-closed rejection when changes > 0 is enforced offline without leaving dirty sessions on shared labs."
   quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
   refs: [REQ-CACHE-005, REQ-RULE-001]
 
@@ -10168,37 +10180,37 @@ assumptions: [EA-011, EA-T2]
 
 - id: EA-014
   statement: Built-in ICMP services such as echo-request do not resolve by numeric filter queries on show-objects and must be loaded from show-services-icmp and show-services-icmp6.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: Observed live against MDSM object search; bundled schema confirms show-services-icmp and show-services-icmp6 endpoints across v1.9..v2.2.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_014_icmp_services_vs_show_objects_numeric_filter
+    note: "Observed on R82+ MDSMs (10.192.11.200, 192.168.5.140): show-services-icmp returns 13 services including echo-request (icmp-type=8) and show-services-icmp6 returns 24 services, whereas show-objects(filter='8') and show-objects(type='service-icmp', filter='8') fail with HTTP 400 generic_server_error ('Management server failed to execute command')."
   quirks_doc: "3. Object Listings, Services & Sentinels"
   refs: [REQ-CPCRUD-005]
 
 - id: EA-015
   statement: Access rules initialize empty source/destination/service cells at sentinel Any (97aeb369-9aea-11d5-bd16-0090272ccb30) and NAT rules additionally normalize Original (85c0f50f-6d8a-4528-88ab-5fb11d8fe16c).
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: Sentinel UUIDs verified against live MDSM rulebase exports and fixture datasets; access rule Any round-trip exercised indirectly in tests/integration/b2/test_cpcrud_live.py.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_015_sentinel_any_and_original_uuids
+    note: "Observed on R82+ MDSMs (10.192.11.200, 192.168.5.140): show-object resolves 97aeb369-9aea-11d5-bd16-0090272ccb30 to Any (type CpmiAnyObject) and 85c0f50f-6d8a-4528-88ab-5fb11d8fe16c to Original (type Global)."
   quirks_doc: "3. Object Listings, Services & Sentinels"
   refs: [REQ-CPCRUD-008, REQ-RULE-005]
 
 - id: EA-016
   statement: Gateway interfaces with /32 host masks or unmasked points and VSX CpmiVsxSlotObj / CpmiVsSlotObj cross-domain bindings require querying show-generic-objects.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: Observed against live VSX/VSNext MDSM topologies; bucket-8 readonly inventory suite queries gateway assets where present.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_016_show_generic_objects_gateways_and_vsx
+    note: "Observed on R82+ MDSMs (10.192.11.200: CpmiGatewayCluster=1, CpmiClusterMember=2, by_name=2; 192.168.5.140: by_name=9): show-generic-objects requires full Java package class names (com.checkpoint.objects.classes.dummy.* / vsx_classes.dummy.*) or object name filtering."
   quirks_doc: "3. Object Listings, Services & Sentinels"
   refs: [REQ-CACHE-010, REQ-TOPO-001]
 
 - id: EA-017
   statement: show-networks filter performs substring text matching rather than CIDR prefix-length filtering, so callers must post-filter exact subnet and mask-length fields.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: Observed live on Check Point show-networks queries (for example 10.1.0.0 matching both /16 and /24); schema confirms filter is an unstructured search string.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_017_show_networks_substring_filter
+    note: "Observed on 192.168.5.140 (Domain4): show-networks with filter='10.' returned both 172.16.10.0/24 and 10.238.0.0/19 (masks [19, 24]), confirming substring matching without CIDR prefix-length filtering."
   quirks_doc: "3. Object Listings, Services & Sentinels"
   refs: [REQ-CACHE-010]
 
@@ -10242,45 +10254,45 @@ assumptions: [EA-011, EA-T2]
 
 - id: EA-022
   statement: Domains with an assigned Global Policy expose both local and Global access layers named Network, requiring UID or domain-type disambiguation.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: Observed live on MDSM domains carrying assigned Global Policy alongside local Network layers.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_022_global_and_local_network_layer_collision
+    note: "Observed on R82+ MDSMs (10.192.11.200:General, 192.168.5.140:Domain4): show-access-layers exposes two layers named Network with distinct UIDs and domain.domain-type values (domain and global domain)."
   quirks_doc: "4. MDSM Global Domain & Failover Semantics"
   refs: [REQ-RULE-001]
 
 - id: EA-023
   statement: show-global-assignments may return status never_assigned or mixed-case/hyphenated status strings and assignment tasks can take up to 900s on large MDSMs.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: Observed on unassigned CMAs and large multi-domain Global Policy assignment tasks.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_023_show_global_assignments
+    note: "Observed on R82+ MDSMs (10.192.11.200 count=1, 192.168.5.140 count=3): show-global-assignments returned space-separated lowercase assignment-status 'not up to date', confirming defensive case/whitespace/hyphen normalization alongside never_assigned handling."
   quirks_doc: "4. MDSM Global Domain & Failover Semantics"
   refs: [REQ-CLIENT-006]
 
 - id: EA-024
   statement: Unqualified domain=None lookups on multi-domain MDS servers stay local-cache-only to avoid triggering whole-MDS login storms.
-  status: unverified
+  status: policy
   evidence:
-    none: true
-    note: Architectural policy matching MDS login throttle constraints (EA-001).
+    spec: [REQ-CLIENT-006, REQ-CACHE-014]
+    note: Internal architectural cache-locality policy matching MDS login throttle constraints (EA-001).
   quirks_doc: "4. MDSM Global Domain & Failover Semantics"
   refs: [REQ-CLIENT-006, REQ-CACHE-014]
 
 - id: EA-A1
-  statement: Check Point Management API answers an unknown request field with generic_err_invalid_parameter and message Unrecognized parameter [<field>].
-  status: unverified
+  statement: Check Point Management API answers an unknown request field with generic_err_invalid_parameter_name and message Unrecognized parameter [<field>].
+  status: live-verified
   evidence:
-    none: true
-    note: Observed on live show-sessions calls (fix d0c7d18); no integration test intentionally injects an unrecognized wire parameter yet.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_a1_unknown_field_error_code
+    note: "Observed on live R82+ MDSMs (10.192.11.200, 192.168.5.140): show-sessions with unknown parameter 'from' returned HTTP 400 error_code='generic_err_invalid_parameter_name' and message='Unrecognized parameter [from]', matching FileReplayApiMock ApiContractChecker."
   refs: [REQ-ITEST-036]
 
 - id: EA-A2
-  statement: Server error codes for missing required fields, type mismatches, and invalid enum values map to generic_err_missing_parameter_value and generic_err_invalid_parameter.
-  status: unverified
+  statement: Server error codes for missing required fields, type mismatches, and invalid enum values map to generic_err_missing_required_parameters and generic_err_invalid_parameter.
+  status: live-verified
   evidence:
-    none: true
-    note: Best-effort mapping applied in api-contract-gate offline pass without live negative lab capture; tests assert HTTP 400 and success=False rather than exact error code strings.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_a2_invalid_enum_missing_required_and_type_mismatch
+    note: "Observed on live R82+ MDSMs (10.192.11.200, 192.168.5.140): missing required field (show-task {}) returned HTTP 400 generic_err_missing_required_parameters ('Missing parameter: [task-id]'); invalid enum (show-sessions details-level) and type mismatch (show-sessions limit='not_an_integer') both returned HTTP 400 generic_err_invalid_parameter."
   refs: [REQ-ITEST-036]
 
 - id: EA-A3
@@ -10296,14 +10308,13 @@ assumptions: [EA-011, EA-T2]
 
 - id: EA-P1
   statement: Virtual System names on real VSX/VSNext gateways contain only ASCII letters, digits, underscore, period, and hyphen (matching ^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$).
-  status: unverified
+  status: docs-verified
   evidence:
-    none: true
     docs:
       - https://sc1.checkpoint.com/documents/R82/WebAdminGuides/EN/CP_R82_VSX_AdminGuide/index.htm
       - https://support.checkpoint.com/results/sk/sk40179
       - https://support.checkpoint.com/results/sk/sk131473
-    note: All 57 VS/VSX names in tests/fixtures/enterprise_raw_dataset/ match the pattern and official Check Point VSX documentation (R82 VSX Administration Guide https://sc1.checkpoint.com/documents/R82/WebAdminGuides/EN/CP_R82_VSX_AdminGuide/index.htm, sk40179 https://support.checkpoint.com/results/sk/sk40179, and sk131473 https://support.checkpoint.com/results/sk/sk131473) forbids spaces in Virtual System names; live bucket-8 gateway inventory verification remains pending a lab run.
+    note: Official Check Point VSX documentation (R82 VSX Admin Guide, sk40179, sk131473) forbids spaces in Virtual System names and all 57 VS/VSX names in tests/fixtures/enterprise_raw_dataset/ match ^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$; live probe test_ea_p1_live_vs_names_match_allowlist_regex skipped on 10.192.11.200 and 192.168.5.140 because those labs carry 0 VS/VSX gateways.
   refs: [REQ-GWEXEC-009]
 
 - id: EA-P2
@@ -10315,27 +10326,27 @@ assumptions: [EA-011, EA-T2]
 
 - id: EA-S1
   statement: A standalone SMS rejects login payloads carrying a domain field.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: Based on fix b1e2819; no standalone SMS lab endpoint was available during this offline verification pass to capture exact wire error code and message.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_s1_standalone_sms_rejects_login_with_domain
+    note: "Observed on live Standalone SMS (10.192.11.138): login carrying domain='Global' failed with HTTP 400 generic_server_error ('Unable to connect to server. Please make sure that all processes of the server are up and running.') and issued no sid, whereas domainless login succeeded."
   refs: [REQ-ITEST-040, REQ-SESS-025]
 
 - id: EA-S2
   statement: A standalone SMS answers show-domains with either an empty objects list or a command-not-found error.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: Based on REQ-SESS-025; no standalone SMS lab endpoint was available during this offline verification pass to record per-release wire behavior.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_s2_standalone_sms_show_domains
+    note: "Observed on live Standalone SMS (10.192.11.138): show-domains returned HTTP 200 with objects=[] (SMS_SHOW_DOMAINS_NOT_FOUND quirk retained for releases returning generic_err_command_not_found)."
   quirks: [SMS_SHOW_DOMAINS_NOT_FOUND]
   refs: [REQ-ITEST-040, REQ-SESS-025]
 
 - id: EA-S3
   statement: A standalone SMS does not serve MDS-only show-global-domain or show-mdss commands.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: No standalone SMS lab endpoint was available during this offline verification pass to capture exact command-not-recognized payloads.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_s3_standalone_sms_rejects_mds_commands
+    note: "Observed on live Standalone SMS (10.192.11.138): show-global-domain returned HTTP 404 generic_err_object_not_found ('Requested object [Global] not found') and show-mdss returned HTTP 404 generic_err_command_not_found ('This command can work only on environments of type: MDS. Cannot execute it in the current environment.')."
   refs: [REQ-ITEST-040]
 
 - id: EA-S4
@@ -10348,11 +10359,11 @@ assumptions: [EA-011, EA-T2]
   refs: [REQ-ITEST-041, REQ-CPCRUD-004]
 
 - id: EA-S5
-  statement: R82+ show-changes tasks wrap changed objects inside new-object and old-object directly under changes[i] without an intermediate operations object.
-  status: unverified
+  statement: R82+ show-changes tasks may wrap changed entries inside new-object and old-object (observed under changes[i].operations.modified-objects on API v2.2, alongside direct objects in added-objects or direct buckets without operations).
+  status: live-verified
   evidence:
-    none: true
-    note: Based on R82+ field observations (checkpoint-api-quirks.md section 2); tests/integration/b5/test_change_report_session.py parses change reports end-to-end without asserting raw new-object wrapper presence.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_s5_show_changes_r82_wrapper_shape
+    note: "Observed on live R82+ API v2.2 MDSMs (192.168.5.140:Domain4 and 10.192.11.200:General): changes[0] carries ['operations', 'session'] where operations.modified-objects items wrap ['new-object', 'old-object'] while operations.added-objects can emit unwrapped object dicts directly; ChangeReportCollector parses both operations-nested and flat buckets plus wrapped and unwrapped items."
   quirks: [WRAPPED_SHOW_CHANGES]
   refs: [REQ-ITEST-041, REQ-REPORT-002]
 
@@ -10366,26 +10377,27 @@ assumptions: [EA-011, EA-T2]
 
 - id: EA-T1
   statement: When PeerAddressPolicy is active, Check Point Management API HTTPS servers and front-end proxies accept hostname TLS SNI (server_hostname) on pinned-IP connections and serve the certificate expected by TrustPolicy.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: No live Check Point Management API / reverse-proxy verification yet (status remains unverified; hostname SNI on IP-targeted connections is sent only when PeerAddressPolicy is configured so legacy deployments keep unchanged wire TLS behavior). Local client TLS SNI behavior is covered by unit test tests/unit/test_peer_address_policy.py::test_real_tls_pinned_ips_sni_preservation_pool_isolation_and_redirects.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_t1_peer_address_policy_sni_live_tls
+    note: "Observed on R82+ MDSMs (10.192.11.200, 192.168.5.140): PeerAddressPolicy pinned-IP HTTPS connection sending hostname SNI cp-sni-probe.arodonata.local completed TLS verification under TrustPolicy and reached the Check Point Web API daemon (HTTP 400 generic_err_missing_required_header)."
   refs: [REQ-TRANS-016]
 
 - id: EA-T2
   statement: Check Point show-task HTTP 404 / generic_err_object_not_found responses for a task-id returned by the same server and domain are permanent rather than transient replication delays.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: Observed Check Point Management API registers task IDs synchronously before returning publish/install-policy responses; TaskWaiter fails fast on attempt 1 with TaskPollError (REQ-TRANS-019). Live multi-domain replication-lag verification awaits a lab run.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_t2_show_task_nonexistent_uuid_404
+    note: "Observed on R82+ MDSMs (10.192.11.200, 192.168.5.140): show-task for a nonexistent UUID returns HTTP 404 generic_err_object_not_found and TaskWaiter fails fast on attempt 1 with TaskPollError."
   refs: [REQ-TRANS-019]
 
 - id: EA-T3
   statement: Check Point Management Web API (/web_api/<command>) HTTP 2xx responses carry either a valid JSON body or an empty body, never legitimate non-JSON text or HTML.
-  status: unverified
+  status: docs-verified
   evidence:
-    none: true
-    note: Management API v1.9..v2.2 specifies JSON responses for /web_api commands; non-empty non-JSON 2xx bodies indicate an intervening proxy, firewall, or captive-portal page and fail closed with error_code='invalid_json_response' (REQ-TRANS-018).
+    docs:
+      - https://sc1.checkpoint.com/documents/latest/APIs/index.html
+    note: Official Check Point Management API v1.9..v2.2 reference specifies JSON payloads for /web_api/<command> responses; non-empty non-JSON 2xx bodies indicate an intervening proxy, firewall, or captive-portal page and fail closed with error_code='invalid_json_response' (ADR-006, REQ-TRANS-018).
   refs: [REQ-TRANS-018]
 
 - id: EA-R1
@@ -10399,10 +10411,10 @@ assumptions: [EA-011, EA-T2]
 
 - id: EA-025
   statement: Check Point show-sessions returns published sessions sorted in descending publish-time order across paginated offsets by default (the order parameter only accepts name).
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: Bundled schema v1.9..v2.2 confirms show-sessions.order accepts only name in AscEnum while documenting 'By default the results are sorted in the descending order by the session publish time'; cross-page descending ordering is verified offline by tests/property/test_reports_range_oracle.py while live MDSM pagination runs in integration bucket b1.
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_025_show_sessions_descending_publish_time_across_pages
+    note: "Observed on R82+ MDSMs (10.192.11.200:General total=19, 192.168.5.140:Domain4 total=21): show-sessions with details-level='full' returns published sessions in strictly descending publish-time.posix order across paginated offsets (details-level='standard' omits publish-time)."
   quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
   refs: [REQ-REPORT-001, REQ-REPORT-014, REQ-REPORT-016, REQ-REPORT-017]
 ```
