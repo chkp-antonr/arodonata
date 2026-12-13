@@ -22,6 +22,7 @@ from arodonata.adapters.checkpoint.connection_pool import (
     MAX_KEEPALIVE_REQUESTS_PER_SOCKET,
     NON_POOLABLE_SESSION_COMMANDS,
     PooledSocketEntry,
+    PoolKey,
     VerifiedConnectionPool,
     _transport_pool_ctx,
     _TransportPoolContext,
@@ -44,6 +45,12 @@ from arodonata.core.config import ArodonataSettings
 from arodonata.core.errors import (
     ApiTimeoutError,
     ConfigurationError,
+    PeerAddressBlockedError,
+    PostSendAmbiguous,
+    PreConnectFailure,
+    ReadTruncatedRetryable,
+    RedirectRejected,
+    ResponseOversized,
     ServerIdentityError,
     TransportError,
     redact_sid,
@@ -95,7 +102,21 @@ def _parse_cp_json_response(
             parsed = json.loads(text)
             data = parsed if isinstance(parsed, dict) else {"result": parsed}
         except json.JSONDecodeError:
-            data = {"raw_text": text}
+            safe_raw = redact_sid(text, known_sids=known_sids)
+            if 200 <= status_code < 300:
+                preview = safe_raw[:200]
+                return ApiCallResult(
+                    success=False,
+                    status_code=status_code,
+                    data={"raw_text": safe_raw},
+                    error_code="invalid_json_response",
+                    error_message=redact_sid(
+                        f"HTTP {status_code} response body was not valid JSON: {preview}. "
+                        "Request was sent; the command may have executed on the server – do not resend.",
+                        known_sids=known_sids,
+                    ),
+                )
+            data = {"raw_text": safe_raw}
 
     success = 200 <= status_code < 300
     error_message: str | None = None
@@ -162,7 +183,7 @@ class ApiTransport:
         self._max_response_bytes = max(1024, int(getattr(self._settings, "max_response_bytes", 67_108_864)))
         if trust_policy is not None:
             self._peer_address_policy = resolve_peer_address_policy(
-                trust_policy.peer_address_policy,
+                getattr(trust_policy, "peer_address_policy", None),
                 peer_address_policy,
             )
             self._trust_policy = trust_policy
@@ -330,6 +351,14 @@ class ApiTransport:
                     port=port,
                     known_sids=known_sids,
                 )
+            elif self._peer_address_policy.has_ip_checks:
+                raise PeerAddressBlockedError(
+                    f"Refusing unpinned hostname {host!r} on custom request_sender under PeerAddressPolicy "
+                    "with IP-level checks because custom senders bypass OS peer-IP resolution. No request was sent.",
+                    host=logical_host,
+                    port=port,
+                    known_sids=known_sids,
+                )
 
         pooled_entry = self._pool.acquire_for_command(
             host,
@@ -353,6 +382,10 @@ class ApiTransport:
                 )
             except ServerIdentityError:
                 pooled_entry.close()
+                self._pool.close_host(host, port)
+                raise
+            except BaseException:
+                pooled_entry.close()
                 raise
         if pooled_entry is None:
             if self._peer_cert_getter is None:
@@ -366,8 +399,7 @@ class ApiTransport:
             except TimeoutError as exc:
                 raise ApiTimeoutError(
                     f"TCP/TLS connection to {host}:{port} timed out after {connect_timeout}s during 'connect' phase.",
-                    phase="connect",
-                    request_sent=False,
+                    failure=PreConnectFailure(is_timeout=True),
                     host=host,
                     port=port,
                     command=command,
@@ -376,8 +408,7 @@ class ApiTransport:
             except OSError as exc:
                 raise TransportError(
                     f"Failed to connect to {host}:{port} for {command!r}: {redact_sid(str(exc), known_sids)}",
-                    phase="connect",
-                    request_sent=False,
+                    failure=PreConnectFailure(),
                     known_sids=known_sids,
                 ) from exc
             try:
@@ -404,6 +435,11 @@ class ApiTransport:
                 read_timeout=read_timeout,
                 reused_entry=pooled_entry,
             )
+        except ServerIdentityError:
+            if pooled_entry is not None:
+                pooled_entry.close()
+            self._pool.close_host(host, port)
+            raise
         except Exception as exc:
             if pooled_entry is not None:
                 pooled_entry.close()
@@ -419,6 +455,10 @@ class ApiTransport:
             if mapped is exc:
                 raise
             raise mapped from exc
+        except BaseException:
+            if pooled_entry is not None:
+                pooled_entry.close()
+            raise
 
         if 300 <= raw_resp.status < 400:
             if pooled_entry is not None:
@@ -429,9 +469,7 @@ class ApiTransport:
             raise TransportError(
                 f"Unexpected HTTP redirect (status {raw_resp.status}) from {host}:{port} on {command!r}. "
                 "Redirects are forbidden.",
-                phase="post-send",
-                request_sent=True,
-                retryable_readonly_read=False,
+                failure=RedirectRejected(status_code=raw_resp.status),
                 known_sids=known_sids,
             )
 
@@ -444,8 +482,7 @@ class ApiTransport:
             raise TransportError(
                 f"HTTP response body from {host}:{port} on {command!r} exceeded max_response_bytes "
                 f"({self._max_response_bytes} bytes). Socket closed without automatic retry.",
-                phase="read",
-                request_sent=True,
+                failure=ResponseOversized(limit_bytes=self._max_response_bytes, observed_bytes=len(raw_resp.body)),
                 known_sids=known_sids,
             )
 
@@ -487,8 +524,7 @@ class ApiTransport:
         if isinstance(exc, aiohttp.ConnectionTimeoutError):
             return ApiTimeoutError(
                 f"TCP/TLS connection to {host}:{port} timed out after {connect_timeout}s during 'connect' phase.",
-                phase="connect",
-                request_sent=False,
+                failure=PreConnectFailure(is_timeout=True),
                 host=host,
                 port=port,
                 command=command,
@@ -499,8 +535,7 @@ class ApiTransport:
             return ApiTimeoutError(
                 f"Socket read timed out after {read_timeout}s waiting for {command!r} from {host}:{port}. "
                 "Warning: the command may still have run on the server; request was NOT re-sent.",
-                phase="read",
-                request_sent=True,
+                failure=PostSendAmbiguous(phase="read", is_timeout=True),
                 host=host,
                 port=port,
                 command=command,
@@ -513,8 +548,7 @@ class ApiTransport:
             if isinstance(os_err, TimeoutError):
                 return ApiTimeoutError(
                     f"TCP/TLS connection to {host}:{port} timed out after {connect_timeout}s during 'connect' phase.",
-                    phase="connect",
-                    request_sent=False,
+                    failure=PreConnectFailure(is_timeout=True),
                     host=host,
                     port=port,
                     command=command,
@@ -522,8 +556,7 @@ class ApiTransport:
                 )
             return TransportError(
                 f"Failed to connect to {host}:{port} for {command!r}: {redact_sid(str(exc), known_sids)}",
-                phase="connect",
-                request_sent=False,
+                failure=PreConnectFailure(),
                 known_sids=known_sids,
             )
         if isinstance(exc, aiohttp.ClientPayloadError):
@@ -531,9 +564,7 @@ class ApiTransport:
             return TransportError(
                 f"HTTP response payload truncated on {host}:{port} during {command!r}: "
                 f"{redact_sid(str(exc), known_sids)}. Request was NOT re-sent.",
-                phase="read",
-                request_sent=True,
-                retryable_readonly_read=True,
+                failure=ReadTruncatedRetryable(phase="read"),
                 known_sids=known_sids,
             )
         if isinstance(exc, (ConnectionResetError, aiohttp.ServerDisconnectedError)):
@@ -541,9 +572,7 @@ class ApiTransport:
             return TransportError(
                 f"Connection reset or closed by peer {host}:{port} during {command!r}: "
                 f"{redact_sid(str(exc), known_sids)}. Request was NOT re-sent.",
-                phase="post-send",
-                request_sent=True,
-                retryable_readonly_read=True,
+                failure=ReadTruncatedRetryable(phase="post-send"),
                 known_sids=known_sids,
             )
         if isinstance(exc, (BrokenPipeError, aiohttp.ClientOSError)):
@@ -551,21 +580,20 @@ class ApiTransport:
             is_conn_reset = isinstance(exc, aiohttp.ClientOSError) and (
                 getattr(exc, "errno", None) == errno.ECONNRESET or isinstance(exc.__cause__, ConnectionResetError)
             )
+            failure: ReadTruncatedRetryable | PostSendAmbiguous = (
+                ReadTruncatedRetryable(phase="post-send") if is_conn_reset else PostSendAmbiguous(phase="post-send")
+            )
             return TransportError(
                 f"Connection reset or closed by peer {host}:{port} during {command!r}: "
                 f"{redact_sid(str(exc), known_sids)}. Request was NOT re-sent.",
-                phase="post-send",
-                request_sent=True,
-                retryable_readonly_read=is_conn_reset,
+                failure=failure,
                 known_sids=known_sids,
             )
         if isinstance(exc, (aiohttp.ClientError, OSError)):
             self._pool.close_host(host, port)
             return TransportError(
                 f"HTTP transport error on {host}:{port} during {command!r}: {redact_sid(str(exc), known_sids)}",
-                phase="post-send",
-                request_sent=True,
-                retryable_readonly_read=False,
+                failure=PostSendAmbiguous(phase="post-send"),
                 known_sids=known_sids,
             )
         return exc
@@ -578,6 +606,7 @@ class ApiTransport:
         port: int,
         known_sids: tuple[str, ...] | None,
         message: str,
+        observed_bytes: int | None = None,
     ) -> TransportError:
         """Close response and host socket and return a fail-closed `TransportError` for oversized payloads."""
         close_resp = getattr(response, "close", None)
@@ -586,8 +615,7 @@ class ApiTransport:
         self._pool.close_host(host, port)
         return TransportError(
             message,
-            phase="read",
-            request_sent=True,
+            failure=ResponseOversized(limit_bytes=self._max_response_bytes, observed_bytes=observed_bytes),
             known_sids=known_sids,
         )
 
@@ -661,9 +689,7 @@ class ApiTransport:
                         raise TransportError(
                             f"Unexpected HTTP redirect (status {status_code}) from {host}:{port} on {command!r}. "
                             "Redirects are forbidden.",
-                            phase="post-send",
-                            request_sent=True,
-                            retryable_readonly_read=False,
+                            failure=RedirectRejected(status_code=status_code),
                             known_sids=known_sids,
                         )
                     conn_header = response.headers.get("Connection", "")
@@ -679,6 +705,7 @@ class ApiTransport:
                             host=host,
                             port=port,
                             known_sids=known_sids,
+                            observed_bytes=declared_len,
                             message=(
                                 f"HTTP response Content-Length ({declared_len} bytes) from {host}:{port} on "
                                 f"{command!r} exceeds max_response_bytes ({limit} bytes). Request was NOT re-sent."
@@ -687,6 +714,9 @@ class ApiTransport:
 
                     stream = getattr(response, "content", None)
                     if stream is None or not callable(getattr(stream, "read", None)):
+                        close_resp = getattr(response, "close", None)
+                        if callable(close_resp):
+                            close_resp()
                         raise ConfigurationError(
                             f"HTTP response object for {command!r} on {host}:{port} lacks a streaming content reader."
                         )
@@ -703,6 +733,7 @@ class ApiTransport:
                                 host=host,
                                 port=port,
                                 known_sids=known_sids,
+                                observed_bytes=total_bytes,
                                 message=(
                                     f"HTTP response body from {host}:{port} on {command!r} exceeded max_response_bytes "
                                     f"({limit} bytes). Request was NOT re-sent."
@@ -754,6 +785,7 @@ __all__ = [
     "NON_POOLABLE_SESSION_COMMANDS",
     "ApiTransport",
     "FingerprintTCPConnector",
+    "PoolKey",
     "PooledSocketEntry",
     "RawHttpResponse",
     "RequestSenderProtocol",

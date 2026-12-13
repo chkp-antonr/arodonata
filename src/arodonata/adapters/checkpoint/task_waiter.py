@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from enum import StrEnum
+from typing import Any, assert_never
 
 from arodonata.core.errors import (
     ApiTimeoutError,
@@ -18,6 +19,7 @@ from arodonata.core.errors import (
     TaskPollError,
     TaskTimeoutError,
     TransportError,
+    redact_sid,
 )
 from arodonata.core.models.common import ApiCallResult
 from arodonata.core.telemetry import span_attrs, traced
@@ -38,6 +40,31 @@ TASK_IN_PROGRESS_STATUSES: frozenset[str] = frozenset(
         "queued",
     }
 )
+
+
+class TaskStatusKind(StrEnum):
+    """Closed algebraic status classification for Check Point `show-task` entries."""
+
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    IN_PROGRESS = "in_progress"
+    UNKNOWN = "unknown"
+
+
+def classify_task_status(task: Mapping[str, Any]) -> TaskStatusKind:
+    """Classify a `show-task` entry deterministically into `TaskStatusKind`."""
+    status = str(task.get("status") or "").strip().lower()
+    if status in TASK_SUCCESS_STATUSES:
+        return TaskStatusKind.SUCCEEDED
+    if status in TASK_FAILURE_STATUSES:
+        return TaskStatusKind.FAILED
+    if status in TASK_IN_PROGRESS_STATUSES:
+        return TaskStatusKind.IN_PROGRESS
+    progress = task.get("progress-percentage")
+    if not isinstance(progress, bool) and isinstance(progress, (int, float)) and 0 <= progress < 100:
+        return TaskStatusKind.IN_PROGRESS
+    return TaskStatusKind.UNKNOWN
+
 
 DEFAULT_INITIAL_DELAY: float = 2.0
 DEFAULT_MAX_DELAY: float = 10.0
@@ -96,6 +123,15 @@ def _extract_task_error_summary(tasks: list[dict[str, Any]]) -> str:
 
 
 PollCallable = Callable[[dict[str, Any]], Awaitable[ApiCallResult]]
+
+
+def _is_permanent_task_not_found(poll_res: ApiCallResult) -> bool:
+    """Return `True` only when `show-task` returned HTTP 404 or 4xx `generic_err_object_not_found`."""
+    if poll_res.status_code == 404:
+        return True
+    if 400 <= poll_res.status_code < 500:
+        return (poll_res.error_code or "").strip().lower() == "generic_err_object_not_found"
+    return False
 
 
 class TaskWaiter:
@@ -202,6 +238,13 @@ class TaskWaiter:
                 continue
 
             if not poll_res.success:
+                if _is_permanent_task_not_found(poll_res):
+                    raise TaskPollError(
+                        f"Task polling for {ids} failed permanently (not found): "
+                        f"{poll_res.error_message or f'HTTP {poll_res.status_code}'}. "
+                        "Task may still be running on the server; do not resend mutations.",
+                        known_sids=known_sids,
+                    )
                 consecutive_errors += 1
                 if consecutive_errors >= self._max_consecutive_errors:
                     raise TaskPollError(
@@ -213,7 +256,8 @@ class TaskWaiter:
                 continue
 
             tasks_raw = poll_res.data.get("tasks")
-            if not isinstance(tasks_raw, list) or not tasks_raw:
+            task_dicts = [t for t in tasks_raw if isinstance(t, dict)] if isinstance(tasks_raw, list) else []
+            if not task_dicts:
                 consecutive_errors += 1
                 if consecutive_errors >= self._max_consecutive_errors:
                     raise TaskPollError(
@@ -227,47 +271,77 @@ class TaskWaiter:
             # Valid show-task response resets consecutive error counter
             consecutive_errors = 0
 
-            task_dicts = [t for t in tasks_raw if isinstance(t, dict)]
-            statuses = [str(t.get("status") or "").strip().lower() for t in task_dicts]
+            any_in_progress = False
+            any_failed_or_unknown = False
+            first_bad_status: str | None = None
+            for task_obj in task_dicts:
+                kind = classify_task_status(task_obj)
+                match kind:
+                    case TaskStatusKind.SUCCEEDED:
+                        pass
+                    case TaskStatusKind.IN_PROGRESS:
+                        any_in_progress = True
+                    case TaskStatusKind.FAILED | TaskStatusKind.UNKNOWN:
+                        any_failed_or_unknown = True
+                        if first_bad_status is None:
+                            raw_st = str(task_obj.get("status") or "").strip().lower()
+                            first_bad_status = raw_st or "unknown"
+                    case unreachable:
+                        assert_never(unreachable)
 
-            # Check if any task is still in progress
-            still_running = False
-            for task_obj, st in zip(task_dicts, statuses):
-                progress = task_obj.get("progress-percentage")
-                if st in TASK_IN_PROGRESS_STATUSES or (
-                    st not in TASK_SUCCESS_STATUSES
-                    and st not in TASK_FAILURE_STATUSES
-                    and isinstance(progress, int | float)
-                    and progress < 100
-                ):
-                    still_running = True
-                    break
-
-            if still_running or len(task_dicts) < len(ids):
+            if any_in_progress:
                 delay = min(self._max_delay, delay * self._backoff_factor)
                 continue
 
-            # All tasks have reached a terminal state.
-            # Requirement: success=True ONLY when every task's status is in TASK_SUCCESS_STATUSES ('succeeded')
-            all_succeeded = bool(statuses) and all(st in TASK_SUCCESS_STATUSES for st in statuses)
-            if all_succeeded:
-                span_attrs(task_polls=polls, task_status="succeeded")
+            if any_failed_or_unknown:
+                error_summary = redact_sid(_extract_task_error_summary(task_dicts), known_sids=known_sids)
+                returned_ids = {
+                    str(t.get("task-id")).strip()
+                    for t in task_dicts
+                    if isinstance(t.get("task-id"), str) and str(t.get("task-id")).strip()
+                }
+                missing_ids = (
+                    [tid for tid in ids if tid not in returned_ids]
+                    if (len(ids) > 1 and returned_ids) or len(task_dicts) < len(ids)
+                    else []
+                )
+                if missing_ids:
+                    result_data = dict(poll_res.data)
+                    result_data["pending_task_ids"] = missing_ids
+                    indeterminate_msg = redact_sid(
+                        f"{error_summary} (pending/absent task IDs: {missing_ids}; do not resend mutations)",
+                        known_sids=known_sids,
+                    )
+                    span_attrs(task_polls=polls, task_status="partial_failure_indeterminate")
+                    return ApiCallResult(
+                        success=False,
+                        status_code=poll_res.status_code,
+                        data=result_data,
+                        error_message=indeterminate_msg,
+                        error_code="task_partial_failure_indeterminate",
+                        task_id=primary_task_id,
+                    )
+
+                failed_status = first_bad_status or "failed"
+                span_attrs(task_polls=polls, task_status=failed_status)
                 return ApiCallResult(
-                    success=True,
+                    success=False,
                     status_code=poll_res.status_code,
                     data=poll_res.data,
+                    error_message=error_summary,
+                    error_code=f"task_{failed_status.replace(' ', '_')}",
                     task_id=primary_task_id,
                 )
 
-            error_summary = _extract_task_error_summary(task_dicts)
-            failed_status = next((st for st in statuses if st not in TASK_SUCCESS_STATUSES), "failed")
-            span_attrs(task_polls=polls, task_status=failed_status)
+            if len(task_dicts) < len(ids):
+                delay = min(self._max_delay, delay * self._backoff_factor)
+                continue
+
+            span_attrs(task_polls=polls, task_status="succeeded")
             return ApiCallResult(
-                success=False,
+                success=True,
                 status_code=poll_res.status_code,
                 data=poll_res.data,
-                error_message=error_summary,
-                error_code=f"task_{failed_status.replace(' ', '_')}",
                 task_id=primary_task_id,
             )
 
@@ -280,6 +354,8 @@ __all__ = [
     "TASK_FAILURE_STATUSES",
     "TASK_IN_PROGRESS_STATUSES",
     "TASK_SUCCESS_STATUSES",
+    "TaskStatusKind",
     "TaskWaiter",
+    "classify_task_status",
     "extract_task_ids",
 ]

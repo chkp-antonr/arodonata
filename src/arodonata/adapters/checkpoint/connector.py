@@ -26,7 +26,6 @@ from arodonata.adapters.checkpoint.connection_pool import (
 )
 from arodonata.adapters.checkpoint.peer_policy import (
     PeerAddressPolicy,
-    is_normalized_ip_literal,
     resolve_peer_address_policy,
 )
 from arodonata.adapters.checkpoint.tls import (
@@ -36,6 +35,7 @@ from arodonata.adapters.checkpoint.tls import (
 from arodonata.core.errors import (
     ConfigurationError,
     PeerAddressBlockedError,
+    PreConnectFailure,
     ServerIdentityError,
     TransportError,
     TrustStoreError,
@@ -83,6 +83,10 @@ def verify_transport_peer_certificate(
         raise TrustStoreError(
             f"Unexpected error verifying TLS certificate for {host}:{port}: {exc}. No request was sent."
         ) from exc
+    except BaseException:
+        if transport is not None:
+            transport.close()
+        raise
 
 
 async def verify_transport_peer_certificate_async(
@@ -107,6 +111,10 @@ async def verify_transport_peer_certificate_async(
         raise TrustStoreError(
             f"Unexpected error verifying TLS certificate for {host}:{port}: {exc}. No request was sent."
         ) from exc
+    except BaseException:
+        if transport is not None:
+            transport.close()
+        raise
 
 
 @dataclass
@@ -199,8 +207,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
         """Reject HTTP proxy connections explicitly so TLS fingerprint pinning can never be bypassed."""
         raise TransportError(
             "HTTP proxy connections are forbidden with pre-request TLS fingerprint verification. No request was sent.",
-            phase="connect",
-            request_sent=False,
+            failure=PreConnectFailure(),
         )
 
     async def _create_direct_connection(
@@ -222,28 +229,27 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
         call_ctx = _transport_pool_ctx.get()
         identity_host = call_ctx.tls_identity_host if call_ctx is not None else None
         sni_host = call_ctx.tls_sni_host if call_ctx is not None else ""
-        if self._peer_address_policy is not None:
-            logical_host = identity_host or host
-            peername = transp.get_extra_info("peername")
-            if not (isinstance(peername, tuple) and peername and isinstance(peername[0], str) and peername[0]):
-                transp.close()
-                raise PeerAddressBlockedError(
-                    f"Connected transport for {logical_host}:{port} did not report a peer address. No request was sent.",
-                    host=logical_host,
-                    port=port,
-                )
-            try:
+        try:
+            if self._peer_address_policy is not None:
+                logical_host = identity_host or host
+                peername = transp.get_extra_info("peername")
+                if not (isinstance(peername, tuple) and peername and isinstance(peername[0], str) and peername[0]):
+                    raise PeerAddressBlockedError(
+                        f"Connected transport for {logical_host}:{port} did not report a peer address. No request was sent.",
+                        host=logical_host,
+                        port=port,
+                    )
                 self._peer_address_policy.validate_peer_ip(peername[0], host=logical_host, port=port)
-            except BaseException:
-                transp.close()
-                raise
-        fp = await verify_transport_peer_certificate_async(
-            transp,
-            host=host,
-            port=port,
-            trust_policy=self._trust_policy,
-            identity_host=identity_host,
-        )
+            fp = await verify_transport_peer_certificate_async(
+                transp,
+                host=host,
+                port=port,
+                trust_policy=self._trust_policy,
+                identity_host=identity_host,
+            )
+        except BaseException:
+            transp.close()
+            raise
         self._proto_fingerprints[proto] = fp
         self._proto_state[proto] = _ProtoTrackEntry(fingerprint=fp, request_count=1, tls_sni_host=sni_host)
         return transp, proto
@@ -283,7 +289,7 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
                 peer_ip = (
                     peername[0]
                     if isinstance(peername, tuple) and peername and isinstance(peername[0], str) and peername[0]
-                    else (host if is_normalized_ip_literal(host) else "")
+                    else ""
                 )
                 try:
                     if not peer_ip:
@@ -305,6 +311,10 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
                         identity_host=identity_host,
                     )
                 except ServerIdentityError:
+                    pooled.close()
+                    self._connection_pool.close_host(host, port)
+                    raise
+                except BaseException:
                     pooled.close()
                     raise
             proto = pooled.protocol

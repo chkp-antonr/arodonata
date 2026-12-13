@@ -11,6 +11,7 @@ from arodonata.core.errors import ConfigurationError, PeerAddressBlockedError
 from arodonata.core.primitives import canonicalize_host
 
 PeerIpValidator = Callable[[str, str, int], bool | None]
+"""Callback `(peer_ip, host, port) -> bool | None`: `True` or `None` allows (for raise-on-deny validators); `False` or any raised `Exception` rejects fail-closed with `PeerAddressBlockedError`."""
 
 
 def normalize_peer_ip(raw_ip: str) -> str:
@@ -164,6 +165,11 @@ class PeerAddressPolicy:
         """When `True`, every resolved or literal peer IP must appear in the union of `pinned_ips` values."""
         return self._require_pinned_ips
 
+    @property
+    def has_ip_checks(self) -> bool:
+        """Return `True` if this policy enforces per-IP rules beyond hostname pinning."""
+        return self._peer_ip_validator is not None or self._require_pinned_ips
+
     def resolve_pinned_ips(self, host: str) -> tuple[str, ...] | None:
         """Return ordered canonical pinned IPs for `host`, or `None` if `host` has no explicit pin."""
         if not host or not host.strip():
@@ -270,6 +276,8 @@ class PeerAddressPolicy:
                     port=port,
                     known_sids=known_sids,
                 ) from exc
+            # Intentional contract for downstream raise-on-deny validators (e.g. MMP_v2):
+            # returning None means allowed; only explicit False or a raised Exception rejects.
             if allowed is not None and allowed is not True:
                 raise PeerAddressBlockedError(
                     f"Peer IP {canon_ip!r} for {canon_host}:{port} rejected by peer_ip_validator. No request was sent.",

@@ -595,6 +595,10 @@ Mask Check Point session identifiers and credentials in arbitrary text.
 
 Recursively redact sensitive keys and SID strings from a dictionary.
 
+##### `def resolve_transport_failure_flags(failure: TransportFailure) -> tuple[TransportPhase, bool, bool]`
+
+Project a closed `TransportFailure` variant to `(phase, request_sent, retryable_readonly_read)`.
+
 ##### `def is_script_permission_error(error_code: str | None, error_message: str | None) -> bool`
 
 Return True if a Check Point API code or message indicates script or read-only permission denial.
@@ -689,13 +693,75 @@ Raised fail-closed when a target host or resolved peer IP is rejected by `PeerAd
 
 _No docstring._
 
+#### class `PreConnectFailure`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Failure occurring before any HTTP request bytes were written to the socket.
+
+##### Fields / Class Variables
+
+```python
+is_timeout: bool = False
+```
+#### class `PostSendAmbiguous`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Failure after socket write where server execution is ambiguous and unsafe to resend.
+
+##### Fields / Class Variables
+
+```python
+phase: Literal['post-send', 'read'] = 'post-send'
+is_timeout: bool = False
+```
+#### class `ReadTruncatedRetryable`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Mid-response truncation/reset eligible only for bounded read-only `show-*` fresh-socket retries.
+
+##### Fields / Class Variables
+
+```python
+phase: Literal['read', 'post-send'] = 'read'
+```
+#### class `RedirectRejected`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Fail-closed rejection of an HTTP `3xx` redirect response without following `Location`.
+
+##### Fields / Class Variables
+
+```python
+status_code: int
+```
+#### class `ResponseOversized`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Fail-closed rejection when response headers or body exceed `max_response_bytes`.
+
+##### Fields / Class Variables
+
+```python
+limit_bytes: int
+observed_bytes: int | None = None
+```
 #### class `TransportError(ArodonataError)`
 
 Raised when low-level HTTP/TCP transport communication fails.
 
 ##### Methods
 
-###### `def __init__(self, message: str = '', *, phase: TransportPhase = 'post-send', request_sent: bool | None = None, retryable_readonly_read: bool = False, known_sids: Iterable[str] | None = None) -> None`
+###### `def __init__(self, message: str = '', *, phase: TransportPhase | _UnsetType = _UNSET, request_sent: bool | None | _UnsetType = _UNSET, retryable_readonly_read: bool | _UnsetType = _UNSET, failure: TransportFailure | None = None, known_sids: Iterable[str] | None = None) -> None`
 
 _No docstring._
 
@@ -705,7 +771,7 @@ Raised when a socket connect/TLS handshake or HTTP response read times out.
 
 ##### Methods
 
-###### `def __init__(self, message: str, *, phase: TransportPhase = 'read', request_sent: bool | None = None, host: str | None = None, port: int | None = None, command: str | None = None, known_sids: Iterable[str] | None = None) -> None`
+###### `def __init__(self, message: str, *, phase: TransportPhase | _UnsetType = _UNSET, request_sent: bool | None | _UnsetType = _UNSET, retryable_readonly_read: bool | _UnsetType = _UNSET, failure: TransportFailure | None = None, host: str | None = None, port: int | None = None, command: str | None = None, known_sids: Iterable[str] | None = None) -> None`
 
 _No docstring._
 
@@ -715,7 +781,7 @@ Raised when acquiring a concurrency slot from RateLimiter exceeds rate_limit_slo
 
 ##### Methods
 
-###### `def __init__(self, message: str = '', *, phase: TransportPhase = 'connect', request_sent: bool | None = False, known_sids: Iterable[str] | None = None) -> None`
+###### `def __init__(self, message: str = '', *, phase: TransportPhase | _UnsetType = _UNSET, request_sent: bool | None | _UnsetType = _UNSET, retryable_readonly_read: bool | _UnsetType = _UNSET, failure: TransportFailure | None = None, known_sids: Iterable[str] | None = None) -> None`
 
 _No docstring._
 
@@ -5088,6 +5154,30 @@ Derive a non-reversible pool scope tag from `sid` so raw SIDs never appear in me
 
 Return `True` if `command` is eligible for keep-alive connection reuse in `VerifiedConnectionPool`.
 
+#### class `PoolKey`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Typed keep-alive connection pool key isolating `(host, port, scope, tls_sni_host)`.
+
+##### Fields / Class Variables
+
+```python
+host: str
+port: int
+scope: str = ''
+tls_sni_host: str = ''
+```
+##### Methods
+
+###### `def canonical(cls, host: str, port: int, scope: str | None = None, tls_sni_host: str | None = None) -> PoolKey`
+
+```python
+@classmethod
+```
+Build a canonicalized `PoolKey` normalizing host and optional SNI hostname.
+
 #### class `PooledSocketEntry`
 
 ```python
@@ -5177,7 +5267,7 @@ Close all pooled connections associated with `session_scope` across all hosts.
 
 ###### `def close_host(self, host: str, port: int) -> int`
 
-Close all pooled connections across all scopes for `(host, port)`.
+Close all idle pooled connections across all scopes and SNI hosts for `(host, port)`.
 
 ###### `def close_all(self) -> int`
 
@@ -5323,6 +5413,13 @@ When `True`, non-IP hostnames absent from `pinned_ips` fail closed before DNS re
 @property
 ```
 When `True`, every resolved or literal peer IP must appear in the union of `pinned_ips` values.
+
+###### `def has_ip_checks(self) -> bool`
+
+```python
+@property
+```
+Return `True` if this policy enforces per-IP rules beyond hostname pinning.
 
 ###### `def resolve_pinned_ips(self, host: str) -> tuple[str, ...] | None`
 
@@ -5757,9 +5854,17 @@ only when every task reaches a status in the explicit success allowlist (`succee
 
 #### Module-Level Functions
 
+##### `def classify_task_status(task: Mapping[str, Any]) -> TaskStatusKind`
+
+Classify a `show-task` entry deterministically into `TaskStatusKind`.
+
 ##### `def extract_task_ids(data: dict[str, Any]) -> list[str]`
 
 Extract all `task-id` strings from a Check Point API response dictionary.
+
+#### class `TaskStatusKind(StrEnum)`
+
+Closed algebraic status classification for Check Point `show-task` entries.
 
 #### class `TaskWaiter`
 
@@ -5858,6 +5963,14 @@ TLS trust mode (`'pinned'`, `'tofu'`, or `'lab-memory'`) bound to this SSL conte
 ```
 Referenced `TrustPolicy` instance if still alive.
 
+#### class `KnownHostSource(StrEnum)`
+
+Closed origin classification for a trusted `KnownHostEntry`.
+
+#### class `TlsDecision(StrEnum)`
+
+Closed OpenTelemetry `arodonata.tls_decision` outcome values.
+
 #### class `KnownHostEntry(BaseModel)`
 
 Persisted record for a trusted `host:port` certificate fingerprint.
@@ -5866,7 +5979,7 @@ Persisted record for a trusted `host:port` certificate fingerprint.
 
 ```python
 fingerprint: str
-source: str = 'tofu'
+source: KnownHostSource = KnownHostSource.TOFU
 first_seen_at: str = Field(default_factory=lambda: utc_now().isoformat())
 last_seen_at: str = Field(default_factory=lambda: utc_now().isoformat())
 ```
@@ -5913,11 +6026,11 @@ Return the `KnownHostEntry` for `(host, port)`, if present.
 
 Return `True` if `fingerprint` is already trusted for any address in the store.
 
-###### `def record(self, host: str, port: int, fingerprint: str, *, source: str = 'tofu', persist: bool = True) -> KnownHostEntry`
+###### `def record(self, host: str, port: int, fingerprint: str, *, source: KnownHostSource | str = KnownHostSource.TOFU, persist: bool = True) -> KnownHostEntry`
 
 Record a trusted fingerprint for `(host, port)` and atomically persist with mode `0600`.
 
-###### `def record_many(self, targets: Sequence[tuple[str, int]], fingerprint: str, *, source: str = 'tofu', persist: bool = True) -> dict[str, KnownHostEntry]`
+###### `def record_many(self, targets: Sequence[tuple[str, int]], fingerprint: str, *, source: KnownHostSource | str = KnownHostSource.TOFU, persist: bool = True) -> dict[str, KnownHostEntry]`
 
 Record a trusted fingerprint for multiple `(host, port)` targets atomically.
 

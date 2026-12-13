@@ -142,8 +142,9 @@ def test_persist_sid_cache_modes_preserve_results_errors_and_sid_secrecy(
         known_after: list[str] = []
         transport = _ReplayTransport(mock)
         trust = TrustPolicy(mode="lab-memory", lab_env="1")
-        async with ArodonataClient(settings=settings, transport=transport, trust_policy=trust) as client:  # type: ignore[arg-type]
-            await client._ensure_initialized()
+        client = ArodonataClient(settings=settings, transport=transport, trust_policy=trust)  # type: ignore[arg-type]
+        try:
+            await client.initialize(run_startup_cleanup=False)
             for step_idx, op in enumerate(ops):
                 kind = op[0]
                 try:
@@ -160,7 +161,7 @@ def test_persist_sid_cache_modes_preserve_results_errors_and_sid_secrecy(
                         outcomes.append(("unexpected_ok", op[1]))
                     elif kind == "cleanup":
                         assert client._amgmt is not None
-                        await client._amgmt.login_coordinator.cleanup_all_sessions(logout=True)
+                        await client._amgmt.login_coordinator.logout_all(include_cached_readonly=True)
                         outcomes.append(("ok", "cleanup"))
                 except Exception as exc:
                     outcomes.append(("err", type(exc).__name__, str(exc)))
@@ -168,6 +169,8 @@ def test_persist_sid_cache_modes_preserve_results_errors_and_sid_secrecy(
                     assert await client.cache.list_sids("mds") == []
                 known_after = await client.list_known_sids(mgmt_name="mds")
                 _assert_no_sid(repr(outcomes[-1]), _issued_sids(mock))
+        finally:
+            await client.close()
         return outcomes, _issued_sids(mock), known_after
 
     async def _compare() -> None:

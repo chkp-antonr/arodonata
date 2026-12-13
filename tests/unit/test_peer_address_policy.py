@@ -542,3 +542,93 @@ async def test_dynamic_cma_poisoned_ip_from_show_domains_blocked_without_retries
             await client.api_call("mds", "show-hosts", {}, domain="PoisonCMA")
         assert exc_info.value.peer_ip == "169.254.169.254"
         assert calls == before_calls  # zero transport calls attempted to poisoned IP!
+
+
+@pytest.mark.spec("SCN-TRANS-018-3")
+async def test_pr152_followups_pooled_missing_peername_duck_trust_and_custom_sender_unpinned(tmp_path: Path) -> None:
+    """SCN-TRANS-018-3: Missing pooled peername, duck-typed TrustPolicy, custom-sender unpinned hostnames, and None-allow validator."""
+    from unittest.mock import MagicMock
+
+    import aiohttp
+    from aiohttp.client_proto import ResponseHandler
+    from aiohttp.client_reqrep import ClientRequest
+    from yarl import URL
+
+    from arodonata.adapters.checkpoint.connection_pool import PooledSocketEntry, VerifiedConnectionPool
+    from arodonata.adapters.checkpoint.connector import FingerprintTCPConnector
+
+    # 1. PeerAddressPolicy.has_ip_checks & PeerIpValidator None-as-allow contract
+    pol_pin_only = PeerAddressPolicy(pinned_ips={"mds.corp.local": ["10.20.30.40"]}, require_pinned_hostnames=True)
+    assert pol_pin_only.has_ip_checks is False
+    pol_validator = PeerAddressPolicy(peer_ip_validator=lambda _ip, _h, _p: None)
+    assert pol_validator.has_ip_checks is True
+    assert pol_validator.validate_peer_ip("10.20.30.40", host="10.20.30.40", port=443) == "10.20.30.40"
+    pol_req_ips = PeerAddressPolicy(pinned_ips={"mds.corp.local": ["10.20.30.40"]}, require_pinned_ips=True)
+    assert pol_req_ips.has_ip_checks is True
+
+    # 2. Pooled socket missing peername fails closed even when URL host is an IP literal (no URL host fallback)
+    loop = asyncio.get_running_loop()
+    der = b"pooled-missing-peername-der"
+    import hashlib
+
+    digest = hashlib.sha256(der).hexdigest().upper()
+    fp = ":".join(digest[i : i + 2] for i in range(0, 64, 2))
+    trust = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "known.json",
+        pinned_fingerprints=f"10.20.30.40:443={fp}",
+        peer_address_policy=pol_validator,
+    )
+    pool = VerifiedConnectionPool()
+    proto = ResponseHandler(loop)
+    missing_peer_transp = MagicMock()
+    missing_peer_transp.is_closing = MagicMock(return_value=False)
+    missing_peer_transp.get_extra_info = MagicMock(return_value=None)
+    proto.transport = missing_peer_transp
+    proto.is_connected = MagicMock(return_value=True)  # type: ignore[method-assign]
+    proto.close = MagicMock()  # type: ignore[method-assign]
+    pooled = PooledSocketEntry(
+        host="10.20.30.40", port=443, fingerprint=fp, protocol=proto, last_used_at=pool._monotonic()
+    )
+    assert pool.release_after_command(pooled, "show-hosts") is True
+    connector = FingerprintTCPConnector(trust_policy=trust, connection_pool=pool)
+    req = ClientRequest("POST", URL("https://10.20.30.40:443/web_api/show-hosts"), loop=loop)
+    try:
+        with pytest.raises(PeerAddressBlockedError, match="no verifiable peer IP"):
+            await connector.connect(req, [], aiohttp.ClientTimeout(total=5.0))
+        proto.close.assert_called_once()
+    finally:
+        await connector.close()
+
+    # 3. Duck-typed TrustPolicy lacking peer_address_policy does not raise AttributeError in ApiTransport
+    class _DuckTrustPolicy:
+        mode = "lab-memory"
+
+        async def verify_der_async(self, *_a: Any, **_kw: Any) -> str:
+            return fp
+
+        async def verify_fingerprint_async(self, *_a: Any, **_kw: Any) -> str:
+            return fp
+
+    sender_calls = 0
+
+    async def _ok_sender(**_kw: Any) -> tuple[RawHttpResponse, None]:
+        nonlocal sender_calls
+        sender_calls += 1
+        return RawHttpResponse(status=200, body=b'{"objects":[]}'), None
+
+    duck_transport = ApiTransport(
+        settings=ArodonataSettings(tls_trust="lab-memory"),
+        trust_policy=_DuckTrustPolicy(),  # type: ignore[arg-type]
+        peer_address_policy=pol_validator,
+        peer_cert_getter=lambda _h, _p: der,
+        request_sender=_ok_sender,
+    )
+    assert duck_transport.peer_address_policy is pol_validator
+    res_ip = await duck_transport.execute("10.20.30.40", "show-hosts")
+    assert res_ip.success is True and sender_calls == 1
+
+    # 4. Unpinned non-IP hostname on custom request_sender fails closed when policy.has_ip_checks is True
+    with pytest.raises(PeerAddressBlockedError, match="unpinned hostname"):
+        await duck_transport.execute("unpinned.corp.local", "show-hosts")
+    assert sender_calls == 1  # sender was never invoked!

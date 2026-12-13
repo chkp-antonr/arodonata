@@ -1130,7 +1130,7 @@ async def test_unreachable_server_fails_fast_and_startup_cleanup_handles_error_c
     def raise_connect_refused(_record: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         raise TransportError(
             "Failed to connect to 10.0.0.1:443 for 'login': Connect call failed",
-            phase="pre-send",
+            phase="connect",
             request_sent=False,
         )
 
@@ -2897,3 +2897,52 @@ async def test_login_cancelled_mid_flight_leaves_no_half_registered_sid(tmp_path
         assert await client.login_coordinator.list_cached_sids("mds1") == []
     finally:
         await client.close()
+
+
+@pytest.mark.spec("SCN-TRANS-018-1")
+async def test_login_coordinator_fails_fast_on_2xx_invalid_json_response(tmp_path: Path) -> None:
+    """EA-T3 / SCN-TRANS-018-1: LoginCoordinator raises AuthenticationError in 1 attempt on 200 non-JSON proxy HTML."""
+    from arodonata.adapters.checkpoint.transport import RawHttpResponse
+
+    der = b"login-non-json-der"
+    calls = 0
+
+    async def _html_200_sender(**_kw: Any) -> tuple[RawHttpResponse, None]:
+        nonlocal calls
+        calls += 1
+        return RawHttpResponse(status=200, body=b"<html><body>Proxy Login Portal</body></html>"), None
+
+    rig = FakeTimeRig()
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="test-key",
+        tls_trust="lab-memory",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'login_html.db'}",
+        login_throttle_window=0.1,
+    )
+    from arodonata.adapters.checkpoint.tls import TrustPolicy
+    from arodonata.adapters.checkpoint.transport import ApiTransport
+
+    trust = TrustPolicy(mode="lab-memory", lab_env="1")
+    transport = ApiTransport(
+        settings=settings,
+        trust_policy=trust,
+        peer_cert_getter=lambda _h, _p: der,
+        request_sender=_html_200_sender,
+    )
+    client = AMgmtClient(
+        settings=settings,
+        transport=transport,
+        trust_policy=trust,
+        monotonic_fn=rig.monotonic,
+        sleep_fn=rig.sleep,
+    )
+    await client.initialize(run_startup_cleanup=False)
+    try:
+        with pytest.raises(AuthenticationError, match="not valid JSON"):
+            await client.login_coordinator.get_readonly_session("mds1")
+        assert calls == 1
+        assert rig.sleeps == []
+    finally:
+        await client.close(logout=False)
