@@ -16,6 +16,7 @@ from typing import Any, Protocol
 
 from arodonata.core.config import ArodonataSettings
 from arodonata.core.context import get_write_session
+from arodonata.core.errors import ValidationError
 from arodonata.core.events import SyncProgressEvent
 from arodonata.core.models.common import (
     DEFAULT_SERVICE_TYPES,
@@ -26,6 +27,12 @@ from arodonata.core.models.common import (
     utc_now,
 )
 from arodonata.core.models.domains import RefreshOutcome
+from arodonata.core.models.query import (
+    RawFilter,
+    ServiceQuery,
+    matches_service_query,
+    sort_entities_by_order,
+)
 from arodonata.core.models.services import CPService
 from arodonata.core.ports import ApiPort, ServiceCachePort, SyncStatePort
 from arodonata.core.services._typed_cache_sync import (
@@ -224,8 +231,90 @@ class ServiceCacheService:
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
         limit: int | None = None,
+        query: ServiceQuery | None = None,
+        raw_filters: Sequence[RawFilter] | None = None,
     ) -> list[CPService]:
         """Ensure requested service types are fresh (unless `cache_mode="cache"`), then return services with active `WriteSession` overlay applied."""
+        if query is not None:
+            if (
+                mgmt_name is not None
+                or domain is not None
+                or types is not None
+                or names is not None
+                or uids is not None
+                or include_global
+                or limit is not None
+                or raw_filters is not None
+            ):
+                raise ValidationError("Cannot pass 'query' together with flat filter arguments on get_services()")
+            norm_types = self._normalize_types(query.types) if query.types is not None else None
+            if norm_types is not None and not norm_types:
+                return []
+            eff_query = query.model_copy(update={"types": tuple(norm_types)}) if norm_types is not None else query
+            eff_mgmt = eff_query.mgmt_name
+            eff_domain = eff_query.domain_name
+            eff_domains = (
+                list(eff_query.domains) if eff_query.domains is not None else ([eff_domain] if eff_domain else None)
+            )
+            eff_include_global = (
+                (not eff_query.exclude_global)
+                or (eff_domain == "Global")
+                or (eff_query.domains is not None and "Global" in eff_query.domains)
+            )
+            target_types = list(norm_types) if norm_types is not None else list(DEFAULT_SERVICE_TYPES)
+            if cache_mode != "cache":
+                await self.refresh_services(
+                    mgmt_name=eff_mgmt,
+                    domains=eff_domains,
+                    types=target_types,
+                    include_global=eff_include_global,
+                    mode=cache_mode,
+                    cache_ttl=cache_ttl,
+                )
+
+            has_overlay = has_matching_write_overlay(
+                mgmt_name=eff_mgmt,
+                domain_name=eff_domain,
+                allowed_domains=eff_query.domains,
+                include_global=eff_include_global,
+            )
+            cache_query = eff_query.model_copy(update={"limit": None, "offset": 0}) if has_overlay else eff_query
+            cached = await self._cache.get_services(query=cache_query)
+            if not has_overlay:
+                return cached
+
+            merged = self.apply_context_overlay(
+                cached,
+                mgmt_name=eff_mgmt,
+                domain_name=eff_domain,
+                allowed_domains=eff_query.domains,
+                include_global=eff_include_global,
+                types=eff_query.types,
+                names=eff_query.names,
+                uids=eff_query.uids,
+            )
+            filtered = [s for s in merged if matches_service_query(s, eff_query)]
+            ordered = sort_entities_by_order(filtered, eff_query.order_by)
+            end = (eff_query.offset + eff_query.limit) if eff_query.limit is not None else None
+            return ordered[eff_query.offset : end]
+
+        if raw_filters is not None:
+            built_query = ServiceQuery(
+                mgmt_name=mgmt_name,
+                domain_name=domain,
+                types=types,
+                names=names,
+                uids=uids,
+                exclude_global=(not include_global and domain is None),
+                raw_filters=raw_filters,
+                limit=max(0, int(limit)) if limit is not None else None,
+            )
+            return await self.get_services(
+                cache_mode=cache_mode,
+                cache_ttl=cache_ttl,
+                query=built_query,
+            )
+
         norm_types = self._normalize_types(types) if types is not None else None
         if norm_types is not None and not norm_types:
             return []

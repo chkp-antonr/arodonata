@@ -61,6 +61,13 @@ from arodonata.core.models.objects import (
     GroupMembershipNode,
     SearchResult,
 )
+from arodonata.core.models.query import (
+    CacheQueryBase,
+    ObjectQuery,
+    RawFilter,
+    RawFilterOp,
+    ServiceQuery,
+)
 from arodonata.core.models.rulebase import (
     AccessRuleEntry,
     DomainRulebaseSnapshot,
@@ -168,6 +175,7 @@ __all__ = [
     "CPObject",
     "CPService",
     "CacheMode",
+    "CacheQueryBase",
     "CommandExecutionResult",
     "CommandShell",
     "ConfidenceDelta",
@@ -202,6 +210,7 @@ __all__ = [
     "NatRuleEntry",
     "NodeExecutionResult",
     "OBJECT_TYPE_ALIASES",
+    "ObjectQuery",
     "ORIGINAL_NAT_TOKENS",
     "ORIGINAL_SENTINEL_TOKENS",
     "ORIGINAL_UID",
@@ -211,6 +220,8 @@ __all__ = [
     "PolicyPackageInfo",
     "QUERY_GROUP_BY_ALIASES",
     "REJECT_UID",
+    "RawFilter",
+    "RawFilterOp",
     "RawSshTarget",
     "RefreshOutcome",
     "RepositoryScript",
@@ -228,6 +239,7 @@ __all__ = [
     "STATIC_TOPOLOGY_SOURCES",
     "ScriptTargetExecutionResult",
     "SearchResult",
+    "ServiceQuery",
     "SgmExecutionResult",
     "SgmScope",
     "SyncScope",

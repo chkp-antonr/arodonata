@@ -11,6 +11,7 @@ from arodonata.core.context import get_write_session
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import CacheMode, SyncScope, to_naive_utc, utc_now
 from arodonata.core.models.objects import CPObject, GroupMembershipNode, SearchResult
+from arodonata.core.models.query import RawFilter
 from arodonata.core.models.services import CPService
 from arodonata.core.ports import (
     AssetCachePort,
@@ -370,6 +371,7 @@ class SearchService:
         port: str | None = None,
         protocol: str | None = None,
         tags: Sequence[str] | None = None,
+        raw_filters: Sequence[RawFilter] | None = None,
         parent_id: str | None = None,
         parent_asset_id: str | None = None,
         include_global: bool = False,
@@ -398,6 +400,7 @@ class SearchService:
             port=port,
             protocol=protocol,
             tags=tags,
+            raw_filters=raw_filters,
             parent_id=parent_id,
             parent_asset_id=parent_asset_id,
             include_global=include_global,

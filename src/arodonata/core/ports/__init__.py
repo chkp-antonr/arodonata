@@ -16,6 +16,7 @@ from arodonata.core.models.common import ApiCallResult, ApiQueryResult, CacheMod
 from arodonata.core.models.domains import DomainInfo, DomainSyncState, RefreshOutcome, SIDCacheEntry
 from arodonata.core.models.gateway_exec import GatewayCommandBundle
 from arodonata.core.models.objects import CPObject
+from arodonata.core.models.query import ObjectQuery, ServiceQuery
 from arodonata.core.models.rulebase import (
     AccessRuleEntry,
     DomainRulebaseSnapshot,
@@ -296,6 +297,7 @@ class ObjectCachePort(Protocol):
         uids: Sequence[str] | None = None,
         exclude_global: bool = False,
         limit: int | None = None,
+        query: ObjectQuery | None = None,
     ) -> list[CPObject]:
         """Query cached network objects from `arodonata_objects`."""
         ...
@@ -387,6 +389,7 @@ class ServiceCachePort(Protocol):
         uids: Sequence[str] | None = None,
         exclude_global: bool = False,
         limit: int | None = None,
+        query: ServiceQuery | None = None,
     ) -> list[CPService]:
         """Query cached service objects from `arodonata_services`."""
         ...
