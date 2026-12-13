@@ -20,8 +20,9 @@ import threading
 import time
 import weakref
 from collections.abc import Mapping, Sequence
+from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, assert_never
 
 if sys.platform == "win32":  # pragma: no cover
     import msvcrt
@@ -29,7 +30,7 @@ else:
     import fcntl
 
 import arlogi
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from arodonata.adapters.checkpoint.peer_policy import (
     PeerAddressPolicy,
@@ -187,15 +188,74 @@ def parse_tls_fingerprints(raw: str | dict[str, str] | None, *, default_port: in
     return entries
 
 
+class KnownHostSource(StrEnum):
+    """Closed origin classification for a trusted `KnownHostEntry`."""
+
+    TOFU = "tofu"
+    STORED = "stored"
+    LAB_MEMORY = "lab-memory"
+    KNOWN_IDENTITY = "known-identity"
+    PINNED = "pinned"
+
+
+class TlsDecision(StrEnum):
+    """Closed OpenTelemetry `arodonata.tls_decision` outcome values."""
+
+    PINNED_MATCH = "pinned_match"
+    TOFU_MATCH = "tofu_match"
+    STORED_MATCH = "stored_match"
+    TOFU_FIRST_CONTACT = "tofu_first_contact"
+    LAB_MEMORY_FIRST_CONTACT = "lab_memory_first_contact"
+    KNOWN_IDENTITY_MATCH = "known_identity_match"
+    LAB_MEMORY_MATCH = "lab_memory_match"
+    MISMATCH = "mismatch"
+    UNPINNED_REJECTED = "unpinned_rejected"
+    MISSING_CERT = "missing_cert"
+
+
+def _decision_for_source(source: KnownHostSource) -> TlsDecision:
+    """Map `KnownHostSource` exhaustively to `TlsDecision`, failing closed on invalid values."""
+    match source:
+        case KnownHostSource.TOFU:
+            return TlsDecision.TOFU_MATCH
+        case KnownHostSource.STORED:
+            return TlsDecision.STORED_MATCH
+        case KnownHostSource.LAB_MEMORY:
+            return TlsDecision.LAB_MEMORY_MATCH
+        case KnownHostSource.KNOWN_IDENTITY:
+            return TlsDecision.KNOWN_IDENTITY_MATCH
+        case KnownHostSource.PINNED:
+            return TlsDecision.PINNED_MATCH
+        case unreachable:  # pragma: no cover - defensive runtime guard if validator bypassed
+            try:
+                assert_never(unreachable)
+            except AssertionError as exc:
+                raise TrustStoreError(f"Unsupported KnownHostSource {source!r}. No request was sent.") from exc
+
+
 class KnownHostEntry(BaseModel):
     """Persisted record for a trusted `host:port` certificate fingerprint."""
 
     model_config = ConfigDict(extra="ignore")
 
     fingerprint: str
-    source: str = "tofu"
+    source: KnownHostSource = KnownHostSource.TOFU
     first_seen_at: str = Field(default_factory=lambda: utc_now().isoformat())
     last_seen_at: str = Field(default_factory=lambda: utc_now().isoformat())
+
+    @field_validator("source", mode="before")
+    @classmethod
+    def _coerce_source(cls, value: Any) -> KnownHostSource:
+        """Coerce raw disk/in-memory `source` values to `KnownHostSource`, defaulting unknown strings to `STORED`."""
+        if isinstance(value, KnownHostSource):
+            return value
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            try:
+                return KnownHostSource(cleaned)
+            except ValueError:
+                return KnownHostSource.STORED
+        return KnownHostSource.STORED
 
 
 class TrustStore:
@@ -355,12 +415,12 @@ class TrustStore:
                 label = key
                 if isinstance(raw_val, str):
                     fp = normalize_fingerprint(raw_val)
-                    parsed_entries[key] = KnownHostEntry(fingerprint=fp, source="stored")
+                    parsed_entries[key] = KnownHostEntry(fingerprint=fp, source=KnownHostSource.STORED)
                 elif isinstance(raw_val, dict):
                     fp = normalize_fingerprint(str(raw_val.get("fingerprint", "")))
                     parsed_entries[key] = KnownHostEntry(
                         fingerprint=fp,
-                        source=str(raw_val.get("source") or "stored"),
+                        source=raw_val.get("source") or KnownHostSource.STORED,
                         first_seen_at=str(raw_val.get("first_seen_at") or utc_now().isoformat()),
                         last_seen_at=str(raw_val.get("last_seen_at") or utc_now().isoformat()),
                     )
@@ -422,7 +482,7 @@ class TrustStore:
         port: int,
         fingerprint: str,
         *,
-        source: str = "tofu",
+        source: KnownHostSource | str = KnownHostSource.TOFU,
         persist: bool = True,
     ) -> KnownHostEntry:
         """Record a trusted fingerprint for `(host, port)` and atomically persist with mode `0600`."""
@@ -434,7 +494,7 @@ class TrustStore:
         targets: Sequence[tuple[str, int]],
         fingerprint: str,
         *,
-        source: str = "tofu",
+        source: KnownHostSource | str = KnownHostSource.TOFU,
         persist: bool = True,
     ) -> dict[str, KnownHostEntry]:
         """Record a trusted fingerprint for multiple `(host, port)` targets atomically.
@@ -446,6 +506,7 @@ class TrustStore:
         with self._lock:
             self.load()
             normalized = normalize_fingerprint(fingerprint)
+            eff_source = KnownHostEntry._coerce_source(source)
             now_iso = utc_now().isoformat()
             updates: dict[str, KnownHostEntry] = {}
             for host, port in targets:
@@ -455,7 +516,7 @@ class TrustStore:
                 existing = self._entries.get(key)
                 updates[key] = KnownHostEntry(
                     fingerprint=normalized,
-                    source=source,
+                    source=eff_source,
                     first_seen_at=existing.first_seen_at if existing else now_iso,
                     last_seen_at=now_iso,
                 )
@@ -709,7 +770,7 @@ class TrustPolicy:
     ) -> str:
         """Verify raw DER certificate bytes presented by `(host, port)` before sending any HTTP request."""
         if not der_cert:
-            span_attrs(tls_host=host, tls_port=port, tls_mode=self._mode, tls_decision="missing_cert")
+            span_attrs(tls_host=host, tls_port=port, tls_mode=self._mode, tls_decision=TlsDecision.MISSING_CERT)
             logger.error(
                 "tls_missing_peer_certificate",
                 event="tls_missing_peer_certificate",
@@ -768,7 +829,7 @@ class TrustPolicy:
         """Raise `CertificateMismatchError` if an existing `TrustStore` entry conflicts with `presented`."""
         if entry is None or presented == entry.fingerprint:
             return
-        span_attrs(tls_decision="mismatch")
+        span_attrs(tls_decision=TlsDecision.MISMATCH)
         logger.error(
             "tls_certificate_mismatch",
             event="tls_certificate_mismatch",
@@ -800,11 +861,11 @@ class TrustPolicy:
             self._store.record_many(
                 missing_targets,
                 presented,
-                source="known-identity",
+                source=KnownHostSource.KNOWN_IDENTITY,
                 persist=(self._mode == "tofu"),
             )
         except CertificateMismatchError:
-            span_attrs(tls_decision="mismatch")
+            span_attrs(tls_decision=TlsDecision.MISMATCH)
             logger.error(
                 "tls_certificate_mismatch",
                 event="tls_certificate_mismatch",
@@ -840,7 +901,7 @@ class TrustPolicy:
         pinned_for_addr = self._pinned.get(key)
         pinned_for_id = self._pinned.get(id_key) if id_key is not None else None
         if pinned_for_addr is not None and presented != pinned_for_addr:
-            span_attrs(tls_decision="mismatch")
+            span_attrs(tls_decision=TlsDecision.MISMATCH)
             logger.error(
                 "tls_certificate_mismatch",
                 event="tls_certificate_mismatch",
@@ -849,14 +910,14 @@ class TrustPolicy:
                 expected_fingerprint=pinned_for_addr,
                 presented_fingerprint=presented,
                 mode=self._mode,
-                source="pinned",
+                source=KnownHostSource.PINNED,
             )
             raise CertificateMismatchError(
                 f"TLS certificate fingerprint mismatch for {key}: expected pinned {pinned_for_addr}, "
                 f"got {presented}. No request was sent."
             )
         if pinned_for_id is not None and presented != pinned_for_id:
-            span_attrs(tls_decision="mismatch")
+            span_attrs(tls_decision=TlsDecision.MISMATCH)
             logger.error(
                 "tls_certificate_mismatch",
                 event="tls_certificate_mismatch",
@@ -865,7 +926,7 @@ class TrustPolicy:
                 expected_fingerprint=pinned_for_id,
                 presented_fingerprint=presented,
                 mode=self._mode,
-                source="pinned",
+                source=KnownHostSource.PINNED,
             )
             raise CertificateMismatchError(
                 f"TLS certificate fingerprint mismatch for {id_key} (resolved to {key}): "
@@ -903,7 +964,7 @@ class TrustPolicy:
                 port=port,
                 presented=presented,
             )
-            span_attrs(tls_decision="pinned_match")
+            span_attrs(tls_decision=TlsDecision.PINNED_MATCH)
             return presented
 
         # 2. Check existing entries for this address and identity_host in TrustStore
@@ -936,14 +997,7 @@ class TrustPolicy:
                 port=port,
                 presented=presented,
             )
-            decision_by_source = {
-                "tofu": "tofu_match",
-                "stored": "stored_match",
-                "lab-memory": "lab_memory_match",
-                "known-identity": "known_identity_match",
-                "pinned": "pinned_match",
-            }
-            span_attrs(tls_decision=decision_by_source.get(matched_entry.source, "stored_match"))
+            span_attrs(tls_decision=_decision_for_source(matched_entry.source))
             return presented
 
         # 3. Check if this certificate belongs to a known MDS member already trusted on another IP
@@ -957,11 +1011,11 @@ class TrustPolicy:
                     self._store.record_many(
                         targets,
                         presented,
-                        source="known-identity",
+                        source=KnownHostSource.KNOWN_IDENTITY,
                         persist=persist_known,
                     )
                 except CertificateMismatchError:
-                    span_attrs(tls_decision="mismatch")
+                    span_attrs(tls_decision=TlsDecision.MISMATCH)
                     logger.error(
                         "tls_certificate_mismatch",
                         event="tls_certificate_mismatch",
@@ -972,12 +1026,12 @@ class TrustPolicy:
                         source="tofu_concurrent_merge",
                     )
                     raise
-            span_attrs(tls_decision="known_identity_match")
+            span_attrs(tls_decision=TlsDecision.KNOWN_IDENTITY_MATCH)
             return presented
 
         # 4. Handle unknown certificate for new address based on mode
         if self._mode == "pinned":
-            span_attrs(tls_decision="unpinned_rejected")
+            span_attrs(tls_decision=TlsDecision.UNPINNED_REJECTED)
             logger.warning(
                 "tls_unpinned_certificate_rejected",
                 event="tls_unpinned_certificate_rejected",
@@ -996,9 +1050,9 @@ class TrustPolicy:
             if id_host is not None and id_key != key:
                 targets.append((id_host, port))
             try:
-                self._store.record_many(targets, presented, source="tofu", persist=True)
+                self._store.record_many(targets, presented, source=KnownHostSource.TOFU, persist=True)
             except CertificateMismatchError:
-                span_attrs(tls_decision="mismatch")
+                span_attrs(tls_decision=TlsDecision.MISMATCH)
                 logger.error(
                     "tls_certificate_mismatch",
                     event="tls_certificate_mismatch",
@@ -1009,7 +1063,7 @@ class TrustPolicy:
                     source="tofu_concurrent_merge",
                 )
                 raise
-            span_attrs(tls_decision="tofu_first_contact")
+            span_attrs(tls_decision=TlsDecision.TOFU_FIRST_CONTACT)
             logger.warning(
                 "tls_tofu_first_contact",
                 event="tls_tofu_first_contact",
@@ -1024,8 +1078,8 @@ class TrustPolicy:
         targets = [(host, port)]
         if id_host is not None and id_key != key:
             targets.append((id_host, port))
-        self._store.record_many(targets, presented, source="lab-memory", persist=False)
-        span_attrs(tls_decision="lab_memory_first_contact")
+        self._store.record_many(targets, presented, source=KnownHostSource.LAB_MEMORY, persist=False)
+        span_attrs(tls_decision=TlsDecision.LAB_MEMORY_FIRST_CONTACT)
         logger.warning(
             "tls_tofu_first_contact",
             event="tls_tofu_first_contact",
@@ -1050,9 +1104,11 @@ def create_verified_ssl_context(trust_policy: TrustPolicy) -> PolicyBoundSSLCont
 
 __all__ = [
     "KnownHostEntry",
+    "KnownHostSource",
     "PeerAddressPolicy",
     "PeerIpValidator",
     "PolicyBoundSSLContext",
+    "TlsDecision",
     "TrustPolicy",
     "TrustStore",
     "compute_der_fingerprint",

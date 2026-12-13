@@ -58,6 +58,32 @@ def is_poolable_command(command: str, *, session_scope: str | None = None) -> bo
     return bool(session_scope)
 
 
+@dataclass(frozen=True, slots=True)
+class PoolKey:
+    """Typed keep-alive connection pool key isolating `(host, port, scope, tls_sni_host)`."""
+
+    host: str
+    port: int
+    scope: str = ""
+    tls_sni_host: str = ""
+
+    @classmethod
+    def canonical(
+        cls,
+        host: str,
+        port: int,
+        scope: str | None = None,
+        tls_sni_host: str | None = None,
+    ) -> PoolKey:
+        """Build a canonicalized `PoolKey` normalizing host and optional SNI hostname."""
+        return cls(
+            host=canonicalize_pool_host(host),
+            port=int(port),
+            scope=scope or "",
+            tls_sni_host=canonicalize_pool_host(tls_sni_host) if tls_sni_host else "",
+        )
+
+
 @dataclass
 class PooledSocketEntry:
     """Represents a fingerprint-verified keep-alive connection in `VerifiedConnectionPool`."""
@@ -114,7 +140,7 @@ class VerifiedConnectionPool:
     ) -> None:
         self._max_idle_seconds = float(max_idle_seconds)
         self._monotonic = monotonic_fn
-        self._pool: dict[tuple[str, int, str, str], deque[PooledSocketEntry]] = defaultdict(deque)
+        self._pool: dict[PoolKey, deque[PooledSocketEntry]] = defaultdict(deque)
         self._reuse_count: int = 0
         self._fresh_count: int = 0
 
@@ -140,7 +166,7 @@ class VerifiedConnectionPool:
         if host is not None and port is not None:
             norm_host = canonicalize_pool_host(host)
             target_port = int(port)
-            keys = [k for k in self._pool if k[0] == norm_host and k[1] == target_port]
+            keys = [k for k in self._pool if k.host == norm_host and k.port == target_port]
         else:
             keys = list(self._pool.keys())
         for key in keys:
@@ -188,7 +214,7 @@ class VerifiedConnectionPool:
             self._fresh_count += 1
             return None
 
-        key = (norm_host, target_port, scope, sni_key)
+        key = PoolKey.canonical(norm_host, target_port, scope=scope, tls_sni_host=sni_key)
         queue = self._pool.get(key)
         now = self._monotonic()
         while queue:
@@ -235,10 +261,10 @@ class VerifiedConnectionPool:
             entry.close()
             return False
         entry.last_used_at = now
-        self._pool[(norm_host, int(entry.port), eff_scope, norm_sni)].append(entry)
+        self._pool[PoolKey.canonical(norm_host, int(entry.port), scope=eff_scope, tls_sni_host=norm_sni)].append(entry)
         return True
 
-    def _pop_and_close_key(self, key: tuple[str, int, str, str]) -> int:
+    def _pop_and_close_key(self, key: PoolKey) -> int:
         queue = self._pool.pop(key, None)
         if not queue:
             return 0
@@ -262,11 +288,10 @@ class VerifiedConnectionPool:
         target_port = int(port)
         if tls_sni_host is not None:
             norm_sni = canonicalize_pool_host(tls_sni_host) if tls_sni_host else ""
-            return self._pop_and_close_key((norm_host, target_port, session_scope, norm_sni))
+            return self._pop_and_close_key(PoolKey(norm_host, target_port, session_scope, norm_sni))
         count = 0
         for key in list(self._pool.keys()):
-            h, p, scope, _sni = key
-            if h == norm_host and p == target_port and scope == session_scope:
+            if key.host == norm_host and key.port == target_port and key.scope == session_scope:
                 count += self._pop_and_close_key(key)
         return count
 
@@ -276,17 +301,17 @@ class VerifiedConnectionPool:
             return 0
         total = 0
         for key in list(self._pool.keys()):
-            if key[2] == session_scope:
+            if key.scope == session_scope:
                 total += self._pop_and_close_key(key)
         return total
 
     def close_host(self, host: str, port: int) -> int:
-        """Close all pooled connections across all scopes for `(host, port)`."""
+        """Close all idle pooled connections across all scopes and SNI hosts for `(host, port)`."""
         norm_host = canonicalize_pool_host(host)
         target_port = int(port)
         total = 0
         for key in list(self._pool.keys()):
-            if key[0] == norm_host and key[1] == target_port:
+            if key.host == norm_host and key.port == target_port:
                 total += self._pop_and_close_key(key)
         return total
 
@@ -310,14 +335,14 @@ class VerifiedConnectionPool:
         target_port = int(port) if port is not None else None
         norm_sni = canonicalize_pool_host(tls_sni_host) if tls_sni_host is not None else None
         total = 0
-        for (h, p, s, sni), queue in self._pool.items():
-            if norm_host is not None and h != norm_host:
+        for key, queue in self._pool.items():
+            if norm_host is not None and key.host != norm_host:
                 continue
-            if target_port is not None and p != target_port:
+            if target_port is not None and key.port != target_port:
                 continue
-            if session_scope is not None and s != session_scope:
+            if session_scope is not None and key.scope != session_scope:
                 continue
-            if norm_sni is not None and sni != norm_sni:
+            if norm_sni is not None and key.tls_sni_host != norm_sni:
                 continue
             total += len(queue)
         return total
@@ -345,6 +370,7 @@ __all__ = [
     "KEEPALIVE_IDLE_LIMIT_SECONDS",
     "MAX_KEEPALIVE_REQUESTS_PER_SOCKET",
     "NON_POOLABLE_SESSION_COMMANDS",
+    "PoolKey",
     "PooledSocketEntry",
     "VerifiedConnectionPool",
     "_TransportPoolContext",

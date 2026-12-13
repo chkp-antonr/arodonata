@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, assert_never
 
 REDACTED_PLACEHOLDER = "***REDACTED***"
 
@@ -243,6 +244,133 @@ class PeerAddressBlockedError(ServerIdentityError):
 TransportPhase = Literal["connect", "post-send", "read"]
 
 
+class _UnsetType:
+    """Sentinel distinguishing omitted legacy kwargs from explicit constructor flags."""
+
+
+_UNSET = _UnsetType()
+
+
+@dataclass(frozen=True, slots=True)
+class PreConnectFailure:
+    """Failure occurring before any HTTP request bytes were written to the socket."""
+
+    is_timeout: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PostSendAmbiguous:
+    """Failure after socket write where server execution is ambiguous and unsafe to resend."""
+
+    phase: Literal["post-send", "read"] = "post-send"
+    is_timeout: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReadTruncatedRetryable:
+    """Mid-response truncation/reset eligible only for bounded read-only `show-*` fresh-socket retries."""
+
+    phase: Literal["read", "post-send"] = "read"
+
+
+@dataclass(frozen=True, slots=True)
+class RedirectRejected:
+    """Fail-closed rejection of an HTTP `3xx` redirect response without following `Location`."""
+
+    status_code: int
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseOversized:
+    """Fail-closed rejection when response headers or body exceed `max_response_bytes`."""
+
+    limit_bytes: int
+    observed_bytes: int | None = None
+
+
+TransportFailure = PreConnectFailure | PostSendAmbiguous | ReadTruncatedRetryable | RedirectRejected | ResponseOversized
+
+
+def resolve_transport_failure_flags(failure: TransportFailure) -> tuple[TransportPhase, bool, bool]:
+    """Project a closed `TransportFailure` variant to `(phase, request_sent, retryable_readonly_read)`."""
+    match failure:
+        case PreConnectFailure():
+            return ("connect", False, False)
+        case PostSendAmbiguous(phase=phase):
+            return (phase, True, False)
+        case ReadTruncatedRetryable(phase=phase):
+            return (phase, True, True)
+        case RedirectRejected():
+            return ("post-send", True, False)
+        case ResponseOversized():
+            return ("read", True, False)
+        case _:
+            assert_never(failure)
+
+
+def _validate_and_resolve_transport_args(
+    *,
+    phase: TransportPhase | _UnsetType,
+    request_sent: bool | None | _UnsetType,
+    retryable_readonly_read: bool | _UnsetType,
+    failure: TransportFailure | None,
+    default_phase: TransportPhase = "post-send",
+    is_timeout: bool = False,
+) -> tuple[TransportPhase, bool, bool, TransportFailure]:
+    """Resolve and validate `(phase, request_sent, retryable_readonly_read, failure)` without contradictions."""
+    if failure is not None:
+        eff_phase, eff_request_sent, eff_retryable = resolve_transport_failure_flags(failure)
+        if not isinstance(phase, _UnsetType) and phase != eff_phase:
+            raise ValueError(
+                f"Contradictory TransportError arguments: failure={failure!r} conflicts with phase={phase!r}."
+            )
+        if (
+            not isinstance(request_sent, _UnsetType)
+            and request_sent is not None
+            and bool(request_sent) != eff_request_sent
+        ):
+            raise ValueError(
+                f"Contradictory TransportError arguments: failure={failure!r} conflicts with request_sent={request_sent!r}."
+            )
+        if not isinstance(retryable_readonly_read, _UnsetType) and bool(retryable_readonly_read) != eff_retryable:
+            raise ValueError(
+                f"Contradictory TransportError arguments: failure={failure!r} conflicts with "
+                f"retryable_readonly_read={retryable_readonly_read!r}."
+            )
+        return eff_phase, eff_request_sent, eff_retryable, failure
+
+    if isinstance(phase, _UnsetType):
+        eff_phase = "connect" if request_sent is False else default_phase
+    else:
+        if phase not in ("connect", "post-send", "read"):
+            raise ValueError(f"Invalid TransportError phase={phase!r}.")
+        eff_phase = phase
+
+    if isinstance(request_sent, _UnsetType) or request_sent is None:
+        eff_request_sent = eff_phase != "connect"
+    else:
+        eff_request_sent = bool(request_sent)
+
+    eff_retryable = False if isinstance(retryable_readonly_read, _UnsetType) else bool(retryable_readonly_read)
+
+    if eff_phase == "connect" and eff_request_sent:
+        raise ValueError("Contradictory TransportError arguments: phase='connect' cannot have request_sent=True.")
+    if eff_phase in ("post-send", "read") and not eff_request_sent:
+        raise ValueError(f"Contradictory TransportError arguments: phase={eff_phase!r} cannot have request_sent=False.")
+    if eff_retryable and (not eff_request_sent or eff_phase == "connect"):
+        raise ValueError(
+            "Contradictory TransportError arguments: retryable_readonly_read=True requires request_sent=True and non-connect phase."
+        )
+
+    if eff_phase == "connect":
+        synthesized: TransportFailure = PreConnectFailure(is_timeout=is_timeout)
+    elif eff_retryable:
+        synthesized = ReadTruncatedRetryable(phase=eff_phase)
+    else:
+        synthesized = PostSendAmbiguous(phase=eff_phase, is_timeout=is_timeout)
+    return eff_phase, eff_request_sent, eff_retryable, synthesized
+
+
 class TransportError(ArodonataError):
     """Raised when low-level HTTP/TCP transport communication fails."""
 
@@ -250,15 +378,23 @@ class TransportError(ArodonataError):
         self,
         message: str = "",
         *,
-        phase: TransportPhase = "post-send",
-        request_sent: bool | None = None,
-        retryable_readonly_read: bool = False,
+        phase: TransportPhase | _UnsetType = _UNSET,
+        request_sent: bool | None | _UnsetType = _UNSET,
+        retryable_readonly_read: bool | _UnsetType = _UNSET,
+        failure: TransportFailure | None = None,
         known_sids: Iterable[str] | None = None,
     ) -> None:
         super().__init__(message, known_sids=known_sids)
-        self.phase: TransportPhase = phase
-        self.request_sent: bool = (phase != "connect") if request_sent is None else bool(request_sent)
-        self.retryable_readonly_read: bool = bool(retryable_readonly_read)
+        eff_phase, eff_request_sent, eff_retryable, eff_failure = _validate_and_resolve_transport_args(
+            phase=phase,
+            request_sent=request_sent,
+            retryable_readonly_read=retryable_readonly_read,
+            failure=failure,
+        )
+        self.phase: TransportPhase = eff_phase
+        self.request_sent: bool = eff_request_sent
+        self.retryable_readonly_read: bool = eff_retryable
+        self.failure: TransportFailure = eff_failure
 
 
 class ApiTimeoutError(TransportError, TimeoutError):
@@ -268,17 +404,29 @@ class ApiTimeoutError(TransportError, TimeoutError):
         self,
         message: str,
         *,
-        phase: TransportPhase = "read",
-        request_sent: bool | None = None,
+        phase: TransportPhase | _UnsetType = _UNSET,
+        request_sent: bool | None | _UnsetType = _UNSET,
+        retryable_readonly_read: bool | _UnsetType = _UNSET,
+        failure: TransportFailure | None = None,
         host: str | None = None,
         port: int | None = None,
         command: str | None = None,
         known_sids: Iterable[str] | None = None,
     ) -> None:
-        super().__init__(
-            message,
+        eff_phase, eff_request_sent, eff_retryable, eff_failure = _validate_and_resolve_transport_args(
             phase=phase,
             request_sent=request_sent,
+            retryable_readonly_read=retryable_readonly_read,
+            failure=failure,
+            default_phase="read",
+            is_timeout=True,
+        )
+        super().__init__(
+            message,
+            phase=eff_phase,
+            request_sent=eff_request_sent,
+            retryable_readonly_read=eff_retryable,
+            failure=eff_failure,
             known_sids=known_sids,
         )
         self.host = host
@@ -293,14 +441,28 @@ class RateLimitTimeoutError(TransportError, TimeoutError):
         self,
         message: str = "",
         *,
-        phase: TransportPhase = "connect",
-        request_sent: bool | None = False,
+        phase: TransportPhase | _UnsetType = _UNSET,
+        request_sent: bool | None | _UnsetType = _UNSET,
+        retryable_readonly_read: bool | _UnsetType = _UNSET,
+        failure: TransportFailure | None = None,
         known_sids: Iterable[str] | None = None,
     ) -> None:
+        eff_phase, eff_request_sent, eff_retryable, eff_failure = _validate_and_resolve_transport_args(
+            phase=phase,
+            request_sent=request_sent,
+            retryable_readonly_read=retryable_readonly_read,
+            failure=failure,
+            default_phase="connect",
+            is_timeout=True,
+        )
+        if eff_phase != "connect" or eff_request_sent or eff_retryable:
+            raise ValueError("RateLimitTimeoutError always represents a pre-connect failure.")
         super().__init__(
             message,
-            phase=phase,
-            request_sent=False if request_sent is None else request_sent,
+            phase=eff_phase,
+            request_sent=eff_request_sent,
+            retryable_readonly_read=eff_retryable,
+            failure=eff_failure,
             known_sids=known_sids,
         )
 

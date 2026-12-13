@@ -330,3 +330,19 @@
     none: true
     note: No live Check Point Management API / reverse-proxy verification yet (status remains unverified; hostname SNI on IP-targeted connections is sent only when PeerAddressPolicy is configured so legacy deployments keep unchanged wire TLS behavior). Local client TLS SNI behavior is covered by unit test tests/unit/test_peer_address_policy.py::test_real_tls_pinned_ips_sni_preservation_pool_isolation_and_redirects.
   refs: [REQ-TRANS-016]
+
+- id: EA-T2
+  statement: Check Point show-task HTTP 404 / generic_err_object_not_found responses for a task-id returned by the same server and domain are permanent rather than transient replication delays.
+  status: unverified
+  evidence:
+    none: true
+    note: Observed Check Point Management API registers task IDs synchronously before returning publish/install-policy responses; TaskWaiter fails fast on attempt 1 with TaskPollError (REQ-TRANS-019). Live multi-domain replication-lag verification awaits a lab run.
+  refs: [REQ-TRANS-019]
+
+- id: EA-T3
+  statement: Check Point Management Web API (/web_api/<command>) HTTP 2xx responses carry either a valid JSON body or an empty body, never legitimate non-JSON text or HTML.
+  status: unverified
+  evidence:
+    none: true
+    note: Management API v1.9..v2.2 specifies JSON responses for /web_api commands; non-empty non-JSON 2xx bodies indicate an intervening proxy, firewall, or captive-portal page and fail closed with error_code='invalid_json_response' (REQ-TRANS-018).
+  refs: [REQ-TRANS-018]

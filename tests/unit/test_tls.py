@@ -977,3 +977,51 @@ async def test_trust_store_concurrent_thread_serialization_and_malformed_key_err
     os.chmod(bad_kh, 0o600)
     with pytest.raises(TrustStoreError, match="No request was sent"):
         TrustStore(path=bad_kh, trust_mode="strict").load()
+
+
+@pytest.mark.spec("SCN-TRANS-017-3")
+def test_known_host_source_normalization_and_tls_decision_enums(tmp_path: Path) -> None:
+    """SCN-TRANS-017-3: KnownHostEntry normalizes unknown legacy sources on disk and in memory; TlsDecision is closed."""
+    import json
+
+    from arodonata.adapters.checkpoint.tls import (
+        KnownHostEntry,
+        KnownHostSource,
+        TlsDecision,
+        _decision_for_source,
+    )
+
+    _der, fp = _make_der("legacy-source-test")
+    kh = tmp_path / "legacy_sources.json"
+    kh.write_text(
+        json.dumps(
+            {
+                "hosts": {
+                    "10.0.0.1:443": {"fingerprint": fp, "source": "legacy-custom-source"},
+                    "10.0.0.2:443": {"fingerprint": fp, "source": "TOFU"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(kh, 0o600)
+    store = TrustStore(path=kh, trust_mode="tofu")
+    entry_unknown = store.get("10.0.0.1", 443)
+    entry_tofu = store.get("10.0.0.2", 443)
+    assert entry_unknown is not None and entry_unknown.source == KnownHostSource.STORED
+    assert entry_tofu is not None and entry_tofu.source == KnownHostSource.TOFU
+
+    # In-memory KnownHostEntry construction also coerces unknown/non-string sources safely
+    mem_unknown = KnownHostEntry(fingerprint=fp, source="custom-in-memory")  # type: ignore[arg-type]
+    mem_none = KnownHostEntry(fingerprint=fp, source=None)  # type: ignore[arg-type]
+    assert mem_unknown.source is KnownHostSource.STORED
+    assert mem_none.source is KnownHostSource.STORED
+
+    # Exhaustive source -> TlsDecision mapping and closed TrustStoreError fallback
+    assert _decision_for_source(KnownHostSource.TOFU) is TlsDecision.TOFU_MATCH
+    assert _decision_for_source(KnownHostSource.STORED) is TlsDecision.STORED_MATCH
+    assert _decision_for_source(KnownHostSource.LAB_MEMORY) is TlsDecision.LAB_MEMORY_MATCH
+    assert _decision_for_source(KnownHostSource.KNOWN_IDENTITY) is TlsDecision.KNOWN_IDENTITY_MATCH
+    assert _decision_for_source(KnownHostSource.PINNED) is TlsDecision.PINNED_MATCH
+    with pytest.raises(TrustStoreError, match="Unsupported KnownHostSource"):
+        _decision_for_source("bypassed-invalid")  # type: ignore[arg-type]

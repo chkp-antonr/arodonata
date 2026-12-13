@@ -30,6 +30,7 @@ Validated in CI by `uv run python scripts/check_contracts.py`.
 | [ADR-003](ADR-003-server-kind-separate-from-domain-target.md) | Separating `ServerKind` from `DomainTarget` ADT | Accepted |
 | [ADR-004](ADR-004-cache-query-isolation.md) | Cache Query Isolation via `ObjectQuery`, `ServiceQuery`, and `RawFilter` | Accepted |
 | [ADR-005](ADR-005-public-downstream-seams-and-testing-kit.md) | Public Downstream Seams and Consumer Testing Kit | Accepted |
+| [ADR-006](ADR-006-algebraic-transport-errors-and-strict-2xx-json.md) | Algebraic Transport Errors, Strict 2xx JSON Parsing, and Fast-Fail Task Polling | Accepted |
 
 ## Template (35–50 lines)
 

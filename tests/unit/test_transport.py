@@ -1628,3 +1628,313 @@ async def test_3xx_redirect_aborts_before_body_read_and_internal_session_skips_l
         assert dns_calls == 0
     finally:
         await client.close(logout=False)
+
+
+@pytest.mark.spec("SCN-TRANS-017-1")
+def test_algebraic_transport_failure_variants_and_contradictory_flag_rejection() -> None:
+    """SCN-TRANS-017-1: TransportFailure variants project deterministic flags and reject contradictory args."""
+    from arodonata.core.errors import (
+        PostSendAmbiguous,
+        PreConnectFailure,
+        RateLimitTimeoutError,
+        ReadTruncatedRetryable,
+        RedirectRejected,
+        ResponseOversized,
+        resolve_transport_failure_flags,
+    )
+
+    assert resolve_transport_failure_flags(PreConnectFailure()) == ("connect", False, False)
+    assert resolve_transport_failure_flags(PostSendAmbiguous(phase="read", is_timeout=True)) == ("read", True, False)
+    assert resolve_transport_failure_flags(ReadTruncatedRetryable(phase="post-send")) == ("post-send", True, True)
+    assert resolve_transport_failure_flags(RedirectRejected(status_code=302)) == ("post-send", True, False)
+    assert resolve_transport_failure_flags(ResponseOversized(limit_bytes=1024, observed_bytes=2048)) == (
+        "read",
+        True,
+        False,
+    )
+
+    # failure= works cleanly with zero legacy kwargs across all three exception classes
+    e_pre = TransportError("pre", failure=PreConnectFailure())
+    assert (e_pre.phase, e_pre.request_sent, e_pre.retryable_readonly_read) == ("connect", False, False)
+    e_to = ApiTimeoutError("timeout", failure=PreConnectFailure(is_timeout=True), host="10.0.0.1", port=443)
+    assert (e_to.phase, e_to.request_sent, e_to.retryable_readonly_read) == ("connect", False, False)
+    e_rl = RateLimitTimeoutError("slot", failure=PreConnectFailure(is_timeout=True))
+    assert (e_rl.phase, e_rl.request_sent, e_rl.retryable_readonly_read) == ("connect", False, False)
+
+    # Legacy TransportError("dial refused", request_sent=False) resolves cleanly to connect/PreConnectFailure
+    e_legacy = TransportError("dial refused", request_sent=False)
+    assert (e_legacy.phase, e_legacy.request_sent, e_legacy.retryable_readonly_read) == ("connect", False, False)
+    assert isinstance(e_legacy.failure, PreConnectFailure)
+
+    # Contradictory combinations raise ValueError immediately
+    with pytest.raises(ValueError, match="Contradictory"):
+        TransportError("bad", phase="connect", request_sent=True)
+    with pytest.raises(ValueError, match="Contradictory"):
+        TransportError("bad", phase="read", request_sent=False)
+    with pytest.raises(ValueError, match="Contradictory"):
+        TransportError("bad", request_sent=False, retryable_readonly_read=True)
+    with pytest.raises(ValueError, match="Invalid"):
+        TransportError("bad", phase="pre-send")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Contradictory"):
+        TransportError("bad", failure=PreConnectFailure(), phase="read")
+    with pytest.raises(ValueError, match="Contradictory"):
+        TransportError("bad", failure=PreConnectFailure(), request_sent=True)
+    with pytest.raises(ValueError, match="Contradictory"):
+        TransportError("bad", failure=PreConnectFailure(), retryable_readonly_read=True)
+    with pytest.raises(ValueError, match="Contradictory"):
+        ApiTimeoutError("bad", phase="connect", request_sent=True)
+    with pytest.raises(ValueError, match="pre-connect"):
+        RateLimitTimeoutError("bad", failure=PostSendAmbiguous())
+    with pytest.raises(ValueError, match="pre-connect"):
+        RateLimitTimeoutError("bad", phase="read")
+
+
+@pytest.mark.spec("SCN-TRANS-017-3")
+def test_pool_key_canonical_sni_and_scope_isolation() -> None:
+    """SCN-TRANS-017-3: PoolKey canonicalizes IPv6/DNS hosts and isolates entries by scope and SNI."""
+    from arodonata.adapters.checkpoint.connection_pool import PoolKey
+
+    k1 = PoolKey.canonical("2001:0db8::1", 443, scope="s:a", tls_sni_host="MDS1.CORP.LOCAL")
+    k2 = PoolKey.canonical("[2001:db8::1]", 443, scope="s:a", tls_sni_host="mds1.corp.local")
+    k_other_sni = PoolKey.canonical("2001:db8::1", 443, scope="s:a", tls_sni_host="mds2.corp.local")
+    assert k1 == k2
+    assert k1 != k_other_sni
+
+    clock = FakeClock(50.0)
+    pool = VerifiedConnectionPool(monotonic_fn=clock)
+    p1 = FakeSocketProtocol()
+    p2 = FakeSocketProtocol()
+    e1 = PooledSocketEntry(host="2001:0db8::1", port=443, fingerprint="AA", protocol=p1, last_used_at=50.0)
+    e2 = PooledSocketEntry(host="2001:db8::1", port=443, fingerprint="AA", protocol=p2, last_used_at=50.0)
+    assert pool.release_after_command(e1, "show-hosts", tls_sni_host="MDS1.CORP.LOCAL") is True
+    assert pool.release_after_command(e2, "show-hosts", tls_sni_host="mds2.corp.local") is True
+    assert pool.pooled_count("2001:db8::1", 443, tls_sni_host="mds1.corp.local") == 1
+    assert pool.pooled_count("2001:db8::1", 443, tls_sni_host="mds2.corp.local") == 1
+    got = pool.acquire_for_command("[2001:db8::1]", 443, "show-hosts", tls_sni_host="mds1.corp.local")
+    assert got is e1
+    assert pool.close_host("2001:db8::1", 443) == 1
+    assert p2.closed is True
+    assert p1.closed is False
+
+
+@pytest.mark.spec("SCN-TRANS-018-1")
+async def test_non_json_2xx_returns_redacted_failure_while_empty_2xx_succeeds(tmp_path: Path) -> None:
+    """SCN-TRANS-018-1: Non-empty non-JSON 2xx fails closed with redacted raw_text; empty 2xx succeeds."""
+    der, fp = _make_der("json-parse-server")
+    policy = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "known.json",
+        pinned_fingerprints=f"10.0.0.1:443={fp}",
+    )
+    secret_sid = "secret_portal_sid_99999"
+    responses: list[RawHttpResponse] = [
+        RawHttpResponse(status=200, body=f"<html>Error sid={secret_sid}</html>".encode()),
+        RawHttpResponse(status=200, body=b""),
+        RawHttpResponse(status=204, body=b"   \n"),
+        RawHttpResponse(status=503, body=f"<html>Down sid={secret_sid}</html>".encode()),
+    ]
+    calls = 0
+
+    async def _sender(**_kw: Any) -> tuple[RawHttpResponse, None]:
+        nonlocal calls
+        calls += 1
+        return responses[calls - 1], None
+
+    transport = ApiTransport(
+        settings=ArodonataSettings(tls_trust="pinned"),
+        trust_policy=policy,
+        peer_cert_getter=lambda _h, _p: der,
+        request_sender=_sender,
+    )
+
+    res_html = await transport.execute("10.0.0.1", "show-hosts", sid=secret_sid)
+    assert res_html.success is False
+    assert res_html.status_code == 200
+    assert res_html.error_code == "invalid_json_response"
+    assert "do not resend" in (res_html.error_message or "")
+    assert secret_sid not in (res_html.error_message or "")
+    assert secret_sid not in res_html.data["raw_text"]
+    assert REDACTED_PLACEHOLDER in res_html.data["raw_text"]
+    assert calls == 1  # no automatic resend
+
+    res_empty = await transport.execute("10.0.0.1", "show-hosts", sid=secret_sid)
+    assert res_empty.success is True and res_empty.data == {}
+    res_ws = await transport.execute("10.0.0.1", "show-hosts", sid=secret_sid)
+    assert res_ws.success is True and res_ws.data == {}
+
+    res_503 = await transport.execute("10.0.0.1", "show-hosts", sid=secret_sid)
+    assert res_503.success is False and res_503.status_code == 503
+    assert secret_sid not in res_503.data["raw_text"]
+    assert secret_sid not in (res_503.error_message or "")
+
+
+@pytest.mark.spec("SCN-TRANS-018-2")
+async def test_cancelled_error_closes_sockets_without_leaks_and_closes_broken_stream(tmp_path: Path) -> None:
+    """SCN-TRANS-018-2: CancelledError closes transports/pooled entries, close_host preserves leased sockets, and broken streams close."""
+    from unittest.mock import MagicMock
+
+    from aiohttp.client_proto import ResponseHandler
+    from aiohttp.client_reqrep import ClientRequest
+    from yarl import URL
+
+    from arodonata.adapters.checkpoint.connector import verify_transport_peer_certificate_async
+
+    der_good, fp_good = _make_der("cancel-good")
+    der_bad, _fp_bad = _make_der("cancel-bad")
+    policy = TrustPolicy(
+        mode="pinned",
+        known_hosts_path=tmp_path / "known.json",
+        pinned_fingerprints=f"10.0.0.1:443={fp_good}",
+    )
+
+    # 1. CancelledError inside verify_transport_peer_certificate_async closes transport
+    async def _cancelling_verify_der_async(*_a: Any, **_kw: Any) -> str:
+        raise asyncio.CancelledError
+
+    fake_transp = FakeAsyncioTransport(der_good)
+    orig_verify_der_async = policy.verify_der_async
+    policy.verify_der_async = _cancelling_verify_der_async  # type: ignore[method-assign]
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await verify_transport_peer_certificate_async(
+                fake_transp,  # type: ignore[arg-type]
+                host="10.0.0.1",
+                port=443,
+                trust_policy=policy,
+            )
+        assert fake_transp.closed is True
+    finally:
+        policy.verify_der_async = orig_verify_der_async  # type: ignore[method-assign]
+
+    # 2. CancelledError on pooled reuse in FingerprintTCPConnector.connect() closes pooled socket
+    from arodonata.adapters.checkpoint.connection_pool import _transport_pool_ctx, _TransportPoolContext
+
+    loop = asyncio.get_running_loop()
+    pool = VerifiedConnectionPool(monotonic_fn=FakeClock(100.0))
+    proto_cancel = ResponseHandler(loop)
+    proto_cancel.is_connected = MagicMock(return_value=True)  # type: ignore[method-assign]
+    proto_cancel.close = MagicMock()  # type: ignore[method-assign]
+    pooled_entry = PooledSocketEntry(
+        host="10.0.0.1",
+        port=443,
+        fingerprint=fp_good,
+        protocol=proto_cancel,
+        last_used_at=100.0,
+    )
+    assert pool.release_after_command(pooled_entry, "show-hosts") is True
+    connector = FingerprintTCPConnector(trust_policy=policy, connection_pool=pool)
+
+    async def _cancelling_verify_fp(*_a: Any, **_kw: Any) -> str:
+        raise asyncio.CancelledError
+
+    orig_verify_fp_async = policy.verify_fingerprint_async
+    policy.verify_fingerprint_async = _cancelling_verify_fp  # type: ignore[method-assign]
+    req = ClientRequest("POST", URL("https://10.0.0.1:443/web_api/show-hosts"), loop=loop)
+    ctx_token = _transport_pool_ctx.set(_TransportPoolContext(command="show-hosts", tls_identity_host="10.0.0.1"))
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await connector.connect(req, [], aiohttp.ClientTimeout(total=5.0))
+        proto_cancel.close.assert_called_once()
+    finally:
+        _transport_pool_ctx.reset(ctx_token)
+        policy.verify_fingerprint_async = orig_verify_fp_async  # type: ignore[method-assign]
+        await connector.close()
+
+    # 3. CancelledError in _execute_with_custom_sender closes pooled entry & does not evict unrelated idle entries
+    pool3 = VerifiedConnectionPool(monotonic_fn=FakeClock(100.0))
+    proto_active = FakeSocketProtocol()
+    proto_idle = FakeSocketProtocol()
+    entry_active = PooledSocketEntry(
+        host="10.0.0.1", port=443, fingerprint=fp_good, protocol=proto_active, last_used_at=100.0
+    )
+    entry_idle = PooledSocketEntry(
+        host="10.0.0.1", port=443, fingerprint=fp_good, protocol=proto_idle, last_used_at=100.0
+    )
+    assert pool3.release_after_command(entry_active, "show-hosts") is True
+    assert pool3.release_after_command(entry_idle, "show-hosts") is True
+
+    async def _cancelling_sender(**_kw: Any) -> tuple[RawHttpResponse, None]:
+        raise asyncio.CancelledError
+
+    transport3 = ApiTransport(
+        settings=ArodonataSettings(tls_trust="pinned"),
+        trust_policy=policy,
+        connection_pool=pool3,
+        peer_cert_getter=lambda _h, _p: der_good,
+        request_sender=_cancelling_sender,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await transport3.execute("10.0.0.1", "show-hosts")
+    assert proto_active.closed is True
+    assert proto_idle.closed is False  # CancelledError only closes the active entry, not unrelated idle ones
+
+    # 4. ServerIdentityError on new connection evicts idle host entries while leaving leased ones untouched
+    pool4 = VerifiedConnectionPool(monotonic_fn=FakeClock(100.0))
+    leased_proto = FakeSocketProtocol()
+    leased_entry = PooledSocketEntry(
+        host="10.0.0.1",
+        port=443,
+        fingerprint=fp_good,
+        protocol=leased_proto,
+        last_used_at=100.0,
+        pool_scope="s:leased",
+    )
+    idle_sni_proto = FakeSocketProtocol()
+    idle_sni_entry = PooledSocketEntry(
+        host="10.0.0.1",
+        port=443,
+        fingerprint=fp_good,
+        protocol=idle_sni_proto,
+        last_used_at=100.0,
+        pool_scope="s:other",
+        tls_sni_host="alt.corp.local",
+    )
+    assert pool4.release_after_command(leased_entry, "show-hosts", session_scope="s:leased") is True
+    assert (
+        pool4.release_after_command(
+            idle_sni_entry, "show-hosts", session_scope="s:other", tls_sni_host="alt.corp.local"
+        )
+        is True
+    )
+    acquired_leased = pool4.acquire_for_command("10.0.0.1", 443, "show-hosts", session_scope="s:leased")
+    assert acquired_leased is leased_entry
+
+    transport4 = ApiTransport(
+        settings=ArodonataSettings(tls_trust="pinned"),
+        trust_policy=policy,
+        connection_pool=pool4,
+        peer_cert_getter=lambda _h, _p: der_bad,
+        request_sender=_cancelling_sender,
+    )
+    with pytest.raises(CertificateMismatchError):
+        await transport4.execute("10.0.0.1", "show-hosts")
+    assert idle_sni_proto.closed is True
+    assert leased_proto.closed is False
+
+    # 5. Response lacking streaming .content.read() closes response before raising ConfigurationError
+    closed_broken_resp = False
+
+    class _BrokenRespCtx:
+        status = 200
+        headers: dict[str, str] = {}
+        content_length = None
+        content = object()  # lacks .read()
+
+        def close(self) -> None:
+            nonlocal closed_broken_resp
+            closed_broken_resp = True
+
+        async def __aenter__(self) -> _BrokenRespCtx:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    fake_sess = MagicMock()
+    fake_sess.closed = False
+    fake_sess.post = MagicMock(return_value=_BrokenRespCtx())
+    transport5 = ApiTransport(settings=ArodonataSettings(tls_trust="pinned"), trust_policy=policy)
+    transport5._session = fake_sess
+    with pytest.raises(ConfigurationError, match="lacks a streaming content reader"):
+        await transport5.execute("10.0.0.1", "show-hosts")
+    assert closed_broken_resp is True

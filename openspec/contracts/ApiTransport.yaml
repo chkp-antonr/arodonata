@@ -1,0 +1,35 @@
+component: ApiTransport
+symbol: arodonata.adapters.checkpoint.transport.ApiTransport
+intent: Execute Check Point Management Web API HTTPS requests with pre-request TLS pinning, SNI-isolated keep-alive pooling, SSRF IP policy enforcement, and strict ADR-001 no-resend guarantees.
+adr: [ADR-001, ADR-005, ADR-006]
+boundaries:
+  forbidden_imports:
+    - arodonata.cpcrud
+    - arodonata.mcp
+    - arodonata.reports
+    - arodonata.adapters.storage
+    - sqlalchemy
+lifecycle:
+  states: [initialized, open, closed]
+  forbidden_transitions: []
+invariants:
+  - id: INV-TRANS-001
+    statement: Non-login requests are never resent by ApiTransport or AMgmtClient mutating callers after bytes leave the socket (including 5xx, read timeouts, connection resets, oversized bodies, 3xx redirects, and non-JSON 2xx responses).
+    check_kind: property
+  - id: INV-TRANS-002
+    statement: Every HTTP 3xx redirect (301/302/303/307/308) fails closed with RedirectRejected (retryable_readonly_read=False) without following Location or leaking X-chkp-sid.
+    check_kind: property
+  - id: INV-TRANS-003
+    statement: Active PeerAddressPolicy enforces pre-connect, pooled-reuse, and custom-sender peer checks, while VerifiedConnectionPool isolates keep-alive entries strictly by PoolKey(host, port, scope, tls_sni_host).
+    check_kind: property
+  - id: INV-TRANS-004
+    statement: asyncio.CancelledError, ServerIdentityError, malformed streams, and error/raw_text formatting leak zero sockets and zero known SIDs.
+    check_kind: property
+public_contracts:
+  - method: execute
+    forbids: [resending after request_sent=True, following 3xx redirects, silent success on non-empty non-JSON 2xx, leaking SIDs in errors or raw_text]
+    fail_mode: raise
+  - method: close
+    forbids: [leaving pooled sockets open after transport close]
+    fail_mode: best_effort
+assumptions: [EA-002, EA-T1, EA-T3]
