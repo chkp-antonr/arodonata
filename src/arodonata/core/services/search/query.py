@@ -17,6 +17,7 @@ from arodonata.core.models.common import (
     partition_entity_types,
 )
 from arodonata.core.models.objects import CPObject
+from arodonata.core.models.query import ObjectQuery, RawFilter, ServiceQuery, matches_raw_filter
 from arodonata.core.models.services import CPService
 from arodonata.core.services.object_service import ObjectService
 from arodonata.core.services.search.terms import (
@@ -154,6 +155,7 @@ def _apply_query_filters(
     port: str | None,
     protocol: str | None,
     tags: Sequence[str] | None,
+    raw_filters: Sequence[RawFilter] | None = None,
     parent_id: str | None,
     parent_asset_id: str | None,
 ) -> list[CPObject | CPService | Asset]:
@@ -258,6 +260,13 @@ def _apply_query_filters(
         tag_set = {t.lower() for t in tags}
         combined_items = [
             item for item in combined_items if any(t.lower() in tag_set for t in getattr(item, "tags", ()))
+        ]
+
+    if raw_filters:
+        combined_items = [
+            item
+            for item in combined_items
+            if all(matches_raw_filter(getattr(item, "raw_data", {}), rf) for rf in raw_filters)
         ]
 
     for attr_name, raw_filter in (("parent_id", parent_id), ("parent_asset_id", parent_asset_id)):
@@ -462,6 +471,7 @@ async def query_objects_impl(
     port: str | None = None,
     protocol: str | None = None,
     tags: Sequence[str] | None = None,
+    raw_filters: Sequence[RawFilter] | None = None,
     parent_id: str | None = None,
     parent_asset_id: str | None = None,
     include_global: bool = False,
@@ -570,15 +580,29 @@ async def query_objects_impl(
                 cache_ttl=cache_ttl,
             )
 
+    norm_raw_filters: tuple[RawFilter, ...] = (
+        tuple(ObjectQuery(raw_filters=raw_filters).raw_filters) if raw_filters is not None else ()
+    )
     combined_items: list[CPObject | CPService | Asset] = []
     if want_objects:
-        objs = await svc._cache.get_objects(
-            mgmt_name=mgmt_name,
-            domain_name=cache_domain_filter,
-            domains=cache_domains_filter,
-            types=part.object_types if part is not None else None,
-            limit=scan_cap + 1,
-        )
+        if norm_raw_filters:
+            obj_query = ObjectQuery(
+                mgmt_name=mgmt_name,
+                domain_name=cache_domain_filter,
+                domains=cache_domains_filter,
+                types=part.object_types if part is not None else None,
+                raw_filters=norm_raw_filters,
+                limit=scan_cap + 1,
+            )
+            objs = await svc._cache.get_objects(query=obj_query)
+        else:
+            objs = await svc._cache.get_objects(
+                mgmt_name=mgmt_name,
+                domain_name=cache_domain_filter,
+                domains=cache_domains_filter,
+                types=part.object_types if part is not None else None,
+                limit=scan_cap + 1,
+            )
         _enforce_scan_cap(objs, scan_cap, entity_label="objects")
         combined_items.extend(
             ObjectService.apply_context_overlay(
@@ -590,13 +614,24 @@ async def query_objects_impl(
             )
         )
     if want_services:
-        svcs = await svc._cache.get_services(
-            mgmt_name=mgmt_name,
-            domain_name=cache_domain_filter,
-            domains=cache_domains_filter,
-            types=part.service_types if part is not None else None,
-            limit=scan_cap + 1,
-        )
+        if norm_raw_filters:
+            svc_query = ServiceQuery(
+                mgmt_name=mgmt_name,
+                domain_name=cache_domain_filter,
+                domains=cache_domains_filter,
+                types=part.service_types if part is not None else None,
+                raw_filters=norm_raw_filters,
+                limit=scan_cap + 1,
+            )
+            svcs = await svc._cache.get_services(query=svc_query)
+        else:
+            svcs = await svc._cache.get_services(
+                mgmt_name=mgmt_name,
+                domain_name=cache_domain_filter,
+                domains=cache_domains_filter,
+                types=part.service_types if part is not None else None,
+                limit=scan_cap + 1,
+            )
         _enforce_scan_cap(svcs, scan_cap, entity_label="services")
         combined_items.extend(
             ServiceCacheService.apply_context_overlay(
@@ -637,6 +672,7 @@ async def query_objects_impl(
         port=port,
         protocol=protocol,
         tags=tags,
+        raw_filters=norm_raw_filters,
         parent_id=parent_id,
         parent_asset_id=parent_asset_id,
     )

@@ -14,6 +14,7 @@ from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import ApiCallResult, CacheMode, SyncScope
 from arodonata.core.models.domains import DomainInfo, RefreshOutcome, WarmupStatusEntry
 from arodonata.core.models.objects import CPObject, SearchResult
+from arodonata.core.models.query import ObjectQuery, RawFilter, ServiceQuery
 from arodonata.core.models.services import CPService
 from arodonata.core.telemetry import span_attrs, traced
 
@@ -371,6 +372,8 @@ class ClientInventoryMixin(ClientLifecycleMixin):
         include_global: bool = False,
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
+        query: ObjectQuery | None = None,
+        raw_filters: Sequence[RawFilter] | None = None,
     ) -> list[CPObject]:
         """Return cached network `CPObject` models across `types`, merging any active `WriteSession` overlay."""
         await self._ensure_initialized()
@@ -383,6 +386,8 @@ class ClientInventoryMixin(ClientLifecycleMixin):
             include_global=include_global,
             cache_mode=cache_mode,
             cache_ttl=cache_ttl,
+            query=query,
+            raw_filters=raw_filters,
         )
 
     @traced
@@ -397,6 +402,8 @@ class ClientInventoryMixin(ClientLifecycleMixin):
         include_global: bool = False,
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
+        query: ServiceQuery | None = None,
+        raw_filters: Sequence[RawFilter] | None = None,
     ) -> list[CPService]:
         """Return cached `CPService` models, merging any active `WriteSession` overlay."""
         await self._ensure_initialized()
@@ -409,6 +416,8 @@ class ClientInventoryMixin(ClientLifecycleMixin):
             include_global=include_global,
             cache_mode=cache_mode,
             cache_ttl=cache_ttl,
+            query=query,
+            raw_filters=raw_filters,
         )
 
     @traced
@@ -499,6 +508,7 @@ class ClientInventoryMixin(ClientLifecycleMixin):
         port: str | None = None,
         protocol: str | None = None,
         tags: Sequence[str] | None = None,
+        raw_filters: Sequence[RawFilter] | None = None,
         parent_id: str | None = None,
         parent_asset_id: str | None = None,
         include_global: bool = False,
@@ -526,6 +536,7 @@ class ClientInventoryMixin(ClientLifecycleMixin):
             port=port,
             protocol=protocol,
             tags=tags,
+            raw_filters=raw_filters,
             parent_id=parent_id,
             parent_asset_id=parent_asset_id,
             include_global=include_global,

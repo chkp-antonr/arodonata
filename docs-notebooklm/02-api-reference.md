@@ -5,8 +5,8 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 ## Package Map
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
-- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 75 module(s)
-- **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 31 module(s)
+- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 76 module(s)
+- **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 32 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 8 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 24 module(s)
 - **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 13 module(s)
@@ -1623,6 +1623,115 @@ query: str
 matches: list[CPObject] = Field(default_factory=list)
 memberships: dict[str, list[GroupMembershipNode]] = Field(default_factory=dict)
 ```
+### `arodonata/core/models/query.py`
+
+Typed cache query models (`RawFilter`, `CacheQueryBase`, `ObjectQuery`, `ServiceQuery`) and pure-Python evaluators.
+
+#### Module-Level Functions
+
+##### `def matches_raw_filter(raw_data: Mapping[str, Any], rf: RawFilter) -> bool`
+
+Evaluate a single `RawFilter` against a Check Point `raw_data` dictionary.
+
+##### `def matches_name_pattern(name: str, pattern: str) -> bool`
+
+Match `name` case-insensitively against `pattern` (substring or `*`/`?` glob).
+
+##### `def matches_object_query(obj: CPObject, query: ObjectQuery) -> bool`
+
+Return `True` if `obj` satisfies every predicate in `query`.
+
+##### `def matches_service_query(svc: CPService, query: ServiceQuery) -> bool`
+
+Return `True` if `svc` satisfies every predicate in `query`.
+
+##### `def effective_order_by(order_by: Sequence[str]) -> tuple[tuple[str, bool], ...]`
+
+Parse `order_by` into `(column_name, is_desc)` pairs with deterministic `uid` tie-breaker.
+
+##### `def sort_entities_by_order(items: Sequence[TEntity], order_by: Sequence[str]) -> list[TEntity]`
+
+Sort `items` deterministically by `order_by` (matching SQL `ORDER BY` with `uid` tie-breaker).
+
+#### class `RawFilter(BaseModel)`
+
+Typed, SQL-injection-safe predicate against Check Point `raw_data` JSON attributes.
+
+##### Fields / Class Variables
+
+```python
+path: str
+op: RawFilterOp
+value: Any = None
+```
+##### Methods
+
+###### `def __init__(self, **data: Any) -> None`
+
+_No docstring._
+
+###### `def model_validate(cls, obj: Any, *, strict: bool | None = None, extra: Literal['allow', 'ignore', 'forbid'] | None = None, from_attributes: bool | None = None, context: Any | None = None, by_alias: bool | None = None, by_name: bool | None = None) -> RawFilter`
+
+```python
+@classmethod
+```
+_No docstring._
+
+###### `def segments(self) -> tuple[str, ...]`
+
+```python
+@property
+```
+Return validated dot-split path segments.
+
+#### class `CacheQueryBase(BaseModel)`
+
+Shared frozen cache query predicates for network objects and services.
+
+##### Fields / Class Variables
+
+```python
+mgmt_name: str | None = None
+domain_name: str | None = None
+domains: Sequence[str] | None = None
+types: Sequence[str] | None = None
+names: Sequence[str] | None = None
+uids: Sequence[str] | None = None
+tags: Sequence[str] | None = None
+name_pattern: str | None = None
+exclude_global: bool = False
+raw_filters: Sequence[RawFilter] = Field(default=())
+limit: int | None = None
+offset: int = 0
+order_by: Sequence[str] = Field(default=('name', 'uid'))
+```
+##### Methods
+
+###### `def __init__(self, **data: Any) -> None`
+
+_No docstring._
+
+###### `def model_validate(cls, obj: Any, *, strict: bool | None = None, extra: Literal['allow', 'ignore', 'forbid'] | None = None, from_attributes: bool | None = None, context: Any | None = None, by_alias: bool | None = None, by_name: bool | None = None) -> Any`
+
+```python
+@classmethod
+```
+_No docstring._
+
+#### class `ObjectQuery(CacheQueryBase)`
+
+Typed cache read query for `arodonata_objects` (`CPObject`).
+
+#### class `ServiceQuery(CacheQueryBase)`
+
+Typed cache read query for `arodonata_services` (`CPService`).
+
+##### Fields / Class Variables
+
+```python
+port: str | None = None
+protocol: str | None = None
+```
 ### `arodonata/core/models/rulebase.py`
 
 Rulebase snapshot domain models for packages, layers, sections, and rules.
@@ -2685,7 +2794,7 @@ Protocol for persistent network object cache operations.
 
 ##### Methods
 
-###### `async def get_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, exclude_global: bool = False, limit: int | None = None) -> list[CPObject]`
+###### `async def get_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, exclude_global: bool = False, limit: int | None = None, query: ObjectQuery | None = None) -> list[CPObject]`
 
 Query cached network objects from `arodonata_objects`.
 
@@ -2726,7 +2835,7 @@ Protocol for persistent service object cache operations.
 
 ##### Methods
 
-###### `async def get_services(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, exclude_global: bool = False, limit: int | None = None) -> list[CPService]`
+###### `async def get_services(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, exclude_global: bool = False, limit: int | None = None, query: ServiceQuery | None = None) -> list[CPService]`
 
 Query cached service objects from `arodonata_services`.
 
@@ -3711,7 +3820,7 @@ Stream `SyncProgressEvent` items while refreshing network objects across domains
 ```
 Refresh network objects across domains and return `RefreshOutcome`.
 
-###### `async def get_objects(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None, limit: int | None = None) -> list[CPObject]`
+###### `async def get_objects(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None, limit: int | None = None, query: ObjectQuery | None = None, raw_filters: Sequence[RawFilter] | None = None) -> list[CPObject]`
 
 ```python
 @traced
@@ -3860,7 +3969,7 @@ Normalize `types` filters and compute `(requested_types, want_objects, want_serv
 
 Return progressive-disclosure schema and summary counts for cached objects, services, and assets.
 
-##### `async def query_objects_impl(svc: Any, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, scope_origin: Literal['all', 'local', 'global'] = 'all', name_pattern: str | None = None, ip_subnet: str | None = None, port: str | None = None, protocol: str | None = None, tags: Sequence[str] | None = None, parent_id: str | None = None, parent_asset_id: str | None = None, include_global: bool = False, group_by: Sequence[str] | None = None, aggregate: Literal['count', 'list', 'describe'] = 'list', limit: int = 100, offset: int = 0, cache_mode: CacheMode = 'cache', cache_ttl: float | None = None) -> dict[str, Any]`
+##### `async def query_objects_impl(svc: Any, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, scope_origin: Literal['all', 'local', 'global'] = 'all', name_pattern: str | None = None, ip_subnet: str | None = None, port: str | None = None, protocol: str | None = None, tags: Sequence[str] | None = None, raw_filters: Sequence[RawFilter] | None = None, parent_id: str | None = None, parent_asset_id: str | None = None, include_global: bool = False, group_by: Sequence[str] | None = None, aggregate: Literal['count', 'list', 'describe'] = 'list', limit: int = 100, offset: int = 0, cache_mode: CacheMode = 'cache', cache_ttl: float | None = None) -> dict[str, Any]`
 
 Execute structured cross-domain filtering, grouping, counting, or schema description.
 
@@ -3939,7 +4048,7 @@ Find a single `CPObject`, `CPService`, or `Asset` by exact `uid`, `name`, or com
 ```
 Return progressive-disclosure schema and summary counts for cached objects, services, and assets.
 
-###### `async def query_objects(self, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, scope_origin: Literal['all', 'local', 'global'] = 'all', name_pattern: str | None = None, ip_subnet: str | None = None, port: str | None = None, protocol: str | None = None, tags: Sequence[str] | None = None, parent_id: str | None = None, parent_asset_id: str | None = None, include_global: bool = False, group_by: Sequence[str] | None = None, aggregate: Literal['count', 'list', 'describe'] = 'list', limit: int = 100, offset: int = 0, cache_mode: CacheMode = 'cache', cache_ttl: float | None = None) -> dict[str, Any]`
+###### `async def query_objects(self, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, scope_origin: Literal['all', 'local', 'global'] = 'all', name_pattern: str | None = None, ip_subnet: str | None = None, port: str | None = None, protocol: str | None = None, tags: Sequence[str] | None = None, raw_filters: Sequence[RawFilter] | None = None, parent_id: str | None = None, parent_asset_id: str | None = None, include_global: bool = False, group_by: Sequence[str] | None = None, aggregate: Literal['count', 'list', 'describe'] = 'list', limit: int = 100, offset: int = 0, cache_mode: CacheMode = 'cache', cache_ttl: float | None = None) -> dict[str, Any]`
 
 ```python
 @traced(module=_SEARCH_TRACE_MODULE)
@@ -4037,7 +4146,7 @@ Stream `SyncProgressEvent` items while refreshing service objects across domains
 ```
 Refresh service objects across domains and return `RefreshOutcome`.
 
-###### `async def get_services(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None, limit: int | None = None) -> list[CPService]`
+###### `async def get_services(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None, limit: int | None = None, query: ServiceQuery | None = None, raw_filters: Sequence[RawFilter] | None = None) -> list[CPService]`
 
 ```python
 @traced
@@ -6131,7 +6240,7 @@ Implements `ObjectCachePort`, `ServiceCachePort`, and `AssetCachePort` over SQL 
 
 ##### Methods
 
-###### `async def get_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, exclude_global: bool = False, limit: int | None = None) -> list[CPObject]`
+###### `async def get_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, exclude_global: bool = False, limit: int | None = None, query: ObjectQuery | None = None) -> list[CPObject]`
 
 ```python
 @traced
@@ -6187,7 +6296,7 @@ Delete `CPObject` rows matching `uids` in `(mgmt_name, domain_name)`.
 ```
 Atomically delete `deleted_uids`, upsert `objects`, and update `sync_states` in one transaction.
 
-###### `async def get_services(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, exclude_global: bool = False, limit: int | None = None) -> list[CPService]`
+###### `async def get_services(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, exclude_global: bool = False, limit: int | None = None, query: ServiceQuery | None = None) -> list[CPService]`
 
 ```python
 @traced
@@ -6267,6 +6376,45 @@ Record <-> domain model and row-dict converters for control, inventory, and topo
 
 _No public classes or functions in this module._
 
+### `arodonata/adapters/storage/cache/query_compiler.py`
+
+Dialect-aware SQLAlchemy query compiler for `ObjectQuery`, `ServiceQuery`, and `RawFilter`.
+
+Isolated strictly inside `adapters/storage` so `arodonata.core` and downstream callers
+never import SQLAlchemy or depend on SQLite/PostgreSQL JSON dialects.
+
+#### Module-Level Functions
+
+##### `def escape_like_literal(text: str) -> str`
+
+Escape SQL `LIKE` special characters (`\`, `%`, `_`) using `\` as escape character.
+
+##### `def name_pattern_to_like(pattern: str) -> str`
+
+Translate a case-insensitive substring or `*`/`?` glob pattern into an escaped SQL `LIKE` pattern.
+
+##### `def compile_object_query(query: ObjectQuery, *, dialect_name: str = 'sqlite') -> CompiledCacheQuery`
+
+Compile an `ObjectQuery` into a dialect-aware SQLAlchemy `Select` over `CPObjectRecord`.
+
+##### `def compile_service_query(query: ServiceQuery, *, dialect_name: str = 'sqlite') -> CompiledCacheQuery`
+
+Compile a `ServiceQuery` into a dialect-aware SQLAlchemy `Select` over `CPServiceRecord`.
+
+#### class `CompiledCacheQuery`
+
+```python
+@dataclass(frozen=True)
+```
+Result of compiling a typed cache query for a target SQL dialect.
+
+##### Fields / Class Variables
+
+```python
+stmt: Select[Any]
+needs_post_filter: bool
+short_circuit_empty: bool
+```
 ### `arodonata/adapters/storage/cache/rulebase.py`
 
 Rulebase snapshot, package catalog, and layer replacement/hydration for `SqlCacheAdapter`.
@@ -9904,14 +10052,14 @@ Return cached `dns-domain` `CPObject` models, merging any active `WriteSession` 
 ```
 Return cached `group` `CPObject` models, merging any active `WriteSession` overlay.
 
-###### `async def get_objects(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[CPObject]`
+###### `async def get_objects(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None, query: ObjectQuery | None = None, raw_filters: Sequence[RawFilter] | None = None) -> list[CPObject]`
 
 ```python
 @traced
 ```
 Return cached network `CPObject` models across `types`, merging any active `WriteSession` overlay.
 
-###### `async def get_services(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[CPService]`
+###### `async def get_services(self, mgmt_name: str | None = None, domain: str | None = None, *, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, include_global: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None, query: ServiceQuery | None = None, raw_filters: Sequence[RawFilter] | None = None) -> list[CPService]`
 
 ```python
 @traced
@@ -9939,7 +10087,7 @@ Search cached objects across comma-separated terms and resolve parent groups up 
 ```
 Return progressive-disclosure schema and summary counts for cached objects and services.
 
-###### `async def query_objects(self, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, scope_origin: Literal['all', 'local', 'global'] = 'all', name_pattern: str | None = None, ip_subnet: str | None = None, port: str | None = None, protocol: str | None = None, tags: Sequence[str] | None = None, parent_id: str | None = None, parent_asset_id: str | None = None, include_global: bool = False, group_by: Sequence[str] | None = None, aggregate: Literal['count', 'list', 'describe'] = 'list', limit: int = 100, offset: int = 0, cache_mode: CacheMode = 'cache', cache_ttl: float | None = None) -> dict[str, Any]`
+###### `async def query_objects(self, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, scope_origin: Literal['all', 'local', 'global'] = 'all', name_pattern: str | None = None, ip_subnet: str | None = None, port: str | None = None, protocol: str | None = None, tags: Sequence[str] | None = None, raw_filters: Sequence[RawFilter] | None = None, parent_id: str | None = None, parent_asset_id: str | None = None, include_global: bool = False, group_by: Sequence[str] | None = None, aggregate: Literal['count', 'list', 'describe'] = 'list', limit: int = 100, offset: int = 0, cache_mode: CacheMode = 'cache', cache_ttl: float | None = None) -> dict[str, Any]`
 
 ```python
 @traced

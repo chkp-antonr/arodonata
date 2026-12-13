@@ -18,11 +18,19 @@ from arodonata.adapters.storage.cache.mappers import (
     _record_to_cp_object,
     _record_to_cp_service,
 )
+from arodonata.adapters.storage.cache.query_compiler import compile_object_query, compile_service_query
 from arodonata.adapters.storage.tables import AssetRecord, CPObjectRecord, CPServiceRecord
+from arodonata.core.errors import ValidationError
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import expand_asset_types
 from arodonata.core.models.domains import DomainSyncState
 from arodonata.core.models.objects import CPObject
+from arodonata.core.models.query import (
+    ObjectQuery,
+    ServiceQuery,
+    matches_object_query,
+    matches_service_query,
+)
 from arodonata.core.models.services import CPService
 from arodonata.core.telemetry import span_attrs, traced
 
@@ -43,6 +51,82 @@ _VSX_LINK_UPDATE_COLUMNS: frozenset[str] = frozenset(
 class InventoryCacheMixin(SqlCacheBase):
     """Implements `ObjectCachePort`, `ServiceCachePort`, and `AssetCachePort` over SQL storage."""
 
+    @staticmethod
+    def _resolve_object_query(
+        *,
+        query: ObjectQuery | None,
+        mgmt_name: str | None,
+        domain_name: str | None,
+        domains: Sequence[str] | None,
+        types: Sequence[str] | None,
+        names: Sequence[str] | None,
+        uids: Sequence[str] | None,
+        exclude_global: bool,
+        limit: int | None,
+    ) -> ObjectQuery:
+        if query is not None:
+            if (
+                mgmt_name is not None
+                or domain_name is not None
+                or domains is not None
+                or types is not None
+                or names is not None
+                or uids is not None
+                or exclude_global
+                or limit is not None
+            ):
+                raise ValidationError("Cannot pass 'query' together with flat filter arguments on get_objects()")
+            return query
+        eff_limit = max(0, int(limit)) if limit is not None else None
+        return ObjectQuery(
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            domains=domains,
+            types=types,
+            names=names,
+            uids=uids,
+            exclude_global=exclude_global,
+            limit=eff_limit,
+        )
+
+    @staticmethod
+    def _resolve_service_query(
+        *,
+        query: ServiceQuery | None,
+        mgmt_name: str | None,
+        domain_name: str | None,
+        domains: Sequence[str] | None,
+        types: Sequence[str] | None,
+        names: Sequence[str] | None,
+        uids: Sequence[str] | None,
+        exclude_global: bool,
+        limit: int | None,
+    ) -> ServiceQuery:
+        if query is not None:
+            if (
+                mgmt_name is not None
+                or domain_name is not None
+                or domains is not None
+                or types is not None
+                or names is not None
+                or uids is not None
+                or exclude_global
+                or limit is not None
+            ):
+                raise ValidationError("Cannot pass 'query' together with flat filter arguments on get_services()")
+            return query
+        eff_limit = max(0, int(limit)) if limit is not None else None
+        return ServiceQuery(
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            domains=domains,
+            types=types,
+            names=names,
+            uids=uids,
+            exclude_global=exclude_global,
+            limit=eff_limit,
+        )
+
     @traced
     async def get_objects(
         self,
@@ -55,38 +139,37 @@ class InventoryCacheMixin(SqlCacheBase):
         uids: Sequence[str] | None = None,
         exclude_global: bool = False,
         limit: int | None = None,
+        query: ObjectQuery | None = None,
     ) -> list[CPObject]:
         """Query cached network objects from `arodonata_objects`."""
-        span_attrs(mgmt_name=mgmt_name, domain=domain_name, types=list(types) if types else None)
+        resolved = self._resolve_object_query(
+            query=query,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            domains=domains,
+            types=types,
+            names=names,
+            uids=uids,
+            exclude_global=exclude_global,
+            limit=limit,
+        )
+        span_attrs(
+            mgmt_name=resolved.mgmt_name,
+            domain=resolved.domain_name,
+            types=list(resolved.types) if resolved.types else None,
+        )
+        dialect_name = self._db.engine.dialect.name
+        compiled = compile_object_query(resolved, dialect_name=dialect_name)
+        if compiled.short_circuit_empty:
+            return []
         async with self._db.session() as session:
-            stmt = select(CPObjectRecord)
-            if mgmt_name is not None:
-                stmt = stmt.where(CPObjectRecord.mgmt_name == mgmt_name)  # type: ignore[arg-type]
-            if domain_name is not None:
-                stmt = stmt.where(CPObjectRecord.domain_name == domain_name)  # type: ignore[arg-type]
-            elif exclude_global:
-                stmt = stmt.where(CPObjectRecord.domain_name != "Global")  # type: ignore[arg-type]
-            if domains is not None:
-                if not domains:
-                    return []
-                stmt = stmt.where(CPObjectRecord.domain_name.in_(list(domains)))  # type: ignore[attr-defined]
-            if types is not None:
-                if not types:
-                    return []
-                stmt = stmt.where(CPObjectRecord.type.in_(list(types)))  # type: ignore[attr-defined]
-            if names is not None:
-                if not names:
-                    return []
-                stmt = stmt.where(CPObjectRecord.name.in_(list(names)))  # type: ignore[attr-defined]
-            if uids is not None:
-                if not uids:
-                    return []
-                stmt = stmt.where(CPObjectRecord.uid.in_(list(uids)))  # type: ignore[attr-defined]
-            stmt = stmt.order_by(CPObjectRecord.name, CPObjectRecord.uid)
-            if limit is not None:
-                stmt = stmt.limit(max(0, int(limit)))
-            rows = (await session.execute(stmt)).scalars().all()
-            return [_record_to_cp_object(r) for r in rows]
+            rows = (await session.execute(compiled.stmt)).scalars().all()
+            items = [_record_to_cp_object(r) for r in rows]
+        if compiled.needs_post_filter:
+            items = [obj for obj in items if matches_object_query(obj, resolved)]
+            end = (resolved.offset + resolved.limit) if resolved.limit is not None else None
+            items = items[resolved.offset : end]
+        return items
 
     @traced
     async def has_cached_objects(
@@ -270,38 +353,37 @@ class InventoryCacheMixin(SqlCacheBase):
         uids: Sequence[str] | None = None,
         exclude_global: bool = False,
         limit: int | None = None,
+        query: ServiceQuery | None = None,
     ) -> list[CPService]:
         """Query cached service objects from `arodonata_services`."""
-        span_attrs(mgmt_name=mgmt_name, domain=domain_name, types=list(types) if types else None)
+        resolved = self._resolve_service_query(
+            query=query,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            domains=domains,
+            types=types,
+            names=names,
+            uids=uids,
+            exclude_global=exclude_global,
+            limit=limit,
+        )
+        span_attrs(
+            mgmt_name=resolved.mgmt_name,
+            domain=resolved.domain_name,
+            types=list(resolved.types) if resolved.types else None,
+        )
+        dialect_name = self._db.engine.dialect.name
+        compiled = compile_service_query(resolved, dialect_name=dialect_name)
+        if compiled.short_circuit_empty:
+            return []
         async with self._db.session() as session:
-            stmt = select(CPServiceRecord)
-            if mgmt_name is not None:
-                stmt = stmt.where(CPServiceRecord.mgmt_name == mgmt_name)  # type: ignore[arg-type]
-            if domain_name is not None:
-                stmt = stmt.where(CPServiceRecord.domain_name == domain_name)  # type: ignore[arg-type]
-            elif exclude_global:
-                stmt = stmt.where(CPServiceRecord.domain_name != "Global")  # type: ignore[arg-type]
-            if domains is not None:
-                if not domains:
-                    return []
-                stmt = stmt.where(CPServiceRecord.domain_name.in_(list(domains)))  # type: ignore[attr-defined]
-            if types is not None:
-                if not types:
-                    return []
-                stmt = stmt.where(CPServiceRecord.type.in_(list(types)))  # type: ignore[attr-defined]
-            if names is not None:
-                if not names:
-                    return []
-                stmt = stmt.where(CPServiceRecord.name.in_(list(names)))  # type: ignore[attr-defined]
-            if uids is not None:
-                if not uids:
-                    return []
-                stmt = stmt.where(CPServiceRecord.uid.in_(list(uids)))  # type: ignore[attr-defined]
-            stmt = stmt.order_by(CPServiceRecord.name, CPServiceRecord.uid)
-            if limit is not None:
-                stmt = stmt.limit(max(0, int(limit)))
-            rows = (await session.execute(stmt)).scalars().all()
-            return [_record_to_cp_service(r) for r in rows]
+            rows = (await session.execute(compiled.stmt)).scalars().all()
+            items = [_record_to_cp_service(r) for r in rows]
+        if compiled.needs_post_filter:
+            items = [svc for svc in items if matches_service_query(svc, resolved)]
+            end = (resolved.offset + resolved.limit) if resolved.limit is not None else None
+            items = items[resolved.offset : end]
+        return items
 
     @traced
     async def get_service_by_uid(
