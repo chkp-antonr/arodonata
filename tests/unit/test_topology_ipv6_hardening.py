@@ -33,7 +33,6 @@ from arodonata import (
 )
 from arodonata.core.config import TopologyConfidenceWeights
 from arodonata.core.events import DomainSyncFailedEvent, SyncCompletedEvent
-from arodonata.core.models.common import ApiCallResult, ApiQueryResult
 from arodonata.core.models.topology import (
     AnnotationDisposition,
     AntiSpoofingMode,
@@ -668,48 +667,31 @@ def test_ea_027_cli_ipv6_default_routes_per_af_quotas_and_metadata() -> None:
 @pytest.mark.spec("SCN-TOPO-039-3")
 async def test_per_af_reconciliation_and_full_refresh_collect_routes_failure_propagation() -> None:
     """SCN-TOPO-039-3: Per-AF reconciler avoids false IPv6 stale alerts on IPv4-only routes and full refresh surfaces failed_gateways > 0."""
-
-    class _StubApi(FileReplayApiMock):
-        async def api_call(
-            self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kwargs: Any
-        ) -> ApiCallResult:
-            if command == "show-domains":
-                return ApiCallResult(success=True, status_code=200, data={"objects": [{"uid": "d1", "name": "Corp"}]})
-            if command == "show-session":
-                return ApiCallResult(success=True, status_code=200, data={"changes": 0})
-            return await super().api_call(mgmt_name, command, payload, **kwargs)
-
-        async def api_query(self, mgmt_name: str, command: str, **kwargs: Any) -> ApiQueryResult:
-            if command == "show-domains":
-                return ApiQueryResult(success=True, objects=[{"uid": "d1", "name": "Corp"}])
-            if command == "show-gateways-and-servers":
-                return ApiQueryResult(
-                    success=True,
-                    objects=[
-                        {
-                            "uid": "gw-1",
-                            "name": "gw-1",
-                            "type": "simple-gateway",
-                            "ipv4-address": "10.1.0.1",
-                            "policy": {"access-policy-installed": True},
-                            "interfaces": [
-                                {
-                                    "name": "eth1",
-                                    "ipv4-address": "10.1.0.1",
-                                    "ipv4-mask-length": 24,
-                                    "ipv6-address": "2001:db8:1::1",
-                                    "ipv6-mask-length": 64,
-                                    "topology": {
-                                        "ip-address-behind-this-interface": "network defined by the interface ip and net mask"
-                                    },
-                                }
-                            ],
-                        }
-                    ],
-                )
-            if command in ("show-objects", "show-packages"):
-                return ApiQueryResult(success=True, objects=[])
-            return await super().api_query(mgmt_name, command, **kwargs)
+    gw_raw: dict[str, Any] = {
+        "uid": "gw-1",
+        "name": "gw-1",
+        "type": "simple-gateway",
+        "ipv4-address": "10.1.0.1",
+        "policy": {"access-policy-installed": True},
+        "interfaces": [
+            {
+                "name": "eth1",
+                "ipv4-address": "10.1.0.1",
+                "ipv4-mask-length": 24,
+                "ipv6-address": "2001:db8:1::1",
+                "ipv6-mask-length": 64,
+                "topology": {"ip-address-behind-this-interface": "network defined by the interface ip and net mask"},
+            }
+        ],
+    }
+    api_mock = FileReplayApiMock()
+    api_mock.register_command_override(
+        "show-domains", lambda _ctx: {"objects": [{"uid": "d1", "name": "Corp"}], "total": 1}
+    )
+    api_mock.register_command_override("show-session", lambda _ctx: {"changes": 0})
+    api_mock.register_command_override("show-gateways-and-servers", lambda _ctx: {"objects": [gw_raw], "total": 1})
+    api_mock.register_command_override("show-objects", lambda _ctx: {"objects": [], "total": 0})
+    api_mock.register_command_override("show-packages", lambda _ctx: {"objects": [], "total": 0})
 
     settings = ArodonataSettings(
         mgmt_names=["mds1"],
@@ -718,7 +700,7 @@ async def test_per_af_reconciliation_and_full_refresh_collect_routes_failure_pro
         tls_trust="lab-memory",
         database_url="sqlite+aiosqlite:///:memory:",
     )
-    async with ArodonataClient(settings=settings, api=_StubApi()) as client:
+    async with ArodonataClient(settings=settings, api=api_mock) as client:
         gw = Asset(
             id="mds1:Corp:gw-1",
             mgmt_name="mds1",
