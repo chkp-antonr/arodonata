@@ -425,8 +425,12 @@ async def test_arodonata_assets_table_name_and_naive_utc_columns() -> None:
     assert "arodonata_gateway_topology" in ARODONATA_TABLE_NAMES
     assert "arodonata_topology_annotations" in ARODONATA_TABLE_NAMES
     assert "arodonata_topology_network_exclusions" in ARODONATA_TABLE_NAMES
+    assert "arodonata_shared_objects" in ARODONATA_TABLE_NAMES
+    assert "arodonata_object_refs" in ARODONATA_TABLE_NAMES
+    assert "arodonata_shared_services" in ARODONATA_TABLE_NAMES
+    assert "arodonata_service_refs" in ARODONATA_TABLE_NAMES
     assert "assets" not in ARODONATA_TABLE_NAMES
-    assert len(ARODONATA_TABLE_NAMES) == 18
+    assert len(ARODONATA_TABLE_NAMES) == 22
 
     for table_name in ARODONATA_TABLE_NAMES:
         assert table_name.startswith("arodonata_"), f"Table {table_name!r} must start with 'arodonata_'"
@@ -1681,3 +1685,347 @@ async def test_external_sqlite_listener_detach_and_cpobject_round_trip(tmp_path:
         assert event.contains(engine.sync_engine, "connect", _sibling_listener) is True
     finally:
         await engine.dispose()
+
+
+def test_shared_routing_predicate_and_row_dict_parity() -> None:
+    """Verify `is_shared_object`, `is_shared_service`, and `is_shared_row_dict` agree across all D2 cases."""
+    from arodonata.adapters.storage.cache.mappers import (
+        _cp_object_to_ref_row,
+        _cp_object_to_row,
+        _cp_object_to_shared_row,
+        _cp_service_to_ref_row,
+        _cp_service_to_row,
+        _cp_service_to_shared_row,
+        _shared_and_ref_to_cp_object,
+        _shared_and_ref_to_cp_service,
+        is_shared_object,
+        is_shared_row_dict,
+        is_shared_service,
+    )
+    from arodonata.adapters.storage.tables import (
+        ObjectRefRecord,
+        ServiceRefRecord,
+        SharedObjectRecord,
+        SharedServiceRecord,
+    )
+    from arodonata.core.models.objects import CPObject
+    from arodonata.core.models.services import CPService
+
+    cases = [
+        # (domain_name, original_domain, raw_data, expected_shared)
+        ("Global", "Global", {"domain": {"domain-type": "global domain", "name": "Global"}}, True),
+        ("Global", None, {}, True),
+        ("Domain4", "Global", {"domain": {"domain-type": "global domain", "name": "Global"}}, True),
+        ("Domain4", "  Global  ", {}, True),
+        ("Domain4", "Check Point Data", {"domain": {"domain-type": "data domain", "name": "Check Point Data"}}, True),
+        ("Domain4", "Domain4", {"domain": {"domain-type": "data domain", "name": "IPS Data"}}, True),
+        ("General", None, {"domain": {"domain-type": "data domain", "name": "Check Point Data"}}, True),
+        ("Domain4", "   ", {}, False),
+        ("Domain4", "Domain4", {"domain": {"domain-type": "domain", "name": "Domain4"}}, False),
+        ("Local", None, {}, False),  # Standalone SMS / local domainless object
+    ]
+
+    for idx, (dom, orig, raw, expected) in enumerate(cases):
+        obj = CPObject(
+            uid=f"u-obj-{idx}",
+            name=f"obj_{idx}",
+            type="host" if idx != 5 else "network",
+            mgmt_name="mds1",
+            domain_name=dom,
+            original_domain=orig,
+            ipv4_address="10.0.0.1" if idx % 2 == 0 else None,
+            raw_data=dict(raw),
+        )
+        assert is_shared_object(obj) is expected
+        obj_row = _cp_object_to_row(obj)
+        assert is_shared_row_dict(obj_row) is expected
+        if expected:
+            s_row = _cp_object_to_shared_row(obj)
+            r_row = _cp_object_to_ref_row(obj)
+            assert s_row["source_authority"] == ("global_authoritative" if dom == "Global" else "cma_inferred")
+            hydrated = _shared_and_ref_to_cp_object(ObjectRefRecord(**r_row), SharedObjectRecord(**s_row))
+            assert hydrated.id == obj.id
+            assert hydrated.object_id == f"mds1:{dom}:{obj.name}"
+            assert hydrated.domain_name == dom
+            assert hydrated.original_domain == (orig or dom)
+
+        svc = CPService(
+            uid=f"u-svc-{idx}",
+            name=f"svc_{idx}",
+            type="service-tcp",
+            mgmt_name="mds1",
+            domain_name=dom,
+            original_domain=orig,
+            port="443",
+            protocol="tcp",
+            raw_data=dict(raw),
+        )
+        assert is_shared_service(svc) is expected
+        svc_row = _cp_service_to_row(svc)
+        assert is_shared_row_dict(svc_row) is expected
+        if expected:
+            s_srow = _cp_service_to_shared_row(svc)
+            r_srow = _cp_service_to_ref_row(svc)
+            hydrated_svc = _shared_and_ref_to_cp_service(ServiceRefRecord(**r_srow), SharedServiceRecord(**s_srow))
+            assert hydrated_svc.id == svc.id
+            assert hydrated_svc.service_id == f"mds1:{dom}:{svc.name}"
+            assert hydrated_svc.domain_name == dom
+
+
+@pytest.mark.spec("SCN-CACHE-038-3")
+async def test_legacy_sqlite_upgrade_migrates_shared_objects_and_services_preserving_sync_state(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Upgrading a pre-populated legacy SQLite DB moves shared rows in batches without dropping tables or resetting sync state."""
+    from datetime import datetime
+
+    from sqlalchemy import MetaData, insert
+    from sqlalchemy import select as sa_select
+
+    from arodonata.adapters.storage.tables import (
+        CPObjectRecord,
+        CPServiceRecord,
+        DomainSyncStateRecord,
+        ObjectRefRecord,
+        SchemaVersionRecord,
+        ServiceRefRecord,
+        SharedObjectRecord,
+        SharedServiceRecord,
+    )
+
+    db_file = tmp_path / "legacy_v18_shared.sqlite"
+    url = f"sqlite+aiosqlite:///{db_file}"
+
+    # 1. Build a legacy 18-table Metadata (before adding the 4 Wave 4B tables)
+    legacy_table_names = frozenset(
+        name
+        for name in ARODONATA_TABLE_NAMES
+        if name
+        not in {
+            "arodonata_shared_objects",
+            "arodonata_object_refs",
+            "arodonata_shared_services",
+            "arodonata_service_refs",
+        }
+    )
+    legacy_meta = MetaData()
+    for tname in sorted(legacy_table_names):
+        from sqlmodel import SQLModel as _SM
+
+        _SM.metadata.tables[tname].to_metadata(legacy_meta)
+    legacy_hash = compute_schema_hash(legacy_meta)
+
+    legacy_db = DatabaseManager(engine=url, metadata=legacy_meta)
+    try:
+        async with legacy_db.engine.begin() as conn:
+            await conn.run_sync(legacy_meta.create_all)
+            await conn.execute(
+                insert(legacy_meta.tables[SchemaVersionRecord.__tablename__]).values(
+                    schema_hash=legacy_hash,
+                    applied_at=datetime(2026, 1, 1, 0, 0, 0),
+                )
+            )
+            await conn.execute(
+                insert(legacy_meta.tables[DomainSyncStateRecord.__tablename__]).values(
+                    [
+                        {
+                            "id": "mds1:Domain4:objects:*",
+                            "mgmt_name": "mds1",
+                            "domain_name": "Domain4",
+                            "scope": "objects",
+                            "item_type": "*",
+                            "status": "ok",
+                            "object_count": 4,
+                        },
+                        {
+                            "id": "mds1:Global:objects:*",
+                            "mgmt_name": "mds1",
+                            "domain_name": "Global",
+                            "scope": "objects",
+                            "item_type": "*",
+                            "status": "ok",
+                            "object_count": 1,
+                        },
+                    ]
+                )
+            )
+
+            t_old = datetime(2026, 1, 1, 10, 0, 0)
+            t_mid = datetime(2026, 1, 2, 10, 0, 0)
+            t_new = datetime(2026, 1, 3, 10, 0, 0)
+
+            from arodonata.adapters.storage.cache.mappers import _cp_object_to_row, _cp_service_to_row
+            from arodonata.core.models.objects import CPObject
+            from arodonata.core.models.services import CPService
+
+            row_glb = _cp_object_to_row(
+                CPObject(
+                    uid="u-glb-1",
+                    name="glb-host-authoritative",
+                    type="host",
+                    mgmt_name="mds1",
+                    domain_name="Global",
+                    original_domain="Global",
+                    ipv4_address="10.0.0.10",
+                    comments="authoritative",
+                    tags=["Prod"],
+                    raw_data={"domain": {"domain-type": "global domain", "name": "Global"}},
+                    updated_at=t_old,
+                )
+            )
+            row_glb_cma = _cp_object_to_row(
+                CPObject(
+                    uid="u-glb-1",
+                    name="glb-host-stale",
+                    type="host",
+                    mgmt_name="mds1",
+                    domain_name="Domain4",
+                    original_domain="Global",
+                    ipv4_address="10.0.0.99",
+                    comments="cma-copy",
+                    tags=["Prod"],
+                    raw_data={"domain": {"domain-type": "global domain", "name": "Global"}},
+                    updated_at=t_new,  # Newer timestamp MUST NOT override Global!
+                )
+            )
+            row_data_old = _cp_object_to_row(
+                CPObject(
+                    uid="u-data-1",
+                    name="DMZ_Zone",
+                    type="network",
+                    mgmt_name="mds1",
+                    domain_name="General",
+                    original_domain="General",  # Equal to domain_name: only domain-type triggers Rule 3!
+                    comments="older-data",
+                    raw_data={"domain": {"domain-type": "data domain", "name": "Check Point Data"}},
+                    updated_at=t_old,
+                )
+            )
+            row_data_new = _cp_object_to_row(
+                CPObject(
+                    uid="u-data-1",
+                    name="DMZ_Zone_Updated",
+                    type="network",
+                    mgmt_name="mds1",
+                    domain_name="Domain4",
+                    original_domain="Domain4",
+                    comments="newer-data",
+                    raw_data={"domain": {"domain-type": "data domain", "name": "Check Point Data"}},
+                    updated_at=t_new,
+                )
+            )
+            row_local = _cp_object_to_row(
+                CPObject(
+                    uid="u-local-1",
+                    name="loc-host",
+                    type="host",
+                    mgmt_name="mds1",
+                    domain_name="Domain4",
+                    original_domain="Domain4",
+                    ipv4_address="192.168.1.10",
+                    raw_data={"domain": {"domain-type": "domain", "name": "Domain4"}},
+                    updated_at=t_mid,
+                )
+            )
+            await conn.execute(
+                insert(legacy_meta.tables[CPObjectRecord.__tablename__]).values(
+                    [row_glb, row_glb_cma, row_data_old, row_data_new, row_local]
+                )
+            )
+
+            svc_d4 = _cp_service_to_row(
+                CPService(
+                    uid="u-svc-data",
+                    name="http",
+                    type="service-tcp",
+                    mgmt_name="mds1",
+                    domain_name="Domain4",
+                    original_domain="Check Point Data",
+                    port="80",
+                    protocol="tcp",
+                    raw_data={"domain": {"domain-type": "data domain", "name": "Check Point Data"}},
+                    updated_at=t_mid,
+                )
+            )
+            svc_gen = _cp_service_to_row(
+                CPService(
+                    uid="u-svc-data",
+                    name="http",
+                    type="service-tcp",
+                    mgmt_name="mds1",
+                    domain_name="General",
+                    original_domain="General",
+                    port="80",
+                    protocol="tcp",
+                    raw_data={"domain": {"domain-type": "data domain", "name": "Check Point Data"}},
+                    updated_at=t_old,
+                )
+            )
+            svc_loc = _cp_service_to_row(
+                CPService(
+                    uid="u-svc-local",
+                    name="custom-9000",
+                    type="service-tcp",
+                    mgmt_name="mds1",
+                    domain_name="Domain4",
+                    original_domain="Domain4",
+                    port="9000",
+                    protocol="tcp",
+                    raw_data={},
+                    updated_at=t_mid,
+                )
+            )
+            await conn.execute(
+                insert(legacy_meta.tables[CPServiceRecord.__tablename__]).values([svc_d4, svc_gen, svc_loc])
+            )
+    finally:
+        await legacy_db.close()
+
+    # 2. Initialize new 22-table DatabaseManager on the legacy SQLite DB with small keyset batch size (2)
+    #    so both Pass 1 and Pass 2 span multiple keyset batches (testing cross-batch updated_at guard too!).
+    import arodonata.adapters.storage.database as db_mod
+
+    monkeypatch.setattr(db_mod, "_LEGACY_MIGRATION_BATCH_SIZE", 2)
+    upgraded_db = DatabaseManager(engine=url)
+    try:
+        new_hash = await upgraded_db.initialize()
+        assert new_hash != legacy_hash
+
+        # Re-running initialize() is idempotent and hits the schema-hash fast path
+        await upgraded_db.initialize()
+
+        async with upgraded_db.session() as s:
+            local_objs = (await s.execute(sa_select(CPObjectRecord))).scalars().all()
+            assert [o.uid for o in local_objs] == ["u-local-1"]
+
+            shared_objs = {r.uid: r for r in (await s.execute(sa_select(SharedObjectRecord))).scalars().all()}
+            assert set(shared_objs) == {"u-glb-1", "u-data-1"}
+            # Global wins unconditionally over newer Domain4 copy
+            assert shared_objs["u-glb-1"].source_authority == "global_authoritative"
+            assert shared_objs["u-glb-1"].name == "glb-host-authoritative"
+            # Deterministic (updated_at, id) CMA winner for data-domain Rule 3 rows
+            assert shared_objs["u-data-1"].source_authority == "cma_inferred"
+            assert shared_objs["u-data-1"].name == "DMZ_Zone_Updated"
+
+            obj_refs = {(r.domain_name, r.uid) for r in (await s.execute(sa_select(ObjectRefRecord))).scalars().all()}
+            assert obj_refs == {
+                ("Global", "u-glb-1"),
+                ("Domain4", "u-glb-1"),
+                ("General", "u-data-1"),
+                ("Domain4", "u-data-1"),
+            }
+
+            local_svcs = (await s.execute(sa_select(CPServiceRecord))).scalars().all()
+            assert [sv.uid for sv in local_svcs] == ["u-svc-local"]
+            shared_svcs = {r.uid: r for r in (await s.execute(sa_select(SharedServiceRecord))).scalars().all()}
+            assert set(shared_svcs) == {"u-svc-data"}
+            assert shared_svcs["u-svc-data"].source_authority == "cma_inferred"
+            svc_refs = {(r.domain_name, r.uid) for r in (await s.execute(sa_select(ServiceRefRecord))).scalars().all()}
+            assert svc_refs == {("Domain4", "u-svc-data"), ("General", "u-svc-data")}
+
+            # Sync states MUST remain completely untouched!
+            sync_rows = (await s.execute(sa_select(DomainSyncStateRecord))).scalars().all()
+            assert {(r.domain_name, r.status) for r in sync_rows} == {("Domain4", "ok"), ("Global", "ok")}
+    finally:
+        await upgraded_db.close()

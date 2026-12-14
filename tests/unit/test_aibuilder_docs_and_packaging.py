@@ -661,8 +661,14 @@ def test_docs_table_counts_mcp_tools_governance_and_middleware_parity() -> None:
     """SCN-ITEST-026-2: Docs, table counts, MCP tool counts, AGENTS.md CI commands, and bundles stay in sync."""
     from arodonata.adapters.storage.tables import ARODONATA_TABLE_NAMES
 
-    assert len(ARODONATA_TABLE_NAMES) == 18
-    assert "arodonata_topology_network_exclusions" in ARODONATA_TABLE_NAMES
+    assert len(ARODONATA_TABLE_NAMES) == 22
+    assert {
+        "arodonata_topology_network_exclusions",
+        "arodonata_shared_objects",
+        "arodonata_object_refs",
+        "arodonata_shared_services",
+        "arodonata_service_refs",
+    } <= ARODONATA_TABLE_NAMES
 
     pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project_version = str(pyproject_data["project"]["version"])
@@ -680,14 +686,14 @@ def test_docs_table_counts_mcp_tools_governance_and_middleware_parity() -> None:
         "docs/getting-started/first-script.md",
         "mkdocs.yml",
     )
-    stale_table_pattern = re.compile(r"\b17(?!\.)\b[^\n]{0,30}(?:`?arodonata_|[Tt]ables)")
+    stale_table_pattern = re.compile(r"\b18(?!\.)\b[^\n]{0,30}(?:`?arodonata_|[Tt]ables)")
     for rel_path in table_count_docs:
         body = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
-        assert not stale_table_pattern.search(body), f"Stale 17-table reference in {rel_path}"
-        assert "18" in body, f"Missing 18-table count in {rel_path}"
+        assert not stale_table_pattern.search(body), f"Stale 18-table reference in {rel_path}"
+        assert "22" in body, f"Missing 22-table count in {rel_path}"
 
     schema_doc = (REPO_ROOT / "docs" / "architecture" / "database-schema.md").read_text(encoding="utf-8")
-    assert "#### 18. `arodonata_topology_network_exclusions`" in schema_doc
+    assert "#### 22. `arodonata_service_refs`" in schema_doc
 
     mcp_tools_dir = REPO_ROOT / "src" / "arodonata" / "mcp" / "tools"
     cpcrud_tools = 0

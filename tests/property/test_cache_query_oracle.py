@@ -135,10 +135,20 @@ def _oracle_eval_objects(objects: Sequence[CPObject], q: ObjectQuery) -> list[CP
             continue
         if q.types is not None and o.type not in q.types:
             continue
-        if q.names is not None and o.name not in q.names:
-            continue
-        if q.uids is not None and o.uid not in q.uids:
-            continue
+        if q.names is not None:
+            if q.case_insensitive:
+                names_low = {n.lower() for n in q.names}
+                if o.name.lower() not in names_low:
+                    continue
+            elif o.name not in q.names:
+                continue
+        if q.uids is not None:
+            if q.case_insensitive:
+                uids_low = {u.lower() for u in q.uids}
+                if o.uid.lower() not in uids_low:
+                    continue
+            elif o.uid not in q.uids:
+                continue
         if q.tags is not None:
             if not q.tags:
                 continue
@@ -169,10 +179,20 @@ def _oracle_eval_services(services: Sequence[CPService], q: ServiceQuery) -> lis
             continue
         if q.types is not None and s.type not in q.types:
             continue
-        if q.names is not None and s.name not in q.names:
-            continue
-        if q.uids is not None and s.uid not in q.uids:
-            continue
+        if q.names is not None:
+            if q.case_insensitive:
+                names_low = {n.lower() for n in q.names}
+                if s.name.lower() not in names_low:
+                    continue
+            elif s.name not in q.names:
+                continue
+        if q.uids is not None:
+            if q.case_insensitive:
+                uids_low = {u.lower() for u in q.uids}
+                if s.uid.lower() not in uids_low:
+                    continue
+            elif s.uid not in q.uids:
+                continue
         if q.port is not None and s.port != q.port:
             continue
         if q.protocol is not None and (s.protocol is None or s.protocol.lower() != q.protocol.lower()):
@@ -470,6 +490,262 @@ def test_write_session_overlay_query_parity_with_limit_offset(
             with write_session_context(ws):
                 actual = await obj_svc.get_objects(query=q, cache_mode="cache")
             assert [o.uid for o in actual] == [o.uid for o in expected]
+        finally:
+            await db.close()
+
+    run_async_isolated(_run)
+
+
+@st.composite
+def _mixed_shared_object_oracle_case(draw: st.DrawFn) -> tuple[list[CPObject], ObjectQuery]:
+    """Generate mixed local + Global + Check Point Data + IPS Data datasets with shared UIDs across domains."""
+    names_pool = ["web_01", "WEB_100%", "Сервер_Юникод", r"node\a", "dmz_net"]
+    objs: list[CPObject] = []
+
+    n_local = draw(st.integers(min_value=0, max_value=4))
+    for i in range(n_local):
+        dom = draw(st.sampled_from(["Corp", "Branch"]))
+        objs.append(
+            CPObject(
+                uid=str(uuid.uuid5(uuid.NAMESPACE_DNS, f"mix-loc-obj-{i}")),
+                name=draw(st.sampled_from(names_pool)) + f"_L{i}",
+                type=draw(st.sampled_from(["host", "network", "group"])),
+                mgmt_name="mds1",
+                domain_name=dom,
+                original_domain=dom,
+                tags=draw(st.lists(st.sampled_from(["Prod", "Web", "Core"]), min_size=0, max_size=2, unique=True)),
+                raw_data={
+                    **draw(_raw_data_strategy()),
+                    "domain": {"domain-type": "domain", "name": dom},
+                },
+            )
+        )
+
+    n_shared = draw(st.integers(min_value=1, max_value=5))
+    for i in range(n_shared):
+        uid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"mix-shr-obj-{i}"))
+        name = draw(st.sampled_from(names_pool)) + f"_S{i}"
+        obj_type = draw(st.sampled_from(["host", "network", "group"]))
+        kind = draw(st.sampled_from(["global domain", "data domain"]))
+        if kind == "global domain":
+            raw_dom = {"domain-type": "global domain", "name": "Global"}
+            orig_dom = "Global"
+            candidate_doms = ["Global", "Corp", "Branch"]
+        else:
+            data_name = draw(st.sampled_from(["Check Point Data", "IPS Data"]))
+            raw_dom = {"domain-type": "data domain", "name": data_name}
+            orig_dom = data_name
+            candidate_doms = ["Corp", "Branch", "Global"]
+
+        chosen_doms = draw(st.lists(st.sampled_from(candidate_doms), min_size=1, max_size=3, unique=True))
+        tags = draw(st.lists(st.sampled_from(["Prod", "Web", "Core"]), min_size=0, max_size=2, unique=True))
+        raw = {**draw(_raw_data_strategy()), "domain": raw_dom}
+
+        for dom in chosen_doms:
+            eff_orig = dom if (kind == "data domain" and draw(st.booleans())) else orig_dom
+            objs.append(
+                CPObject(
+                    id=f"mds1:{dom}:{uid}",
+                    object_id=f"mds1:{dom}:{name}",
+                    uid=uid,
+                    name=name,
+                    type=obj_type,
+                    mgmt_name="mds1",
+                    domain_name=dom,
+                    original_domain=eff_orig,
+                    tags=tags,
+                    raw_data=raw,
+                )
+            )
+
+    use_domains = draw(st.booleans())
+    domain_name = None if use_domains else draw(st.sampled_from([None, "Corp", "Branch", "Global"]))
+    domains = draw(st.sampled_from([None, ["Corp"], ["Corp", "Branch"], ["Global", "Corp"]])) if use_domains else None
+    use_ci = draw(st.booleans())
+    names_filter = None
+    if draw(st.booleans()) and objs:
+        sample_name = objs[0].name
+        names_filter = [
+            sample_name.lower() if use_ci else sample_name,
+            "сервер_юникод_s0" if use_ci else "Сервер_Юникод_S0",
+        ]
+
+    q = ObjectQuery(
+        mgmt_name="mds1",
+        domain_name=domain_name,
+        domains=domains,
+        types=draw(st.sampled_from([None, ["host"], ["host", "network"]])),
+        names=names_filter,
+        case_insensitive=use_ci,
+        tags=draw(st.sampled_from([None, ["prod"], ["Web", "Core"]])),
+        name_pattern=draw(st.sampled_from([None, "web", "WEB_*", "сервер*", "100%", r"node\a*"])),
+        exclude_global=draw(st.booleans()),
+        raw_filters=draw(st.lists(_raw_filter_strategy(), min_size=0, max_size=2)),
+        limit=draw(st.sampled_from([None, 0, 2, 6])),
+        offset=draw(st.integers(min_value=0, max_value=3)),
+        order_by=draw(
+            st.sampled_from(
+                [
+                    ("name", "domain_name", "uid"),
+                    ("-name", "domain_name"),
+                    ("type", "domain_name", "-uid"),
+                    ("domain_name", "name"),
+                ]
+            )
+        ),
+    )
+    return objs, q
+
+
+@st.composite
+def _mixed_shared_service_oracle_case(draw: st.DrawFn) -> tuple[list[CPService], ServiceQuery]:
+    """Generate mixed local + Check Point Data + IPS Data + Global services with shared UIDs."""
+    names_pool = ["https", "dns_53", "Сервис_Юни", "app_100%"]
+    svcs: list[CPService] = []
+
+    for i in range(draw(st.integers(min_value=0, max_value=3))):
+        dom = draw(st.sampled_from(["Corp", "Branch"]))
+        svcs.append(
+            CPService(
+                uid=str(uuid.uuid5(uuid.NAMESPACE_DNS, f"mix-loc-svc-{i}")),
+                name=draw(st.sampled_from(names_pool)) + f"_L{i}",
+                type=draw(st.sampled_from(["service-tcp", "service-udp"])),
+                mgmt_name="mds1",
+                domain_name=dom,
+                original_domain=dom,
+                port=draw(st.sampled_from([None, "80", "443", "53"])),
+                protocol=draw(st.sampled_from([None, "TCP", "UDP"])),
+                tags=draw(st.lists(st.sampled_from(["Web", "Core"]), min_size=0, max_size=2, unique=True)),
+                raw_data=draw(_raw_data_strategy()),
+            )
+        )
+
+    for i in range(draw(st.integers(min_value=1, max_value=4))):
+        uid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"mix-shr-svc-{i}"))
+        name = draw(st.sampled_from(names_pool)) + f"_S{i}"
+        svc_type = draw(st.sampled_from(["service-tcp", "service-group"]))
+        data_dom = draw(st.sampled_from(["Check Point Data", "IPS Data", "Global"]))
+        dom_type = "global domain" if data_dom == "Global" else "data domain"
+        port = draw(st.sampled_from([None, "80", "443"]))
+        protocol = draw(st.sampled_from([None, "TCP", "UDP"]))
+        tags = draw(st.lists(st.sampled_from(["Web", "Core"]), min_size=0, max_size=2, unique=True))
+        raw = {**draw(_raw_data_strategy()), "domain": {"domain-type": dom_type, "name": data_dom}}
+
+        chosen_doms = draw(st.lists(st.sampled_from(["Global", "Corp", "Branch"]), min_size=1, max_size=3, unique=True))
+        for dom in chosen_doms:
+            svcs.append(
+                CPService(
+                    id=f"mds1:{dom}:{uid}",
+                    service_id=f"mds1:{dom}:{name}",
+                    uid=uid,
+                    name=name,
+                    type=svc_type,
+                    mgmt_name="mds1",
+                    domain_name=dom,
+                    original_domain=data_dom,
+                    port=port,
+                    protocol=protocol,
+                    tags=tags,
+                    raw_data=raw,
+                )
+            )
+
+    use_ci = draw(st.booleans())
+    q = ServiceQuery(
+        mgmt_name="mds1",
+        domain_name=draw(st.sampled_from([None, "Corp", "Global"])),
+        types=draw(st.sampled_from([None, ["service-tcp"], ["service-tcp", "service-group"]])),
+        port=draw(st.sampled_from([None, "443", "80"])),
+        protocol=draw(st.sampled_from([None, "tcp", "UDP"])),
+        case_insensitive=use_ci,
+        tags=draw(st.sampled_from([None, ["web"]])),
+        name_pattern=draw(st.sampled_from([None, "https", "сервис*", "100%"])),
+        exclude_global=draw(st.booleans()),
+        raw_filters=draw(st.lists(_raw_filter_strategy(), min_size=0, max_size=2)),
+        limit=draw(st.sampled_from([None, 0, 2, 5])),
+        offset=draw(st.integers(min_value=0, max_value=3)),
+        order_by=draw(
+            st.sampled_from([("name", "domain_name", "uid"), ("-name", "domain_name"), ("type", "domain_name")])
+        ),
+    )
+    return svcs, q
+
+
+@pytest.mark.spec("SCN-CACHE-037-2")
+@pytest.mark.invariant("INV-CACHE-001", "INV-CACHE-003")
+@given(
+    obj_case=_mixed_shared_object_oracle_case(),
+    svc_case=_mixed_shared_service_oracle_case(),
+    add_flag=st.booleans(),
+)
+def test_mixed_local_and_shared_queries_and_overlay_match_reference_oracle(
+    obj_case: tuple[list[CPObject], ObjectQuery],
+    svc_case: tuple[list[CPService], ServiceQuery],
+    add_flag: bool,
+) -> None:
+    """Mixed local + Global + Check Point Data + IPS Data datasets match reference oracle across all hydrated fields."""
+    objs, obj_q = obj_case
+    svcs, svc_q = svc_case
+
+    ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="s-mix-overlay", server_ip="127.0.0.1")
+    overlay_objs: dict[str, CPObject] = {o.id: o for o in objs}
+    corp_objs = [o for o in objs if o.mgmt_name == "mds1" and o.domain_name == "Corp"]
+    if corp_objs:
+        victim = corp_objs[0]
+        ws.overlay.record_object_delete(uid=victim.uid, name=victim.name, obj_type=victim.type)
+        overlay_objs.pop(victim.id, None)
+    added_obj = CPObject(
+        uid=str(uuid.uuid5(uuid.NAMESPACE_DNS, "mix-overlay-added")),
+        name="aaa_mix_overlay_host",
+        type="host",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        original_domain="Global",
+        tags=["Prod"],
+        raw_data={"flag": add_flag, "domain": {"domain-type": "global domain", "name": "Global"}},
+    )
+    ws.overlay.record_object_upsert(added_obj)
+    overlay_objs[added_obj.id] = added_obj
+
+    expected_objs = _oracle_eval_objects(objs, obj_q)
+    expected_overlay_objs = _oracle_eval_objects(list(overlay_objs.values()), obj_q)
+    expected_svcs = _oracle_eval_services(svcs, svc_q)
+
+    def _obj_proj(o: CPObject) -> tuple[Any, ...]:
+        return (o.id, o.object_id, o.uid, o.name, o.type, o.mgmt_name, o.domain_name, o.original_domain)
+
+    def _svc_proj(s: CPService) -> tuple[Any, ...]:
+        return (s.id, s.service_id, s.uid, s.name, s.type, s.mgmt_name, s.domain_name, s.original_domain)
+
+    async def _run() -> None:
+        db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+        await db.initialize()
+        cache = SqlCacheAdapter(db)
+        locks = SqlLockAdapter(db)
+        dom_svc = DomainService(settings=_SHARED_SETTINGS, api=_SHARED_MOCK, cache=cache)
+        coord = DomainSyncCoordinator(
+            settings=_SHARED_SETTINGS,
+            api=_SHARED_MOCK,
+            cache=cache,
+            lock_port=locks,
+            domain_service=dom_svc,
+        )
+        obj_svc = ObjectService(settings=_SHARED_SETTINGS, api=_SHARED_MOCK, cache=cache, coordinator=coord)
+        try:
+            if objs:
+                await cache.upsert_objects(objs)
+            if svcs:
+                await cache.upsert_services(svcs)
+
+            actual_objs = await cache.get_objects(query=obj_q)
+            assert [_obj_proj(o) for o in actual_objs] == [_obj_proj(o) for o in expected_objs]
+
+            with write_session_context(ws):
+                actual_overlay_objs = await obj_svc.get_objects(query=obj_q, cache_mode="cache")
+            assert [_obj_proj(o) for o in actual_overlay_objs] == [_obj_proj(o) for o in expected_overlay_objs]
+
+            actual_svcs = await cache.get_services(query=svc_q)
+            assert [_svc_proj(s) for s in actual_svcs] == [_svc_proj(s) for s in expected_svcs]
         finally:
             await db.close()
 

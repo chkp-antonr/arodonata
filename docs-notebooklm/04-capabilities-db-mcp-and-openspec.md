@@ -1,6 +1,6 @@
 # Arodonata v2 — Capabilities, DB Schema, MCP Surface & Canonical OpenSpec Specifications
 
-This bundle combines the Downstream Integration Guide (`docs/CAPABILITIES.md`), the complete 18-table SQLModel database schema (`docs/architecture/database-schema.md` + `src/arodonata/adapters/storage/tables.py`), the consolidated MCP Server specification (`docs/mcp/index.md`), all 14 canonical OpenSpec capability specifications (`openspec/specs/*/spec.md`), accepted Architecture Decision Records (`docs/adr/`), class contracts (`openspec/contracts/*.yaml`), and the external-assumption registry (`openspec/external-assumptions.yaml`).
+This bundle combines the Downstream Integration Guide (`docs/CAPABILITIES.md`), the complete 22-table SQLModel database schema (`docs/architecture/database-schema.md` + `src/arodonata/adapters/storage/tables.py`), the consolidated MCP Server specification (`docs/mcp/index.md`), all 14 canonical OpenSpec capability specifications (`openspec/specs/*/spec.md`), accepted Architecture Decision Records (`docs/adr/`), class contracts (`openspec/contracts/*.yaml`), and the external-assumption registry (`openspec/external-assumptions.yaml`).
 
 
 ---
@@ -18,7 +18,7 @@ This bundle combines the Downstream Integration Guide (`docs/CAPABILITIES.md`), 
 In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, and AI agent platforms), **Arodonata acts as the single authoritative engine for all Check Point interactions**:
 
 - Native `aiohttp` transport, post-handshake SHA-256 certificate verification (`pinned`, `tofu`, `lab-memory`), per-MDS-member rate limiting, and `70s` login throttle recovery (`LoginGate`).
-- Database-backed caching across **18 `arodonata_*`-prefixed SQLModel tables** (PostgreSQL `asyncpg` and SQLite `aiosqlite`) with SHA-256 schema hash auto-migration, naive UTC timestamp uniformity (`tzinfo=None`), and distributed locks (`arodonata_distributed_locks`).
+- Database-backed caching across **22 `arodonata_*`-prefixed SQLModel tables** (PostgreSQL `asyncpg` and SQLite `aiosqlite`) with cross-CMA object/service deduplication (`ADR-013`), SHA-256 schema hash auto-migration, naive UTC timestamp uniformity (`tzinfo=None`), and distributed locks (`arodonata_distributed_locks`).
 - Incremental (`show-changes`) and full synchronization across domains, objects, services, assets (gateways/clusters/VSX), and rulebases with typed streaming progress events (`SyncProgressEvent`).
 - Isolated write sessions (`WriteSession`) with `contextvars`-bound `SessionOverlay` for read-your-own-writes isolation prior to `publish`.
 - Declarative Policy-as-Code (`CPCRUDService`): offline JSON Schema validation, `HybridStateReader`, two-axis conflict policies (`NameConflictPolicy` × `IpConflictPolicy`), dual-stack and IPv6 object/service/NAT (`nat64`/`nat46`) planning, pre-publish staleness verification (`DomainStamp`), staged session handoff (`take-over-session`), compensating rollback generation (`inverse`), and full lifecycle support for IPv4/IPv6 network objects, services (`service-tcp`, `service-udp`, `service-icmp`, `service-icmp6`), `application-site` custom URL/regex objects, groups, and rules.
@@ -57,7 +57,7 @@ In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, 
 Host applications (such as FastAPI backends using SQLAlchemy/SQLModel) can pass their existing `AsyncEngine` directly to `ArodonataClient(engine=host_engine)`.
 
 - **Non-Destructive Ownership (`owns_engine=False`)**: When an external `AsyncEngine` is passed, `await client.close()` closes Arodonata's HTTP transport and background tasks **without** disposing the host application's `AsyncEngine`.
-- **Strict Table Namespace Isolation (`arodonata_*`)**: All 18 Arodonata tables are prefixed with `arodonata_` (`ARODONATA_TABLE_NAMES`). `DatabaseManager.initialize()` inspects and migrates only `arodonata_*` tables, completely ignoring any host application tables registered in `SQLModel.metadata` (even if the host app has tables named `assets`, `domains`, or `distributed_locks`).
+- **Strict Table Namespace Isolation (`arodonata_*`)**: All 22 Arodonata tables are prefixed with `arodonata_` (`ARODONATA_TABLE_NAMES`). `DatabaseManager.initialize()` inspects and migrates only `arodonata_*` tables, completely ignoring any host application tables registered in `SQLModel.metadata` (even if the host app has tables named `assets`, `domains`, or `distributed_locks`).
 - **Naive UTC Timestamp Uniformity**: All Arodonata models and database columns use naive UTC (`DateTime(timezone=False)`, `tzinfo=None` via `to_naive_utc()` and `utc_now()`), eliminating `asyncpg` offset-naive vs offset-aware `DataError` crashes on PostgreSQL.
 
 ```python
@@ -142,11 +142,11 @@ await client.publish_staged_session(mgmt, "Domain4", session_uid=staged_uid)
 
 ---
 
-## Part 2: 18-Table Database Schema (`docs/architecture/database-schema.md`)
+## Part 2: 22-Table Database Schema (`docs/architecture/database-schema.md`)
 
-# Database Schema Reference (18 `arodonata_*` Tables)
+# Database Schema Reference (22 `arodonata_*` Tables)
 
-Arodonata v2 persists all cached topology, shared sessions, distributed locks, objects, services, gateway/VSX assets, gateway topology intervals, administrator topology annotations, topology network exclusions, and normalized policy rulebases across **18 SQLModel tables** defined in `src/arodonata/adapters/storage/tables.py` (`ARODONATA_TABLE_NAMES`).
+Arodonata v2 persists all cached topology, shared sessions, distributed locks, objects, services, cross-CMA deduplicated shared catalogs and per-domain references, gateway/VSX assets, gateway topology intervals, administrator topology annotations, topology network exclusions, and normalized policy rulebases across **22 SQLModel tables** defined in `src/arodonata/adapters/storage/tables.py` (`ARODONATA_TABLE_NAMES`).
 
 Both **PostgreSQL (`postgresql+asyncpg://`)** and **SQLite (`sqlite+aiosqlite://`)** are first-class supported backends.
 
@@ -157,14 +157,15 @@ Both **PostgreSQL (`postgresql+asyncpg://`)** and **SQLite (`sqlite+aiosqlite://
 Arodonata v2 is engineered to share a single database and `SQLModel.metadata` registry safely with host applications (such as **FPCR v2**):
 
 1. **Strict `arodonata_` Table Namespace (`ARODONATA_TABLE_NAMES`)**:
-   - Every table owned by Arodonata is prefixed with `arodonata_` (all 18 tables in `ARODONATA_TABLE_NAMES`).
+   - Every table owned by Arodonata is prefixed with `arodonata_` (all 22 tables in `ARODONATA_TABLE_NAMES`).
    - `DatabaseManager.initialize()` inspects and migrates **only** tables in `ARODONATA_TABLE_NAMES`. Any host application tables in the same database or `SQLModel.metadata` (such as a host app's own `assets`, `domains`, or `sid_cache` table) are never touched, altered, or dropped.
 2. **SHA-256 Schema Hash Auto-Migration (`arodonata_schema_version`)**:
-   - `DatabaseManager` computes a deterministic SHA-256 digest (`compute_schema_hash()`) over the table names, column names, SQL types, primary keys, nullability, and indexes of all 18 `arodonata_*` tables.
-   - If the current `schema_hash` is already recorded in `arodonata_schema_version` and all 18 tables exist, startup skips column inspection and completes rapidly.
+   - `DatabaseManager` computes a deterministic SHA-256 digest (`compute_schema_hash()`) over the table names, column names, SQL types, primary keys, nullability, and indexes of all 22 `arodonata_*` tables.
+   - If the current `schema_hash` is already recorded in `arodonata_schema_version` and all 22 tables exist, startup skips column inspection and completes rapidly.
    - When the schema evolves, `_is_table_schema_incompatible()` checks for breaking structural drift: primary key mismatch, orphaned `NOT NULL` columns lacking defaults, legacy timezone-aware `TIMESTAMPTZ` columns, coarse column type family changes, or tightened/newly added `NOT NULL` columns without defaults. Compatible additions use savepoint-protected (`begin_nested()`) `ALTER TABLE` statements; incompatible cache tables are dropped and recreated before recording the new `schema_hash`.
-3. **Cross-Worker Migration Serialization**:
+3. **Cross-Worker Migration Serialization & Non-Rolling Deduplication Upgrade**:
    - Multi-worker Uvicorn/Gunicorn startups are serialized using `SELECT pg_advisory_xact_lock(...)` on PostgreSQL and `BEGIN IMMEDIATE` on SQLite, with a double-check of `arodonata_schema_version` after acquiring the lock.
+   - When upgrading an existing pre-deduplication database (upgrading to `22` tables), `DatabaseManager` runs an idempotent single-transaction two-pass keyset (`LIMIT 5000`) migration to move existing `Global` and `data domain` rows into the shared/ref tables without dropping tables or clearing `arodonata_domain_sync_state`. Stop prior-release writers before starting upgraded workers (non-rolling upgrade across the schema boundary); multi-million-row migrations typically complete in seconds to a few minutes depending on DB IOPS while sibling workers wait on the migration lock.
 4. **Legacy v1 Table Fingerprint Cleanup**:
    - If upgrading an existing database from Arodonata v1, `DatabaseManager` drops legacy unprefixed `domains` or `sid_cache` tables **only** if they contain positive v1 column fingerprints (`mdm_dmn` or `mgmt_dmn_key`), guaranteeing zero risk to unprefixed host tables.
 5. **Naive UTC Timestamp Uniformity (`DateTime(timezone=False)`)**:
@@ -180,7 +181,7 @@ Arodonata v2 is engineered to share a single database and `SQLModel.metadata` re
 
 ---
 
-## 2. Entity-Relationship Diagram (18 Tables)
+## 2. Entity-Relationship Diagram (22 Tables)
 
 ```mermaid
 erDiagram
@@ -414,10 +415,58 @@ erDiagram
         string action
         json protected_scope
     }
+    arodonata_shared_objects {
+        string id PK "mgmt_name:uid"
+        string uid "UNIQUE (mgmt_name, uid)"
+        string name "INDEX (mgmt_name, type, name)"
+        string type "INDEX"
+        string mgmt_name "INDEX"
+        string original_domain "INDEX"
+        string source_authority "INDEX: global_authoritative|cma_inferred"
+        string ipv4_address "INDEX"
+        string subnet4 "INDEX"
+        json members
+        json raw_data
+    }
+    arodonata_object_refs {
+        string id PK "mgmt_name:domain_name:uid"
+        string mgmt_name "INDEX (mgmt_name, domain_name, type)"
+        string domain_name "INDEX"
+        string uid "INDEX (mgmt_name, uid)"
+        string type "INDEX"
+        string original_domain "INDEX"
+        datetime updated_at
+    }
+    arodonata_shared_services {
+        string id PK "mgmt_name:uid"
+        string uid "UNIQUE (mgmt_name, uid)"
+        string name "INDEX (mgmt_name, type, name)"
+        string type "INDEX"
+        string mgmt_name "INDEX"
+        string original_domain "INDEX"
+        string source_authority "INDEX: global_authoritative|cma_inferred"
+        string port "INDEX"
+        string protocol "INDEX"
+        json members
+        json raw_data
+    }
+    arodonata_service_refs {
+        string id PK "mgmt_name:domain_name:uid"
+        string mgmt_name "INDEX (mgmt_name, domain_name, type)"
+        string domain_name "INDEX"
+        string uid "INDEX (mgmt_name, uid)"
+        string type "INDEX"
+        string original_domain "INDEX"
+        datetime updated_at
+    }
 
     arodonata_domains ||--o{ arodonata_domain_sync_state : "tracks sync per scope/item_type"
-    arodonata_domains ||--o{ arodonata_objects : "contains"
-    arodonata_domains ||--o{ arodonata_services : "contains"
+    arodonata_domains ||--o{ arodonata_objects : "contains local"
+    arodonata_domains ||--o{ arodonata_object_refs : "references shared"
+    arodonata_object_refs }o--|| arodonata_shared_objects : "projects canonical payload"
+    arodonata_domains ||--o{ arodonata_services : "contains local"
+    arodonata_domains ||--o{ arodonata_service_refs : "references shared"
+    arodonata_service_refs }o--|| arodonata_shared_services : "projects canonical payload"
     arodonata_domains ||--o{ arodonata_assets : "contains"
     arodonata_domains ||--o{ arodonata_gateway_topology : "contains"
     arodonata_domains ||--o{ arodonata_topology_annotations : "contains"
@@ -444,7 +493,7 @@ Tracks applied SQLModel metadata SHA-256 hashes so workers skip redundant table 
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
-| `schema_hash` | `str` | `PK` | 64-char SHA-256 hex digest of the 18 `arodonata_*` table schemas |
+| `schema_hash` | `str` | `PK` | 64-char SHA-256 hex digest of the 22 `arodonata_*` table schemas |
 | `applied_at` | `datetime` | `NOT NULL` | Naive UTC timestamp when the schema version was applied |
 
 #### 2. `arodonata_distributed_locks` (`DistributedLockRecord`)
@@ -682,6 +731,62 @@ Stores persistent global or gateway-scoped IPv4/IPv6 network exclusions (15 colu
 | `comment` | `str` | `NOT NULL` | Administrator rationale or seeded default description (`""` default) |
 | `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
 
+---
+
+### 3.5 Cross-CMA Shared Deduplication Tables (`ADR-013`)
+
+#### 19. `arodonata_shared_objects` (`SharedObjectRecord`)
+
+Stores one canonical payload row per `(mgmt_name, uid)` for `global domain` (`"Global"`) and `data domain` (`"Check Point Data"`, `"IPS Data"`) network objects referenced by `"Global"` or one or more CMAs, eliminating cross-CMA `raw_data` and B-tree index duplication (`REQ-CACHE-037`, `REQ-CACHE-038`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Canonical key `"{mgmt_name}:{uid}"` |
+| `uid` | `str` | `UNIQUE (mgmt_name, uid)` | Object UUID |
+| `name`, `type` | `str` | `INDEX (mgmt_name, type, name)` | Object name and Check Point class (`host`, `network`, `group`, ...) |
+| `mgmt_name` | `str` | `INDEX` | Management server identifier |
+| `original_domain` | `str \| None` | `INDEX` | Originating domain name (e.g. `"Global"`, `"Check Point Data"`) |
+| `source_authority` | `str` | `INDEX` | `"global_authoritative"` (synced from `"Global"`) or `"cma_inferred"` (auto-seeded/updated from CMA) |
+| Scalar / JSON payload | various | matching `arodonata_objects` | Address, subnet, members, tags, `nat_settings`, `raw_data`, `updated_at` (`DateTime(timezone=False)`) |
+
+#### 20. `arodonata_object_refs` (`ObjectRefRecord`)
+
+Lightweight per-domain visibility and type linkage joining `(mgmt_name, domain_name, uid)` to `arodonata_shared_objects` (`INV-CACHE-005`: mutually exclusive with `arodonata_objects`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Domain-scoped composite key `"{mgmt_name}:{domain_name}:{uid}"` |
+| `mgmt_name`, `domain_name`, `type` | `str` | `INDEX (mgmt_name, domain_name, type)` | Domain visibility scope and authoritative per-domain object type |
+| `uid` | `str` | `INDEX (mgmt_name, uid)` | Object UUID joining to `arodonata_shared_objects` |
+| `original_domain` | `str \| None` | `INDEX` | Originating domain name projected onto hydrated `CPObject.original_domain` |
+| `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
+
+#### 21. `arodonata_shared_services` (`SharedServiceRecord`)
+
+Stores one canonical payload row per `(mgmt_name, uid)` for `global domain` and `data domain` (`"Check Point Data"`, `"IPS Data"`) services (`ADR-013`, `REQ-CACHE-037`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Canonical key `"{mgmt_name}:{uid}"` |
+| `uid` | `str` | `UNIQUE (mgmt_name, uid)` | Service UUID |
+| `name`, `type` | `str` | `INDEX (mgmt_name, type, name)` | Service name and class (`service-tcp`, `service-udp`, `service-group`, ...) |
+| `mgmt_name` | `str` | `INDEX` | Management server identifier |
+| `original_domain` | `str \| None` | `INDEX` | Originating domain name |
+| `source_authority` | `str` | `INDEX` | `"global_authoritative"` or `"cma_inferred"` |
+| Scalar / JSON payload | various | matching `arodonata_services` | `port`, `protocol`, `icmp_type`, `icmp_code`, `members`, `session_timeout`, `match_for_any`, `tags`, `raw_data`, `updated_at` |
+
+#### 22. `arodonata_service_refs` (`ServiceRefRecord`)
+
+Lightweight per-domain visibility and type linkage joining `(mgmt_name, domain_name, uid)` to `arodonata_shared_services` (`INV-CACHE-005`: mutually exclusive with `arodonata_services`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Domain-scoped composite key `"{mgmt_name}:{domain_name}:{uid}"` |
+| `mgmt_name`, `domain_name`, `type` | `str` | `INDEX (mgmt_name, domain_name, type)` | Domain visibility scope and authoritative per-domain service type |
+| `uid` | `str` | `INDEX (mgmt_name, uid)` | Service UUID joining to `arodonata_shared_services` |
+| `original_domain` | `str \| None` | `INDEX` | Originating domain name projected onto hydrated `CPService.original_domain` |
+| `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
+
 
 ---
 
@@ -695,7 +800,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, Column, DateTime
+from sqlalchemy import JSON, BigInteger, Column, DateTime, Index
 from sqlmodel import Field, SQLModel
 
 from arodonata.core.errors import REDACTED_PLACEHOLDER
@@ -880,6 +985,80 @@ class CPObjectRecord(SQLModel, table=True):
     )
 
 
+class SharedObjectRecord(SQLModel, table=True):
+    """Canonical deduplicated `global domain` and `data domain` object row in `arodonata_shared_objects`."""
+
+    __tablename__ = "arodonata_shared_objects"
+    __table_args__ = (
+        Index("ix_arodonata_shared_objects_mgmt_type_name", "mgmt_name", "type", "name"),
+        Index("ix_arodonata_shared_objects_mgmt_uid", "mgmt_name", "uid", unique=True),
+    )
+
+    id: str = Field(primary_key=True)
+    uid: str = Field(index=True)
+    name: str = Field(index=True)
+    type: str = Field(index=True)
+    mgmt_name: str = Field(index=True)
+    original_domain: str | None = Field(default=None, index=True)
+    source_authority: str = Field(default="cma_inferred", index=True)
+    ipv4_address: str | None = Field(default=None, index=True)
+    ipv6_address: str | None = Field(default=None, index=True)
+    subnet4: str | None = Field(default=None, index=True)
+    mask_length4: int | None = Field(default=None)
+    subnet_mask: str | None = Field(default=None)
+    ipv4_address_first: str | None = Field(default=None)
+    ipv4_address_last: str | None = Field(default=None)
+    subnet6: str | None = Field(default=None, index=True)
+    mask_length6: int | None = Field(default=None)
+    ipv6_address_first: str | None = Field(default=None)
+    ipv6_address_last: str | None = Field(default=None)
+    fqdn: str | None = Field(default=None, index=True)
+    is_sub_domain: bool | None = Field(default=None)
+    members: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False),
+    )
+    comments: str = Field(default="")
+    color: str | None = Field(default=None)
+    tags: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False),
+    )
+    nat_settings: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSON, nullable=False),
+    )
+    raw_data: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSON, nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=utc_now,
+        sa_column=Column(DateTime(timezone=False), nullable=False),
+    )
+
+
+class ObjectRefRecord(SQLModel, table=True):
+    """Per-domain lightweight reference linking `(mgmt_name, domain_name, uid)` to `arodonata_shared_objects`."""
+
+    __tablename__ = "arodonata_object_refs"
+    __table_args__ = (
+        Index("ix_arodonata_object_refs_mgmt_dom_type", "mgmt_name", "domain_name", "type"),
+        Index("ix_arodonata_object_refs_mgmt_uid", "mgmt_name", "uid"),
+    )
+
+    id: str = Field(primary_key=True)
+    mgmt_name: str = Field(index=True)
+    domain_name: str = Field(index=True)
+    uid: str = Field(index=True)
+    type: str = Field(index=True)
+    original_domain: str | None = Field(default=None, index=True)
+    updated_at: datetime = Field(
+        default_factory=utc_now,
+        sa_column=Column(DateTime(timezone=False), nullable=False),
+    )
+
+
 class CPServiceRecord(SQLModel, table=True):
     """Cached service object row in `arodonata_services`."""
 
@@ -913,6 +1092,69 @@ class CPServiceRecord(SQLModel, table=True):
         default_factory=dict,
         sa_column=Column(JSON, nullable=False),
     )
+    updated_at: datetime = Field(
+        default_factory=utc_now,
+        sa_column=Column(DateTime(timezone=False), nullable=False),
+    )
+
+
+class SharedServiceRecord(SQLModel, table=True):
+    """Canonical deduplicated `global domain` and `data domain` service row in `arodonata_shared_services`."""
+
+    __tablename__ = "arodonata_shared_services"
+    __table_args__ = (
+        Index("ix_arodonata_shared_services_mgmt_type_name", "mgmt_name", "type", "name"),
+        Index("ix_arodonata_shared_services_mgmt_uid", "mgmt_name", "uid", unique=True),
+    )
+
+    id: str = Field(primary_key=True)
+    uid: str = Field(index=True)
+    name: str = Field(index=True)
+    type: str = Field(index=True)
+    mgmt_name: str = Field(index=True)
+    original_domain: str | None = Field(default=None, index=True)
+    source_authority: str = Field(default="cma_inferred", index=True)
+    port: str | None = Field(default=None, index=True)
+    protocol: str | None = Field(default=None, index=True)
+    icmp_type: int | None = Field(default=None)
+    icmp_code: int | None = Field(default=None)
+    members: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False),
+    )
+    session_timeout: int | None = Field(default=None)
+    match_for_any: bool | None = Field(default=None)
+    comments: str = Field(default="")
+    color: str | None = Field(default=None)
+    tags: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False),
+    )
+    raw_data: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSON, nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=utc_now,
+        sa_column=Column(DateTime(timezone=False), nullable=False),
+    )
+
+
+class ServiceRefRecord(SQLModel, table=True):
+    """Per-domain lightweight reference linking `(mgmt_name, domain_name, uid)` to `arodonata_shared_services`."""
+
+    __tablename__ = "arodonata_service_refs"
+    __table_args__ = (
+        Index("ix_arodonata_service_refs_mgmt_dom_type", "mgmt_name", "domain_name", "type"),
+        Index("ix_arodonata_service_refs_mgmt_uid", "mgmt_name", "uid"),
+    )
+
+    id: str = Field(primary_key=True)
+    mgmt_name: str = Field(index=True)
+    domain_name: str = Field(index=True)
+    uid: str = Field(index=True)
+    type: str = Field(index=True)
+    original_domain: str | None = Field(default=None, index=True)
     updated_at: datetime = Field(
         default_factory=utc_now,
         sa_column=Column(DateTime(timezone=False), nullable=False),
@@ -1366,7 +1608,11 @@ ARODONATA_TABLE_NAMES: frozenset[str] = frozenset(
         SIDCacheRecord.__tablename__,
         DomainSyncStateRecord.__tablename__,
         CPObjectRecord.__tablename__,
+        SharedObjectRecord.__tablename__,
+        ObjectRefRecord.__tablename__,
         CPServiceRecord.__tablename__,
+        SharedServiceRecord.__tablename__,
+        ServiceRefRecord.__tablename__,
         AssetRecord.__tablename__,
         RulebasePackageLayerRecord.__tablename__,
         RulebaseLayerRecord.__tablename__,
@@ -2613,7 +2859,7 @@ For `DomainInfo`, `CPObject`, `CPService`, `Asset`, `GatewayTopologyEntry`, topo
 ### Requirement: Dialect-Isolated Cache Query Compilation and WriteSession Overlay Parity
 
 **ID**: REQ-CACHE-033\
-**Intent**: Guarantee identical, SQL-injection-free query results across SQLite, PostgreSQL, and active `WriteSession` overlays without modifying database table DDL.\
+**Intent**: Guarantee identical, SQL-injection-free query results across SQLite, PostgreSQL, and active `WriteSession` overlays across local and deduplicated shared tables.\
 **Non-goals**: Database schema migration (`REQ-CACHE-001`) or live Check Point API refresh modes (`REQ-CACHE-005`).
 
 `ObjectCachePort` and `ServiceCachePort` implementations SHALL compile `ObjectQuery`, `ServiceQuery`, and `RawFilter` strictly inside the storage adapter using parameterized bind values, strict JSON type discrimination (`bool` vs `int` vs `str`), escaped `LIKE` patterns for `name_pattern`, and safe post-filtering prior to `offset`/`limit` for `tags`, `any_*` array operators, and active `WriteSession` overlays.
@@ -2639,8 +2885,8 @@ For `DomainInfo`, `CPObject`, `CPService`, `Asset`, `GatewayTopologyEntry`, topo
 #### Scenario: SCN-CACHE-033-4 — PostgreSQL dialect compilation uses parameterized JSONB expressions without DDL changes
 
 - **WHEN** the storage query compiler renders `ObjectQuery` and `ServiceQuery` statements for the PostgreSQL dialect
-- **THEN** every `RawFilter` predicate SHALL emit parameterized `CAST(raw_data AS JSONB)` / `jsonb_extract_path` / `#>>` expressions with bind parameters and zero user-value string interpolation
-- **AND** existing `arodonata_objects` and `arodonata_services` table DDL and `arodonata_schema_version` hash SHALL remain unchanged
+- **THEN** every `RawFilter` predicate SHALL emit parameterized `CAST(...raw_data AS JSONB)` / `jsonb_extract_path` / `jsonb_extract_path_text` expressions across local and shared/reference branches with bind parameters and zero user-value string interpolation
+- **AND** existing `arodonata_objects` and `arodonata_services` table DDL SHALL remain unchanged (deduplication uses additive tables in `ARODONATA_TABLE_NAMES`)
 
 ### Requirement: Backward-Compatible Typed Query Forwarding Across Ports, Services, and Client Facade
 
@@ -2686,16 +2932,16 @@ When operating on a caller-supplied external SQLite WAL `AsyncEngine` with forei
 ### Requirement: Case-Insensitive Exact Query Filtering and Streaming Chunked Object Hydration
 
 **ID**: REQ-CACHE-036\
-**Intent**: Support case-insensitive exact `names`/`uids` lookup across SQLite and PostgreSQL without DDL changes and eliminate simultaneous ORM-plus-Pydantic RAM doubling on large `get_objects()` reads.\
+**Intent**: Support case-insensitive exact `names`/`uids` lookup across SQLite and PostgreSQL without adding functional indexes and eliminate simultaneous ORM-plus-Pydantic RAM doubling on large `get_objects()` and `get_services()` reads.\
 **Non-goals**: Changing default case-sensitive `ObjectQuery`/`ServiceQuery` matching when `case_insensitive=False` (`REQ-CACHE-033`) or adding functional database indexes.
 
-`ObjectQuery` and `ServiceQuery` SHALL accept `case_insensitive: bool = False` (rejecting non-`bool` with `ValidationError`) compiling `LOWER(...) IN (...)` for PostgreSQL/ASCII SQLite tokens and deterministic UDF `arodonata_lower(...) IN (...)` for non-ASCII SQLite tokens without full Python hydration. `ObjectCachePort.get_objects()` MUST stream `1000`-row chunks, expunging each record, applying post-filter pagination inline, and closing via `shielded_best_effort`.
+`ObjectQuery` and `ServiceQuery` SHALL accept `case_insensitive: bool = False` (rejecting non-`bool` with `ValidationError`) compiling `LOWER(...) IN (...)` for PostgreSQL/ASCII SQLite tokens and `arodonata_lower(...) IN (...)` for non-ASCII SQLite tokens. Both `ObjectCachePort.get_objects()` and `ServiceCachePort.get_services()` MUST stream `1000`-row chunks, expunging each record, applying post-filter pagination inline, and closing via `shielded_best_effort`.
 
 #### Scenario: SCN-CACHE-036-1 — Case-insensitive ObjectQuery and ServiceQuery match mixed-case names and UIDs across SQLite execution and PostgreSQL SQL compilation
 
 - **GIVEN** cached objects and services with mixed-case ASCII and Unicode `name` and `uid` values and callers passing `case_insensitive=True` or invalid non-`bool` values
 - **WHEN** `ObjectQuery` / `ServiceQuery` validates, compiles for PostgreSQL, and executes on SQLite
-- **THEN** SQLite SHALL keep SQL `IN` filtering via `lower(...) IN (...)` (ASCII) and `arodonata_lower(...) IN (...)` (non-ASCII, including already-open external `StaticPool` engines) without hydrating unrelated rows in Python (UUID-shaped topology UID lookups use exact indexed `uid IN (...)`, while functional `LOWER(name)` indexes remain deferred to Wave 4B), and PostgreSQL SHALL emit parameterized `lower(...) IN (...)` clauses
+- **THEN** SQLite SHALL keep SQL `IN` filtering via `lower(...) IN (...)` (ASCII) and `arodonata_lower(...) IN (...)` (non-ASCII, including already-open external `StaticPool` engines) without hydrating unrelated rows in Python, and PostgreSQL SHALL emit parameterized `lower(...) IN (...)` clauses
 - **AND** non-`bool` `case_insensitive` inputs SHALL fail closed with `ValidationError`
 
 #### Scenario: SCN-CACHE-036-2 — Streaming chunked get_objects keeps ORM identity-map bounded and preserves post-filter offset and limit semantics
@@ -2704,6 +2950,71 @@ When operating on a caller-supplied external SQLite WAL `AsyncEngine` with forei
 - **WHEN** `get_objects()` streams results in `1,000`-row partitions across `aiosqlite` and `asyncpg`
 - **THEN** each ORM record SHALL be expunged immediately after hydration without clearing the active session identity map prematurely, and `stream.close()` SHALL run inside `shielded_best_effort(...)` in `finally:` even on mid-stream `CancelledError` or early `limit` break
 - **AND** post-filtered `offset` and `limit` results SHALL match unlimited hydration sliced identically
+
+#### Scenario: SCN-CACHE-036-3 — Streaming chunked get_services keeps ORM identity-map bounded and preserves post-filter pagination
+
+- **GIVEN** `2,500+` cached services (including shared `data domain` and local services) queried with `get_services()`
+- **WHEN** `get_services()` streams results in `1,000`-row partitions with `tags` / `raw_filters`, `offset`, `limit`, or mid-stream `CancelledError`
+- **THEN** each ORM record SHALL be expunged individually so `session.identity_map` stays empty, `stream.close()` SHALL execute inside `shielded_best_effort(...)`, and post-filtered `offset`/`limit` results SHALL match unlimited hydration sliced identically
+
+### Requirement: Cross-CMA Shared Object and Service Deduplication Storage
+
+**ID**: REQ-CACHE-037\
+**Intent**: Eliminate N-domain payload and index duplication of inherited `Global` and built-in `Check Point Data` / `IPS Data` objects and services while preserving 100% transparent domain-scoped read models.\
+**Non-goals**: Changing public `CPObject`/`CPService` schemas, altering `exclude_global` semantics, or modifying Check Point live API queries (`REQ-CACHE-005`, `REQ-CACHE-007`).
+
+`ObjectCachePort` and `ServiceCachePort` SHALL deduplicate `Global` (`global domain`) and built-in (`data domain`) objects and services into canonical shared rows plus per-domain reference rows across `"Global"` and CMAs. Reads SHALL project `domain_name`, `id`, `object_id`/`service_id`, and `original_domain` identically to flat storage while preserving `exclude_global`, single-UID lookups, `has_cached_objects`, and `list_distinct_object_domains`.
+
+#### Scenario: SCN-CACHE-037-1 — Shared Global and data domain objects and services deduplicate to one canonical row across CMAs and Global
+
+- **GIVEN** objects and services from `"Global"` (`domain.domain-type == "global domain"`) and built-in `data domain` catalogs (`"Check Point Data"`, `"IPS Data"`) persisted across `"Global"` and multiple CMAs
+- **WHEN** `replace_domain_objects`, `replace_domain_services`, `upsert_objects`, or `upsert_services` persists those entities
+- **THEN** only one canonical payload row per `(mgmt_name, uid)` SHALL exist in the shared object/service tables alongside one lightweight reference row per visible `(mgmt_name, domain_name, uid)`
+- **AND** querying each CMA or `"Global"` SHALL return hydrated `CPObject` / `CPService` models with `domain_name`, `id = "{mgmt_name}:{domain_name}:{uid}"`, `object_id`/`service_id = "{mgmt_name}:{domain_name}:{name}"`, and `original_domain` preserved
+- **AND** `exclude_global=True` with `domain_name=None` SHALL omit only `"Global"` rows while explicit `domain_name="<cma>"` SHALL continue returning both local and inherited CMA rows
+
+#### Scenario: SCN-CACHE-037-2 — Deduplicated queries match pure-Python reference oracle across mixed local and shared datasets
+
+- **GIVEN** mixed local CMA, `"Global"`, `"Check Point Data"`, and `"IPS Data"` `CPObject` and `CPService` datasets persisted across multiple domains and management servers
+- **WHEN** generated `ObjectQuery` and `ServiceQuery` requests execute with `raw_filters`, `name_pattern`, `case_insensitive`, `tags`, `exclude_global`, `order_by`, `offset`, `limit`, and active `WriteSession` overlays
+- **THEN** SQLite execution results SHALL match the independent pure-Python reference oracle 1-to-1
+
+#### Scenario: SCN-CACHE-037-3 — Single-UID lookups, cache presence checks, and distinct domain listings remain consistent across local and shared tables
+
+- **GIVEN** domains holding only local objects, only shared references, or a mixture of both
+- **WHEN** callers invoke `get_object_by_uid`, `get_service_by_uid`, `has_cached_objects`, or `list_distinct_object_domains`
+- **THEN** single-UID lookups SHALL resolve both local and shared entities with exact domain projection
+- **AND** `has_cached_objects` and `list_distinct_object_domains` SHALL reflect domains present in either local or reference tables accurately
+
+### Requirement: Shared-Cache Authority, Mutual Exclusion, Orphan GC, and In-Place Legacy Migration
+
+**ID**: REQ-CACHE-038\
+**Intent**: Keep canonical shared payloads authoritative, prevent CMA syncs from polluting `"Global"` state or leaking orphaned rows, and upgrade existing legacy databases without data loss.\
+**Non-goals**: Resetting `arodonata_domain_sync_state` or forcing cold re-syncs during schema upgrades (`REQ-CACHE-001`).
+
+Authoritative `"Global"` syncs SHALL take precedence over CMA-inferred shared rows, and CMA syncs with `include_global=False` SHALL NOT pollute `"Global"` presence or offline `"Global"` queries. All write paths MUST maintain atomic local-vs-reference mutual exclusion and delete orphaned shared rows, and schema initialization SHALL migrate legacy duplicated rows in `5000`-row batches without dropping tables or resetting `arodonata_domain_sync_state`.
+
+#### Scenario: SCN-CACHE-038-1 — CMA sync with include_global=False auto-seeds cma_inferred shared rows without polluting Global presence or overwriting global_authoritative rows
+
+- **GIVEN** a management server whose `"Global"` domain has not yet been synced
+- **WHEN** a CMA domain syncs with `include_global=False` carrying inherited `Global` or `data domain` objects/services
+- **THEN** canonical shared rows SHALL be auto-seeded with `cma_inferred` authority and updated by subsequent CMA syncs while `has_cached_objects(mgmt, "Global")` stays `False` and `get_objects(mgmt, "Global", cache_mode="cache")` returns `[]`
+- **AND** once `"Global"` syncs (`global_authoritative`), subsequent CMA syncs SHALL NOT overwrite `global_authoritative` canonical payloads with older CMA revisions
+- **AND** if deleting or replacing `"Global"` references leaves non-Global CMA references for the same `uid`, `source_authority` SHALL be demoted to `cma_inferred` atomically in the same locked transaction so future CMA syncs can refresh the canonical row
+
+#### Scenario: SCN-CACHE-038-2 — Atomic write paths enforce local and ref mutual exclusion and garbage-collect unreferenced shared rows
+
+- **GIVEN** local and shared entities updated or deleted across `replace_domain_*`, `upsert_*`, `apply_*_diff`, and `delete_*_by_uids` (including multi-domain duplicate-UID batches)
+- **WHEN** an entity transitions between local and shared ownership or its last domain reference is removed
+- **THEN** `(mgmt_name, domain_name, uid)` SHALL never exist simultaneously in both local and reference tables
+- **AND** unreferenced shared rows with zero remaining references SHALL be deleted atomically (orphan GC)
+
+#### Scenario: SCN-CACHE-038-3 — Upgrading a pre-populated legacy SQLite database migrates duplicated rows in 5000-row batches without dropping tables or resetting sync state
+
+- **GIVEN** a pre-existing legacy SQLite cache database containing duplicated `"Global"`, `"Check Point Data"`/`"IPS Data"` (`data domain`), and CMA inherited rows in `arodonata_objects` / `arodonata_services` alongside populated `arodonata_domain_sync_state`
+- **WHEN** `DatabaseManager.initialize()` runs on the legacy database
+- **THEN** all legacy shared rows matching the shared routing predicate SHALL be migrated in two-pass keyset-paginated `5000`-row batches (`id > :last_id`) into the shared and reference tables (preserving `"Global"` rows as `global_authoritative` ahead of deterministic `(updated_at, id)` `cma_inferred` CMA rows) and removed from the base tables
+- **AND** existing `arodonata_domain_sync_state` entries SHALL remain intact and subsequent cache queries SHALL return identical hydrated objects and services without re-syncing
 
 
 ---
@@ -10315,6 +10626,45 @@ Adopt a four-part P0 architectural invariant while explicitly deferring `arodona
 
 ---
 
+### `ADR-013-shared-object-and-service-deduplication.md`
+
+# ADR-013: Cross-CMA Shared Object and Service Deduplication Storage
+
+**Status:** Accepted · **Date:** 2026-12-14 · **Related:** REQ-CACHE-033, REQ-CACHE-036, REQ-CACHE-037, REQ-CACHE-038, EA-021, EA-034, ADR-004, ADR-012
+
+## Context
+
+In production MDSM deployments (`US-AZE-FWMDS-01`: 24 domains), `arodonata_objects` accumulated `1,667,742` rows because `~54k` `Global` objects were stored redundantly inside each of 23 CMA domains (`~105k` rows/domain). An empirical Wave 4B read-only live probe on MDSM `192.168.5.140` (`Global`, assigned CMA `Domain4`, and unassigned CMA `General`) confirmed: (1) `global domain` (`"Global"`) objects in assigned CMAs carry 100% identical `uid` and 100% identical full JSON payloads as `"Global"` (zero shadow-UIDs, zero field diffs); (2) `data domain` built-ins (`"Check Point Data"` and `"IPS Data"` – `1` network, `218` TCP services, `54` service groups) likewise share 100% identical `uid` and full JSON payloads across `"Global"`, assigned CMAs, and even unassigned CMAs (`General`); (3) `raw_data` JSON accounts for `72.7%` of `arodonata_objects` row bytes (`~915 B/row`) and `77.5%` of `arodonata_services` row bytes (`~1,316 B/row`); and (4) `show-group` with an existing `host` name returns HTTP `404` / `generic_err_object_not_found`, while CMA `show-host` resolves assigned `Global` hosts by name (`EA-034`).
+
+## Decision
+
+Adopt Variant C – four dedicated additive tables in `SQLModel.metadata` and `ARODONATA_TABLE_NAMES` (`18` → `22` tables) preserving existing `arodonata_objects` and `arodonata_services` DDL untouched:
+
+- **Four Additive Deduplication Tables (`tables.py`)**:
+  - `arodonata_shared_objects` (PK `f"{mgmt_name}:{uid}"`, all scalar/indexed/JSON columns matching `CPObjectRecord` plus `source_authority: str` in `{"global_authoritative", "cma_inferred"}` and composite index `(mgmt_name, type, name)`).
+  - `arodonata_object_refs` (PK `f"{mgmt_name}:{domain_name}:{uid}"`, columns `mgmt_name`, `domain_name`, `uid`, `type`, `original_domain`, `updated_at`, composite indexes `(mgmt_name, domain_name, type)` and `(mgmt_name, uid)`).
+  - `arodonata_shared_services` and `arodonata_service_refs` mirroring the same structure for `CPServiceRecord`.
+- **Shared Routing Predicate (Both Objects and Services)**: Route an entity to `arodonata_shared_*` + `arodonata_*_refs` iff `domain_name == "Global"`, OR `(original_domain is not None and original_domain != "" and original_domain != domain_name)`, OR `str((raw_data.get("domain") or {}).get("domain-type") or "").strip().lower() in {"global domain", "data domain"}`. Syncing `"Global"` stores one canonical row in `arodonata_shared_*` plus one ref row (`domain_name="Global"`), achieving `1x` payload storage across `"Global"`, `"Check Point Data"`, `"IPS Data"`, and all CMAs.
+- **Transparent Read Projection & Streaming Hydration (`query_compiler.py`, `inventory.py`)**: Compile `ObjectQuery` and `ServiceQuery` as a `UNION ALL` subquery of local rows (filtered with PK-indexed `WHERE NOT EXISTS (SELECT 1 FROM arodonata_*_refs r WHERE r.id = local.id)` as defense-in-depth against mixed-version rolling writers during upgrade, and omitted when `domain_name == "Global"`) and `arodonata_*_refs INNER JOIN arodonata_shared_*`, pushing SQL predicates into both branches prior to `UNION ALL`. Filter `types` and project `type` authoritatively from `ref.type`, alongside `domain_name = ref.domain_name`, `id = ref.id`, `object_id`/`service_id = f"{ref.mgmt_name}:{ref.domain_name}:{shared.name}"`, and `original_domain = ref.original_domain`. Single-UID lookups (`get_object_by_uid`, `get_service_by_uid`) check refs first and fall back to local. Preserve `exclude_global` semantics (`exclude_global=True` at `domain_name=None` hides only `domain_name == "Global"` while keeping inherited CMA rows visible under CMA queries) and `WriteSession` overlay parity (`INV-CACHE-003`). Stream both `get_objects()` and `get_services()` in `1,000`-row chunks via `stream_scalars` + per-record `session.expunge(rec)` + `shielded_best_effort(stream.close())` (`INV-CACHE-004`). All persistent syncs write `details-level="full"`, where `EA-021` confirmed 100% payload parity.
+- **Auto-Seed Authority, Mutual Exclusion & Concurrency-Safe Orphan GC**: `"Global"` syncs upsert `arodonata_shared_*` unconditionally with `source_authority="global_authoritative"` and write `"Global"` refs. CMA syncs (`include_global=False`) write refs strictly for `domain_name=<cma>` (always `ON CONFLICT (id) DO UPDATE` updating `type`, `original_domain`, and `updated_at`, never polluting `has_cached_objects(mgmt, "Global")`, `get_objects(mgmt, "Global", cache_mode="cache")`, or `list_distinct_object_domains`) and upsert `arodonata_shared_*` conditionally (`ON CONFLICT (id) DO UPDATE ... WHERE source_authority != 'global_authoritative' AND updated_at <= excluded.updated_at`). Multi-domain batches group shared writes by PK `f"{mgmt_name}:{uid}"` preferring `global_authoritative > cma_inferred` (then max `updated_at`, then last in batch) and execute separate PK-sorted unconditional (Global) and conditional (CMA) upsert statements so PostgreSQL `ON CONFLICT DO UPDATE` never receives duplicate PKs or mixed authority rules. When deleting a `domain_name == "Global"` ref leaves non-Global CMA refs on the same `uid`, `source_authority` is demoted to `"cma_inferred"` inside the same locked transaction so future CMA syncs can refresh it. All write methods (`replace_domain_*`, `upsert_*`, `apply_*_diff`, `delete_*_by_uids`) atomically enforce `(mgmt_name, domain_name, uid)` mutual exclusion across local and ref tables, chunk all `IN (...)` predicates to `<= 500` items (SQLite 999-param limit), acquire PostgreSQL `pg_advisory_xact_lock(key)` as the first transaction statement using 8-byte signed `blake2b(f"arodonata:shared:{mgmt_name}:{entity_kind}")` (locked `"objects"` before `"services"` across sorted `mgmt_name`), and delete orphaned shared rows (`NOT EXISTS` in refs by `(mgmt_name, type)` in `replace_domain_*` plus `<= 500`-chunked UIDs on cross-type local replacements and diff/delete paths). Non-rolling upgrades (stopping prior-release writers until `DatabaseManager.initialize()` finishes) are required so stale workers neither write duplicate local rows nor read stale subsets while schema-hash migration runs.
+- **Zero-Loss In-Place Legacy Migration (`DatabaseManager`)**: Create the 4 new tables and execute an idempotent single-transaction two-pass keyset-paginated (`id > :last_id ORDER BY id ASC LIMIT 5000`, `O(N)`) migration under the existing migration lock (typically seconds to a few minutes on `~1.6M` legacy rows depending on DB IOPS, holding the startup migration lock cleanly across workers) – Pass 1 migrating `domain_name == 'Global'` rows as `global_authoritative`, Pass 2 matching the exact Python `is_shared_row_dict` predicate (1-to-1 with `is_shared_object` / `is_shared_service`) with deterministic `(updated_at, id)` CMA winner selection (`WHERE source_authority != 'global_authoritative' AND updated_at <= excluded.updated_at`) – without `DROP TABLE` or resetting `arodonata_domain_sync_state`. Note also that canonical `raw_data` shares one revision per `(mgmt_name, uid)`; Check Point `groups` back-references on an object in CMA-local groups are not relied on by Arodonata membership resolution (which inspects each group's own `members` list).
+
+## Rejected Alternatives
+
+- **Variant A (Ref table + canonical rows inside `arodonata_objects` under `domain_name="Global"`)**: Auto-seeding from CMA (`include_global=False`) pollutes `has_cached_objects(mgmt, "Global")`, causing `SearchService.query_objects(aggregate="describe")` to skip warming `"Global"` and offline `get_objects(domain="Global", cache_mode="cache")` to return partial subsets; it also conflates `data domain` (`Check Point Data`, `IPS Data`) rows with `"Global"`.
+- **Sentinel `domain_name="__shared__"` inside `arodonata_objects` / `arodonata_services`**: Leaks sentinel rows into unscoped queries, `has_cached_objects`, and `list_distinct_object_domains` unless every query manually excludes `"__shared__"`, creating an error-prone coupling.
+- **Variant B (Truncated stub rows `raw_data={}` + self-`LEFT JOIN` inside `arodonata_objects`)**: Keeps all `1.67M` duplicated rows and 12+ B-tree indexes intact across 23 CMAs, and degrades PostgreSQL query plans with `COALESCE` over `JSONB`.
+- **Dropping/recreating `arodonata_objects` and wiping `arodonata_domain_sync_state` on upgrade**: Forces cold full re-sync of every production domain on upgrade.
+
+## Consequences
+
+- Cross-CMA `Global` and `data domain` storage collapses from `O(N_domains * N_shared)` to `O(N_shared)` canonical payloads plus compact ref rows (~4x–20x storage/index reduction).
+- **Eventual Consistency Trade-Off**: Once `"Global"` is synced (`global_authoritative`), CMAs referencing a `Global` UID project the authoritative `"Global"` revision even while `show-global-assignments` still reports `"not up to date"` prior to `reassign-global-assignments`. Accepted because Check Point operational workflows reassign Global policies continuously and brief read-only convergence lag is far preferable to 24x duplication and OOM.
+- Enforced by `INV-CACHE-001`..`INV-CACHE-005` in `openspec/contracts/InventoryCacheMixin.yaml`, mixed local+shared Hypothesis oracle tests (`tests/property/test_cache_query_oracle.py`), legacy SQLite upgrade tests, streaming `get_services()` tests, and read-only live B1 probes for `EA-021`/`EA-034`.
+
+
+---
+
 ## Part 6: Class Contracts (`openspec/contracts/`)
 
 
@@ -10712,7 +11062,7 @@ assumptions: [EA-016, EA-P1, EA-028, EA-029, EA-030, EA-031]
 component: InventoryCacheMixin
 symbol: arodonata.adapters.storage.cache.inventory.InventoryCacheMixin
 intent: Dialect-isolated SQLite and PostgreSQL cache query compilation and execution for cached network objects and services.
-adr: [ADR-004, ADR-012]
+adr: [ADR-004, ADR-012, ADR-013]
 boundaries:
   forbidden_imports:
     - aiohttp
@@ -10720,7 +11070,7 @@ boundaries:
     - arodonata.cpcrud
 invariants:
   - id: INV-CACHE-001
-    statement: SQLite execution of ObjectQuery, ServiceQuery, and RawFilter matches an independent pure-Python reference oracle 1-to-1 including strict JSON type discrimination, escaped LIKE patterns, ordering, and pagination (when case_insensitive=True, all-ASCII tokens use SQLite built-in lower() and non-ASCII tokens use arodonata_lower(), with cross-script Unicode-to-ASCII edge points and PostgreSQL C/POSIX collation differing by SQL dialect).
+    statement: SQLite execution of ObjectQuery, ServiceQuery, and RawFilter matches an independent pure-Python reference oracle 1-to-1 including strict JSON type discrimination, escaped LIKE patterns, ordering, and pagination across local and deduplicated shared tables (when case_insensitive=True, all-ASCII tokens use SQLite built-in lower() and non-ASCII tokens use arodonata_lower(), with cross-script Unicode-to-ASCII edge points and PostgreSQL C/POSIX collation differing by SQL dialect).
     check_kind: property
   - id: INV-CACHE-002
     statement: RawFilter path allow-list validation fails closed with ValidationError on disallowed input and never permits SQL errors or SQL injection via bound parameters.
@@ -10729,7 +11079,10 @@ invariants:
     statement: Active WriteSession overlays merge pending writes before query predicate filtering, ordering, and offset/limit truncation (DA-021).
     check_kind: property
   - id: INV-CACHE-004
-    statement: InventoryCacheMixin.get_objects() streams in 1,000-row partitions expunging each ORM record individually (keeping session.identity_map bounded at 0 without expunge_all()), preserves post-filter offset/limit semantics, and closes cursors via shielded_best_effort() even under cancellation.
+    statement: InventoryCacheMixin.get_objects() and get_services() stream in 1,000-row partitions expunging each ORM record individually (keeping session.identity_map bounded at 0 without expunge_all()), preserve post-filter offset/limit semantics, and close cursors via shielded_best_effort() even under cancellation.
+    check_kind: unit
+  - id: INV-CACHE-005
+    statement: Write operations preserve atomic mutual exclusion between local and reference tables, honor global_authoritative over cma_inferred precedence (demoting to cma_inferred when Global refs are deleted), keep CMA include_global=False syncs isolated from Global cache state, and garbage-collect unreferenced shared rows.
     check_kind: unit
 public_contracts:
   - method: get_objects
@@ -10738,6 +11091,7 @@ public_contracts:
     fail_mode: raise
   - method: get_services
     forbids: [mixing ServiceQuery with conflicting flat filter arguments, interpolating user values into SQL]
+    enforces: [INV-CACHE-004]
     fail_mode: raise
 ```
 
@@ -11326,13 +11680,13 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
   refs: [SCN-SESS-001-3]
 
 - id: EA-021
-  statement: Local CMA sessions expose assigned Global objects read-only across both rulebase objects-dictionary and bulk object listings (show-hosts, show-networks, show-groups, show-address-ranges, returning domain.domain-type == "global domain" alongside local CMA objects and multiplying per-CMA cached counts by the Global catalog size), while local CMA writes targeting Global objects fail with generic_err_object_read_only.
-  status: unverified
+  statement: Local CMA sessions expose assigned Global objects read-only across both rulebase objects-dictionary and bulk object listings (show-hosts, show-networks, show-groups, show-address-ranges, returning domain.domain-type == "global domain" with identical uid and details-level="full" payload alongside local CMA objects), while built-in data domain objects/services ("Check Point Data", "IPS Data"; domain.domain-type == "data domain") appear across both assigned and unassigned CMAs with identical uid/payloads; local CMA writes targeting Global objects fail with generic_err_object_read_only.
+  status: live-verified
   evidence:
-    none: true
-    note: "Observed in production on 24-domain MDSM US-AZE-FWMDS-01 (FPCR v2 2.12.0 / arodonata 2.9.1): ~54k Global objects were returned and stored inside each of 23 CMA domains (up to ~105k rows/domain, 1,667,742 rows total in arodonata_objects). Automated live lab read-visibility probe of Global UIDs in CMA is scheduled for Wave 4B; negative Global write from CMA is not executed against shared labs."
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_021_global_and_data_domain_uid_and_payload_parity
+    note: "Verified empirically on live R82+ MDSM 192.168.5.140 (Global, assigned Domain4, unassigned General) at details-level='full': global domain hosts/groups and 273 data domain built-ins ('Check Point Data', 'IPS Data') share 100% identical uid and full JSON payloads across domains (unassigned General sees 0 global domain objects but still receives all 273 data domain items; canonical cache assumes persistent details-level='full', ignores session-transient lock state in meta-info/read-only, and membership resolution reads group.members rather than cross-CMA object.groups back-references)."
   quirks_doc: "4. MDSM Global Domain & Failover Semantics"
-  refs: [REQ-ITEST-014, REQ-TOPO-004]
+  refs: [REQ-CACHE-037, REQ-ITEST-014, REQ-TOPO-004]
 
 - id: EA-022
   statement: Domains with an assigned Global Policy expose both local and Global access layers named Network, requiring UID or domain-type disambiguation.
@@ -11570,9 +11924,10 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
 
 - id: EA-034
   statement: Typed singular Check Point object lookups (show-group, show-network, show-address-range, show-host, show-group-with-exclusion) return HTTP 404 / generic_err_object_not_found (or generic_err_command_not_recognized on older or RBAC-restricted APIs) when an object is absent or of another type, enabling safe cascade strictly on not-found / command-not-recognized codes while propagating identity, auth, session, and transport errors; CMA sessions also resolve assigned Global objects by name.
-  status: unverified
+  status: live-verified
   evidence:
-    none: true
-    note: "Verified offline against FileReplayApiMock and bundled Check Point API v1.9..v2.2 reference; scheduled for live MDSM verification alongside EA-021 in Wave 4B."
+    live: tests/integration/b1/test_external_assumptions_probe.py::test_ea_034_typed_singular_lookup_404_and_global_resolution
+    note: "Verified on live R82+ MDSM 192.168.5.140 (Domain4): show-group on existing host returned HTTP 404 generic_err_object_not_found, and CMA show-host on assigned Global host 't-glb-host-1' returned HTTP 200 with matching Global UID 39db41ba-f937-4968-9800-a1476f601738."
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
   refs: [REQ-TOPO-004, REQ-TOPO-043]
 ```

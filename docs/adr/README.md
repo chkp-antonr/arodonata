@@ -37,6 +37,7 @@ Validated in CI by `uv run python scripts/check_contracts.py`.
 | [ADR-010](ADR-010-gateway-exec-hardening-and-ssh-contracts.md) | Gateway Execution Hardening, Safe SSH Retry/TOFU Boundaries, and v2 Contracts | Accepted |
 | [ADR-011](ADR-011-cpcrud-write-session-hardening-and-contracts.md) | CPCRUD and WriteSession Hardening, Algebraic Lifecycle, and v2 Contracts | Accepted |
 | [ADR-012](ADR-012-topology-targeted-bfs-object-loading.md) | Targeted BFS Object Loading in `TopologyService` and Streaming Cache Hydration | Accepted |
+| [ADR-013](ADR-013-shared-object-and-service-deduplication.md) | Cross-CMA Shared Object and Service Deduplication Storage | Accepted |
 
 ## Template (35–50 lines)
 

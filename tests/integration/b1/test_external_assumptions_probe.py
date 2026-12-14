@@ -11,9 +11,11 @@ Covers:
 - ``EA-015``: ``Any`` and ``Original`` sentinel object UUIDs.
 - ``EA-016``: ``show-generic-objects`` for gateways and VSX slots.
 - ``EA-017``: ``show-networks`` substring ``filter`` without prefix-length matching.
+- ``EA-021``: Inherited ``Global`` and ``data domain`` (``Check Point Data`` / ``IPS Data``) ``uid`` + ``details-level="full"`` field parity in CMAs.
 - ``EA-022``: Local vs Global ``Network`` access-layer collision when Global Policy is assigned.
 - ``EA-023``: ``show-global-assignments`` status strings and empty/unassigned handling.
 - ``EA-025``: ``show-sessions`` descending ``publish-time`` across paginated offsets.
+- ``EA-034``: Typed singular lookups return HTTP 404 ``generic_err_object_not_found`` on wrong-type/missing names and resolve assigned Global hosts by name.
 - ``EA-A1`` / ``EA-A2``: Negative read-only calls for unknown fields, invalid enums, missing required, and type mismatch.
 - ``EA-P1``: Live VS/VSX gateway names match ``^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$``.
 - ``EA-S5``: Live ``show-changes`` wrapper shape (``new-object`` / ``old-object`` under ``changes[i]``).
@@ -434,6 +436,153 @@ async def test_ea_017_show_networks_substring_filter(
     assert len(matched_masks) >= 2, (
         f"Expected substring filter {query_filter!r} to return multiple mask lengths, got {matched_masks}"
     )
+
+
+async def test_ea_021_global_and_data_domain_uid_and_payload_parity(
+    apikey_client: ArodonataClient,
+    mgmt_name: str,
+    all_domains: list[str],
+) -> None:
+    """EA-021: CMA ``details-level="full"`` listings share identical UIDs and payloads with ``Global`` and ``data domain``."""
+    assign_res = await apikey_client.api_call(
+        mgmt_name,
+        "show-global-assignments",
+        {"limit": 100, "details-level": "full"},
+        domain=None,
+    )
+    if not assign_res.success and "command" in (assign_res.error_code or "").lower():
+        pytest.skip(f"show-global-assignments unsupported on {mgmt_name}: {assign_res.error_code}")
+
+    assigned_domains: list[str] = []
+    unassigned_domains: list[str] = []
+    for item in list((assign_res.data or {}).get("objects") or []):
+        if not isinstance(item, dict):
+            continue
+        dom_name = str((item.get("dependent-domain") or {}).get("name") or "").strip()
+        status = str(item.get("assignment-status") or "").strip().lower().replace("-", "_")
+        if dom_name and dom_name in all_domains:
+            if status in {"never_assigned", ""}:
+                unassigned_domains.append(dom_name)
+            else:
+                assigned_domains.append(dom_name)
+
+    if not assigned_domains:
+        pytest.skip(f"No CMA domain in {all_domains} has an assigned Global Policy for EA-021 probe")
+
+    target_cma = assigned_domains[0]
+    probe_commands = ("show-hosts", "show-networks", "show-groups", "show-services-tcp", "show-service-groups")
+    glb_by_uid: dict[str, dict[str, Any]] = {}
+    for cmd in probe_commands:
+        res = await apikey_client.api_call(
+            mgmt_name,
+            cmd,
+            {"limit": 500, "details-level": "full"},
+            domain="Global",
+        )
+        if not res.success:
+            continue
+        for obj in list((res.data or {}).get("objects") or []):
+            if isinstance(obj, dict) and obj.get("uid"):
+                glb_by_uid[str(obj["uid"])] = obj
+
+    cma_shared_checked = 0
+    for cmd in probe_commands:
+        res = await apikey_client.api_call(
+            mgmt_name,
+            cmd,
+            {"limit": 500, "details-level": "full"},
+            domain=target_cma,
+        )
+        if not res.success:
+            continue
+        for obj in list((res.data or {}).get("objects") or []):
+            if not isinstance(obj, dict):
+                continue
+            dom_type = str((obj.get("domain") or {}).get("domain-type") or "").strip().lower()
+            if dom_type not in {"global domain", "data domain"}:
+                continue
+            uid = str(obj.get("uid") or "")
+            if uid in glb_by_uid:
+                cma_shared_checked += 1
+                # Compare persistent payload keys at details-level="full" (read-only / meta-info may reflect session locks)
+                glb_obj = glb_by_uid[uid]
+                for k in sorted((set(glb_obj.keys()) | set(obj.keys())) - {"meta-info", "read-only"}):
+                    assert obj.get(k) == glb_obj.get(k), f"EA-021 field drift on {uid} key={k}"
+
+    if unassigned_domains:
+        unassigned_res = await apikey_client.api_call(
+            mgmt_name,
+            "show-hosts",
+            {"limit": 500, "details-level": "full"},
+            domain=unassigned_domains[0],
+        )
+        assert unassigned_res.success
+        unassigned_global = [
+            o
+            for o in list((unassigned_res.data or {}).get("objects") or [])
+            if str((o.get("domain") or {}).get("domain-type") or "").strip().lower() == "global domain"
+        ]
+        assert unassigned_global == []
+
+    logger.info(
+        f"ea_021_probe cma={target_cma} global_catalog={len(glb_by_uid)} "
+        f"matched_full_parity={cma_shared_checked} unassigned={unassigned_domains}"
+    )
+    assert cma_shared_checked > 0, f"Expected shared Global/data domain objects in assigned CMA {target_cma}"
+
+
+async def test_ea_034_typed_singular_lookup_404_and_global_resolution(
+    apikey_client: ArodonataClient,
+    mgmt_name: str,
+    all_domains: list[str],
+) -> None:
+    """EA-034: Typed singular lookups return HTTP 404 ``generic_err_object_not_found`` on wrong type and resolve Global hosts."""
+    for dom in all_domains:
+        hosts_res = await apikey_client.api_call(
+            mgmt_name,
+            "show-hosts",
+            {"limit": 100, "details-level": "full"},
+            domain=dom,
+        )
+        if not hosts_res.success:
+            continue
+        hosts = list((hosts_res.data or {}).get("objects") or [])
+        glb_host = next(
+            (
+                o
+                for o in hosts
+                if str((o.get("domain") or {}).get("domain-type") or "").strip().lower() == "global domain"
+            ),
+            None,
+        )
+        sample_host = glb_host or (hosts[0] if hosts else None)
+        if sample_host is None or not sample_host.get("name"):
+            continue
+        host_name = str(sample_host["name"])
+
+        wrong_type = await apikey_client.api_call(
+            mgmt_name,
+            "show-group",
+            {"name": host_name, "details-level": "full"},
+            domain=dom,
+        )
+        assert not wrong_type.success
+        assert wrong_type.status_code == 404
+        assert wrong_type.error_code == "generic_err_object_not_found"
+
+        if glb_host is not None:
+            right_type = await apikey_client.api_call(
+                mgmt_name,
+                "show-host",
+                {"name": host_name, "details-level": "full"},
+                domain=dom,
+            )
+            assert right_type.success, f"CMA show-host failed on Global host {host_name}: {right_type.error_code}"
+            assert str((right_type.data or {}).get("uid") or "") == str(glb_host.get("uid") or "")
+        logger.info(f"ea_034_probe domain={dom} host={host_name} wrong_type_code={wrong_type.error_code}")
+        return
+
+    pytest.skip(f"No domain in {all_domains} has a host object for EA-034 probe")
 
 
 async def test_ea_022_global_and_local_network_layer_collision(
