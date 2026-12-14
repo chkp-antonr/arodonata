@@ -18,6 +18,7 @@ from arodonata.cpcrud.inverse import build_inverse_template
 from arodonata.cpcrud.models import Outcome, Plan, PlannedAction
 from arodonata.cpcrud.position_helper import resolve_rule_position
 from arodonata.cpcrud.validator import validate_template
+from arodonata.testing import ContractCheckingApiPort
 from tests.property.strategies import run_async_isolated
 
 
@@ -206,7 +207,7 @@ def test_executor_and_inverse_inputs_fail_closed_before_api_calls_property(
     """INV-CPCRUD-004: Executor args and inverse bool position fail with ValidationError and 0 API calls."""
 
     async def _run() -> None:
-        executor = Executor(api=_ForbiddenApiPort())  # type: ignore[arg-type]
+        executor = Executor(api=ContractCheckingApiPort(_ForbiddenApiPort()))  # type: ignore[arg-type]
         with pytest.raises(ValidationError):
             await executor.apply(Plan(), retry_remaining=bad_retry)
         with pytest.raises(ValidationError):

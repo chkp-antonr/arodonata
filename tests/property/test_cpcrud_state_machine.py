@@ -16,7 +16,7 @@ from arodonata.core.errors import ApiTimeoutError, SessionError, TaskPollError, 
 from arodonata.core.models.common import ApiCallResult
 from arodonata.cpcrud.executor import Executor
 from arodonata.cpcrud.models import Outcome, Plan, PlannedAction, StagedSessionInfo
-from arodonata.testing import FileReplayApiMock
+from arodonata.testing import ContractCheckingApiPort, FileReplayApiMock
 from tests.property.strategies import run_async_isolated
 from tests.unit._mock_helpers import FailureInjectingApiPort, mock_login
 
@@ -412,7 +412,7 @@ def test_staged_session_concurrent_race_and_registration_cleanup_invariants(firs
                 return await self._inner.api_call(mgmt_name, command, payload, **kwargs)
 
         api = _SlowStagedApi(mock)
-        executor = Executor(api=api)  # type: ignore[arg-type]
+        executor = Executor(api=ContractCheckingApiPort(api))  # type: ignore[arg-type]
         plan = _make_host_plan("prop_staged_h1")
         rep = await executor.apply(plan, force=True, no_publish=True, keep_session=True, session_name="staged-race")
         assert len(rep.staged_sessions) == 1
@@ -459,7 +459,7 @@ def test_staged_session_concurrent_race_and_registration_cleanup_invariants(firs
 
         # Registration failure in keep_session=True runs at most 1 discard and 1 logout_sid
         api2 = _SlowStagedApi(FileReplayApiMock())
-        exec2 = Executor(api=api2)  # type: ignore[arg-type]
+        exec2 = Executor(api=ContractCheckingApiPort(api2))  # type: ignore[arg-type]
         orig_register = exec2._staged_guard.register_and_evict
 
         async def _boom_register(*args: Any, **kwargs: Any) -> Any:
@@ -570,7 +570,7 @@ def test_executor_adr001_indeterminate_publish_invariants(mode: str) -> None:
                 return await self._inner.api_call(mgmt_name, command, payload, **kwargs)
 
         executor = Executor(
-            api=_PublishFaultApi(mock),  # type: ignore[arg-type]
+            api=ContractCheckingApiPort(_PublishFaultApi(mock)),  # type: ignore[arg-type]
             on_domain_invalidated=lambda m, d: invalidated.append((m, d)),
         )
         plan = _make_host_plan("prop_indet_h")

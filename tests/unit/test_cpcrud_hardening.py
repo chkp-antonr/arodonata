@@ -35,7 +35,7 @@ from arodonata.cpcrud.models import (
 )
 from arodonata.cpcrud.planner import Planner
 from arodonata.cpcrud.service import CPCRUDService
-from arodonata.testing import FileReplayApiMock
+from arodonata.testing import ContractCheckingApiPort, FileReplayApiMock
 
 
 @pytest.mark.spec("SCN-CPCRUD-033-1")
@@ -273,7 +273,7 @@ async def test_keyboard_interrupt_publish_and_smc_retry_stamp_advance() -> None:
     ws = WriteSession(mgmt_name="smc1", domain_name="", sid="sid-kbi", server_ip="10.0.0.1")
     with pytest.raises(KeyboardInterrupt):
         await execute_and_classify_publish(
-            api=_InterruptPublishApi(),  # type: ignore[arg-type]
+            api=ContractCheckingApiPort(_InterruptPublishApi()),  # type: ignore[arg-type]
             check_domain_head=lambda m, d: None,  # type: ignore[arg-type]
             invalidate_domain=lambda m, d: inv_calls.append((m, d)),
             shielded_discard_fn=lambda *a, **kw: pytest.fail("must not discard on KeyboardInterrupt"),  # type: ignore[arg-type]
@@ -329,7 +329,7 @@ async def test_keyboard_interrupt_publish_and_smc_retry_stamp_advance() -> None:
     async def _smc_head(mgmt_name: str, domain_name: str) -> tuple[bool, str | None, Any, str | None]:
         return True, smc_api.head_uid, now, None
 
-    ex_smc = Executor(api=smc_api, check_domain_head=_smc_head)  # type: ignore[arg-type]
+    ex_smc = Executor(api=ContractCheckingApiPort(smc_api), check_domain_head=_smc_head)  # type: ignore[arg-type]
     smc_plan = Plan(
         domain_stamps={
             "smc1:": DomainStamp(

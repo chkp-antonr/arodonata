@@ -28,7 +28,7 @@ from arodonata.core.errors import (
     TransportError,
 )
 from arodonata.core.models.common import ApiCallResult
-from arodonata.testing import FileReplayApiMock
+from arodonata.testing import ContractCheckingApiPort, FileReplayApiMock
 from tests.property.strategies import run_async_isolated
 
 _DOMAIN = "Branch"
@@ -386,7 +386,7 @@ def test_failover_pinning_and_mutate_object_discard_gating_property(
         seen_ws: list[WriteSession] = []
         async with ArodonataClient(
             settings=_make_settings(),
-            api=_MutateGateApi(mock),  # type: ignore[arg-type]
+            api=ContractCheckingApiPort(_MutateGateApi(mock)),  # type: ignore[arg-type]
             trust_policy=TrustPolicy(mode="lab-memory", lab_env="1"),
         ) as ac:
             orig_ws_cm = ac.write_session
@@ -557,7 +557,7 @@ def test_concurrent_presend_failure_and_bounded_shielded_cancel() -> None:
 
         async with ArodonataClient(
             settings=_make_settings(),
-            api=_ConcurrentRaceApi(mock),  # type: ignore[arg-type]
+            api=ContractCheckingApiPort(_ConcurrentRaceApi(mock)),  # type: ignore[arg-type]
             trust_policy=TrustPolicy(mode="lab-memory", lab_env="1"),
         ) as client:
             async with client.write_session("mds", _DOMAIN, publish_on_exit=False) as ws:
@@ -623,7 +623,7 @@ def test_concurrent_presend_failure_and_bounded_shielded_cancel() -> None:
 
         async with ArodonataClient(
             settings=_make_settings(),
-            api=_CancelDiscardApi(mock2),  # type: ignore[arg-type]
+            api=ContractCheckingApiPort(_CancelDiscardApi(mock2)),  # type: ignore[arg-type]
             trust_policy=TrustPolicy(mode="lab-memory", lab_env="1"),
         ) as client2:
             orig_ws_cm = client2.write_session
