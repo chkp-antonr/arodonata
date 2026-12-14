@@ -8,6 +8,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from typing import Literal
 
+from arodonata.core.context import get_write_session
+from arodonata.core.errors import ValidationError
 from arodonata.core.events import DomainSyncProgressEvent, SyncProgressEvent
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import CacheMode
@@ -28,6 +30,7 @@ from arodonata.core.services._asset_linking import (
 )
 from arodonata.core.services.asset_service import AssetRefreshService
 from arodonata.core.services.sync_coordinator import DomainProbeResult, DomainSyncCoordinator
+from arodonata.core.services.topology._object_loader import _load_targeted_objects_from_cache
 from arodonata.core.services.topology._shared import (
     _TOPOLOGY_OBJECT_SYNC_TYPES,
     _NormalizedInterface,
@@ -46,7 +49,6 @@ from arodonata.core.services.topology.objects import (
     _expand_specific_reference,
     _fetch_asset_detail_on_demand,
     _index_objects,
-    _load_domain_scoped_objects,
     _lookup_indexed_object,
     _resolve_topology_objects_on_demand,
 )
@@ -246,25 +248,19 @@ async def _prepare_domain_gateways(
     mgmt_name: str,
     domain_name: str,
     policy_gateways: Sequence[Asset],
-    objects: Sequence[CPObject],
     allow_live_detail: bool,
     force_object_refresh: bool,
-    trusted_object_domains: set[str] | None,
     already_detailed_uids: set[str] | None,
 ) -> tuple[
     list[tuple[Asset, bool, list[dict[str, object]], list[_NormalizedInterface]]],
     list[tuple[str | None, str | None]],
+    list[tuple[str | None, str | None]],
     list[Asset],
 ]:
-    """Enrich gateway details on demand, normalize interfaces, and collect seed object references."""
-    pre_by_uid, pre_by_name = (
-        _index_objects(objects, domain_name=domain_name)
-        if allow_live_detail and objects and trusted_object_domains is not None
-        else ({}, {})
-    )
-
+    """Enrich gateway details on demand, normalize interfaces, and partition direct/inline seed object refs."""
     prepared_gateways: list[tuple[Asset, bool, list[dict[str, object]], list[_NormalizedInterface]]] = []
-    seed_object_refs: list[tuple[str | None, str | None]] = []
+    direct_seed_refs: list[tuple[str | None, str | None]] = []
+    inline_candidate_refs: list[tuple[str | None, str | None]] = []
     updated_assets: list[Asset] = []
 
     for asset in policy_gateways:
@@ -295,32 +291,24 @@ async def _prepare_domain_gateways(
                 raw_routes = _extract_raw_routes(asset.raw_data)
 
         norm_ifs = _normalize_gateway_interfaces(asset)
-        if allow_live_detail:
-            for nif in norm_ifs:
-                has_untrusted_cached = False
-                if not force_object_refresh and nif.specific_inline_cidr and trusted_object_domains is not None:
-                    cached_spec = _lookup_indexed_object(
-                        nif.specific_network_uid,
-                        nif.specific_network_ref,
-                        pre_by_uid,
-                        pre_by_name,
-                    )
-                    if cached_spec is not None and cached_spec.domain_name not in trusted_object_domains:
-                        has_untrusted_cached = True
-                if (
-                    not nif.is_external
-                    and "specific" in nif.behind_mode.lower()
-                    and (nif.specific_network_uid or nif.specific_network_ref)
-                    and (force_object_refresh or not nif.specific_inline_cidr or has_untrusted_cached)
-                ):
-                    seed_object_refs.append((nif.specific_network_uid, nif.specific_network_ref))
-            vpn_uid, vpn_name = _extract_vpn_domain_refs(asset.raw_data)
-            if vpn_uid or vpn_name:
-                seed_object_refs.append((vpn_uid, vpn_name))
+        for nif in norm_ifs:
+            if (
+                not nif.is_external
+                and "specific" in nif.behind_mode.lower()
+                and (nif.specific_network_uid or nif.specific_network_ref)
+            ):
+                ref_pair = (nif.specific_network_uid, nif.specific_network_ref)
+                if force_object_refresh or not nif.specific_inline_cidr:
+                    direct_seed_refs.append(ref_pair)
+                else:
+                    inline_candidate_refs.append(ref_pair)
+        vpn_uid, vpn_name = _extract_vpn_domain_refs(asset.raw_data)
+        if vpn_uid or vpn_name:
+            direct_seed_refs.append((vpn_uid, vpn_name))
 
         prepared_gateways.append((asset, is_vs, list(raw_routes), norm_ifs))
 
-    return prepared_gateways, seed_object_refs, updated_assets
+    return prepared_gateways, direct_seed_refs, inline_candidate_refs, updated_assets
 
 
 def _extract_vs_static_route_entries(
@@ -707,7 +695,7 @@ async def _extract_domain_topology_entries(
     mgmt_name: str,
     domain_name: str,
     assets: Sequence[Asset],
-    objects: Sequence[CPObject],
+    objects: Sequence[CPObject] | None = None,
     target_gateway_uids: set[str] | None = None,
     allow_live_detail: bool = True,
     force_object_refresh: bool = False,
@@ -719,6 +707,12 @@ async def _extract_domain_topology_entries(
     emit: Callable[[SyncProgressEvent], Awaitable[None]] | None = None,
 ) -> tuple[list[GatewayTopologyEntry], list[Asset]]:
     """Extract `GatewayTopologyEntry` rows for all policy-enforcing gateways in `(mgmt_name, domain_name)`."""
+    if objects is None and force_object_refresh and not allow_live_detail:
+        raise ValidationError(
+            "Contradictory topology extraction flags: force_object_refresh=True cannot execute with "
+            "allow_live_detail=False when objects is None."
+        )
+
     entries: list[GatewayTopologyEntry] = []
     now = now_fn()
 
@@ -736,19 +730,64 @@ async def _extract_domain_topology_entries(
         else None
     )
 
-    prepared_gateways, seed_object_refs, updated_assets = await _prepare_domain_gateways(
+    prepared_gateways, direct_seed_refs, inline_candidate_refs, updated_assets = await _prepare_domain_gateways(
         api=api,
         mgmt_name=mgmt_name,
         domain_name=domain_name,
         policy_gateways=policy_gateways,
-        objects=objects,
         allow_live_detail=allow_live_detail,
         force_object_refresh=force_object_refresh,
-        trusted_object_domains=trusted_object_domains,
         already_detailed_uids=already_detailed_uids,
     )
 
-    eff_objects: Sequence[CPObject] = objects
+    search_domains = [domain_name] if domain_name == "Global" else [domain_name, "Global"]
+    ws_blocked_domains = (
+        {d for d in search_domains if get_write_session(mgmt_name=mgmt_name, domain_name=d) is not None}
+        if not apply_overlay
+        else set()
+    )
+
+    base_objects: list[CPObject]
+    if objects is not None:
+        base_objects = list(objects)
+    elif force_object_refresh and not ws_blocked_domains:
+        base_objects = []
+    else:
+        cache_seed_refs = [*direct_seed_refs, *inline_candidate_refs]
+        loaded_cache_objs = (
+            await _load_targeted_objects_from_cache(
+                cache,
+                mgmt_name,
+                domain_name,
+                seed_refs=cache_seed_refs,
+                apply_overlay=apply_overlay,
+            )
+            if cache_seed_refs
+            else []
+        )
+        # During mode="force" with an active WriteSession (apply_overlay=False), keep committed cache
+        # objects only for domains blocked from live API reads (SCN-TOPO-025-1).
+        base_objects = (
+            [o for o in loaded_cache_objs if o.domain_name in ws_blocked_domains]
+            if force_object_refresh
+            else loaded_cache_objs
+        )
+
+    seed_object_refs = list(direct_seed_refs)
+    if (
+        allow_live_detail
+        and not force_object_refresh
+        and inline_candidate_refs
+        and trusted_object_domains is not None
+        and base_objects
+    ):
+        pre_by_uid, pre_by_name = _index_objects(base_objects, domain_name=domain_name)
+        for c_uid, c_name in inline_candidate_refs:
+            cached_spec = _lookup_indexed_object(c_uid, c_name, pre_by_uid, pre_by_name)
+            if cached_spec is not None and cached_spec.domain_name not in trusted_object_domains:
+                seed_object_refs.append((c_uid, c_name))
+
+    eff_objects: Sequence[CPObject] = base_objects
     if allow_live_detail and seed_object_refs:
         eff_objects = await _resolve_topology_objects_on_demand(
             api,
@@ -756,7 +795,7 @@ async def _extract_domain_topology_entries(
             mgmt_name,
             domain_name,
             seed_refs=seed_object_refs,
-            existing_objects=objects,
+            existing_objects=base_objects,
             force_refresh=force_object_refresh,
             trusted_object_domains=trusted_object_domains,
             global_cache=global_cache,
@@ -883,14 +922,6 @@ async def _sync_domain_topology(
             cache_mode="smart",
         )
 
-    all_objects = await _load_domain_scoped_objects(
-        cache,
-        mgmt_name,
-        dom_name,
-        global_cache=global_cache,
-        global_lock=global_lock,
-        apply_overlay=False,
-    )
     trusted_domains = await _compute_trusted_object_domains(
         cache,
         coordinator,
@@ -911,7 +942,7 @@ async def _sync_domain_topology(
         mgmt_name=mgmt_name,
         domain_name=dom_name,
         assets=domain_assets,
-        objects=all_objects,
+        objects=None,
         force_object_refresh=force_object_refresh,
         trusted_object_domains=trusted_domains,
         global_cache=global_cache,

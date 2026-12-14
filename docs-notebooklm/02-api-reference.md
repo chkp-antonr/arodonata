@@ -5,7 +5,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 ## Package Map
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
-- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 80 module(s)
+- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 81 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 35 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 9 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 26 module(s)
@@ -468,6 +468,10 @@ Record an uncommitted service creation or update in this session.
 ###### `def record_service_delete(self, *, uid: str | None = None, name: str | None = None, svc_type: str | None = None) -> None`
 
 Record an uncommitted service deletion in this session.
+
+###### `def is_object_deleted(self, obj: CPObject) -> bool`
+
+Return `True` when `obj` is marked deleted by UID or `(type, name)` tombstone.
 
 ###### `def apply_to_objects(self, cached_objects: Sequence[CPObject], *, types: Sequence[str] | None = None) -> list[CPObject]`
 
@@ -1911,6 +1915,7 @@ uids: Sequence[str] | None = None
 tags: Sequence[str] | None = None
 name_pattern: str | None = None
 exclude_global: bool = False
+case_insensitive: bool = False
 raw_filters: Sequence[RawFilter] = Field(default=())
 limit: int | None = None
 offset: int = 0
@@ -4812,6 +4817,12 @@ Build per-AF static interval trees assigning monotonic `rank` in `route_by_if.it
 
 Return all entries with `lo <= q_lo <= q_hi <= hi` in deterministic `route_by_if` rank order.
 
+### `arodonata/core/services/topology/_object_loader.py`
+
+Targeted chunked DB and `WriteSession` overlay BFS loader for `TopologyService`.
+
+_No public classes or functions in this module._
+
 ### `arodonata/core/services/topology/_shared.py`
 
 Shared loggers, constants, internal models, and synchronization primitives for topology modules.
@@ -7301,7 +7312,7 @@ Provide a transactional `AsyncSession` scope.
 ```python
 @traced
 ```
-Detach any external SQLite listener and dispose owned `AsyncEngine`.
+Detach any external SQLite listeners and dispose owned `AsyncEngine`.
 
 ### `arodonata/adapters/storage/lock_adapter.py`
 

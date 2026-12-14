@@ -191,13 +191,13 @@
   refs: [SCN-SESS-001-3]
 
 - id: EA-021
-  statement: Local CMA rulebases reference Global entities (domain-type global domain in objects-dictionary) read-only while local CMA writes to Global objects fail with generic_err_object_read_only.
+  statement: Local CMA sessions expose assigned Global objects read-only across both rulebase objects-dictionary and bulk object listings (show-hosts, show-networks, show-groups, show-address-ranges, returning domain.domain-type == "global domain" alongside local CMA objects and multiplying per-CMA cached counts by the Global catalog size), while local CMA writes targeting Global objects fail with generic_err_object_read_only.
   status: unverified
   evidence:
     none: true
-    note: Observed live on MDSM with Global policies assigned; negative Global write from CMA session is not executed against shared integration lab.
+    note: "Observed in production on 24-domain MDSM US-AZE-FWMDS-01 (FPCR v2 2.12.0 / arodonata 2.9.1): ~54k Global objects were returned and stored inside each of 23 CMA domains (up to ~105k rows/domain, 1,667,742 rows total in arodonata_objects). Automated live lab read-visibility probe of Global UIDs in CMA is scheduled for Wave 4B; negative Global write from CMA is not executed against shared labs."
   quirks_doc: "4. MDSM Global Domain & Failover Semantics"
-  refs: [REQ-ITEST-014]
+  refs: [REQ-ITEST-014, REQ-TOPO-004]
 
 - id: EA-022
   statement: Domains with an assigned Global Policy expose both local and Global access layers named Network, requiring UID or domain-type disambiguation.
@@ -432,3 +432,11 @@
     note: "Guarded offline by C8 failover pinning tests (ctx.active_ws is None and ctx.using_cached_sid); pending a dedicated live multi-MDS active write-session failover probe."
   quirks_doc: "1. Session Lifecycle & Login Throttling"
   refs: [REQ-SESS-028]
+
+- id: EA-034
+  statement: Typed singular Check Point object lookups (show-group, show-network, show-address-range, show-host, show-group-with-exclusion) return HTTP 404 / generic_err_object_not_found (or generic_err_command_not_recognized on older or RBAC-restricted APIs) when an object is absent or of another type, enabling safe cascade strictly on not-found / command-not-recognized codes while propagating identity, auth, session, and transport errors; CMA sessions also resolve assigned Global objects by name.
+  status: unverified
+  evidence:
+    none: true
+    note: "Verified offline against FileReplayApiMock and bundled Check Point API v1.9..v2.2 reference; scheduled for live MDSM verification alongside EA-021 in Wave 4B."
+  refs: [REQ-TOPO-004, REQ-TOPO-043]

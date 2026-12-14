@@ -126,6 +126,10 @@ def test_raw_filter_invalid_inputs_raise_validation_error(kwargs: dict[str, obje
         (ServiceQuery, {"domain_name": "A", "domains": ["B"]}),
         (ServiceQuery, {"port": 443}),
         (ServiceQuery, {"protocol": 6}),
+        (ObjectQuery, {"case_insensitive": "true"}),
+        (ObjectQuery, {"case_insensitive": 1}),
+        (ObjectQuery, {"case_insensitive": None}),
+        (ServiceQuery, {"case_insensitive": "yes"}),
     ],
 )
 def test_query_invalid_configurations_fail_closed(
@@ -185,3 +189,21 @@ def test_pure_python_evaluator_semantics_and_sorting() -> None:
     assert not matches_service_query(s1, ServiceQuery(port="80", protocol="tcp"))
     assert not matches_service_query(s_none, ServiceQuery(protocol=""))
     assert matches_service_query(s_empty, ServiceQuery(protocol=""))
+
+
+@pytest.mark.spec("SCN-CACHE-036-1")
+def test_case_insensitive_object_and_service_query_evaluators() -> None:
+    obj_ascii = CPObject(uid="Uid-AbC-1", name="Web_Server_Alpha", type="host", mgmt_name="m", domain_name="d")
+    obj_uni = CPObject(uid="Uid-Юни-2", name="Привет_Сеть", type="network", mgmt_name="m", domain_name="d")
+    assert not matches_object_query(obj_ascii, ObjectQuery(names=["web_server_alpha"]))
+    assert matches_object_query(obj_ascii, ObjectQuery(names=["web_server_alpha"], case_insensitive=True))
+    assert matches_object_query(obj_ascii, ObjectQuery(uids=["uid-abc-1"], case_insensitive=True))
+    assert matches_object_query(obj_uni, ObjectQuery(names=["привет_сеть"], case_insensitive=True))
+    assert matches_object_query(obj_uni, ObjectQuery(uids=["uid-юни-2"], case_insensitive=True))
+
+    svc = CPService(
+        uid="Svc-Uid-1", name="Custom_HTTPS", type="service-tcp", mgmt_name="m", domain_name="d", port="443"
+    )
+    assert not matches_service_query(svc, ServiceQuery(names=["custom_https"]))
+    assert matches_service_query(svc, ServiceQuery(names=["custom_https"], case_insensitive=True))
+    assert matches_service_query(svc, ServiceQuery(uids=["svc-uid-1"], case_insensitive=True))

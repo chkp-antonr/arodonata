@@ -29,6 +29,7 @@ from arodonata.core.services.topology._exclusions import (
     filter_excluded_topology_entries,
     load_enabled_network_exclusions,
 )
+from arodonata.core.services.topology._object_loader import _load_targeted_objects_from_cache
 from arodonata.core.services.topology._shared import (
     _matches_gateway_filter,
     _normalize_gateway_filter_tokens,
@@ -41,7 +42,6 @@ from arodonata.core.services.topology.normalizer import _normalize_gateway_inter
 from arodonata.core.services.topology.objects import (
     _expand_specific_reference,
     _index_objects,
-    _load_domain_scoped_objects,
     _lookup_indexed_object,
 )
 from arodonata.core.services.topology.policy_rules import (
@@ -399,7 +399,21 @@ async def get_topology_diagnostics(
         a for a in all_assets if is_policy_enforcing_gateway(a) and _matches_gateway_filter(a, gw_tokens)
     ]
 
-    global_obj_cache: dict[str, list[CPObject]] = {}
+    sorted_gateways = sorted(policy_gateways, key=lambda a: (a.mgmt_name, a.domain_name, a.name))
+    prepared_ifs: list[tuple[Asset, list[_NormalizedInterface]]] = [
+        (asset, _normalize_gateway_interfaces(asset)) for asset in sorted_gateways
+    ]
+    specific_refs_by_dom: dict[tuple[str, str], list[tuple[str | None, str | None]]] = defaultdict(list)
+    for asset, norm_ifs in prepared_ifs:
+        dom_key = (asset.mgmt_name, asset.domain_name)
+        for nif in norm_ifs:
+            if (
+                not nif.is_external
+                and "specific" in nif.behind_mode.lower()
+                and (nif.specific_network_uid or nif.specific_network_ref)
+            ):
+                specific_refs_by_dom[dom_key].append((nif.specific_network_uid, nif.specific_network_ref))
+
     active_dom_key: tuple[str, str] | None = None
     active_obj_index: tuple[dict[str, CPObject], dict[str, CPObject]] | None = None
 
@@ -408,9 +422,7 @@ async def get_topology_diagnostics(
         entries_by_gw_if[(entry.mgmt_name, entry.domain_name, entry.gateway_uid, entry.interface_name)].append(entry)
 
     diagnostics: list[TopologyDiagnostic] = []
-    for asset in sorted(policy_gateways, key=lambda a: (a.mgmt_name, a.domain_name, a.name)):
-        norm_ifs = _normalize_gateway_interfaces(asset)
-
+    for asset, norm_ifs in prepared_ifs:
         if not norm_ifs:
             diagnostics.append(
                 _make_diagnostic(
@@ -444,11 +456,17 @@ async def get_topology_diagnostics(
         needs_specific_lookup = any(not nif.is_external and "specific" in nif.behind_mode.lower() for nif in norm_ifs)
         if needs_specific_lookup:
             if active_dom_key != dom_key or active_obj_index is None:
-                scoped_objs = await _load_domain_scoped_objects(
-                    cache,
-                    asset.mgmt_name,
-                    asset.domain_name,
-                    global_cache=global_obj_cache,
+                dom_specific_refs = specific_refs_by_dom.get(dom_key, [])
+                scoped_objs = (
+                    await _load_targeted_objects_from_cache(
+                        cache,
+                        asset.mgmt_name,
+                        asset.domain_name,
+                        seed_refs=dom_specific_refs,
+                        apply_overlay=True,
+                    )
+                    if dom_specific_refs
+                    else []
                 )
                 active_obj_index = _index_objects(scoped_objs, domain_name=asset.domain_name)
                 active_dom_key = dom_key

@@ -2683,6 +2683,28 @@ When operating on a caller-supplied external SQLite WAL `AsyncEngine` with forei
 - **THEN** after every `await client.close()`, the SQLAlchemy `connect` listener count on `external_engine.sync_engine` SHALL return to the exact baseline count
 - **AND** `external_engine` SHALL remain open and usable for subsequent host-application queries
 
+### Requirement: Case-Insensitive Exact Query Filtering and Streaming Chunked Object Hydration
+
+**ID**: REQ-CACHE-036\
+**Intent**: Support case-insensitive exact `names`/`uids` lookup across SQLite and PostgreSQL without DDL changes and eliminate simultaneous ORM-plus-Pydantic RAM doubling on large `get_objects()` reads.\
+**Non-goals**: Changing default case-sensitive `ObjectQuery`/`ServiceQuery` matching when `case_insensitive=False` (`REQ-CACHE-033`) or adding functional database indexes.
+
+`ObjectQuery` and `ServiceQuery` SHALL accept `case_insensitive: bool = False` (rejecting non-`bool` with `ValidationError`) compiling `LOWER(...) IN (...)` for PostgreSQL/ASCII SQLite tokens and deterministic UDF `arodonata_lower(...) IN (...)` for non-ASCII SQLite tokens without full Python hydration. `ObjectCachePort.get_objects()` MUST stream `1000`-row chunks, expunging each record, applying post-filter pagination inline, and closing via `shielded_best_effort`.
+
+#### Scenario: SCN-CACHE-036-1 — Case-insensitive ObjectQuery and ServiceQuery match mixed-case names and UIDs across SQLite execution and PostgreSQL SQL compilation
+
+- **GIVEN** cached objects and services with mixed-case ASCII and Unicode `name` and `uid` values and callers passing `case_insensitive=True` or invalid non-`bool` values
+- **WHEN** `ObjectQuery` / `ServiceQuery` validates, compiles for PostgreSQL, and executes on SQLite
+- **THEN** SQLite SHALL keep SQL `IN` filtering via `lower(...) IN (...)` (ASCII) and `arodonata_lower(...) IN (...)` (non-ASCII, including already-open external `StaticPool` engines) without hydrating unrelated rows in Python (UUID-shaped topology UID lookups use exact indexed `uid IN (...)`, while functional `LOWER(name)` indexes remain deferred to Wave 4B), and PostgreSQL SHALL emit parameterized `lower(...) IN (...)` clauses
+- **AND** non-`bool` `case_insensitive` inputs SHALL fail closed with `ValidationError`
+
+#### Scenario: SCN-CACHE-036-2 — Streaming chunked get_objects keeps ORM identity-map bounded and preserves post-filter offset and limit semantics
+
+- **GIVEN** `2,500+` cached objects queried with `get_objects()` (both full scans and post-filtered `tags` / `raw_filters` with `offset` and `limit`)
+- **WHEN** `get_objects()` streams results in `1,000`-row partitions across `aiosqlite` and `asyncpg`
+- **THEN** each ORM record SHALL be expunged immediately after hydration without clearing the active session identity map prematurely, and `stream.close()` SHALL run inside `shielded_best_effort(...)` in `finally:` even on mid-stream `CancelledError` or early `limit` break
+- **AND** post-filtered `offset` and `limit` results SHALL match unlimited hydration sliced identically
+
 
 ---
 
@@ -6367,6 +6389,66 @@ Topology reconciliation SHALL use O(N log N) dual-stack merged-interval indexing
 - **GIVEN** a gateway with `2,000` static entries and `5,000` live routes (or many sub-threshold gateways totaling `>= 256` entries), or CLI stdout `>= 32,768` chars
 - **WHEN** `reconcile_gateway_topology()` or `collect_gateway_routes()` runs
 - **THEN** reconciliation SHALL finish in `< 0.5s` (`< 2.5s` under coverage) with bounded node-visit / `1x`-vs-`4x` scaling, heavy parsing and aggregate Phases 1–3 SHALL execute on the lazy dedicated executor, and `reconciler.py` and `_interval_index.py` SHALL stay `<= 700 LOC`
+
+### Requirement: Targeted BFS Object Loading Across Topology Operations
+
+**ID**: REQ-TOPO-042\
+**Intent**: Bound topology refresh, diagnostics, fallback extraction, and policy-rule matching memory to `O(referenced)` objects on large MDSMs.\
+**Non-goals**: Database schema migration or cross-CMA `Global` deduplication (deferred to Wave 4B).
+
+`TopologyService` SHALL NEVER execute unfiltered whole-domain object cache reads during topology refresh, diagnostics, fallback extraction, or policy-rule matching (`find_affected_gateways` / `reconcile_gateway_topology`). It MUST load only referenced seed objects and transitive members via chunked (`<= 500`) case-insensitive cache+`WriteSession` lookups, and bypass `arodonata_objects` on `mode="force"`.
+
+#### Scenario: SCN-TOPO-042-1 — All five topology entry points enforce filtered cache queries and force refresh skips object cache
+
+- **GIVEN** a multi-domain cache with an assertion spy wrapping `get_objects()` that raises `AssertionError` on any call lacking a non-empty `uids` or `names` filter
+- **WHEN** `stream_refresh_topology(mode="force")`, `stream_refresh_topology(mode="smart")`, targeted `refresh_topology(gateways=...)`, `get_topology_diagnostics()`, policy-rule matching in `find_affected_gateways()`, and cold-topology fallback execute
+- **THEN** zero unfiltered `get_objects()` calls SHALL occur across all five entry points
+- **AND** `mode="force"` topology refresh SHALL execute zero `get_objects()` reads against `arodonata_objects`
+- **AND** passing `objects=None` with `force_object_refresh=True` and `allow_live_detail=False` SHALL fail closed with `ValidationError`
+
+#### Scenario: SCN-TOPO-042-2 — Scale test bounds hydrated objects and peak memory on domains with 20000+ hosts
+
+- **GIVEN** a domain cache holding `20,000+` unrelated `host` objects and gateways referencing ~20 `"specific"` and `vpn-domain` objects
+- **WHEN** topology extraction or `get_topology_diagnostics()` executes
+- **THEN** the count of hydrated `CPObject` instances SHALL stay `O(referenced)` rather than `O(domain_size)`
+- **AND** peak `tracemalloc` allocation during the operation SHALL remain strictly below `25 MB`
+
+#### Scenario: SCN-TOPO-042-3 — Targeted cache BFS handles case-insensitive refs, WriteSession overlays, composite IDs, and 500-item SQLite chunking
+
+- **GIVEN** cached local and `"Global"` objects referenced by mixed-case names, UIDs, composite `id`/`object_id` strings, active `WriteSession` upserts/deletions, and groups expanding past `500` referenced objects on SQLite
+- **WHEN** targeted topology resolution expands transitive `members` and `group-with-exclusion` `include`/`except` references
+- **THEN** case-insensitive matches, local-over-Global precedence, and uncommitted `WriteSession` creations/edits/deletions SHALL apply before treating any reference as missing
+- **AND** queries exceeding `500` items SHALL chunk into batches of `<= 500` without hitting SQLite's `999` bind-parameter limit
+
+#### Scenario: SCN-TOPO-042-4 — Policy rulebase matching hydrates only referenced rule objects and incrementally loads new endpoint seeds
+
+- **GIVEN** a domain rulebase snapshot containing `Any`/`Original` sentinels, inline IP/CIDR literals, named network/group rule targets, and `install_on` object references
+- **WHEN** policy-rule matching loads the domain object index and later receives additional endpoint `seed_terms`
+- **THEN** only non-`Any`/non-`Original`/non-IP rule references and unresolved `seed_terms` SHALL be queried from cache
+- **AND** repeated index lookups with new `seed_terms` SHALL incrementally hydrate only the newly requested terms
+
+### Requirement: Singular-First Typed Name Lookup and Bounded show-objects Fallback
+
+**ID**: REQ-TOPO-043\
+**Intent**: Prevent substring `show-objects` queries from triggering multi-page full-object downloads during on-demand topology name resolution on large domains.\
+**Non-goals**: UID-based `show-object` lookup ordering (`REQ-TOPO-004`) or CPCRUD cold-cache fallback (`REQ-CPCRUD-004`).
+
+When resolving a topology object reference by name via the Management API, `TopologyService` SHALL first query exact typed commands (`show-group`, `show-network`, `show-address-range`, `show-host`, `show-group-with-exclusion`) with `details-level="full"`. Universal `show-objects` SHALL run strictly as a last-resort fallback with `details-level="standard"`, early stop on exact match, and a `5`-page cap, followed by one `show-object(uid=..., details-level="full")` fetch.
+
+#### Scenario: SCN-TOPO-043-1 — Name resolution hits exact typed singular commands before universal show-objects
+
+- **GIVEN** a gateway referencing a named network, host, range, or group that is absent from cache
+- **WHEN** `TopologyService` resolves that name on demand against `FileReplayApiMock`
+- **THEN** it SHALL query `show-group`, `show-network`, `show-address-range`, `show-host`, and `show-group-with-exclusion` with `details-level="full"` before calling `show-objects`
+- **AND** universal `show-objects` SHALL NOT be called when an exact typed command succeeds
+
+#### Scenario: SCN-TOPO-043-2 — Rare-type or case-mismatched name falls back to bounded standard show-objects with early stop and single full show-object
+
+- **GIVEN** a topology reference matching a rare object type or case-mismatched name not returned by exact typed singular commands across multiple `show-objects` pages
+- **WHEN** `TopologyService` falls back to `show-objects`
+- **THEN** `show-objects` SHALL run with `details-level="standard"`, stop early as soon as an exact name match is found, and never exceed `5` pages
+- **AND** the matched object's UID SHALL then be fetched once via `show-object(uid=..., details-level="full")`
+- **AND** hitting the `5`-page cap without a match (`paging_limit_exceeded`) SHALL emit a structured warning without negative caching, while `ServerIdentityError`, auth, session, and transport errors SHALL propagate
 
 
 ---
@@ -10199,6 +10281,40 @@ Adopt algebraic lifecycle state, fail-closed validation, serialized staged-sessi
 
 ---
 
+### `ADR-012-topology-targeted-bfs-object-loading.md`
+
+# ADR-012: Targeted BFS Object Loading in TopologyService and Streaming Cache Hydration
+
+**Status:** Accepted · **Date:** 2026-12-14 · **Related:** REQ-TOPO-004, REQ-TOPO-042, REQ-TOPO-043, REQ-CACHE-036, EA-021, EA-034, ADR-004, ADR-009
+
+## Context
+
+A live production OOM incident on the 24-domain MDSM `US-AZE-FWMDS-01` (`FPCR v2 2.12.0` / `arodonata 2.9.1`) revealed that `arodonata_objects` contained `1,667,742` rows because `~54k` `Global` objects are returned and cached inside each of the 23 CMA domains alongside local objects (reaching `~105k` rows/domain). A single `stream_refresh_topology(mode="force", collect_routes=False)` run with `domain_sync_concurrency=2` grew RSS past `4.05 GiB` and consumed `520s` of CPU before OOM, even though the resulting static topology comprised only `81` gateways, `710` interfaces, and `2,226` intervals (`< 5 MB` RAM). Three implementation defects combined to cause this: (1) unconditional full-domain `_load_domain_scoped_objects()` calls at all five `topology/` entry points (`extractor.py`, `refresh.py`, `policy_rules.py`, `diagnostics.py`, `policy_matcher.py`), (2) `_fetch_single_topology_object_raw()` calling paginated substring `show-objects(filter=..., details-level="full")` ahead of O(1) typed singular lookups, and (3) `InventoryCacheMixin.get_objects()` materializing the entire SQLAlchemy ORM `CPObjectRecord` list via `.scalars().all()` simultaneously with the Pydantic `CPObject` list.
+
+## Decision
+
+Adopt a four-part P0 architectural invariant while explicitly deferring `arodonata_objects` schema migration and cross-CMA `Global` deduplication to Wave 4B pending live MDSM verification of `Global` UID semantics (`EA-021`, `EA-034`):
+
+- **Zero Unfiltered Object Scans in `TopologyService`**: Every production path under `src/arodonata/core/services/topology/` MUST collect explicit seed references (`specific`, `vpn-domain`, rulebase non-`Any`/non-`Original`/non-IP tokens plus non-generic `install_on`, or caller `seed_terms`) first and hydrate strictly `O(referenced closure)` (`referenced + transitive members`) via a cohesive internal loader (`src/arodonata/core/services/topology/_object_loader.py`) performing ASCII/non-ASCII-partitioned chunked (`<= 500` bind parameters per query) case-insensitive DB+`WriteSession` overlay BFS via `ObjectQuery(..., case_insensitive=True)`. It records `span_attrs(topology_hydrated_objects_count=...)` and logs a warning above `5000` objects. When `force_object_refresh=True`, `arodonata_objects` is bypassed completely (0 DB object reads; `ValidationError` fail-closed if `allow_live_detail=False` and `objects is None`). Private `_load_domain_scoped_objects` remains defined for direct test import compatibility with zero production callers in `topology/`.
+- **Singular-First API Name Lookup and Bounded `show-objects` Fallback**: `_fetch_single_topology_object_raw()` MUST try exact O(1) typed commands (`show-group`, `show-network`, `show-address-range`, `show-host`, `show-group-with-exclusion`) with `details-level="full"` first (`EA-034`, cascading only on not-found / command-not-recognized codes while propagating identity/auth/session/transport errors); universal `show-objects` is restricted to a last-resort fallback using `details_level="standard"`, `stop_when` early stop on exact match, and a hard `5`-page cap (logging `code="paging_limit_exceeded"` on exhaustion without negative caching), followed by one `show-object(uid=..., details-level="full")` fetch.
+- **SQLite `arodonata_lower` UDF & Streaming Chunked `get_objects()`**: Register a deterministic SQLite `arodonata_lower` UDF via `DatabaseManager` connection hooks so non-ASCII `case_insensitive=True` queries never fall back to scanning entire domain tables (PostgreSQL always emits `func.lower(...) IN (...)`, with legacy `C`/`POSIX` collations folding ASCII only). Replace `.scalars().all()` in `InventoryCacheMixin.get_objects()` with `session.stream_scalars(..., execution_options={"yield_per": 1000})` + `result.partitions(1000)` + per-record `session.expunge(rec)` (never `session.expunge_all()`), applying `needs_post_filter` plus `offset`/`limit` inline and closing streams via `finally: await shielded_best_effort(stream.close(), ...)` across both `aiosqlite` and `asyncpg`.
+- **Explicit Wave 4A vs. Wave 4B Scope Split**: Preserve `arodonata_schema_version` and table DDL unchanged in Wave 4A; cross-CMA `Global` deduplication in `arodonata_objects` is scheduled for Wave 4B after live lab probing of `Global` UIDs in CMA (`EA-021`, `EA-034`).
+
+## Rejected Alternatives
+
+- **Immediate `arodonata_objects` schema migration and `Global` deduplication in P0**: Requires live lab verification of `Global` UID/shadowing semantics across CMAs, adds migration risk to an urgent OOM hotfix, and still leaves CMAs with `50k+` local objects vulnerable to `O(N_domain)` topology RAM spikes.
+- **Keeping `show-objects(details-level="full")` ahead of singular `show-*` commands**: Check Point's `filter` performs substring matching (`EA-017`), turning short object names into multi-page full-object scans across `100k+` objects.
+- **Calling `session.expunge_all()` per partition in `stream_scalars()`**: Verified against SQLAlchemy 2.1.5 (`sqlalchemy/orm/loading.py:1131`) to kill the active `identity_map` referenced by the chunk loader and raise `InvalidRequestError` on the second partition; per-record `session.expunge(rec)` cleanly keeps `len(session.identity_map) == 0` while preserving cursor iteration.
+- **Querying SQLAlchemy directly from `TopologyService`**: Violates hexagonal boundaries (`openspec/contracts/TopologyService.yaml` forbids `sqlalchemy` and `arodonata.adapters` imports); extending `ObjectQuery`/`ServiceQuery` with `case_insensitive: bool = False` preserves `ADR-004` dialect isolation.
+
+## Consequences
+
+- Peak topology RAM drops from `O(domain_sync_concurrency * N_domain_objects)` (`> 4 GiB`) to `O(referenced_objects)` (`< 25 MB` under a `20,000+` host synthetic scale test).
+- Enforced by deterministic spy tests across all five `topology/` entry points, synthetic `tracemalloc` scale barriers, case-insensitive/`WriteSession`/SQLite `> 500`-chunk tests, and `INV-TOPO-006` / `INV-CACHE-004` contract gates in `openspec/contracts/`.
+
+
+---
+
 ## Part 6: Class Contracts (`openspec/contracts/`)
 
 
@@ -10596,7 +10712,7 @@ assumptions: [EA-016, EA-P1, EA-028, EA-029, EA-030, EA-031]
 component: InventoryCacheMixin
 symbol: arodonata.adapters.storage.cache.inventory.InventoryCacheMixin
 intent: Dialect-isolated SQLite and PostgreSQL cache query compilation and execution for cached network objects and services.
-adr: [ADR-004]
+adr: [ADR-004, ADR-012]
 boundaries:
   forbidden_imports:
     - aiohttp
@@ -10604,7 +10720,7 @@ boundaries:
     - arodonata.cpcrud
 invariants:
   - id: INV-CACHE-001
-    statement: SQLite execution of ObjectQuery, ServiceQuery, and RawFilter matches an independent pure-Python reference oracle 1-to-1 including strict JSON type discrimination, escaped LIKE patterns, ordering, and pagination.
+    statement: SQLite execution of ObjectQuery, ServiceQuery, and RawFilter matches an independent pure-Python reference oracle 1-to-1 including strict JSON type discrimination, escaped LIKE patterns, ordering, and pagination (when case_insensitive=True, all-ASCII tokens use SQLite built-in lower() and non-ASCII tokens use arodonata_lower(), with cross-script Unicode-to-ASCII edge points and PostgreSQL C/POSIX collation differing by SQL dialect).
     check_kind: property
   - id: INV-CACHE-002
     statement: RawFilter path allow-list validation fails closed with ValidationError on disallowed input and never permits SQL errors or SQL injection via bound parameters.
@@ -10612,9 +10728,13 @@ invariants:
   - id: INV-CACHE-003
     statement: Active WriteSession overlays merge pending writes before query predicate filtering, ordering, and offset/limit truncation (DA-021).
     check_kind: property
+  - id: INV-CACHE-004
+    statement: InventoryCacheMixin.get_objects() streams in 1,000-row partitions expunging each ORM record individually (keeping session.identity_map bounded at 0 without expunge_all()), preserves post-filter offset/limit semantics, and closes cursors via shielded_best_effort() even under cancellation.
+    check_kind: unit
 public_contracts:
   - method: get_objects
     forbids: [mixing ObjectQuery with conflicting flat filter arguments, interpolating user values into SQL]
+    enforces: [INV-CACHE-004]
     fail_mode: raise
   - method: get_services
     forbids: [mixing ServiceQuery with conflicting flat filter arguments, interpolating user values into SQL]
@@ -10833,7 +10953,7 @@ assumptions: [EA-011, EA-T2]
 component: TopologyService
 symbol: arodonata.core.services.topology.service.TopologyService
 intent: Dual-stack IPv4/IPv6 gateway topology extraction, OS/clish route collection, static-vs-live reconciliation, persistent annotations/exclusions, and LPM/policy candidate matching facade.
-adr: [ADR-005, ADR-009]
+adr: [ADR-005, ADR-009, ADR-012]
 boundaries:
   forbidden_imports:
     - arodonata.adapters           # Persistence and CLI execution strictly via CachePort and GatewayCliPort
@@ -10863,16 +10983,19 @@ invariants:
   - id: INV-TOPO-005
     statement: GatewayCliResult, GatewayRouteCollectionStatus, and refresh_topology(collect_routes=True) failures scrub known SIDs, reject bool/out-of-range filter bounds fail-closed, and reject unfiltered delete_topology_annotations/delete_topology_network_exclusions without explicit filter or all=True.
     check_kind: property
+  - id: INV-TOPO-006
+    statement: Topology extraction, refresh, diagnostics, cold-topology fallback, and rulebase index loading execute zero unfiltered whole-domain cache.get_objects() calls (O(referenced closure) chunked <=500 BFS, 0 DB object reads on mode="force", fail-closed ValidationError when force_object_refresh=True with allow_live_detail=False and objects=None), keeping peak tracemalloc allocation < 25 MB on 20,000+ host caches.
+    check_kind: unit
 public_contracts:
   - method: refresh_topology
     forbids: [mutating shared SQL tables during cache mode, leaking WriteSession overlays into shared topology, ignoring collect_routes failed_gateways]
     guarantees: [single-flight coalescing without caching failed_domains, redacted route failure propagation into RefreshOutcome.failed_domains]
-    enforces: [INV-TOPO-003, INV-TOPO-004, INV-TOPO-005]
+    enforces: [INV-TOPO-003, INV-TOPO-004, INV-TOPO-005, INV-TOPO-006]
     fail_mode: raise
   - method: stream_refresh_topology
     forbids: [dropping failed_gateways errors in streamed SyncCompletedEvent, leaking SIDs in progress events]
     guarantees: [emits DomainSyncFailedEvent and updates SyncCompletedEvent.details failed_domains on route failures]
-    enforces: [INV-TOPO-004, INV-TOPO-005]
+    enforces: [INV-TOPO-004, INV-TOPO-005, INV-TOPO-006]
     fail_mode: raise
   - method: collect_gateway_routes
     forbids: [overwriting cached live routes on empty or malformed CLI output, leaking SIDs in GatewayCliResult or GatewayRouteCollectionStatus]
@@ -10882,12 +11005,12 @@ public_contracts:
   - method: find_affected_gateways
     forbids: [cross-AF matches, src_interface == dst_interface flows, external-to-external flows, CIDR-vs-range self-matches, silent bool coercion on filter bounds]
     guarantees: [strict AF isolation, exact LPM/ECMP and symmetric multi-external resolution, fail-closed ValidationError on bool or out-of-range bounds]
-    enforces: [INV-TOPO-001, INV-TOPO-002, INV-TOPO-005]
+    enforces: [INV-TOPO-001, INV-TOPO-002, INV-TOPO-005, INV-TOPO-006]
     fail_mode: raise
   - method: reconcile_gateway_topology
     forbids: [flagging static IPv6 entries stale_in_topology when only IPv4 live routes were collected]
     guarantees: [per-address-family static-vs-live reconciliation with canonical IPv6 annotation matching]
-    enforces: [INV-TOPO-001, INV-TOPO-003]
+    enforces: [INV-TOPO-001, INV-TOPO-003, INV-TOPO-006]
     fail_mode: raise
   - method: export_topology_prefixes
     forbids: [returning stale non-canonical IPv6 annotations or excluded intervals when include_excluded=False]
@@ -10914,7 +11037,7 @@ public_contracts:
     guarantees: [fail-closed ValidationError on unfiltered delete calls]
     enforces: [INV-TOPO-005]
     fail_mode: raise
-assumptions: [EA-016, EA-P1, EA-026, EA-027]
+assumptions: [EA-016, EA-P1, EA-026, EA-027, EA-021, EA-034]
 ```
 
 ---
@@ -11203,13 +11326,13 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
   refs: [SCN-SESS-001-3]
 
 - id: EA-021
-  statement: Local CMA rulebases reference Global entities (domain-type global domain in objects-dictionary) read-only while local CMA writes to Global objects fail with generic_err_object_read_only.
+  statement: Local CMA sessions expose assigned Global objects read-only across both rulebase objects-dictionary and bulk object listings (show-hosts, show-networks, show-groups, show-address-ranges, returning domain.domain-type == "global domain" alongside local CMA objects and multiplying per-CMA cached counts by the Global catalog size), while local CMA writes targeting Global objects fail with generic_err_object_read_only.
   status: unverified
   evidence:
     none: true
-    note: Observed live on MDSM with Global policies assigned; negative Global write from CMA session is not executed against shared integration lab.
+    note: "Observed in production on 24-domain MDSM US-AZE-FWMDS-01 (FPCR v2 2.12.0 / arodonata 2.9.1): ~54k Global objects were returned and stored inside each of 23 CMA domains (up to ~105k rows/domain, 1,667,742 rows total in arodonata_objects). Automated live lab read-visibility probe of Global UIDs in CMA is scheduled for Wave 4B; negative Global write from CMA is not executed against shared labs."
   quirks_doc: "4. MDSM Global Domain & Failover Semantics"
-  refs: [REQ-ITEST-014]
+  refs: [REQ-ITEST-014, REQ-TOPO-004]
 
 - id: EA-022
   statement: Domains with an assigned Global Policy expose both local and Global access layers named Network, requiring UID or domain-type disambiguation.
@@ -11444,4 +11567,12 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
     note: "Guarded offline by C8 failover pinning tests (ctx.active_ws is None and ctx.using_cached_sid); pending a dedicated live multi-MDS active write-session failover probe."
   quirks_doc: "1. Session Lifecycle & Login Throttling"
   refs: [REQ-SESS-028]
+
+- id: EA-034
+  statement: Typed singular Check Point object lookups (show-group, show-network, show-address-range, show-host, show-group-with-exclusion) return HTTP 404 / generic_err_object_not_found (or generic_err_command_not_recognized on older or RBAC-restricted APIs) when an object is absent or of another type, enabling safe cascade strictly on not-found / command-not-recognized codes while propagating identity, auth, session, and transport errors; CMA sessions also resolve assigned Global objects by name.
+  status: unverified
+  evidence:
+    none: true
+    note: "Verified offline against FileReplayApiMock and bundled Check Point API v1.9..v2.2 reference; scheduled for live MDSM verification alongside EA-021 in Wave 4B."
+  refs: [REQ-TOPO-004, REQ-TOPO-043]
 ```
