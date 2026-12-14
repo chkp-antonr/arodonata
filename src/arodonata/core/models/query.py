@@ -275,6 +275,7 @@ class CacheQueryBase(BaseModel):
     tags: Sequence[str] | None = None
     name_pattern: str | None = None
     exclude_global: bool = False
+    case_insensitive: bool = False
     raw_filters: Sequence[RawFilter] = Field(default=())
     limit: int | None = None
     offset: int = 0
@@ -332,6 +333,8 @@ class CacheQueryBase(BaseModel):
 
         if "exclude_global" in cleaned and not isinstance(cleaned["exclude_global"], bool):
             raise ValidationError(f"exclude_global must be bool, got {type(cleaned['exclude_global']).__name__}")
+        if "case_insensitive" in cleaned and not isinstance(cleaned["case_insensitive"], bool):
+            raise ValidationError(f"case_insensitive must be bool, got {type(cleaned['case_insensitive']).__name__}")
 
         for seq_field in ("domains", "types", "names", "uids", "tags"):
             if seq_field in cleaned:
@@ -482,10 +485,18 @@ def _matches_base_query(entity: CPObject | CPService, query: CacheQueryBase) -> 
         return False
     if query.types is not None and entity.type not in query.types:
         return False
-    if query.names is not None and entity.name not in query.names:
-        return False
-    if query.uids is not None and entity.uid not in query.uids:
-        return False
+    if query.names is not None:
+        if query.case_insensitive:
+            if entity.name.lower() not in {n.lower() for n in query.names}:
+                return False
+        elif entity.name not in query.names:
+            return False
+    if query.uids is not None:
+        if query.case_insensitive:
+            if entity.uid.lower() not in {u.lower() for u in query.uids}:
+                return False
+        elif entity.uid not in query.uids:
+            return False
     if query.tags is not None:
         if not query.tags:
             return False

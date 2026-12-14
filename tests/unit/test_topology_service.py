@@ -3638,11 +3638,12 @@ async def test_cold_refresh_topology_via_file_replay_mock_zero_show_hosts_and_ne
         assert len(await client.cache.get_topology_annotations(mgmt_name="mds", domain_name="Branch")) == 2
 
 
+@pytest.mark.spec("SCN-TOPO-043-1")
 @pytest.mark.asyncio
-async def test_smart_refresh_topology_revalidates_cached_group_after_publish_and_uses_show_objects_first(
+async def test_smart_refresh_topology_revalidates_cached_group_after_publish_and_uses_singular_first(
     tmp_path: Any,
 ) -> None:
-    """`refresh_topology(mode='smart')` re-fetches topology-cached groups after a new publish and queries `show-objects` first for name-only lookups."""
+    """`refresh_topology(mode='smart')` re-fetches topology-cached groups after publish and queries typed singular commands before `show-objects`."""
     from arodonata import ArodonataClient
     from arodonata.testing.replay_mock import FileReplayApiMock
 
@@ -3716,10 +3717,12 @@ async def test_smart_refresh_topology_revalidates_cached_group_after_publish_and
         )
         assert first_out.refreshed_domains == ["mds:Branch"]
         assert api_mock.command_counts["show-hosts"] == 0
-        # Unresolvable name-only reference queries `show-objects` instead of 5 singular `show-*` calls per domain
-        assert api_mock.command_counts["show-network"] == 0
-        assert api_mock.command_counts["show-address-range"] == 0
-        assert api_mock.command_counts["show-host"] == 0
+        # Exact named group hits `show-group`; unresolvable name cascades typed singular `show-*` before `show-objects`.
+        assert api_mock.command_counts["show-group"] >= 1
+        assert api_mock.command_counts["show-network"] >= 1
+        assert api_mock.command_counts["show-address-range"] >= 1
+        assert api_mock.command_counts["show-host"] >= 1
+        assert api_mock.command_counts["show-objects"] >= 1
 
         eth2_before = [
             e.cidr_or_range

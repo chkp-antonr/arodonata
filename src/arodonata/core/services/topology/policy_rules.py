@@ -16,7 +16,9 @@ from arodonata.core.models.sentinels import ANY_RULE_TOKENS, ORIGINAL_NAT_TOKENS
 from arodonata.core.models.topology import LIVE_ROUTE_SOURCES, GatewayTopologyEntry
 from arodonata.core.ports import ApiPort, RulebaseCachePort, RulebaseRefreshPort, SyncStatePort
 from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT, is_uuid
+from arodonata.core.services.search.terms import classify_search_term
 from arodonata.core.services.sync.probe import collect_known_sids
+from arodonata.core.services.topology._object_loader import _load_targeted_objects_from_cache
 from arodonata.core.services.topology._shared import (
     _ExpandedPolicyRule,
     _NormalizedInterface,
@@ -30,8 +32,7 @@ from arodonata.core.services.topology.normalizer import (
     _normalize_gateway_interfaces,
 )
 from arodonata.core.services.topology.objects import (
-    _index_objects,
-    _load_domain_scoped_objects,
+    _index_objects_into,
     _resolve_topology_objects_on_demand,
 )
 from arodonata.core.services.topology.scoring import _resolve_endpoint_intervals
@@ -586,6 +587,69 @@ def _is_one_arm_or_incomplete_topology_gateway(
     return False
 
 
+_SENTINEL_RULE_TOKENS: frozenset[str] = ANY_RULE_TOKENS | ORIGINAL_NAT_TOKENS | POLICY_TARGETS_TOKENS
+
+
+def _filter_non_literal_object_terms(terms: Sequence[str]) -> list[str]:
+    """Return unique trimmed terms excluding sentinels (`Any`/`Original`) and inline IP/CIDR/range literals."""
+    collected: list[str] = []
+    seen_lower: set[str] = set()
+    for raw in terms:
+        clean = str(raw or "").strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if low in seen_lower or low in _SENTINEL_RULE_TOKENS:
+            continue
+        if classify_search_term(clean).kind in ("ipv4", "ipv6", "cidr", "range"):
+            continue
+        seen_lower.add(low)
+        collected.append(clean)
+    return collected
+
+
+def _extract_rulebase_object_terms(
+    snapshot: DomainRulebaseSnapshot,
+    domain_assets: Sequence[Asset],
+) -> list[str]:
+    """Extract only rule-referenced object tokens (excluding `Any`/`Original`/IPs and known gateway assets)."""
+    asset_uids = {a.uid for a in domain_assets}
+    asset_keys_lower = {k.lower() for a in domain_assets for k in (a.uid, a.name, a.id, a.asset_id) if k}
+    raw_terms: list[str] = []
+
+    def _collect_install_on(install_on: Sequence[str]) -> None:
+        for tok in install_on:
+            clean = str(tok or "").strip()
+            if not clean:
+                continue
+            low = clean.lower()
+            if low in POLICY_TARGETS_TOKENS or clean in asset_uids or low in asset_keys_lower:
+                continue
+            raw_terms.append(clean)
+
+    for ar in snapshot.access_rules:
+        if not ar.enabled or ar.source_negate or ar.destination_negate or ar.rule_type == "place-holder":
+            continue
+        raw_terms.extend(ar.source)
+        raw_terms.extend(ar.destination)
+        _collect_install_on(ar.install_on)
+
+    for nr in snapshot.nat_rules:
+        if not nr.enabled:
+            continue
+        for val in (
+            nr.original_source,
+            nr.original_destination,
+            nr.translated_source,
+            nr.translated_destination,
+        ):
+            if val:
+                raw_terms.append(val)
+        _collect_install_on(nr.install_on)
+
+    return _filter_non_literal_object_terms(raw_terms)
+
+
 class _DomainRulebaseContext:
     """Bounded per-domain cache of object indexes, rulebase snapshots, and expanded policy rules."""
 
@@ -611,6 +675,9 @@ class _DomainRulebaseContext:
         self._cache_ttl = cache_ttl
         self._active_dom_key: tuple[str, str] | None = None
         self._indexed_objs_by_dom: dict[tuple[str, str], tuple[dict[str, CPObject], dict[str, CPObject]]] = {}
+        self._hydrated_objs_by_dom: dict[tuple[str, str], dict[tuple[str, str], CPObject]] = {}
+        self._resolved_seed_keys_by_dom: dict[tuple[str, str], set[str]] = {}
+        self._snap_loaded_by_dom: set[tuple[str, str]] = set()
         self._snapshots_by_dom: dict[tuple[str, str], DomainRulebaseSnapshot] = {}
         self._expanded_rules_by_dom: dict[tuple[str, str], list[_ExpandedPolicyRule]] = {}
         self.resolved_endpoints_by_dom: dict[
@@ -623,6 +690,9 @@ class _DomainRulebaseContext:
         dom_key = (mgmt_name, domain_name)
         if self._active_dom_key != dom_key:
             self._indexed_objs_by_dom.clear()
+            self._hydrated_objs_by_dom.clear()
+            self._resolved_seed_keys_by_dom.clear()
+            self._snap_loaded_by_dom.clear()
             self._snapshots_by_dom.clear()
             self._expanded_rules_by_dom.clear()
             self.resolved_endpoints_by_dom.clear()
@@ -635,30 +705,72 @@ class _DomainRulebaseContext:
         domain_name: str,
         *,
         seed_terms: Sequence[str] | None = None,
+        dom_snapshot: DomainRulebaseSnapshot | None = None,
     ) -> tuple[dict[str, CPObject], dict[str, CPObject]]:
-        """Load and index domain-scoped + global objects, optionally hydrating missing seed refs on demand."""
+        """Incrementally hydrate and index referenced rulebase or `seed_terms` objects for `(mgmt_name, domain_name)`."""
         dom_key = self.activate_domain(mgmt_name, domain_name)
         if dom_key not in self._indexed_objs_by_dom:
-            scoped_objs = await _load_domain_scoped_objects(
-                self._cache,
-                mgmt_name,
-                domain_name,
-                global_cache=self._global_obj_cache,
-                global_lock=self._global_obj_lock,
-            )
-            if seed_terms and self._api is not None and self._cache_mode != "cache":
-                scoped_objs = await _resolve_topology_objects_on_demand(
+            self._indexed_objs_by_dom[dom_key] = ({}, {})
+            self._hydrated_objs_by_dom[dom_key] = {}
+            self._resolved_seed_keys_by_dom[dom_key] = set()
+
+        by_uid, by_name = self._indexed_objs_by_dom[dom_key]
+        hydrated_map = self._hydrated_objs_by_dom[dom_key]
+        resolved_keys = self._resolved_seed_keys_by_dom[dom_key]
+
+        candidate_terms: list[str]
+        if seed_terms is not None:
+            candidate_terms = _filter_non_literal_object_terms(seed_terms)
+        elif dom_key not in self._snap_loaded_by_dom:
+            snap = dom_snapshot or await self.get_domain_snapshot(mgmt_name, domain_name)
+            candidate_terms = _extract_rulebase_object_terms(snap, self._assets_by_dom.get(dom_key, []))
+            self._snap_loaded_by_dom.add(dom_key)
+        else:
+            candidate_terms = []
+
+        delta_terms: list[str] = []
+        for term in candidate_terms:
+            low = term.lower()
+            if low not in resolved_keys:
+                resolved_keys.add(low)
+                delta_terms.append(term)
+
+        if delta_terms:
+            is_force_api = self._api is not None and self._cache_mode == "force"
+            new_objs: list[CPObject]
+            if is_force_api:
+                new_objs = []
+            else:
+                new_objs = await _load_targeted_objects_from_cache(
+                    self._cache,
+                    mgmt_name,
+                    domain_name,
+                    seed_refs=[(t, t) for t in delta_terms],
+                    apply_overlay=True,
+                )
+            for obj in new_objs:
+                hydrated_map[(obj.domain_name, obj.uid)] = obj
+            if new_objs:
+                _index_objects_into(by_uid, by_name, new_objs, domain_name=domain_name)
+
+            if self._api is not None and self._cache_mode != "cache":
+                existing_before = list(hydrated_map.values())
+                resolved_objs = await _resolve_topology_objects_on_demand(
                     self._api,
                     self._cache,
                     mgmt_name,
                     domain_name,
-                    seed_refs=[(t if is_uuid(t) else None, t) for t in seed_terms],
-                    existing_objects=scoped_objs,
+                    seed_refs=[(t if is_uuid(t) else None, t) for t in delta_terms],
+                    existing_objects=existing_before,
                     force_refresh=(self._cache_mode == "force"),
                     global_cache=self._global_obj_cache,
                     global_lock=self._global_obj_lock,
                 )
-            self._indexed_objs_by_dom[dom_key] = _index_objects(scoped_objs, domain_name=domain_name)
+                for obj in resolved_objs:
+                    hydrated_map[(obj.domain_name, obj.uid)] = obj
+                if resolved_objs:
+                    _index_objects_into(by_uid, by_name, resolved_objs, domain_name=domain_name)
+
         return self._indexed_objs_by_dom[dom_key]
 
     async def get_domain_snapshot(
@@ -701,7 +813,11 @@ class _DomainRulebaseContext:
             if not snap.access_rules and not snap.nat_rules:
                 self._expanded_rules_by_dom[dom_key] = []
             else:
-                obj_by_uid, obj_by_name = await self.get_domain_index(mgmt_name, domain_name)
+                obj_by_uid, obj_by_name = await self.get_domain_index(
+                    mgmt_name,
+                    domain_name,
+                    dom_snapshot=snap,
+                )
                 self._expanded_rules_by_dom[dom_key] = _expand_domain_policy_rules(
                     snap,
                     domain_assets=self._assets_by_dom.get(dom_key, []),

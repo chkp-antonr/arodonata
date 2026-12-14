@@ -7,6 +7,7 @@ never import SQLAlchemy or depend on SQLite/PostgreSQL JSON dialects.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -152,6 +153,22 @@ def _compile_pg_raw_filter(raw_col: Any, rf: RawFilter) -> tuple[ColumnElement[b
     return (jtype == "array"), True
 
 
+def _compile_in_tokens(
+    col: Any,
+    values: Sequence[str],
+    *,
+    case_insensitive: bool,
+    dialect_name: str,
+) -> Any:
+    """Build parameterized exact or case-insensitive `IN (...)` predicate without dropping non-ASCII SQLite tokens."""
+    if not case_insensitive:
+        return col.in_(list(values))
+    lowered = [v.lower() for v in values]
+    if dialect_name == "postgresql" or all(v.isascii() for v in values):
+        return func.lower(col).in_(lowered)
+    return func.arodonata_lower(col).in_(lowered)
+
+
 def _compile_base_query(
     model_cls: type[CPObjectRecord] | type[CPServiceRecord],
     query: CacheQueryBase,
@@ -184,9 +201,23 @@ def _compile_base_query(
     if query.types is not None:
         stmt = stmt.where(model_cls.type.in_(list(query.types)))  # type: ignore[attr-defined]
     if query.names is not None:
-        stmt = stmt.where(model_cls.name.in_(list(query.names)))  # type: ignore[attr-defined]
+        stmt = stmt.where(
+            _compile_in_tokens(
+                model_cls.name,
+                query.names,
+                case_insensitive=query.case_insensitive,
+                dialect_name=dialect_name,
+            )
+        )
     if query.uids is not None:
-        stmt = stmt.where(model_cls.uid.in_(list(query.uids)))  # type: ignore[attr-defined]
+        stmt = stmt.where(
+            _compile_in_tokens(
+                model_cls.uid,
+                query.uids,
+                case_insensitive=query.case_insensitive,
+                dialect_name=dialect_name,
+            )
+        )
 
     if query.tags is not None:
         needs_post_filter = True

@@ -16,7 +16,15 @@ from arodonata.core.ports import ApiPort, ObjectCachePort
 from arodonata.core.primitives import effective_range_prefix_len, is_uuid, mask_to_prefix_len, strip_ipv6_scope
 from arodonata.core.services._asset_linking import _extract_interfaces_from_generic
 from arodonata.core.services.object_service import ObjectService
-from arodonata.core.services.topology._shared import TOPOLOGY_OBJECT_LOOKUP_CONCURRENCY
+from arodonata.core.services.topology._object_loader import (
+    _TOPOLOGY_FATAL_API_ERRORS,
+    _TOPOLOGY_LOOKUP_CONTINUE_CODES,
+    _TOPOLOGY_SINGULAR_NAME_COMMANDS,
+    _extract_clause_refs,
+    _fallback_show_objects_by_name,
+    _load_targeted_objects_from_cache,
+)
+from arodonata.core.services.topology._shared import TOPOLOGY_OBJECT_LOOKUP_CONCURRENCY, logger
 from arodonata.core.services.topology.normalizer import _extract_raw_routes
 
 
@@ -166,7 +174,7 @@ async def _fetch_single_topology_object_raw(
     ref_uid: str | None,
     ref_name: str | None,
 ) -> tuple[str, dict[str, Any]] | None:
-    """Fetch a single network/group object dictionary from `search_dom` by UID or name."""
+    """Fetch a single network/group object dictionary from `search_dom` by UID or singular-first name lookup."""
     uid_target = ref_uid or (ref_name if ref_name and is_uuid(ref_name) else None)
     if uid_target:
         try:
@@ -176,7 +184,7 @@ async def _fetch_single_topology_object_raw(
                 {"uid": uid_target, "details-level": "full"},
                 domain=search_dom,
             )
-        except ServerIdentityError:
+        except _TOPOLOGY_FATAL_API_ERRORS:
             raise
         except Exception:
             res = None
@@ -190,38 +198,7 @@ async def _fetch_single_topology_object_raw(
     if not name_target:
         return None
 
-    try:
-        q_res = await api.api_query(
-            mgmt_name,
-            "show-objects",
-            domain=search_dom,
-            details_level="full",
-            payload={"filter": name_target},
-        )
-    except ServerIdentityError:
-        raise
-    except Exception:
-        q_res = None
-
-    if q_res is not None and q_res.success:
-        if q_res.objects:
-            matched_item: dict[str, Any] | None = None
-            for item in q_res.objects:
-                if isinstance(item, dict) and str(item.get("name") or "") == name_target:
-                    matched_item = dict(item)
-                    break
-            if matched_item is None:
-                lower_target = name_target.lower()
-                for item in q_res.objects:
-                    if isinstance(item, dict) and str(item.get("name") or "").lower() == lower_target:
-                        matched_item = dict(item)
-                        break
-            if matched_item is not None and matched_item.get("uid"):
-                enriched_match = await _enrich_group_raw_if_needed(api, mgmt_name, search_dom, matched_item)
-                return search_dom, enriched_match
-        return None
-
-    for cmd in ("show-group", "show-network", "show-address-range", "show-host", "show-group-with-exclusion"):
+    for cmd in _TOPOLOGY_SINGULAR_NAME_COMMANDS:
         try:
             res = await api.api_call(
                 mgmt_name,
@@ -229,29 +206,45 @@ async def _fetch_single_topology_object_raw(
                 {"name": name_target, "details-level": "full"},
                 domain=search_dom,
             )
-        except ServerIdentityError:
+        except _TOPOLOGY_FATAL_API_ERRORS:
             raise
         except Exception:
             continue
         if res.success and isinstance(res.data, dict) and res.data.get("uid"):
-            return search_dom, dict(res.data)
+            enriched_singular = await _enrich_group_raw_if_needed(api, mgmt_name, search_dom, dict(res.data))
+            return search_dom, enriched_singular
+        err_code = (res.error_code or "").strip().lower()
+        if res.status_code == 404 or err_code in _TOPOLOGY_LOOKUP_CONTINUE_CODES:
+            continue
+        if res.status_code in (400, 403):
+            logger.warning(
+                "Typed topology object lookup skipped after per-command API error; continuing cascade.",
+                mgmt_name=mgmt_name,
+                domain=search_dom,
+                command=cmd,
+                name_target=name_target,
+                status_code=res.status_code,
+                error_code=res.error_code,
+            )
+            continue
+        logger.warning(
+            "Typed topology object lookup aborted on non-recoverable API error.",
+            mgmt_name=mgmt_name,
+            domain=search_dom,
+            command=cmd,
+            name_target=name_target,
+            status_code=res.status_code,
+            error_code=res.error_code,
+        )
+        return None
 
-    return None
-
-
-def _extract_clause_refs(clause: Any) -> list[tuple[str | None, str | None]]:
-    """Extract `(uid, name)` reference tuples from a `group-with-exclusion` `include` or `except` clause."""
-    items = clause if isinstance(clause, list) else ([clause] if clause is not None else [])
-    refs: list[tuple[str | None, str | None]] = []
-    for item in items:
-        if isinstance(item, str) and item.strip():
-            refs.append((item.strip(), None))
-        elif isinstance(item, dict):
-            c_uid = str(item.get("uid") or "").strip() or None
-            c_name = str(item.get("name") or "").strip() or None
-            if c_uid or c_name:
-                refs.append((c_uid, c_name))
-    return refs
+    return await _fallback_show_objects_by_name(
+        api,
+        mgmt_name=mgmt_name,
+        search_dom=search_dom,
+        name_target=name_target,
+        enrich_fn=_enrich_group_raw_if_needed,
+    )
 
 
 def _lookup_indexed_object(
@@ -543,6 +536,8 @@ async def _run_object_resolution_waves(
     force_refresh: bool,
     is_trusted_cached: Any,
     checked_cached_uids: set[str],
+    cache: ObjectCachePort | None = None,
+    apply_overlay: bool = True,
 ) -> dict[tuple[str, str], CPObject]:
     """Execute bounded cross-domain BFS fetch waves until all reachable references resolve."""
     sem = asyncio.Semaphore(TOPOLOGY_OBJECT_LOOKUP_CONCURRENCY)
@@ -587,6 +582,7 @@ async def _run_object_resolution_waves(
 
         wave_results = await asyncio.gather(*(_lookup_across_domains(u, n) for u, n in dedup_wave))
         next_wave: list[tuple[str | None, str | None]] = []
+        pending_child_refs: list[tuple[str | None, str | None]] = []
 
         for item_res in wave_results:
             if item_res is None:
@@ -599,27 +595,49 @@ async def _run_object_resolution_waves(
             if unpacked_objs:
                 merged_objects.extend(unpacked_objs)
                 _index_objects_into(obj_by_uid, obj_by_name, unpacked_objs, domain_name=domain_name)
+            pending_child_refs.extend(child_refs)
 
-            for c_uid, c_name in child_refs:
-                if force_refresh:
-                    if not (c_uid and c_uid in resolved_uids):
-                        next_wave.append((c_uid, c_name))
+        if not force_refresh and cache is not None and pending_child_refs:
+            missing_child_refs = [
+                (c_uid, c_name)
+                for c_uid, c_name in pending_child_refs
+                if _lookup_indexed_object(c_uid, c_name, obj_by_uid, obj_by_name) is None
+            ]
+            if missing_child_refs:
+                warm_children = await _load_targeted_objects_from_cache(
+                    cache,
+                    mgmt_name,
+                    domain_name,
+                    seed_refs=missing_child_refs,
+                    apply_overlay=apply_overlay,
+                )
+                if warm_children:
+                    existing_keys = {(o.domain_name, o.uid) for o in merged_objects}
+                    fresh_warm = [o for o in warm_children if (o.domain_name, o.uid) not in existing_keys]
+                    if fresh_warm:
+                        merged_objects.extend(fresh_warm)
+                        _index_objects_into(obj_by_uid, obj_by_name, fresh_warm, domain_name=domain_name)
+
+        for c_uid, c_name in pending_child_refs:
+            if force_refresh:
+                if not (c_uid and c_uid in resolved_uids):
+                    next_wave.append((c_uid, c_name))
+            else:
+                cached_child = _lookup_indexed_object(c_uid, c_name, obj_by_uid, obj_by_name)
+                if cached_child is None or (
+                    not is_trusted_cached(cached_child) and cached_child.uid not in resolved_uids
+                ):
+                    next_wave.append((c_uid, c_name))
                 else:
-                    cached_child = _lookup_indexed_object(c_uid, c_name, obj_by_uid, obj_by_name)
-                    if cached_child is None or (
-                        not is_trusted_cached(cached_child) and cached_child.uid not in resolved_uids
-                    ):
-                        next_wave.append((c_uid, c_name))
-                    else:
-                        _enqueue_missing_cached_members(
-                            cached_child,
-                            obj_by_uid=obj_by_uid,
-                            obj_by_name=obj_by_name,
-                            checked_cached_uids=checked_cached_uids,
-                            is_trusted_cached=is_trusted_cached,
-                            pending_out=next_wave,
-                            resolved_uids=resolved_uids,
-                        )
+                    _enqueue_missing_cached_members(
+                        cached_child,
+                        obj_by_uid=obj_by_uid,
+                        obj_by_name=obj_by_name,
+                        checked_cached_uids=checked_cached_uids,
+                        is_trusted_cached=is_trusted_cached,
+                        pending_out=next_wave,
+                        resolved_uids=resolved_uids,
+                    )
 
         pending_wave = next_wave
 
@@ -735,6 +753,8 @@ async def _resolve_topology_objects_on_demand(
         force_refresh=force_refresh,
         is_trusted_cached=_is_trusted_cached,
         checked_cached_uids=checked_cached_uids,
+        cache=cache,
+        apply_overlay=apply_overlay,
     )
     if not fetched_by_dom_uid:
         return merged_objects

@@ -42,7 +42,6 @@ from arodonata.core.services.topology.flow_matching import (
     _match_l3_cross_interface_flows,
 )
 from arodonata.core.services.topology.normalizer import _normalize_gateway_interfaces
-from arodonata.core.services.topology.objects import _load_domain_scoped_objects
 from arodonata.core.services.topology.policy_rules import (
     _DomainRulebaseContext,
 )
@@ -94,13 +93,6 @@ async def _load_fallback_topology_entries(
         by_dom_assets[(a.mgmt_name, a.domain_name)].append(a)
     computed: list[GatewayTopologyEntry] = []
     for (m_name, d_name), dom_assets in by_dom_assets.items():
-        dom_objs = await _load_domain_scoped_objects(
-            cache,
-            m_name,
-            d_name,
-            global_cache=global_obj_cache,
-            global_lock=global_obj_lock,
-        )
         dom_entries, _ = await _extract_domain_topology_entries(
             api=api,
             cache=cache,
@@ -109,8 +101,11 @@ async def _load_fallback_topology_entries(
             mgmt_name=m_name,
             domain_name=d_name,
             assets=dom_assets,
-            objects=dom_objs,
+            objects=None,
             allow_live_detail=False,
+            global_cache=global_obj_cache,
+            global_lock=global_obj_lock,
+            apply_overlay=True,
         )
         computed.extend(dom_entries)
     if allowed_source_types is not None:

@@ -121,3 +121,33 @@ def test_like_escaping_and_short_circuit_empty() -> None:
     assert compile_object_query(ObjectQuery(types=[])).short_circuit_empty
     assert compile_object_query(ObjectQuery(limit=0)).short_circuit_empty
     assert compile_object_query(ObjectQuery(raw_filters=[RawFilter(path="a", op="in", value=[])])).short_circuit_empty
+
+
+@pytest.mark.spec("SCN-CACHE-036-1")
+def test_case_insensitive_in_compilation_for_postgresql_and_sqlite_udf() -> None:
+    pg_dialect = postgresql.dialect()
+    sq_dialect = sqlite.dialect()
+
+    # Pure ASCII: both dialects emit parameterized lower(...) IN (...), zero post-filter.
+    q_ascii = ObjectQuery(names=["Web_A"], uids=["UID-1"], case_insensitive=True)
+    c_pg = compile_object_query(q_ascii, dialect_name="postgresql")
+    c_sq = compile_object_query(q_ascii, dialect_name="sqlite")
+    assert not c_pg.needs_post_filter
+    assert not c_sq.needs_post_filter
+    pg_sql = str(c_pg.stmt.compile(dialect=pg_dialect))
+    sq_sql = str(c_sq.stmt.compile(dialect=sq_dialect))
+    assert "lower(arodonata_objects.name) IN" in pg_sql
+    assert "lower(arodonata_objects.uid) IN" in pg_sql
+    assert "lower(arodonata_objects.name) IN" in sq_sql
+    assert "lower(arodonata_objects.uid) IN" in sq_sql
+
+    # Non-ASCII: PostgreSQL uses lower(...) IN (...); SQLite uses arodonata_lower(...) IN (...) (no post-filter).
+    q_uni = ServiceQuery(names=["Сервер_Юникод"], uids=["UID-Кирилл"], case_insensitive=True)
+    c_uni_pg = compile_service_query(q_uni, dialect_name="postgresql")
+    c_uni_sq = compile_service_query(q_uni, dialect_name="sqlite")
+    assert not c_uni_pg.needs_post_filter
+    assert not c_uni_sq.needs_post_filter
+    assert "lower(arodonata_services.name) IN" in str(c_uni_pg.stmt.compile(dialect=pg_dialect))
+    sq_uni_sql = str(c_uni_sq.stmt.compile(dialect=sq_dialect))
+    assert "arodonata_lower(arodonata_services.name) IN" in sq_uni_sql
+    assert "arodonata_lower(arodonata_services.uid) IN" in sq_uni_sql

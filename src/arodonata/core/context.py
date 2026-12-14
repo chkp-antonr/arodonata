@@ -301,6 +301,10 @@ class SessionOverlay:
             else:
                 self._deleted_service_names.add(("*", name))
 
+    def is_object_deleted(self, obj: CPObject) -> bool:
+        """Return `True` when `obj` is marked deleted by UID or `(type, name)` tombstone."""
+        return self._is_object_deleted(obj)
+
     def _is_object_deleted(self, obj: CPObject) -> bool:
         return (
             obj.uid in self._deleted_object_uids

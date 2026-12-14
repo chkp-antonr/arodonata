@@ -44,10 +44,7 @@ from arodonata.core.services.topology.extractor import (
     _extract_domain_topology_entries,
     _sync_domain_topology,
 )
-from arodonata.core.services.topology.objects import (
-    _fetch_asset_detail_on_demand,
-    _load_domain_scoped_objects,
-)
+from arodonata.core.services.topology.objects import _fetch_asset_detail_on_demand
 from arodonata.core.telemetry import span_attrs
 
 
@@ -293,14 +290,6 @@ async def _stream_targeted_gateway_refresh(
                 await cache.upsert_assets(list(refreshed_gw_map.values()))
                 domain_assets = [refreshed_gw_map.get(a.uid, a) for a in domain_assets]
 
-            all_objects = await _load_domain_scoped_objects(
-                cache,
-                dom.mgmt_name,
-                dom.name,
-                global_cache=global_obj_cache,
-                global_lock=global_obj_lock,
-                apply_overlay=False,
-            )
             trusted_domains = await _compute_trusted_object_domains(
                 cache,
                 coordinator,
@@ -323,7 +312,7 @@ async def _stream_targeted_gateway_refresh(
                 mgmt_name=dom.mgmt_name,
                 domain_name=dom.name,
                 assets=domain_assets,
-                objects=all_objects,
+                objects=None,
                 target_gateway_uids=set(target_gw_uids),
                 allow_live_detail=True,
                 force_object_refresh=(mode == "force"),

@@ -20,6 +20,7 @@ from arodonata.adapters.storage.cache.mappers import (
 )
 from arodonata.adapters.storage.cache.query_compiler import compile_object_query, compile_service_query
 from arodonata.adapters.storage.tables import AssetRecord, CPObjectRecord, CPServiceRecord
+from arodonata.core.context import shielded_best_effort
 from arodonata.core.errors import ValidationError
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import expand_asset_types
@@ -33,6 +34,8 @@ from arodonata.core.models.query import (
 )
 from arodonata.core.models.services import CPService
 from arodonata.core.telemetry import span_attrs, traced
+
+_GET_OBJECTS_STREAM_CHUNK_SIZE = 1000
 
 _VSX_LINK_UPDATE_COLUMNS: frozenset[str] = frozenset(
     {
@@ -162,13 +165,39 @@ class InventoryCacheMixin(SqlCacheBase):
         compiled = compile_object_query(resolved, dialect_name=dialect_name)
         if compiled.short_circuit_empty:
             return []
+        items: list[CPObject] = []
         async with self._db.session() as session:
-            rows = (await session.execute(compiled.stmt)).scalars().all()
-            items = [_record_to_cp_object(r) for r in rows]
-        if compiled.needs_post_filter:
-            items = [obj for obj in items if matches_object_query(obj, resolved)]
-            end = (resolved.offset + resolved.limit) if resolved.limit is not None else None
-            items = items[resolved.offset : end]
+            stream = await session.stream_scalars(
+                compiled.stmt,
+                execution_options={"yield_per": _GET_OBJECTS_STREAM_CHUNK_SIZE},
+            )
+            try:
+                matched_seen = 0
+                done = False
+                async for partition in stream.partitions(_GET_OBJECTS_STREAM_CHUNK_SIZE):
+                    for rec in partition:
+                        obj = _record_to_cp_object(rec)
+                        session.expunge(rec)
+                        if compiled.needs_post_filter:
+                            if not matches_object_query(obj, resolved):
+                                continue
+                            if matched_seen < resolved.offset:
+                                matched_seen += 1
+                                continue
+                            matched_seen += 1
+                            items.append(obj)
+                            if resolved.limit is not None and len(items) >= resolved.limit:
+                                done = True
+                                break
+                        else:
+                            items.append(obj)
+                    if done:
+                        break
+            finally:
+                await shielded_best_effort(
+                    stream.close(),
+                    label="InventoryCacheMixin.get_objects stream.close",
+                )
         return items
 
     @traced

@@ -1,7 +1,7 @@
 component: InventoryCacheMixin
 symbol: arodonata.adapters.storage.cache.inventory.InventoryCacheMixin
 intent: Dialect-isolated SQLite and PostgreSQL cache query compilation and execution for cached network objects and services.
-adr: [ADR-004]
+adr: [ADR-004, ADR-012]
 boundaries:
   forbidden_imports:
     - aiohttp
@@ -9,7 +9,7 @@ boundaries:
     - arodonata.cpcrud
 invariants:
   - id: INV-CACHE-001
-    statement: SQLite execution of ObjectQuery, ServiceQuery, and RawFilter matches an independent pure-Python reference oracle 1-to-1 including strict JSON type discrimination, escaped LIKE patterns, ordering, and pagination.
+    statement: SQLite execution of ObjectQuery, ServiceQuery, and RawFilter matches an independent pure-Python reference oracle 1-to-1 including strict JSON type discrimination, escaped LIKE patterns, ordering, and pagination (when case_insensitive=True, all-ASCII tokens use SQLite built-in lower() and non-ASCII tokens use arodonata_lower(), with cross-script Unicode-to-ASCII edge points and PostgreSQL C/POSIX collation differing by SQL dialect).
     check_kind: property
   - id: INV-CACHE-002
     statement: RawFilter path allow-list validation fails closed with ValidationError on disallowed input and never permits SQL errors or SQL injection via bound parameters.
@@ -17,9 +17,13 @@ invariants:
   - id: INV-CACHE-003
     statement: Active WriteSession overlays merge pending writes before query predicate filtering, ordering, and offset/limit truncation (DA-021).
     check_kind: property
+  - id: INV-CACHE-004
+    statement: InventoryCacheMixin.get_objects() streams in 1,000-row partitions expunging each ORM record individually (keeping session.identity_map bounded at 0 without expunge_all()), preserves post-filter offset/limit semantics, and closes cursors via shielded_best_effort() even under cancellation.
+    check_kind: unit
 public_contracts:
   - method: get_objects
     forbids: [mixing ObjectQuery with conflicting flat filter arguments, interpolating user values into SQL]
+    enforces: [INV-CACHE-004]
     fail_mode: raise
   - method: get_services
     forbids: [mixing ServiceQuery with conflicting flat filter arguments, interpolating user values into SQL]

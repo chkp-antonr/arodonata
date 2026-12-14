@@ -1,7 +1,7 @@
 component: TopologyService
 symbol: arodonata.core.services.topology.service.TopologyService
 intent: Dual-stack IPv4/IPv6 gateway topology extraction, OS/clish route collection, static-vs-live reconciliation, persistent annotations/exclusions, and LPM/policy candidate matching facade.
-adr: [ADR-005, ADR-009]
+adr: [ADR-005, ADR-009, ADR-012]
 boundaries:
   forbidden_imports:
     - arodonata.adapters           # Persistence and CLI execution strictly via CachePort and GatewayCliPort
@@ -31,16 +31,19 @@ invariants:
   - id: INV-TOPO-005
     statement: GatewayCliResult, GatewayRouteCollectionStatus, and refresh_topology(collect_routes=True) failures scrub known SIDs, reject bool/out-of-range filter bounds fail-closed, and reject unfiltered delete_topology_annotations/delete_topology_network_exclusions without explicit filter or all=True.
     check_kind: property
+  - id: INV-TOPO-006
+    statement: Topology extraction, refresh, diagnostics, cold-topology fallback, and rulebase index loading execute zero unfiltered whole-domain cache.get_objects() calls (O(referenced closure) chunked <=500 BFS, 0 DB object reads on mode="force", fail-closed ValidationError when force_object_refresh=True with allow_live_detail=False and objects=None), keeping peak tracemalloc allocation < 25 MB on 20,000+ host caches.
+    check_kind: unit
 public_contracts:
   - method: refresh_topology
     forbids: [mutating shared SQL tables during cache mode, leaking WriteSession overlays into shared topology, ignoring collect_routes failed_gateways]
     guarantees: [single-flight coalescing without caching failed_domains, redacted route failure propagation into RefreshOutcome.failed_domains]
-    enforces: [INV-TOPO-003, INV-TOPO-004, INV-TOPO-005]
+    enforces: [INV-TOPO-003, INV-TOPO-004, INV-TOPO-005, INV-TOPO-006]
     fail_mode: raise
   - method: stream_refresh_topology
     forbids: [dropping failed_gateways errors in streamed SyncCompletedEvent, leaking SIDs in progress events]
     guarantees: [emits DomainSyncFailedEvent and updates SyncCompletedEvent.details failed_domains on route failures]
-    enforces: [INV-TOPO-004, INV-TOPO-005]
+    enforces: [INV-TOPO-004, INV-TOPO-005, INV-TOPO-006]
     fail_mode: raise
   - method: collect_gateway_routes
     forbids: [overwriting cached live routes on empty or malformed CLI output, leaking SIDs in GatewayCliResult or GatewayRouteCollectionStatus]
@@ -50,12 +53,12 @@ public_contracts:
   - method: find_affected_gateways
     forbids: [cross-AF matches, src_interface == dst_interface flows, external-to-external flows, CIDR-vs-range self-matches, silent bool coercion on filter bounds]
     guarantees: [strict AF isolation, exact LPM/ECMP and symmetric multi-external resolution, fail-closed ValidationError on bool or out-of-range bounds]
-    enforces: [INV-TOPO-001, INV-TOPO-002, INV-TOPO-005]
+    enforces: [INV-TOPO-001, INV-TOPO-002, INV-TOPO-005, INV-TOPO-006]
     fail_mode: raise
   - method: reconcile_gateway_topology
     forbids: [flagging static IPv6 entries stale_in_topology when only IPv4 live routes were collected]
     guarantees: [per-address-family static-vs-live reconciliation with canonical IPv6 annotation matching]
-    enforces: [INV-TOPO-001, INV-TOPO-003]
+    enforces: [INV-TOPO-001, INV-TOPO-003, INV-TOPO-006]
     fail_mode: raise
   - method: export_topology_prefixes
     forbids: [returning stale non-canonical IPv6 annotations or excluded intervals when include_excluded=False]
@@ -82,4 +85,4 @@ public_contracts:
     guarantees: [fail-closed ValidationError on unfiltered delete calls]
     enforces: [INV-TOPO-005]
     fail_mode: raise
-assumptions: [EA-016, EA-P1, EA-026, EA-027]
+assumptions: [EA-016, EA-P1, EA-026, EA-027, EA-021, EA-034]
