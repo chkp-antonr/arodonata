@@ -73,7 +73,7 @@ arodonata-v2/
 - **Security Hygiene**:
   - Session identifiers (`sid`) and API keys/passwords MUST NEVER appear in logs, `repr()`, OpenTelemetry spans, error messages, or reports.
 - **Observability & Logging**:
-  - Provider-agnostic OpenTelemetry instrumentation (`opentelemetry-api` + `arlogi.otel.traced`); never owns or configures a global `TracerProvider`.
+  - Provider-agnostic OpenTelemetry instrumentation (`opentelemetry-api` + `arodonata.core.telemetry.traced` wrapping `arlogi.otel.traced`); never owns or configures a global `TracerProvider`.
   - Structured logging via `arlogi`.
 
 ---

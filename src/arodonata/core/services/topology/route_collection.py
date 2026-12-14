@@ -40,6 +40,7 @@ from arodonata.core.services.topology._shared import (
     _run_single_flight,
     _TopologyServiceCachePort,
     is_policy_enforcing_gateway,
+    run_in_topology_executor,
 )
 from arodonata.core.services.topology.normalizer import _normalize_gateway_interfaces
 from arodonata.core.services.topology.policy_rules import (
@@ -64,6 +65,8 @@ from arodonata.core.services.topology.route_scripts import (
     resolve_gateway_cli_targets,
 )
 from arodonata.core.telemetry import span_attrs
+
+_PARSE_ROUTES_THREAD_THRESHOLD = 32768
 
 
 async def _execute_coalesced_target(
@@ -772,11 +775,19 @@ async def _collect_gateway_routes_impl(
                     f"{target.node_name}: route_output_malformed (missing ===ARODONATA_IP_ROUTE_START=== marker)"
                 )
                 continue
-            parsed_routes, was_truncated = parse_combined_cli_routes_with_status(
-                raw_stdout,
-                max_routes=max_routes,
-                require_markers=True,
-            )
+            if len(raw_stdout) >= _PARSE_ROUTES_THREAD_THRESHOLD:
+                parsed_routes, was_truncated = await run_in_topology_executor(
+                    parse_combined_cli_routes_with_status,
+                    raw_stdout,
+                    max_routes=max_routes,
+                    require_markers=True,
+                )
+            else:
+                parsed_routes, was_truncated = parse_combined_cli_routes_with_status(
+                    raw_stdout,
+                    max_routes=max_routes,
+                    require_markers=True,
+                )
             if was_truncated:
                 truncation_warnings.append(
                     f"Route table on {target.node_name} reached max_routes_per_gateway={max_routes} limit and was truncated"

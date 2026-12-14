@@ -5,7 +5,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 ## Package Map
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
-- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 79 module(s)
+- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 80 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 35 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 9 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 26 module(s)
@@ -740,7 +740,7 @@ Return True if a Check Point API error indicates Script Repository commands are 
 
 ##### `def is_not_found_error(status_code: int, error_code: str | None, error_message: str | None) -> bool`
 
-Return `True` if a Check Point API response specifically indicates 'object not found'.
+Return `True` if a Check Point API response indicates not-found (any HTTP `404` status, `not_found` error code, or `'not found'` message).
 
 #### class `ArodonataError(Exception)`
 
@@ -4755,11 +4755,72 @@ Filter out topology entries covered by enabled global or per-gateway network exc
 
 Safely load enabled `TopologyNetworkExclusion` records from `cache` (supporting minimal test stubs).
 
+### `arodonata/core/services/topology/_interval_index.py`
+
+Dual-stack interval indexes (`MergedIntervalIndex` and `ContainingIntervalIndex`) for O((S + R) log(S + R)) topology reconciliation.
+
+#### class `MergedIntervalIndex`
+
+Dual-stack sorted merged-interval index with O(log N) `covers` and `overlaps` queries.
+
+##### Methods
+
+###### `def __init__(self, v4: tuple[tuple[int, ...], tuple[int, ...]], v6: tuple[tuple[int, ...], tuple[int, ...]]) -> None`
+
+_No docstring._
+
+###### `def from_intervals(cls, intervals_v4: Sequence[tuple[int | None, int | None]], intervals_v6: Sequence[tuple[int | None, int | None]]) -> MergedIntervalIndex`
+
+```python
+@classmethod
+```
+Build a `MergedIntervalIndex` from validated IPv4 and IPv6 `(lo, hi)` sequences.
+
+###### `def from_entries(cls, entries: Sequence[GatewayTopologyEntry]) -> MergedIntervalIndex`
+
+```python
+@classmethod
+```
+Build a `MergedIntervalIndex` from `GatewayTopologyEntry` records isolated by `ip_version`.
+
+###### `def covers(self, ip_version: int, q_lo: int, q_hi: int) -> bool`
+
+Return `True` iff `[q_lo, q_hi]` is completely covered by the merged union for `ip_version`.
+
+###### `def overlaps(self, ip_version: int, q_lo: int, q_hi: int) -> bool`
+
+Return `True` iff `[q_lo, q_hi]` overlaps any merged interval for `ip_version`.
+
+#### class `ContainingIntervalIndex`
+
+Dual-stack static balanced binary interval tree preserving `route_by_if` traversal order.
+
+##### Methods
+
+###### `def __init__(self, v4_root: _TreeNode | None, v6_root: _TreeNode | None) -> None`
+
+_No docstring._
+
+###### `def from_grouped_entries(cls, route_by_if: Mapping[str, Sequence[GatewayTopologyEntry]]) -> ContainingIntervalIndex`
+
+```python
+@classmethod
+```
+Build per-AF static interval trees assigning monotonic `rank` in `route_by_if.items()` order.
+
+###### `def query_containing(self, ip_version: int, q_lo: int, q_hi: int, *, exclude_interface: str | None = None) -> list[GatewayTopologyEntry]`
+
+Return all entries with `lo <= q_lo <= q_hi <= hi` in deterministic `route_by_if` rank order.
+
 ### `arodonata/core/services/topology/_shared.py`
 
 Shared loggers, constants, internal models, and synchronization primitives for topology modules.
 
 #### Module-Level Functions
+
+##### `async def run_in_topology_executor(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T`
+
+Run a CPU-bound topology function on the dedicated lazy executor with ContextVars propagated.
 
 ##### `def is_policy_enforcing_gateway(asset: Asset) -> bool`
 
@@ -5523,7 +5584,7 @@ Close the underlying protocol/transport.
 
 #### class `VerifiedConnectionPool`
 
-Pools fingerprint-verified keep-alive connections per `(server_ip, port, scope)` for up to 10s idle.
+Pools fingerprint-verified keep-alive connections per `(server_ip, port, scope, tls_sni_host)` for up to 10s idle.
 
 Reuses connections for read-only `show-*` commands under shared scope (`""`) and for
 non-boundary commands under dedicated `session_scope` tags; session-boundary commands
@@ -11049,7 +11110,7 @@ Search cached objects across comma-separated terms and resolve parent groups up 
 ```python
 @traced
 ```
-Return progressive-disclosure schema and summary counts for cached objects and services.
+Return progressive-disclosure schema and summary counts for cached objects, services, and assets.
 
 ###### `async def query_objects(self, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, scope_origin: Literal['all', 'local', 'global'] = 'all', name_pattern: str | None = None, ip_subnet: str | None = None, port: str | None = None, protocol: str | None = None, tags: Sequence[str] | None = None, raw_filters: Sequence[RawFilter] | None = None, parent_id: str | None = None, parent_asset_id: str | None = None, include_global: bool = False, group_by: Sequence[str] | None = None, aggregate: Literal['count', 'list', 'describe'] = 'list', limit: int = 100, offset: int = 0, cache_mode: CacheMode = 'cache', cache_ttl: float | None = None) -> dict[str, Any]`
 

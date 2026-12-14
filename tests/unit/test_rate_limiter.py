@@ -521,3 +521,244 @@ async def test_login_gate_ttl_includes_throttle_window_and_releases_lock_during_
         "body",
         "release:2",
     ]
+
+
+@pytest.mark.spec("SCN-SESS-030-1")
+@pytest.mark.invariant("INV-LOGIN-001")
+async def test_login_gate_concurrent_short_timeout_fails_fast_during_cooldown() -> None:
+    """SCN-SESS-030-1: Second caller fails fast during active 70s cooldown without blocking on local_lock."""
+    clock = [100.0]
+    sleep_started = asyncio.Event()
+    allow_wake = asyncio.Event()
+
+    async def fake_sleep(sec: float) -> None:
+        sleep_started.set()
+        await allow_wake.wait()
+        clock[0] += sec
+
+    gate = LoginGate(min_login_interval=5.0, monotonic_fn=lambda: clock[0], sleep_fn=fake_sleep)
+    gate.record_cooldown("10.0.0.1", 70.0)
+    assert gate._next_slot_at["10.0.0.1"] == 0.0
+
+    async def slow_caller() -> None:
+        async with gate.acquire("10.0.0.1", wait_timeout=120.0):
+            pass
+
+    t_slow = asyncio.create_task(slow_caller())
+    await sleep_started.wait()
+    assert not gate._local_locks["10.0.0.1"].locked()
+    slot_before = gate._next_slot_at["10.0.0.1"]
+
+    with pytest.raises(AuthenticationError, match="exceeds remaining wait_timeout"):
+        async with gate.acquire("10.0.0.1", wait_timeout=1.0):
+            pass
+    assert gate._next_slot_at["10.0.0.1"] == slot_before
+
+    allow_wake.set()
+    await t_slow
+
+
+@pytest.mark.spec("SCN-SESS-030-1")
+@pytest.mark.invariant("INV-LOGIN-001")
+async def test_login_gate_slot_reservation_prevents_livelock_starvation() -> None:
+    """SCN-SESS-030-1: Reserved waiter is not starved when later callers advance `_next_slot_at`."""
+    clock = [100.0]
+    a_sleeping = asyncio.Event()
+    a_wake = asyncio.Event()
+    c_sleeping = asyncio.Event()
+    c_wake = asyncio.Event()
+    order: list[str] = []
+
+    async def fake_sleep(sec: float) -> None:
+        if not a_sleeping.is_set():
+            a_sleeping.set()
+            await a_wake.wait()
+        else:
+            c_sleeping.set()
+            await c_wake.wait()
+        _ = sec
+
+    gate = LoginGate(min_login_interval=10.0, monotonic_fn=lambda: clock[0], sleep_fn=fake_sleep)
+    # Prime first slot so next caller A reserves 110.0
+    async with gate.acquire("10.0.0.2"):
+        pass
+
+    async def caller_a() -> None:
+        async with gate.acquire("10.0.0.2", wait_timeout=15.0):
+            order.append("A")
+
+    async def caller_c() -> None:
+        async with gate.acquire("10.0.0.2", wait_timeout=30.0):
+            order.append("C")
+
+    t_a = asyncio.create_task(caller_a())
+    await a_sleeping.wait()
+
+    # Caller C arrives while A sleeps and pushes `_next_slot_at` to 130.0
+    t_c = asyncio.create_task(caller_c())
+    await c_sleeping.wait()
+    assert gate._next_slot_at["10.0.0.2"] == 130.0
+
+    # Clock reaches A's reserved slot (110.0): A wakes and proceeds immediately (no livelock!)
+    clock[0] = 110.0
+    a_wake.set()
+    await t_a
+    assert order == ["A"]
+
+    clock[0] = 120.0
+    c_wake.set()
+    await t_c
+    assert order == ["A", "C"]
+
+
+@pytest.mark.spec("SCN-SESS-030-2")
+@pytest.mark.invariant("INV-LOGIN-001")
+@pytest.mark.parametrize("use_distributed", [False, True])
+async def test_login_gate_cancel_during_cooldown_sleep_local_and_distributed(use_distributed: bool) -> None:
+    """SCN-SESS-030-2: Cancelling during cooldown sleep propagates CancelledError with unlocked local_lock."""
+    from contextlib import asynccontextmanager
+
+    clock = [100.0]
+    sleep_started = asyncio.Event()
+    never_wake = asyncio.Event()
+    released = False
+    held = False
+
+    async def _sleep(_sec: float) -> None:
+        assert not held
+        sleep_started.set()
+        await never_wake.wait()
+
+    class _Port:
+        def __init__(self) -> None:
+            self.entries = 0
+
+        @asynccontextmanager
+        async def lock(self, _key: str, **_kw: Any):
+            nonlocal released, held
+            self.entries += 1
+            held = True
+            if self.entries == 1:
+                gate.record_cooldown("10.0.0.3", 20.0)
+            try:
+                yield "owner"
+            finally:
+                held = False
+                released = True
+
+    gate = LoginGate(
+        lock_port=_Port() if use_distributed else None,  # type: ignore[arg-type]
+        monotonic_fn=lambda: clock[0],
+        sleep_fn=_sleep,
+    )
+    if not use_distributed:
+        gate.record_cooldown("10.0.0.3", 20.0)
+
+    async def do_acquire() -> None:
+        async with gate.acquire("10.0.0.3", wait_timeout=60.0):
+            pass
+
+    task = asyncio.create_task(do_acquire())
+    await sleep_started.wait()
+    assert not gate._local_locks["10.0.0.3"].locked()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not gate._local_locks["10.0.0.3"].locked()
+    if use_distributed:
+        assert released is True
+
+    # Subsequent acquire after cooldown succeeds cleanly without deadlock
+    clock[0] = 125.0
+    async with gate.acquire("10.0.0.3", wait_timeout=10.0):
+        pass
+
+
+@pytest.mark.spec("SCN-SESS-030-2")
+@pytest.mark.invariant("INV-LOGIN-001")
+async def test_login_gate_cancel_during_distributed_aexit_in_cooldown_is_shielded() -> None:
+    """SCN-SESS-030-2: Cancellation during distributed `lock_cm.__aexit__` in cooldown still finishes release."""
+    from contextlib import asynccontextmanager
+
+    clock = [200.0]
+    aexit_started = asyncio.Event()
+    allow_aexit_finish = asyncio.Event()
+    release_completed = asyncio.Event()
+
+    class _SlowExitLockPort:
+        @asynccontextmanager
+        async def lock(self, _key: str, **_kw: Any):
+            gate.record_cooldown("10.0.0.4", 15.0)
+            try:
+                yield "owner"
+            finally:
+                aexit_started.set()
+                await allow_aexit_finish.wait()
+                release_completed.set()
+
+    async def _sleep(sec: float) -> None:
+        clock[0] += sec
+
+    gate = LoginGate(
+        lock_port=_SlowExitLockPort(),  # type: ignore[arg-type]
+        monotonic_fn=lambda: clock[0],
+        sleep_fn=_sleep,
+    )
+
+    async def runner() -> None:
+        async with gate.acquire("10.0.0.4", wait_timeout=60.0):
+            pass
+
+    task = asyncio.create_task(runner())
+    await aexit_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not gate._local_locks["10.0.0.4"].locked()
+    allow_aexit_finish.set()
+    await asyncio.wait_for(release_completed.wait(), timeout=1.0)
+
+
+@pytest.mark.spec("SCN-SESS-030-2")
+@pytest.mark.invariant("INV-LOGIN-001")
+async def test_login_gate_timeout_expiry_at_local_lock_acquire_boundary() -> None:
+    """SCN-SESS-030-2: Timeout while waiting for `local_lock` raises `AuthenticationError` without leaking lock."""
+    gate = LoginGate()
+    lock = gate._local_locks["10.0.0.5"]
+    await lock.acquire()
+    try:
+        with pytest.raises(AuthenticationError, match="local LoginGate"):
+            async with gate.acquire("10.0.0.5", wait_timeout=0.01):
+                pass
+        assert lock.locked() is True
+    finally:
+        lock.release()
+    assert lock.locked() is False
+
+
+@pytest.mark.spec("SCN-SESS-030-1")
+@pytest.mark.invariant("INV-LOGIN-001")
+async def test_login_gate_slot_equal_deadline_fails_before_reserving_next_slot() -> None:
+    """SCN-SESS-030-1: Slot landing exactly on `deadline` fails fast without sleeping or shifting `_next_slot_at`."""
+    clock = [100.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock[0] += sec
+
+    gate = LoginGate(min_login_interval=1.0, monotonic_fn=lambda: clock[0], sleep_fn=fake_sleep)
+    async with gate.acquire("10.0.0.6", wait_timeout=5.0):
+        pass
+    # _next_slot_at is now 101.0 while clock is still 100.0; wait_timeout=1.0 -> slot == deadline (101.0)
+    saved_next_slot = gate._next_slot_at["10.0.0.6"]
+    assert saved_next_slot == pytest.approx(101.0)
+
+    with pytest.raises(AuthenticationError, match="rate-limit slot wait"):
+        async with gate.acquire("10.0.0.6", wait_timeout=1.0):
+            pass
+
+    assert sleeps == []
+    assert gate._next_slot_at["10.0.0.6"] == pytest.approx(saved_next_slot)

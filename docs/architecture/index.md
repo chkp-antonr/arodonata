@@ -79,12 +79,12 @@ flowchart TB
    - `arodonata_distributed_locks` coordinates cross-process critical sections with automatic background heartbeat renewal across domain syncs, domain list discovery, `LoginGate` serialization, and distributed `RateLimiter` slots.
 3. **Strict Read vs Write Session Separation**:
    - Read operations share a persistent, credential-bound read-only session in `arodonata_sid_cache` (system domain keyed as `"System Data"`). Mutating commands (`add-*`, `set-*`, `delete-*`, `publish`, `discard`, `run-script`) are rejected on the shared session.
-   - Write operations open an isolated `WriteSession` (`create_dedicated_session`) with an in-memory `SessionOverlay` bound via `contextvars` so callers immediately read their own uncommitted object/service writes before `publish`. CPCRUD also supports staged sessions (`no_publish=True, keep_session=True`, finalized via `publish_staged_session` / `discard_staged_session`), while `ScriptRepositoryService` executes scripts inside dedicated non-read-only sessions without `publish`/`discard`.
+   - Write operations open an isolated `WriteSession` (`create_dedicated_session`) with an in-memory `SessionOverlay` bound via `contextvars` so callers immediately read their own uncommitted object/service writes before `publish`. CPCRUD also supports staged sessions (`no_publish=True, keep_session=True`, finalized via `publish_staged_session` / `discard_staged_session`), while `ScriptRepositoryService.run_repository_script()` executes scripts inside dedicated non-read-only sessions without `publish`/`discard` (whereas `ensure_script()`/`delete_script()` mutate via `WriteSession(publish_on_exit=True)`).
 4. **Defense-in-Depth Security Hygiene**:
    - Session tokens (`sid`), API keys, and passwords are redacted (`"***REDACTED***"`) in all `repr()`, logs, OpenTelemetry span attributes, exception messages, and MCP tool outputs (`redact_sid(..., known_sids=...)`).
    - TLS certificates are verified post-handshake and pre-request against SHA-256 DER fingerprints (`pinned`, `tofu`, or `lab-memory`).
 5. **Provider-Agnostic Observability**:
-   - Functions decorated with `@traced` (`arodonata.core.telemetry`) emit OpenTelemetry spans via `opentelemetry-api` (`arlogi.otel.traced`) without ever owning or overriding the host application's global `TracerProvider`.
+   - Functions decorated with `@traced` (`arodonata.core.telemetry.traced`, wrapping `arlogi.otel.traced`) emit OpenTelemetry spans via `opentelemetry-api` without ever owning or overriding the host application's global `TracerProvider`.
 
 ## Subsystems & Package Map
 

@@ -69,7 +69,7 @@ sequenceDiagram
 
 `SearchService` also provides:
 
-- `describe_objects()` and `query_objects()` for cross-domain SQL-backed filtering (`scope_origin="local"|"global"|"all"`, `ip_subnet` supporting both IPv4 and IPv6 CIDRs, `subnet4`/`subnet6`, `mask_length4`/`mask_length6`, `port`, `protocol`, `tags`), `group_by` aggregation with CPMI type aliases, and `aggregate="count" | "list" | "describe"`.
+- `describe_objects()` and `query_objects()` for cross-domain SQL-backed filtering (`scope_origin="local"|"global"|"all"`, `ip_subnet` supporting both IPv4 and IPv6 CIDRs, `port`, `protocol`, `tags`, and `raw_filters` for raw attribute predicates such as `subnet4`/`subnet6`), `group_by` aggregation with CPMI type aliases, and `aggregate="count" | "list" | "describe"`.
 - `get_cache_status()` inspecting `arodonata_domain_sync_state` per `(mgmt_name, domain_name, scope, item_type)`.
 - `get_group_members()` / `resolve_group_with_members()` resolving recursive group, service-group, cluster, and cross-domain VSX members while raising `AmbiguousObjectError` if an unqualified name matches multiple cached domains.
 

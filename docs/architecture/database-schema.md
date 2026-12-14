@@ -323,6 +323,7 @@ Persistent shared read-only Check Point session store. Strictly omits `sid` from
 | `domain_name` | `str` | `INDEX` | Normalized domain name (`"System Data"` / `SYSTEM_DOMAIN_KEY` for SMS or MDS system domain) |
 | `sid` | `str` | `repr=False` | Check Point session token (redacted in all representations; AES-256-GCM encrypted when `sid_cache_encryption_key` is configured) |
 | `server_ip` | `str` | `NOT NULL` | Active CMA or MDS IP where this session resides |
+| `tls_identity_host` | `str \| None` | — | Canonical TLS identity hostname pinned for certificate SAN/subject validation |
 | `session_uid` | `str \| None` | — | Check Point session UID from `login` response |
 | `auth_identity` | `str \| None` | — | Credential-bound `AuthContext.identity_key` (`"{principal}:{24-char-digest}"` derived via `PBKDF2-HMAC-SHA256` for passwords or `HMAC-SHA256` for API keys; treat password-derived digests as sensitive) |
 | `created_at` | `datetime` | `NOT NULL` | Naive UTC creation timestamp |
@@ -474,7 +475,7 @@ Stores Threat Prevention rules (`layer_uid`, `section_uid`, `uid`, `name`, `posi
 
 #### 16. `arodonata_gateway_topology` (`GatewayTopologyRecord`)
 
-Stores pre-expanded 64-bit integer IPv4 topology intervals (`[ip_first_int..ip_last_int]`) behind gateway and Virtual System interfaces from static topology extraction, VPN encryption domains, VSX provisioning routes, and live CLI routing tables (21 columns, 11 indexes).
+Stores pre-expanded dual-stack IPv4/IPv6 topology intervals (`[ip_first_hex..ip_last_hex]`, plus 64-bit integer `[ip_first_int..ip_last_int]` for IPv4) behind gateway and Virtual System interfaces from static topology extraction, VPN encryption domains, VSX provisioning routes, and live CLI routing tables (26 columns, 14 indexes).
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
@@ -484,14 +485,17 @@ Stores pre-expanded 64-bit integer IPv4 topology intervals (`[ip_first_int..ip_l
 | `gateway_uid`, `gateway_name` | `str` | `INDEX` | Enforcing gateway/cluster/VS UID and name |
 | `gateway_type` | `str` | `NOT NULL` | Gateway asset type (default `"simple-gateway"`) |
 | `interface_name` | `str` | `INDEX` | Gateway interface name (`eth0`, `bond0.10`, `wrp128`) |
+| `ip_version` | `int` | `INDEX, NOT NULL` | Address family (`4` or `6`, default `4`) |
 | `interface_ipv4`, `interface_mask_length` | `str \| int \| None` | — | Primary IPv4 and mask prefix length of the interface |
+| `interface_ipv6`, `interface_ipv6_mask_length` | `str \| int \| None` | — | Primary IPv6 and mask prefix length of the interface |
 | `topology_zone` | `str` | `INDEX` | `"internal"`, `"external"`, or `"dmz"` |
 | `leads_to_dmz` | `bool` | `NOT NULL` | Whether Check Point marks this interface as leading to a DMZ |
 | `anti_spoofing_mode` | `str` | `NOT NULL` | `"prevent"`, `"detect"`, `"off"`, or `"unknown"` |
 | `source_type` | `str` | `INDEX` | `"interface_connected"`, `"interface_specific"`, `"external_interface"`, `"vpn_domain"`, `"vs_static_route"`, `"gaia_static_route"`, `"bgp_route"`, `"ospf_route"`, `"kernel_route"`, or `"manual"` |
 | `source_ref`, `cidr_or_range` | `str` | `NOT NULL` | Backing Check Point group/object/route reference and CIDR or IP range string |
-| `ip_first_int`, `ip_last_int` | `int` (`BigInteger`) | `INDEX, NOT NULL` | Unsigned 32-bit IPv4 start/end stored as 64-bit integer for portable SQL interval queries |
-| `prefix_len` | `int` | `NOT NULL` | Effective prefix specificity (`/0`..`/32`) for longest-prefix matching |
+| `ip_first_hex`, `ip_last_hex` | `str` | `INDEX, NOT NULL` | Fixed-width sortable hexadecimal start/end bounds for dual-stack IPv4/IPv6 queries |
+| `ip_first_int`, `ip_last_int` | `int \| None` (`BigInteger`) | `INDEX` | Nullable unsigned 32-bit IPv4 start/end stored as 64-bit integer (`NULL` for IPv6) |
+| `prefix_len` | `int` | `NOT NULL` | Effective prefix specificity (`/0`..`/32` or `/0`..`/128`) for longest-prefix matching |
 | `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
 
 #### 17. `arodonata_topology_annotations` (`TopologyAnnotationRecord`)
@@ -514,7 +518,7 @@ Stores persistent administrator overrides (`ignore`, `standby_dynamic`), static-
 
 #### 18. `arodonata_topology_network_exclusions` (`TopologyNetworkExclusionRecord`)
 
-Stores persistent global or gateway-scoped IPv4 network exclusions (12 columns, 9 indexed fields) used during gateway location matching to ignore lab, documentation, or overlapping overlay CIDRs. Automatically seeded on fresh initialization or incompatible table recreation with RFC 5737 `192.0.2.0/24` (`scope="global"`, `mgmt_name="*"`, `domain_name="*"`, `gateway_uid="*"`).
+Stores persistent global or gateway-scoped IPv4/IPv6 network exclusions (15 columns, 12 indexed fields) used during gateway location matching to ignore lab, documentation, or overlapping overlay CIDRs. Automatically seeded on fresh initialization or incompatible table recreation with RFC 5737 `192.0.2.0/24` (`scope="global"`, `mgmt_name="*"`, `domain_name="*"`, `gateway_uid="*"`).
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
@@ -524,8 +528,10 @@ Stores persistent global or gateway-scoped IPv4 network exclusions (12 columns, 
 | `domain_name` | `str` | `INDEX, NOT NULL` | Target domain name or `"*"` wildcard (default `"*"`) |
 | `gateway_uid` | `str` | `INDEX, NOT NULL` | Target gateway UID or `"*"` wildcard (default `"*"`) |
 | `gateway_name` | `str` | `INDEX, NOT NULL` | Optional target gateway name (`""` when wildcard/unset) |
-| `cidr_or_range` | `str` | `INDEX, NOT NULL` | Excluded IPv4 CIDR or range string |
-| `ip_first_int`, `ip_last_int` | `int` (`BigInteger`) | `INDEX, NOT NULL` | Unsigned 32-bit IPv4 start/end stored as 64-bit integer for portable SQL interval queries |
+| `ip_version` | `int` | `INDEX, NOT NULL` | Address family (`4` or `6`, default `4`) |
+| `cidr_or_range` | `str` | `INDEX, NOT NULL` | Excluded IPv4/IPv6 CIDR or range string |
+| `ip_first_hex`, `ip_last_hex` | `str` | `INDEX, NOT NULL` | Fixed-width sortable hexadecimal start/end bounds for dual-stack IPv4/IPv6 queries |
+| `ip_first_int`, `ip_last_int` | `int \| None` (`BigInteger`) | `INDEX` | Nullable unsigned 32-bit IPv4 start/end stored as 64-bit integer (`NULL` for IPv6) |
 | `enabled` | `bool` | `INDEX, NOT NULL` | Whether the exclusion is active (default `True`) |
 | `comment` | `str` | `NOT NULL` | Administrator rationale or seeded default description (`""` default) |
 | `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |

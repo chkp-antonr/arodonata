@@ -557,12 +557,12 @@ flowchart TB
    - `arodonata_distributed_locks` coordinates cross-process critical sections with automatic background heartbeat renewal across domain syncs, domain list discovery, `LoginGate` serialization, and distributed `RateLimiter` slots.
 3. **Strict Read vs Write Session Separation**:
    - Read operations share a persistent, credential-bound read-only session in `arodonata_sid_cache` (system domain keyed as `"System Data"`). Mutating commands (`add-*`, `set-*`, `delete-*`, `publish`, `discard`, `run-script`) are rejected on the shared session.
-   - Write operations open an isolated `WriteSession` (`create_dedicated_session`) with an in-memory `SessionOverlay` bound via `contextvars` so callers immediately read their own uncommitted object/service writes before `publish`. CPCRUD also supports staged sessions (`no_publish=True, keep_session=True`, finalized via `publish_staged_session` / `discard_staged_session`), while `ScriptRepositoryService` executes scripts inside dedicated non-read-only sessions without `publish`/`discard`.
+   - Write operations open an isolated `WriteSession` (`create_dedicated_session`) with an in-memory `SessionOverlay` bound via `contextvars` so callers immediately read their own uncommitted object/service writes before `publish`. CPCRUD also supports staged sessions (`no_publish=True, keep_session=True`, finalized via `publish_staged_session` / `discard_staged_session`), while `ScriptRepositoryService.run_repository_script()` executes scripts inside dedicated non-read-only sessions without `publish`/`discard` (whereas `ensure_script()`/`delete_script()` mutate via `WriteSession(publish_on_exit=True)`).
 4. **Defense-in-Depth Security Hygiene**:
    - Session tokens (`sid`), API keys, and passwords are redacted (`"***REDACTED***"`) in all `repr()`, logs, OpenTelemetry span attributes, exception messages, and MCP tool outputs (`redact_sid(..., known_sids=...)`).
    - TLS certificates are verified post-handshake and pre-request against SHA-256 DER fingerprints (`pinned`, `tofu`, or `lab-memory`).
 5. **Provider-Agnostic Observability**:
-   - Functions decorated with `@traced` (`arodonata.core.telemetry`) emit OpenTelemetry spans via `opentelemetry-api` (`arlogi.otel.traced`) without ever owning or overriding the host application's global `TracerProvider`.
+   - Functions decorated with `@traced` (`arodonata.core.telemetry.traced`, wrapping `arlogi.otel.traced`) emit OpenTelemetry spans via `opentelemetry-api` without ever owning or overriding the host application's global `TracerProvider`.
 
 ## Subsystems & Package Map
 
@@ -1003,6 +1003,7 @@ Persistent shared read-only Check Point session store. Strictly omits `sid` from
 | `domain_name` | `str` | `INDEX` | Normalized domain name (`"System Data"` / `SYSTEM_DOMAIN_KEY` for SMS or MDS system domain) |
 | `sid` | `str` | `repr=False` | Check Point session token (redacted in all representations; AES-256-GCM encrypted when `sid_cache_encryption_key` is configured) |
 | `server_ip` | `str` | `NOT NULL` | Active CMA or MDS IP where this session resides |
+| `tls_identity_host` | `str \| None` | — | Canonical TLS identity hostname pinned for certificate SAN/subject validation |
 | `session_uid` | `str \| None` | — | Check Point session UID from `login` response |
 | `auth_identity` | `str \| None` | — | Credential-bound `AuthContext.identity_key` (`"{principal}:{24-char-digest}"` derived via `PBKDF2-HMAC-SHA256` for passwords or `HMAC-SHA256` for API keys; treat password-derived digests as sensitive) |
 | `created_at` | `datetime` | `NOT NULL` | Naive UTC creation timestamp |
@@ -1154,7 +1155,7 @@ Stores Threat Prevention rules (`layer_uid`, `section_uid`, `uid`, `name`, `posi
 
 #### 16. `arodonata_gateway_topology` (`GatewayTopologyRecord`)
 
-Stores pre-expanded 64-bit integer IPv4 topology intervals (`[ip_first_int..ip_last_int]`) behind gateway and Virtual System interfaces from static topology extraction, VPN encryption domains, VSX provisioning routes, and live CLI routing tables (21 columns, 11 indexes).
+Stores pre-expanded dual-stack IPv4/IPv6 topology intervals (`[ip_first_hex..ip_last_hex]`, plus 64-bit integer `[ip_first_int..ip_last_int]` for IPv4) behind gateway and Virtual System interfaces from static topology extraction, VPN encryption domains, VSX provisioning routes, and live CLI routing tables (26 columns, 14 indexes).
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
@@ -1164,14 +1165,17 @@ Stores pre-expanded 64-bit integer IPv4 topology intervals (`[ip_first_int..ip_l
 | `gateway_uid`, `gateway_name` | `str` | `INDEX` | Enforcing gateway/cluster/VS UID and name |
 | `gateway_type` | `str` | `NOT NULL` | Gateway asset type (default `"simple-gateway"`) |
 | `interface_name` | `str` | `INDEX` | Gateway interface name (`eth0`, `bond0.10`, `wrp128`) |
+| `ip_version` | `int` | `INDEX, NOT NULL` | Address family (`4` or `6`, default `4`) |
 | `interface_ipv4`, `interface_mask_length` | `str \| int \| None` | — | Primary IPv4 and mask prefix length of the interface |
+| `interface_ipv6`, `interface_ipv6_mask_length` | `str \| int \| None` | — | Primary IPv6 and mask prefix length of the interface |
 | `topology_zone` | `str` | `INDEX` | `"internal"`, `"external"`, or `"dmz"` |
 | `leads_to_dmz` | `bool` | `NOT NULL` | Whether Check Point marks this interface as leading to a DMZ |
 | `anti_spoofing_mode` | `str` | `NOT NULL` | `"prevent"`, `"detect"`, `"off"`, or `"unknown"` |
 | `source_type` | `str` | `INDEX` | `"interface_connected"`, `"interface_specific"`, `"external_interface"`, `"vpn_domain"`, `"vs_static_route"`, `"gaia_static_route"`, `"bgp_route"`, `"ospf_route"`, `"kernel_route"`, or `"manual"` |
 | `source_ref`, `cidr_or_range` | `str` | `NOT NULL` | Backing Check Point group/object/route reference and CIDR or IP range string |
-| `ip_first_int`, `ip_last_int` | `int` (`BigInteger`) | `INDEX, NOT NULL` | Unsigned 32-bit IPv4 start/end stored as 64-bit integer for portable SQL interval queries |
-| `prefix_len` | `int` | `NOT NULL` | Effective prefix specificity (`/0`..`/32`) for longest-prefix matching |
+| `ip_first_hex`, `ip_last_hex` | `str` | `INDEX, NOT NULL` | Fixed-width sortable hexadecimal start/end bounds for dual-stack IPv4/IPv6 queries |
+| `ip_first_int`, `ip_last_int` | `int \| None` (`BigInteger`) | `INDEX` | Nullable unsigned 32-bit IPv4 start/end stored as 64-bit integer (`NULL` for IPv6) |
+| `prefix_len` | `int` | `NOT NULL` | Effective prefix specificity (`/0`..`/32` or `/0`..`/128`) for longest-prefix matching |
 | `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
 
 #### 17. `arodonata_topology_annotations` (`TopologyAnnotationRecord`)
@@ -1194,7 +1198,7 @@ Stores persistent administrator overrides (`ignore`, `standby_dynamic`), static-
 
 #### 18. `arodonata_topology_network_exclusions` (`TopologyNetworkExclusionRecord`)
 
-Stores persistent global or gateway-scoped IPv4 network exclusions (12 columns, 9 indexed fields) used during gateway location matching to ignore lab, documentation, or overlapping overlay CIDRs. Automatically seeded on fresh initialization or incompatible table recreation with RFC 5737 `192.0.2.0/24` (`scope="global"`, `mgmt_name="*"`, `domain_name="*"`, `gateway_uid="*"`).
+Stores persistent global or gateway-scoped IPv4/IPv6 network exclusions (15 columns, 12 indexed fields) used during gateway location matching to ignore lab, documentation, or overlapping overlay CIDRs. Automatically seeded on fresh initialization or incompatible table recreation with RFC 5737 `192.0.2.0/24` (`scope="global"`, `mgmt_name="*"`, `domain_name="*"`, `gateway_uid="*"`).
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
@@ -1204,8 +1208,10 @@ Stores persistent global or gateway-scoped IPv4 network exclusions (12 columns, 
 | `domain_name` | `str` | `INDEX, NOT NULL` | Target domain name or `"*"` wildcard (default `"*"`) |
 | `gateway_uid` | `str` | `INDEX, NOT NULL` | Target gateway UID or `"*"` wildcard (default `"*"`) |
 | `gateway_name` | `str` | `INDEX, NOT NULL` | Optional target gateway name (`""` when wildcard/unset) |
-| `cidr_or_range` | `str` | `INDEX, NOT NULL` | Excluded IPv4 CIDR or range string |
-| `ip_first_int`, `ip_last_int` | `int` (`BigInteger`) | `INDEX, NOT NULL` | Unsigned 32-bit IPv4 start/end stored as 64-bit integer for portable SQL interval queries |
+| `ip_version` | `int` | `INDEX, NOT NULL` | Address family (`4` or `6`, default `4`) |
+| `cidr_or_range` | `str` | `INDEX, NOT NULL` | Excluded IPv4/IPv6 CIDR or range string |
+| `ip_first_hex`, `ip_last_hex` | `str` | `INDEX, NOT NULL` | Fixed-width sortable hexadecimal start/end bounds for dual-stack IPv4/IPv6 queries |
+| `ip_first_int`, `ip_last_int` | `int \| None` (`BigInteger`) | `INDEX` | Nullable unsigned 32-bit IPv4 start/end stored as 64-bit integer (`NULL` for IPv6) |
 | `enabled` | `bool` | `INDEX, NOT NULL` | Whether the exclusion is active (default `True`) |
 | `comment` | `str` | `NOT NULL` | Administrator rationale or seeded default description (`""` default) |
 | `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
@@ -1288,7 +1294,7 @@ sequenceDiagram
 
 `SearchService` also provides:
 
-- `describe_objects()` and `query_objects()` for cross-domain SQL-backed filtering (`scope_origin="local"|"global"|"all"`, `ip_subnet` supporting both IPv4 and IPv6 CIDRs, `subnet4`/`subnet6`, `mask_length4`/`mask_length6`, `port`, `protocol`, `tags`), `group_by` aggregation with CPMI type aliases, and `aggregate="count" | "list" | "describe"`.
+- `describe_objects()` and `query_objects()` for cross-domain SQL-backed filtering (`scope_origin="local"|"global"|"all"`, `ip_subnet` supporting both IPv4 and IPv6 CIDRs, `port`, `protocol`, `tags`, and `raw_filters` for raw attribute predicates such as `subnet4`/`subnet6`), `group_by` aggregation with CPMI type aliases, and `aggregate="count" | "list" | "describe"`.
 - `get_cache_status()` inspecting `arodonata_domain_sync_state` per `(mgmt_name, domain_name, scope, item_type)`.
 - `get_group_members()` / `resolve_group_with_members()` resolving recursive group, service-group, cluster, and cross-domain VSX members while raising `AmbiguousObjectError` if an unqualified name matches multiple cached domains.
 
@@ -1787,6 +1793,7 @@ async with ArodonataClient() as client:
         mgmt_name="mdsm-prod",
         domain="Domain4",
         session_uids=["4a8b9c10-..."],
+        # Optional: pass owned_sessions=[OwnedSession(...)] for live unpublished numbering
     )
 
     # Option B: Inspect all published sessions within a UTC time window or session range
@@ -1822,7 +1829,7 @@ async with ArodonataClient() as client:
 A key capability in Arodonata v2 is accurate SmartConsole rule numbering (`1`, `2.1`, `3`) even for **uncommitted rules inside an open `WriteSession` or staged CPCRUD session**:
 
 1. **Live Unpublished Session (`OwnedSession`)**:
-   - When you pass `owned_sessions=[OwnedSession(mgmt_name=..., domain=..., session_uid=..., sid=ws.sid, server_ip=ws.server_ip)]` in `RenderOptions`, the collector reads the rulebase directly through that unpublished `sid` (strictly read-only `show-*` calls) so newly added or moved rules receive their exact post-change SmartConsole rule numbers before `publish`!
+   - When you pass `owned_sessions=[OwnedSession(mgmt_name=..., domain=..., session_uid=..., sid=ws.sid, server_ip=ws.server_ip)]` in `SessionScope` (or `RangeScope`), the collector reads the rulebase directly through that unpublished `sid` (strictly read-only `show-*` calls) so newly added or moved rules receive their exact post-change SmartConsole rule numbers before `publish`!
    - The `OwnedSession.sid` is never stored in `ChangeReport` and is redacted in `__repr__` and all rendered outputs.
 2. **Published Session Fallback**:
    - For already-published sessions (or when no `OwnedSession` is provided), the collector resolves rule numbers and layer locations from the cached rulebase snapshot (`arodonata_rulebase_*`), complemented by bounded (`MAX_UID_LOOKUPS = 200`) live `show-object` UID resolution for referenced objects.
@@ -1867,7 +1874,7 @@ compiled_bash = client.compile_gateway_command_bundle(bundle, gexec_timeout=30)
 - **Zero-Argument Portability:** Works identically over direct SSH (`bash -s`) and Check Point Script Repository (`cprid` `run-script` with `script-type="repository"` and empty `args`), avoiding `eval "$1"` RBAC issues.
 - **Virtual System Name Allow-List (`REQ-GWEXEC-009`):** `vs_name` and string `vs_scope` entries are trimmed of surrounding whitespace and validated before script compilation or transport execution against `^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$` (1–64 ASCII letters, digits, `_`, `.`, `-`, and never starting with `-`). Any other input raises `ValidationError`.
 - **Self-Detecting Environment:** Sources `/etc/profile.d/CP.sh` and `/etc/profile.d/vsenv.sh` when available, enumerates active IPv4/IPv6/L3 Virtual Systems safely via `vsx stat -l` / `ip netns` (`vsenv <vsid>` or `ip netns exec CTX<vsid>` fallback), and never hardcodes platform assumptions.
-- **Scalable Platform (`gexec`) Fan-Out:** Commands with `sgm_scope="all_sgms"` or `sgm_scope="global"` base64-encode an inner bash payload into `gexec [-a] -x <timeout> -c "bash -c 'echo <b64> | base64 -d | bash'"` (bounded by `MAX_GEXEC_INNER_BYTES`), falling back cleanly to `local` execution on non-Scalable Platforms.
+- **Scalable Platform (`gexec`) Fan-Out:** Commands with `sgm_scope="all_sgms"` (or `shell="gexec"`) base64-encode an inner bash payload into `gexec [-a] -x <timeout> -c "echo <b64> | base64 -d | bash"` (bounded by `MAX_GEXEC_INNER_BYTES`), falling back cleanly to `local` execution on non-Scalable Platforms, while `sgm_scope="global"` commands emit inline in the global SGM section.
 - **Structured Markers:** Emits `===ARODONATA_EXEC_BUNDLE_START===`, `===ARODONATA_SGM_START id=...===`, `===ARODONATA_VS_START vsid=... name=...===`, and `===ARODONATA_CMD_START <key>===` / `===ARODONATA_CMD_END <key> rc=<code>===` markers parsed into typed `GatewayExecutionOutcome -> NodeExecutionResult -> SgmExecutionResult -> VsExecutionResult -> CommandExecutionResult` models.
 
 ## 2. Executing Bundles & Ad-Hoc Scripts
@@ -1907,9 +1914,9 @@ When SSH credentials (`gateway_ssh_username` with `gateway_ssh_password` or `gat
 
 Supported host-key verification policies (`SshHostKeyPolicy` / `ARODONATA_GATEWAY_SSH_HOST_KEY_POLICY`):
 
-- `"tofu"` (default): Trust on First Use persisted atomically (`0600`) to `gateway_ssh_known_hosts_path` (`~/.config/arodonata/ssh_known_hosts`), raising `TrustStoreError` on key mismatch.
-- `"pinned"`: Strict SHA-256 fingerprint match against `gateway_ssh_host_key_fingerprints` (`host=SHA256:...` or bare fingerprint) or pre-seeded `known_hosts`.
-- `"lab-memory"`: Ephemeral in-memory verification for short-lived test labs.
+- `"known_hosts"` (default): Fail-closed match against pre-seeded entries in `gateway_ssh_known_hosts_path` (`~/.config/arodonata/ssh_known_hosts`), raising `UnknownServerCertificateError` or `CertificateMismatchError` (subclasses of `ServerIdentityError`) when a host is unknown or its key changes (`TrustStoreError` is raised for trust-store file I/O or permission/symlink errors).
+- `"tofu"`: Trust on First Use persisted atomically (`0600`) to `gateway_ssh_known_hosts_path`, raising `CertificateMismatchError` (`ServerIdentityError`) on key mismatch and `TrustStoreError` on trust-store file errors.
+- `"strict"`: Strict SHA-256 fingerprint match against pre-seeded `gateway_ssh_known_hosts_path` entries (or programmatic `StrictSshHostKeyVerifier(..., pinned_fingerprints=...)`), raising `UnknownServerCertificateError` / `CertificateMismatchError` (`ServerIdentityError`) on unknown or mismatched keys.
 
 Custom verifiers can implement the `SshHostKeyVerifier` protocol and be passed directly to `AsyncSshGatewayCliAdapter(..., host_key_verifier=...)`.
 
@@ -1957,7 +1964,7 @@ Arodonata v2 uses `ArodonataSettings` (`src/arodonata/core/config.py`) built on 
 
 1. **No Implicit `.env` Loading**: `ArodonataSettings` reads from explicit constructor keyword arguments and `os.environ` (`env_file=None`). Host applications and CLIs control when `.env` files are loaded.
 2. **Automatic Secret Redaction**: `api_key`, `api_keys`, `password`, `gateway_ssh_password`, `gateway_ssh_passphrase`, and `database_url` passwords are automatically masked (`"***REDACTED***"`) in `__repr__()`, `__str__()`, `model_dump()`, and `model_dump_json()`.
-3. **Dual Alias Support**: Every setting supports both prefixed `ARODONATA_*` environment variables and legacy `MGMT_*` / unprefixed aliases.
+3. **Dual Alias Support**: Core Server Topology & Authentication settings (except `auth_mode`) support both prefixed `ARODONATA_*` environment variables and legacy `MGMT_*` / unprefixed aliases, while timeout, storage, TLS, and gateway settings use `ARODONATA_*`.
 
 ## `ArodonataSettings` Reference
 
@@ -2023,14 +2030,12 @@ Arodonata v2 uses `ArodonataSettings` (`src/arodonata/core/config.py`) built on 
 | `gateway_ssh_key_path` | `ARODONATA_GATEWAY_SSH_KEY_PATH` | `str \| None` | `None` | Private key path (`~` expanded) for SSH key authentication |
 | `gateway_ssh_passphrase` | `ARODONATA_GATEWAY_SSH_PASSPHRASE` | `SecretStr \| None` | `None` | Private key passphrase (auto-masked and scrubbed from outputs) |
 | `gateway_ssh_port` | `ARODONATA_GATEWAY_SSH_PORT` | `int` (`1..65535`) | `22` | Default SSH TCP port when not overridden per target |
-| `gateway_ssh_host_key_policy` | `ARODONATA_GATEWAY_SSH_HOST_KEY_POLICY` | `"tofu" \| "pinned" \| "lab-memory"` | `"tofu"` | SSH host-key trust policy |
+| `gateway_ssh_host_key_policy` | `ARODONATA_GATEWAY_SSH_HOST_KEY_POLICY` | `"known_hosts" \| "tofu" \| "strict"` | `"known_hosts"` | SSH host-key verification policy |
 | `gateway_ssh_known_hosts_path` | `ARODONATA_GATEWAY_SSH_KNOWN_HOSTS_PATH` | `str` | `~/.config/arodonata/ssh_known_hosts` | Path to persistent `0600` SSH `known_hosts` trust store (`~` expanded) |
-| `gateway_ssh_host_key_fingerprints` | `ARODONATA_GATEWAY_SSH_HOST_KEY_FINGERPRINTS` | `str` | `""` | Comma-separated pinned SHA-256 SSH host-key fingerprints (`host=SHA256:...` or bare) |
-| `gateway_ssh_connect_timeout` | `ARODONATA_GATEWAY_SSH_CONNECT_TIMEOUT` | `float` | `15.0` | SSH TCP/handshake timeout in seconds |
-| `gateway_ssh_command_timeout` | `ARODONATA_GATEWAY_SSH_COMMAND_TIMEOUT` | `float` | `45.0` | Default per-command SSH execution timeout in seconds |
-| `gateway_ssh_concurrency` | `ARODONATA_GATEWAY_SSH_CONCURRENCY` | `int` (`>= 1`) | `10` | Max concurrent SSH gateway CLI executions (`SSH` semaphore) |
-| `gateway_ssh_pool_idle_timeout` | `ARODONATA_GATEWAY_SSH_POOL_IDLE_TIMEOUT` | `float` | `120.0` | Idle SSH connection pool TTL in seconds (`0` disables pooling) |
-| `gateway_cprid_concurrency` | `ARODONATA_GATEWAY_CPRID_CONCURRENCY` | `int` (`>= 0`) | `0` | Independent CPRID `run-script` semaphore (`0` inherits `concurrent_limit`) |
+| `gateway_ssh_connect_timeout` | `ARODONATA_GATEWAY_SSH_CONNECT_TIMEOUT` | `float` (`0..120`) | `10.0` | SSH TCP/handshake timeout in seconds |
+| `gateway_ssh_concurrency` | `ARODONATA_GATEWAY_SSH_CONCURRENCY` | `int` (`1..64`) | `10` | Max concurrent SSH gateway CLI executions (`SSH` semaphore) |
+| `gateway_ssh_pool_idle_ttl` | `ARODONATA_GATEWAY_SSH_POOL_IDLE_TTL` | `float` (`0..86400`) | `300.0` | Idle SSH connection pool TTL in seconds (`0` disables pooling) |
+| `gateway_cprid_concurrency` | `ARODONATA_GATEWAY_CPRID_CONCURRENCY` | `int` (`0..16`) | `0` | Independent CPRID `run-script` semaphore (`0` inherits `route_collect_concurrency`) |
 | `gateway_gexec_timeout` | `ARODONATA_GATEWAY_GEXEC_TIMEOUT` | `int` (`5..600`) | `30` | Default `-x <seconds>` timeout passed to Scalable Platform `gexec` |
 
 
@@ -2114,7 +2119,7 @@ Arodonata v2 solves this with **post-handshake, pre-request SHA-256 DER certific
 | Mode | Behavior | Recommended Use |
 | --- | --- | --- |
 | `"pinned"` | Strictly requires the server's SHA-256 fingerprint to exist in `ARODONATA_TLS_FINGERPRINTS` or `tls_known_hosts.json`. Rejects unknown certificates with `UnknownServerCertificateError`. | **Production** |
-| `"tofu"` (default) | **Trust On First Use**: pins the certificate fingerprint to `~/.config/arodonata/tls_known_hosts.json` (with `0600` permissions and `fcntl.flock` cross-process locking) on first contact, and raises `CertificateMismatchError` if it ever changes. | **Staging / CLI / Standard Deployments** |
+| `"tofu"` (default) | **Trust On First Use**: pins the certificate fingerprint to `~/.config/arodonata/tls_known_hosts.json` (with `0600` permissions and `fcntl.flock` cross-process locking on POSIX / `msvcrt` locking on Windows) on first contact, and raises `CertificateMismatchError` if it ever changes. | **Staging / CLI / Standard Deployments** |
 | `"lab-memory"` | Stores TOFU pins in memory for the lifetime of the process without writing to disk. Refuses to activate unless `ARODONATA_LAB` is set or explicitly configured for tests. | **CI / Ephemeral Lab Tests** |
 
 ## Cross-IP MDSM Member Recognition
@@ -2142,7 +2147,7 @@ ARODONATA_TLS_FINGERPRINTS="10.10.1.10:443=SHA256:A1B2C3...,10.20.1.10:443=SHA25
 
 # Testing & Quality Gates
 
-Arodonata v2 enforces strict offline unit test coverage, static typing, linting, OpenSpec specification validation, and a 7-bucket live Check Point MDSM integration suite.
+Arodonata v2 enforces strict offline unit test coverage, static typing, linting, OpenSpec specification validation, and an 8-bucket live Check Point MDSM integration suite.
 
 ## 1. Unified Test Runner (`./pytest.sh`)
 
@@ -2425,7 +2430,7 @@ Use `snapshot_state()` and `restore_state(snapshot)` on either `FileReplayApiMoc
 
 ### Opt-In HTTP Test-Control Endpoints (`--enable-test-control`)
 
-Programmatic `CheckPointReplayHttpServer(..., enable_test_control=True)` (default `False` in both the constructor and CLI; opt-in via `--enable-test-control`, optionally with `--test-control-token`) requires authentication on all control endpoints via either `X-Arodonata-Test-Token: <server.test_control_token>` or an active `X-chkp-sid` header, and exposes:
+Programmatic `CheckPointReplayHttpServer(..., enable_test_control=True)` (default `False` in both the constructor and CLI; opt-in via `--enable-test-control`, optionally with `--test-control-token`) requires authentication on all control endpoints via `X-Arodonata-Test-Token: <server.test_control_token>` (an active `X-chkp-sid` header is accepted only when the server was started without an explicit `--test-control-token`/`test_control_token`), and exposes:
 
 - `POST /__testing__/reset`: Resets all server state back to dataset baseline.
 - `POST /__testing__/snapshot`: Saves a named snapshot (`{"name": "..."}`, defaults to `"default"`).
@@ -2514,7 +2519,7 @@ Use these IP pairs to exercise multi-domain, multi-gateway path prediction in `A
 7. **`DC_Pod`** -> `dc-vs-tier1-web` (`vsid=11`) and `dc-vs-tier2-app` (dynamic `vsid=12` resolved via `vsx stat -l`) (`DC_Pod_Tier_Pkg` / `DC_Pod_Tier_Pkg Network`).
 8. **`DB_Seg`** -> `db-seg-internal-fw-01` (`DB_Vault_Seg_Pkg` / `DB_Vault_Seg_Pkg Network`): internal-only firewall (`eth1` `G_DB_Allowed_Clients` -> `eth2` `10.220.77.0/24`).
 
-> **Tip**: In **FPCR v2** `Predict Gateways`, Flow A selects the narrow `/24` leaf domains (`Branch`, `Regional`, `DC_Pod`, `DB_Seg`) as **Primary** targets and places the `/16` transit core domains (`WAN_Core`, `Perimeter`, `Transit`, `DC_Spine`) in the expandable **Superseded / Excluded** panel (`min_internal_prefix_len=16`). Check those transit entries in the Target Proposal modal or use Flow B (`10.11.200.10` -> `10.220.200.50`) to target core gateways directly.
+> **Tip**: In **FPCR v2** `Predict Gateways`, Flow A explicitly passes `min_internal_prefix_len=16` (the SDK default on `find_affected_gateways()` is `None`) to select the narrow `/24` leaf domains (`Branch`, `Regional`, `DC_Pod`, `DB_Seg`) as **Primary** targets and place the `/16` transit core domains (`WAN_Core`, `Perimeter`, `Transit`, `DC_Spine`) in the expandable **Superseded / Excluded** panel. Check those transit entries in the Target Proposal modal or use Flow B (`10.11.200.10` -> `10.220.200.50`) to target core gateways directly.
 
 ## 3. Reusing Pre-Existing Objects & Services in Rules & `Evidence`
 
@@ -2811,7 +2816,7 @@ Before typing your prompt, answer whichever of these apply:
 Use the `arodonata-aibuilder` skill.
 Create `SPEC.md` first and wait for my confirmation before writing code.
 
-Goal: Build a single-file Python 3.13 CLI script (`inventory.py`) that connects to our Check Point MDSM using `ArodonataSettings` (loading `.env` automatically if present via `python-dotenv` or `--env-file`), discovers all user domains (excluding `Global`), refreshes gateway assets, and outputs a JSON/CSV/table report separating:
+Goal: Build a single-file Python 3.13 CLI script (`inventory.py`) that connects to our Check Point MDSM using `ArodonataSettings` (loading `.env` explicitly beforehand via `python-dotenv` or `--env-file`, since `ArodonataSettings` never reads `.env` implicitly), discovers all user domains (excluding `Global`), refreshes gateway assets, and outputs a JSON/CSV/table report separating:
 - Policy targets (`is_policy_target=True`) vs. OS execution targets (`is_execution_target=True`)
 - Platform families (`gaia`, `gaia_embedded`, `maestro`, `cloudguard`, `open_server`)
 - Failed domains (`failed_domains`) so unreachable domains are reported cleanly instead of silently showing zero gateways.
@@ -3283,6 +3288,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **topology,perf,ci,testing** (`REQ-TOPO-041`, `REQ-ITEST-050`): Added dual-stack `MergedIntervalIndex` and static balanced binary `ContainingIntervalIndex` in `core/services/topology/_interval_index.py` (replacing `O(S * R)` reconciliation scans in `reconciler.py` while keeping both modules `<= 700` LOC); added lazy 2-worker `ThreadPoolExecutor` offload in `_shared.py` (`>= 256` aggregate topology entries and `>= 32,768`-char CLI route outputs); added zero-baseline alias-resolving `scripts/check_outbound_boundary.py` wired into `.github/workflows/specs.yml`; and added Hypothesis oracle suite (`tests/property/test_topology_interval_index.py`), deterministic perf/scaling tests (`tests/unit/test_topology_reconcile_perf.py`), and outbound boundary smoke-drill tests (`tests/unit/test_check_outbound_boundary.py`).
 - **cpcrud,sessions,contracts,adr,testing** (`REQ-CPCRUD-033`, `REQ-CPCRUD-034`, `REQ-CPCRUD-035`, `REQ-CPCRUD-036`, `REQ-CPCRUD-037`, `REQ-SESS-028`, `REQ-SESS-029`, `ADR-011`, `EA-032`, `EA-033`): Added closed `StrEnum` types (`WriteSessionState`, `PublishOutcomeKind`, `NameConflictPolicyKind`, `IpConflictPolicyKind`, `OperationVerb`) while keeping flat `NameConflictPolicy`/`IpConflictPolicy` `Literal` aliases intact for `typing.get_args()`; added shared `classify_publish_outcome()`, explicit `WriteSession` transition methods and in-block manual `publish`/self-`discard` checkpoint tracking (`last_checkpoint`, `has_uncommitted_writes`, `is_closed`), and `discard_on_exit: bool = True` keyword-only parameter on `write_session()`/`open_api_write_session()`/`run_write_session_lifecycle()`; extracted `cpcrud/_validation.py` (`<= 700` LOC) and `cpcrud/_executor_lifecycle.py` (`<= 700` LOC) with loop-scoped `StagedRegistryGuard` (`asyncio.Lock` + `in_flight_keys` + close guard); added idempotent `CPCRUDService.close()` and `Executor.close()` wired into `ArodonataClient.close()` preserving remote `keep_session=True` staged sessions; published accepted `ADR-011`, `EA-032`/`EA-033`, upgraded `openspec/contracts/CPCRUDService.yaml` (`INV-CPCRUD-001..005` with `INV-CPCRUD-003` as `property` and `INV-CPCRUD-005` as `canary`) to v2, added `openspec/contracts/WriteSession.yaml` v2 (`INV-WS-001..003`), expanded `tests/property/test_cpcrud_state_machine.py` and `tests/property/test_secret_canary.py`, and added Hypothesis property/stateful suites `tests/property/test_cpcrud_validation_invariants.py`, `tests/property/test_write_session_invariants.py`, and unit suite `tests/unit/test_cpcrud_hardening.py`.
 - **gateway-exec,ssh,scripts,contracts,adr,testing** (`REQ-GWEXEC-010`, `REQ-GWEXEC-011`, `REQ-GWEXEC-012`, `REQ-GWEXEC-013`, `REQ-GWEXEC-014`, `ADR-010`, `EA-028`, `EA-029`, `EA-030`, `EA-031`): Added optional `peer_address_policy: PeerAddressPolicy | None = None`, optional `max_output_bytes`, `allow_stale_retry: bool | None = None`, and safe `__repr__`/`__str__` (preserving `_password`/`_passphrase` compatibility attributes) to `AsyncSshGatewayCliAdapter`; added static `N²` global-wrapper misuse guard (`g_cppcap`, `g_fw`, `g_tcpdump`, `g_all`, `gexec`, `gclish` at command position or inside `bash -c` / `sh -c` / `eval` / `$(...)` / backticks / `xargs` within `all_sgms`/`gexec`) and explicit `global -> local -> all_sgms` ordering in `compile_gateway_command_bundle()`; upgraded `openspec/contracts/GatewayExecutionService.yaml` (`INV-GWEXEC-001..005`) to v2 and added v2 contracts `openspec/contracts/ScriptRepositoryService.yaml` (`INV-SCRIPT-001..003`) and `openspec/contracts/AsyncSshGatewayCliAdapter.yaml` (`INV-SSH-001..004`), accepted `ADR-010`, updated `docs/troubleshooting/checkpoint-ops-quirks.md` (`g_cppcap` SMO `local` usage, `-I lo` duplication, `< 24`-byte idle `.pcap`, `timeout -s INT`, `Type: Virtual Switch` filtering for non-`500` VSIDs such as `VSID 1`), and added Hypothesis property/canary suites (`tests/property/test_gateway_exec_invariants.py`, `tests/property/test_asyncssh_invariants.py`) plus real-`bash` fallback tests and `<= 700` LOC enforcement across `gateway_exec/`, `scripts/`, and `adapters/ssh/`.
 - **topology,contracts,adr,testing** (`REQ-TOPO-037`, `REQ-TOPO-038`, `REQ-TOPO-039`, `REQ-TOPO-040`, `ADR-009`, `EA-026`, `EA-027`): Added validated frozen/slotted `AddressSpan(ip_version, lo, hi, prefix_len)` (`IPInterval` alias) with `bool`/bounds enforcement and interval helpers (`.contains()`, `.overlaps()`, `.span_len()`, `.is_default_route()`), `strip_ipv6_scope()`, `AddressFamily(IntEnum)`, and eight closed topology `StrEnum` kinds (`TopologySourceKind`, `TopologyZoneKind`, `AntiSpoofingKind`, `FlowMatchKind`, `AnnotationDispositionKind`, `ExclusionScopeKind`, `DiagnosticCodeKind`, `DiscrepancyKind`) compatible with `Literal` aliases and `STATIC_TOPOLOGY_SOURCES`; added keyword-only `min_internal_ipv6_prefix_len: int | None = None` (`0..128`, rejecting `bool`, preserving `external ::/0`) to `find_affected_gateways()` (`ArodonataClient`, `TopologyService`, `policy_matcher`); and published accepted `ADR-009`, `EA-026`/`EA-027`, v2 contract `openspec/contracts/TopologyService.yaml` (`INV-TOPO-001..005`), and Hypothesis property/oracle suites (`tests/property/test_topology_invariants.py`, `tests/unit/test_topology_ipv6_hardening.py`) including an exact 64-address point-set oracle on `/26` IPv4 and `/122` IPv6 spaces and 128-bit SQLite round-trips.
@@ -3303,6 +3309,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sessions,docs,adr** (`REQ-SESS-030`, `ADR-001`, `INV-LOGIN-001`): Split `LoginGate` state into `_cooldown_until` and `_next_slot_at`, tracked `local_held` inside `asyncio.timeout`, released `local_lock` and `asyncio.shield`-released distributed lock before cooldown sleeps, prevented livelock starvation and fail-fast blocking; remediated all confirmed `/doc-drift` findings across `AGENTS.md`, `docs/adr/ADR-{004,005,008,010}`, `docs/architecture/`, `docs/configuration/`, `docs/development/testing.md`, `docs/examples/07-context-and-overlay.md`, `docs/guides/`, `docs/user-guide/`, and Python docstrings (`client/inventory.py`, `adapters/checkpoint/connection_pool.py`, `core/errors.py`), and regenerated `docs-notebooklm/*` + plugin references.
 - **cpcrud,sessions,security** (`REQ-CPCRUD-033`, `REQ-CPCRUD-034`, `REQ-CPCRUD-035`, `REQ-CPCRUD-036`, `REQ-SESS-028`, `REQ-SESS-029`, `ADR-001`, `ADR-003`, `ADR-011`): Replaced raw `"Global"` / `SYSTEM_DOMAIN_KEY` comparisons with `classify_domain_key()` in `_state_reader_constants.py` and `_planner_diff.py` and unified `dom_label` / `head_check` normalization in `Executor`; fixed `SessionOverlay` partial `set-*` field preservation and stale `overlay:<type>:<old_name>` cleanup on rename; blocked read-failover IP-hopping during active `WriteSession` (`ctx.active_ws is None and ctx.using_cached_sid`); gated `ClientInventoryMixin._mutate_object` `ws.discarded` on confirmed `discard` success; implemented multi-step cancel-resilient cleanup (`run_cancel_resilient_cleanup`); fixed double `discard`/`logout_sid` (`cleaned_up_ref[0] = True`), concurrent staged publish/discard races, and dead-SID retention via `notify_sid_logged_out()`; enforced `ADR-001` on indeterminate `publish` (`CancelledError`, `TransportError(request_sent=True)`, timeouts, `task_partially_succeeded`, `task_partial_failure_indeterminate`, `task_unknown`, `invalid_json_response`, HTTP `502..504`) without discard races while invalidating domain caches and excluding the indeterminate domain from `retry_remaining`; eliminated `assert self._last_*` cross-coroutine state and silent exception suppression (`ServerIdentityError` propagation + SID-redacted warnings); and added full SID redaction across `ApplyReport.warnings`, `PlannedAction.message`/`error`, `head_err`, and session-open errors.
 - **gateway-exec,ssh,scripts,sessions,architecture** (`REQ-GWEXEC-007`, `REQ-GWEXEC-010`, `REQ-GWEXEC-011`, `REQ-GWEXEC-012`, `REQ-GWEXEC-013`, `REQ-GWEXEC-014`, `REQ-SESS-027`): Fixed `compile_gateway_command_bundle()` non-`gexec` `all_sgms` fallback `</dev/null` stdin truncation on the `bash` pipe consumer, added `\n` before static end markers without breaking byte determinism (`REQ-GWEXEC-001`), switched unresolvable VS markers from `vsid=0` to `vsid=-1` (`unresolved:<name>`), preserved `gexec_errors` when `gexec_saw_sgm=True` and duplicate `vs_key` errors/stdout, tightened `_GEXEC_LINE_RE`, failed closed on failed/missing SGMs in `slice_sgms_for_vs()` while bypassing VS slicing for `global`-only bundles, and skipped `parse_bundle_stdout()` on unwrapped ad-hoc `run_gateway_script()` while collecting `VsExecutionResult.error`; mapped SSH `exit_status is None` to `ssh_signal_terminated` and `TimeoutError` to `ssh_timeout`, restricted post-dispatch SSH retries to declarative bundles or pre-exec `ChannelOpenError`, rejected `known_hosts` whitespace/newline/control/NUL injection, removed `.is_file()` symlink traversal in `StrictSshHostKeyVerifier.verify()`, enforced `O_RDONLY | O_NOFOLLOW` + `os.fstat(fd)`, moved TOFU host serialization to loop-scoped `WeakKeyDictionary` locks with locked re-read under `fcntl.flock`, and made `close()` cancellation-safe; fixed `VsxNodeCoalescer` cancelled-future `.exception()` crashes, slot reclamation, and unretrieved-exception warnings; enforced `_closed` state, cancellation-safe `close()`, `CliPortGatewayTransport` `asyncio.wait_for` timeout, and unified shared SSH/per-management CPRID semaphores in `GatewayExecutionService`; failed closed on `{"tasks": []}`, missing `task["status"]`, failed outer `task_status`, and errored `RepositoryScriptStatus` in `build_mgmt_cli_bootstrap_script()`; closed `bool`/`NaN`/`inf`/bounds/`\x00`/blank-IP coercions across gateway models/services and `target_resolver.py` (`is_normalized_ip_literal`), preserved `ssh_port` in `RawSshTarget` dedupe, enabled unconditional regex `redact_sid()` when `known_sids` is empty (plus adapter secrets, `args`, `vs_name`, `sgm_id`, and `TaskGroup` exceptions), and decomposed `orchestrator.py` (`_transports.py`, `_hydration.py`), `asyncssh_adapter.py` (`host_key_verifiers.py`, `_helpers.py`), and `scripts/service.py` (`_validation.py`) to `<= 641` LOC each while preserving all `MMP_v2`/`FPCR_v2` paths and top-level exports.
 - **topology,storage,testing** (`REQ-TOPO-037`, `REQ-TOPO-038`, `REQ-TOPO-039`): Hardened `GatewayTopologyEntry` numeric fields against `bool` coercion, auto-derived `prefix_len` (`128` bits for IPv6, `32` bits for IPv4), stripped IPv6 `%scope` and canonicalized CIDRs/ranges across `TopologyAnnotation`, `TopologyNetworkExclusion`, `_lookup_topology_annotation`, and `parse_ip_interval` while preserving `len(DEFAULT_TOPOLOGY_EXCLUDED_CIDRS) == 1`; added zero-migration legacy SQLite/PostgreSQL read/upsert resilience in `mappers.py` and `adapters/storage/cache/topology.py` (re-deriving legacy `ip_version=6` `prefix_len=32` rows, skipping corrupted rows with warnings, and deduplicating non-canonical legacy IDs on upsert); isolated `_infer_one_arm_policy_flows` by `ip_version`, suppressed CIDR-vs-range ECMP self-matches by `(ip_version, lo, hi)`, rejected `bool` on `min_confidence` and `cache_ttl`, preserved symmetric ECMP ties across all sources and deterministically sorted multi-external fallback candidates; added `prefix-length6`/`ipv6-prefix-length`, CIDR-suffixed `ipv6-address`, dual-stack inline `specific-network`, snake_case `_unpack_topology_raw_object`, and unroutable IPv6 (`fe80::/10`, `ff00::/8`, `::1/128`, `::/128`) extraction filtering; parsed bare `::` as `::/0`, honored `default_ip_version` on `default dev`, enforced independent per-AF `max_routes` quotas with DoS scan limits (`MAX_CLI_ROUTE_SCAN_LINES`), and populated `interface_ipv6`/`interface_ipv6_mask_length` cleanly; isolated static-vs-live reconciliation per `ip_version`; propagated redacted `failed_gateways > 0` failures into `RefreshOutcome.failed_domains` and streaming failure events on full `refresh_topology(..., collect_routes=True)`; and warmed cross-domain VSX parent chassis domains (`Regional`, `DC_Spine`, `Perimeter`) in `tests/unit/test_topology_raw_replay_scale.py`.
