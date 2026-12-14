@@ -1,0 +1,50 @@
+component: AsyncSshGatewayCliAdapter
+symbol: arodonata.adapters.ssh.asyncssh_adapter.AsyncSshGatewayCliAdapter
+intent: Pooled, multiplexed SSH gateway CLI transport with PeerAddressPolicy SSRF pinning, symlink/TOCTOU-safe host-key verification, loop-scoped TOFU serialization, bounded output capture, and safe retry boundaries.
+adr: [ADR-005, ADR-010]
+boundaries:
+  forbidden_imports:
+    - aiohttp
+    - sqlalchemy
+    - sqlmodel
+    - arodonata.cpcrud
+    - arodonata.mcp
+    - arodonata.reports
+    - arodonata.client
+concurrency:
+  model: per-adapter loop-scoped connection pool (_PooledSshEntry) with per-(host, port, username) asyncio.Lock connect serialization and per-(known_hosts_path, host, port) asyncio.Lock TOFU serialization acquired only on known_hosts cache miss, backed by cross-process non-blocking fcntl.flock with locked re-read
+  cancel_cleanup: close() marks adapter closed and awaits shielded closure of every pooled SSH connection even across multiple CancelledError signals before re-raising first CancelledError
+lifecycle:
+  states: [ready, closed]
+  forbidden_transitions:
+    - closed -> ready              # closed adapter rejects all new execute/execute_command acquires fail-closed
+invariants:
+  - id: INV-SSH-001
+    statement: Pre-connect PeerAddressPolicy validates literal targets and DNS/pinned addresses fail-closed raising PeerAddressBlockedError without CPRID fallback while binding logical (host, port) in _VerifyingSshClient.validate_host_public_key.
+    check_kind: property
+  - id: INV-SSH-002
+    statement: Host tokens, key types, and Strict/KnownHosts/Tofu trust stores reject whitespace/newline/control/NUL injection, symlinks via lstat and O_NOFOLLOW + fstat(fd), unsafe directory/file permissions, and lock-open OSErrors with TrustStoreError.
+    check_kind: property
+  - id: INV-SSH-003
+    statement: Signal-terminated processes (exit_status is None) return success=False with ssh_signal_terminated and non-zero exit code; TimeoutError maps to ssh_timeout; max_output_bytes truncates boundedly fail-closed; post-dispatch stale retries happen only for declarative bundles or allow_stale_retry=True (never ad-hoc bundle=None unless pre-exec ChannelOpenError).
+    check_kind: property
+  - id: INV-SSH-004
+    statement: Safe __repr__/__str__ never expose _password/_passphrase while preserving credentials attributes for compatibility; close() closes all pooled connections deterministically across cancellation and rejects subsequent calls fail-closed.
+    check_kind: property
+public_contracts:
+  - method: execute
+    forbids: [retaining exit_code=0 when exit_status is None, blindly retrying ad-hoc post-dispatch BrokenPipeError, following known_hosts symlinks, leaking SSH password/passphrase in errors or repr]
+    guarantees: [PeerAddressPolicy IP pinning before connect, fail-closed TrustStoreError/ServerIdentityError propagation, ssh_signal_terminated/ssh_timeout classification, bounded stream capture]
+    enforces: [INV-SSH-001, INV-SSH-002, INV-SSH-003, INV-SSH-004]
+    fail_mode: raise
+  - method: execute_command
+    forbids: [bypassing execute() trust-store, SSRF, or validation checks]
+    guarantees: [GatewayCliPort compliance delegating cleanly to execute()]
+    enforces: [INV-SSH-001, INV-SSH-002, INV-SSH-003, INV-SSH-004]
+    fail_mode: raise
+  - method: close
+    forbids: [leaving open pooled sockets on CancelledError or partial close failure]
+    guarantees: [idempotent closed transition and complete pool drain before re-raising first CancelledError]
+    enforces: [INV-SSH-004]
+    fail_mode: best_effort
+assumptions: [EA-016, EA-031]

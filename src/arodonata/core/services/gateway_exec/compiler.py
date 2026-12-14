@@ -68,7 +68,7 @@ def _emit_single_command_snippet(
         parts.append(f"{indent}clish -c {quoted_cmd} </dev/null || _rc=$?\n")
     else:
         parts.append(f"{indent}bash -c {quoted_cmd} </dev/null || _rc=$?\n")
-    parts.append(f'{indent}echo "{CMD_END_PREFIX}{key} rc=${{_rc}}==="\n')
+    parts.append(f'{indent}printf "\\n%s\\n" "{CMD_END_PREFIX}{key} rc=${{_rc}}==="\n')
     return "".join(parts)
 
 
@@ -162,8 +162,8 @@ def _emit_explicit_vs_list_block(
             + vsid_lookup_awk_expr(target_var="_target_vs", out_var="_vid", indent=indent)
             + f'{indent}case "$_vid" in\n'
             f'{indent}  ""|0|500|*[!0-9]*)\n'
-            f'{indent}    echo "{VS_START_PREFIX}vsid=0 name=$_target_vs==="\n'
-            f'{indent}    echo "{VS_ERROR_PREFIX}vsid=0 name=$_target_vs error=unable to resolve vsid for $_target_vs==="\n'
+            f'{indent}    echo "{VS_START_PREFIX}vsid=-1 name=$_target_vs==="\n'
+            f'{indent}    echo "{VS_ERROR_PREFIX}vsid=-1 name=$_target_vs error=unable to resolve vsid for $_target_vs==="\n'
             f"{fail_resolve}"
             f'{indent}    echo "{VS_END_MARKER}"\n'
             f"{indent}    ;;\n"
@@ -260,9 +260,17 @@ def compile_gateway_command_bundle(
 ) -> str:
     """Compile a `GatewayCommandBundle` into a deterministic, zero-argument, self-detecting bash script."""
     bundle._validate_definition()
-    default_tmo = DEFAULT_GEXEC_TIMEOUT if gexec_timeout is None else int(gexec_timeout)
+    if gexec_timeout is not None and (isinstance(gexec_timeout, bool) or not isinstance(gexec_timeout, int)):
+        raise ValidationError(f"gexec_timeout must be an integer between 5 and 600 seconds (got {gexec_timeout!r}).")
+    default_tmo = DEFAULT_GEXEC_TIMEOUT if gexec_timeout is None else gexec_timeout
     if not (5 <= default_tmo <= 600):
         raise ValidationError(f"gexec_timeout must be between 5 and 600 seconds (got {default_tmo!r}).")
+    if (
+        isinstance(max_gexec_inner_bytes, bool)
+        or not isinstance(max_gexec_inner_bytes, int)
+        or max_gexec_inner_bytes <= 0
+    ):
+        raise ValidationError(f"max_gexec_inner_bytes must be a positive integer (got {max_gexec_inner_bytes!r}).")
 
     global_cmds: list[tuple[str, GatewayCommand]] = []
     local_cmds: list[tuple[str, GatewayCommand]] = []
@@ -332,7 +340,7 @@ def compile_gateway_command_bundle(
             "else\n"
             f'  echo "{SGM_START_PREFIX}id=local==="\n'
             "  _local_rc=0\n"
-            f"  echo {b64_payload} | base64 -d | bash </dev/null || _local_rc=$?\n"
+            f"  echo {b64_payload} | base64 -d | bash || _local_rc=$?\n"
             '  if [ "$_local_rc" -ne 0 ]; then\n'
             f'    echo "{VS_ERROR_PREFIX}vsid=0 name=local error=local bundle script exited with rc=${{_local_rc}}==="\n'
             "  fi\n"
@@ -352,10 +360,15 @@ def compile_adhoc_vs_wrapped_script(
     vs_name: str | None = None,
 ) -> str:
     """Wrap an ad-hoc bash script in `CP.sh`/`vsenv.sh` VS context switching without Script Repository writes."""
-    if not script or not script.strip():
+    if not isinstance(script, str) or not script or not script.strip():
         raise ValidationError("script must not be blank.")
     if "\x00" in script:
         raise ValidationError("script must not contain NUL bytes.")
+    if vsid is not None:
+        if isinstance(vsid, bool) or not isinstance(vsid, int):
+            raise ValidationError(f"vsid must be a non-negative integer != 500 (got {vsid!r}).")
+        if vsid < 0 or vsid == 500:
+            raise ValidationError(f"vsid must be >= 0 and != 500 (got {vsid!r}).")
     _validate_vs_scope(vs_scope, label="vs_scope")
 
     quoted_body = shlex.quote(script)
@@ -370,8 +383,8 @@ def compile_adhoc_vs_wrapped_script(
     header = _profile_source_snippet(include_vsenv=True) + "_adhoc_rc=0\n"
     footer = 'exit "${_adhoc_rc:-0}"\n'
 
-    if vsid is not None and int(vsid) > 0:
-        eff_vsid = int(vsid)
+    if vsid is not None and vsid > 0:
+        eff_vsid = vsid
         body = (
             _vsenv_restore_trap_snippet()
             + f"vsid={eff_vsid}\n"

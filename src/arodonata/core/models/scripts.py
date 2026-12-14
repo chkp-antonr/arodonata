@@ -239,6 +239,8 @@ class RepositoryScriptExecutionOutcome(BaseModel):
     error_message: str | None = None
 
     def model_post_init(self, __context: Any) -> None:
+        if self.args:
+            self.args = redact_sid(self.args)
         if self.stdout:
             self.stdout = redact_sid(self.stdout)
         if self.stderr:

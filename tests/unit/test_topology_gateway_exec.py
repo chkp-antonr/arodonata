@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from typing import Any
 
 import pytest
@@ -125,13 +126,19 @@ async def test_collect_gateway_routes_split_ssh_and_cprid_concurrency() -> None:
 
         active_ssh = 0
         max_ssh = 0
+        ssh_peak_reached = asyncio.Event()
 
         async def _ssh_cli(target: GatewayCliTarget, _script: str) -> GatewayCliResult:
             nonlocal active_ssh, max_ssh
             active_ssh += 1
             max_ssh = max(max_ssh, active_ssh)
+            if active_ssh >= 10:
+                ssh_peak_reached.set()
             try:
-                await asyncio.sleep(0.05)
+                if not ssh_peak_reached.is_set():
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(ssh_peak_reached.wait(), timeout=2.0)
+                await asyncio.sleep(0.01)
                 idx = int(target.node_name.split("-")[1])
                 if idx >= 10:
                     return GatewayCliResult(success=False, error_message="ssh closed", executor="ssh")

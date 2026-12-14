@@ -1,31 +1,68 @@
-"""Pooled, multiplexed `asyncssh` gateway CLI adapter and host-key verifiers (`arodonata[ssh]`)."""
+"""Pooled, multiplexed `asyncssh` gateway CLI adapter (`arodonata[ssh]`)."""
 
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
-import importlib
 import os
-import stat
-import sys
-import tempfile
+import socket
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
-if sys.platform != "win32":
-    import fcntl
-
+from arodonata.adapters.checkpoint.peer_policy import PeerAddressPolicy, is_normalized_ip_literal
+from arodonata.adapters.ssh._helpers import (
+    PooledSshEntry as _PooledSshEntry,
+)
+from arodonata.adapters.ssh._helpers import (
+    SshLoopState as _SshLoopState,
+)
+from arodonata.adapters.ssh._helpers import (
+    extract_key_material as _extract_key_material,
+)
+from arodonata.adapters.ssh._helpers import (
+    is_pre_exec_channel_error as _is_pre_exec_channel_error,
+)
+from arodonata.adapters.ssh._helpers import (
+    is_stale_connection_error as _is_stale_connection_error,
+)
+from arodonata.adapters.ssh._helpers import (
+    read_bounded_stream as _read_bounded_stream,
+)
+from arodonata.adapters.ssh._helpers import (
+    require_asyncssh as _require_asyncssh,
+)
+from arodonata.adapters.ssh._helpers import (
+    signal_exit_code as _signal_exit_code,
+)
+from arodonata.adapters.ssh._helpers import (
+    validate_port as _validate_port,
+)
+from arodonata.adapters.ssh._helpers import (
+    validate_positive_float as _validate_positive_float,
+)
+from arodonata.adapters.ssh.host_key_verifiers import (
+    KnownHostsSshVerifier,
+    StrictSshHostKeyVerifier,
+    TofuSshHostKeyVerifier,
+    _append_known_host_atomic,
+    _build_default_verifier,
+    _host_tokens,
+    _lookup_known_host_records,
+    _parse_known_hosts_entries,
+    _primary_host_token,
+    _validate_ssh_host_token,
+    compute_ssh_host_key_fingerprint,
+)
 from arodonata.core.config import DEFAULT_SSH_KNOWN_HOSTS_PATH, ArodonataSettings, SshHostKeyPolicy
 from arodonata.core.context import shielded_best_effort
 from arodonata.core.errors import (
-    CertificateMismatchError,
+    ConfigurationError,
+    PeerAddressBlockedError,
     ServerIdentityError,
     TrustStoreError,
-    UnknownServerCertificateError,
+    ValidationError,
     redact_sid,
 )
 from arodonata.core.models.gateway_exec import GatewayCommandBundle
@@ -34,384 +71,6 @@ from arodonata.core.ports import SshHostKeyVerifier
 
 if TYPE_CHECKING:
     import asyncssh
-
-
-def _require_asyncssh() -> Any:
-    """Import `asyncssh` lazily, raising a clear `ImportError` when `arodonata[ssh]` is absent."""
-    try:
-        mod = importlib.import_module("asyncssh")
-    except ImportError as exc:
-        raise ImportError(
-            "AsyncSshGatewayCliAdapter requires optional SSH dependencies. "
-            "Install them with `pip install 'arodonata[ssh]'`."
-        ) from exc
-    if mod is None:
-        raise ImportError(
-            "AsyncSshGatewayCliAdapter requires optional SSH dependencies. "
-            "Install them with `pip install 'arodonata[ssh]'`."
-        )
-    return mod
-
-
-def compute_ssh_host_key_fingerprint(raw_key: bytes) -> str:
-    """Compute canonical OpenSSH `SHA256:<b64>` fingerprint from raw key bytes or OpenSSH public-key bytes."""
-    if not raw_key:
-        raise TrustStoreError("SSH server presented an empty host key.")
-    wire_bytes = raw_key
-    if raw_key.startswith((b"ssh-", b"ecdsa-", b"sk-")):
-        parts = raw_key.strip().split()
-        if len(parts) >= 2:
-            try:
-                wire_bytes = base64.b64decode(parts[1], validate=True)
-            except Exception as exc:
-                raise TrustStoreError(f"Invalid OpenSSH host key encoding: {exc}") from exc
-    digest = hashlib.sha256(wire_bytes).digest()
-    return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
-
-
-def _normalize_ssh_fingerprint(raw: str) -> str:
-    cleaned = raw.strip()
-    if not cleaned:
-        raise TrustStoreError("SSH host key fingerprint cannot be blank.")
-    if cleaned.lower().startswith("sha256:"):
-        return "SHA256:" + cleaned[7:].strip().rstrip("=")
-    return "SHA256:" + cleaned.rstrip("=")
-
-
-def _host_tokens(host: str, port: int) -> tuple[str, ...]:
-    clean_host = host.strip()
-    bracketed = f"[{clean_host}]:{port}"
-    if port == 22:
-        return (clean_host, bracketed)
-    return (bracketed,)
-
-
-def _primary_host_token(host: str, port: int) -> str:
-    clean_host = host.strip()
-    return clean_host if port == 22 else f"[{clean_host}]:{port}"
-
-
-def _validate_ssh_parent_dir_security(parent: Path) -> None:
-    """Verify SSH trust-store parent directory is not a symlink, owned safely, and not non-sticky writable."""
-    if not os.path.lexists(parent):
-        return
-    try:
-        st = os.lstat(parent)
-    except OSError as exc:
-        raise TrustStoreError(f"Failed to stat SSH known_hosts directory {str(parent)!r}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise TrustStoreError(f"Unsafe symlink SSH known_hosts directory {str(parent)!r}: symlinks are forbidden.")
-    if not stat.S_ISDIR(st.st_mode):
-        raise TrustStoreError(f"Unsafe SSH known_hosts directory {str(parent)!r}: expected directory.")
-    if hasattr(os, "geteuid"):
-        euid = os.geteuid()
-        if st.st_uid not in (euid, 0):
-            raise TrustStoreError(
-                f"Unsafe ownership on SSH known_hosts directory {str(parent)!r}: owned by uid {st.st_uid}, expected {euid}."
-            )
-    if os.name != "nt":
-        mode = stat.S_IMODE(st.st_mode)
-        is_sticky = bool(mode & stat.S_ISVTX)
-        if (mode & (stat.S_IWGRP | stat.S_IWOTH)) and not is_sticky:
-            raise TrustStoreError(
-                f"Unsafe permissions {oct(mode)} on SSH known_hosts directory {str(parent)!r}: "
-                "non-sticky group or world write permissions are forbidden (expected 0700)."
-            )
-
-
-def _ensure_ssh_parent_dir(parent: Path) -> None:
-    """Create missing SSH trust-store directories with `0700` after validating the nearest existing ancestor."""
-    _validate_ssh_parent_dir_security(parent)
-    if not os.path.lexists(parent):
-        missing_parents: list[Path] = []
-        cur = parent
-        while not os.path.lexists(cur) and cur != cur.parent:
-            missing_parents.append(cur)
-            cur = cur.parent
-        _validate_ssh_parent_dir_security(cur)
-        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if os.name != "nt" and hasattr(os, "chmod"):
-            for created_dir in missing_parents:
-                os.chmod(created_dir, 0o700)
-    _validate_ssh_parent_dir_security(parent)
-
-
-def _validate_ssh_file_security(path: Path, *, label: str = "SSH known_hosts file") -> None:
-    """Verify symlink refusal, ownership, and safe permissions on `path` and its parent directory."""
-    _validate_ssh_parent_dir_security(path.parent)
-    try:
-        st = os.lstat(path)
-    except OSError as exc:
-        raise TrustStoreError(f"Failed to stat {label} at {str(path)!r}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise TrustStoreError(f"Unsafe symlink {label} at {str(path)!r}: symlinks are forbidden.")
-    if not stat.S_ISREG(st.st_mode):
-        raise TrustStoreError(f"Unsafe {label} at {str(path)!r}: expected regular file.")
-    if hasattr(os, "geteuid"):
-        euid = os.geteuid()
-        if st.st_uid not in (euid, 0):
-            raise TrustStoreError(
-                f"Unsafe ownership on {label} {str(path)!r}: owned by uid {st.st_uid}, expected {euid}."
-            )
-    if os.name != "nt":
-        mode = stat.S_IMODE(st.st_mode)
-        if mode & (stat.S_IWGRP | stat.S_IWOTH):
-            raise TrustStoreError(
-                f"Unsafe permissions {oct(mode)} on {label} {str(path)!r}: "
-                "group or world write permissions are forbidden (expected 0600)."
-            )
-
-
-def _parse_known_hosts_entries(path: Path) -> dict[str, list[tuple[str, str]]]:
-    """Parse an OpenSSH `known_hosts` file into `host_token -> [(key_type, sha256_fingerprint)]`."""
-    entries: dict[str, list[tuple[str, str]]] = {}
-    _validate_ssh_parent_dir_security(path.parent)
-    if not os.path.lexists(path):
-        return entries
-    _validate_ssh_file_security(path)
-    try:
-        content = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise TrustStoreError(f"Unable to read SSH known_hosts file {path}: {exc}") from exc
-
-    for raw_line in content.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("@"):
-            continue
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        hosts_field, key_type, b64_blob = parts[0], parts[1], parts[2]
-        if hosts_field.startswith("|"):
-            continue
-        try:
-            wire_bytes = base64.b64decode(b64_blob, validate=True)
-        except Exception:
-            continue
-        fp = compute_ssh_host_key_fingerprint(wire_bytes)
-        for token in hosts_field.split(","):
-            tok = token.strip()
-            if tok:
-                entries.setdefault(tok, []).append((key_type, fp))
-    return entries
-
-
-def _lookup_known_host_records(
-    entries: Mapping[str, list[tuple[str, str]]],
-    host: str,
-    port: int,
-) -> list[tuple[str, str]]:
-    found: list[tuple[str, str]] = []
-    for tok in _host_tokens(host, port):
-        found.extend(entries.get(tok, ()))
-    return found
-
-
-def _append_known_host_atomic(path: Path, host: str, port: int, key_type: str, raw_key: bytes) -> None:
-    """Append a first-seen SSH host key to `known_hosts` atomically with `0600` permissions."""
-    wire_bytes = raw_key
-    if raw_key.startswith((b"ssh-", b"ecdsa-", b"sk-")):
-        parts = raw_key.strip().split()
-        if len(parts) >= 2:
-            wire_bytes = base64.b64decode(parts[1])
-    b64_key = base64.b64encode(wire_bytes).decode("ascii")
-    entry_line = f"{_primary_host_token(host, port)} {key_type} {b64_key}\n"
-
-    try:
-        _ensure_ssh_parent_dir(path.parent)
-        if os.path.lexists(path):
-            _validate_ssh_file_security(path)
-            existing = path.read_text(encoding="utf-8")
-        else:
-            existing = ""
-        if existing and not existing.endswith("\n"):
-            existing += "\n"
-        new_content = existing + entry_line
-
-        fd, tmp_name = tempfile.mkstemp(prefix=".ssh_known_hosts_", dir=str(path.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(new_content)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, path)
-        except BaseException:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            raise
-    except OSError as exc:
-        raise TrustStoreError(f"Failed writing SSH known_hosts file {path}: {exc}") from exc
-
-
-class KnownHostsSshVerifier:
-    """Fail-closed SSH host-key verifier requiring the host key to match an OpenSSH `known_hosts` file."""
-
-    def __init__(self, known_hosts_path: str | Path = DEFAULT_SSH_KNOWN_HOSTS_PATH) -> None:
-        self._path = Path(known_hosts_path).expanduser()
-
-    def verify(self, host: str, port: int, key_type: str, fingerprint: str, raw_key: bytes) -> None:
-        _ = raw_key
-        entries = _parse_known_hosts_entries(self._path)
-        records = _lookup_known_host_records(entries, host, port)
-        if not records:
-            raise UnknownServerCertificateError(f"SSH host {host}:{port} is not present in known_hosts ({self._path}).")
-        norm_fp = _normalize_ssh_fingerprint(fingerprint)
-        if (key_type, norm_fp) not in records:
-            raise CertificateMismatchError(
-                f"SSH host key mismatch for {host}:{port} ({key_type} {norm_fp}) against {self._path}."
-            )
-
-
-class TofuSshHostKeyVerifier:
-    """Trust-On-First-Use SSH host-key verifier persisting keys to `known_hosts` and failing closed on drift."""
-
-    def __init__(
-        self,
-        known_hosts_path: str | Path = DEFAULT_SSH_KNOWN_HOSTS_PATH,
-        *,
-        lock_timeout: float = 5.0,
-    ) -> None:
-        self._path = Path(known_hosts_path).expanduser()
-        self._lock_timeout = max(0.05, float(lock_timeout))
-
-    def verify(self, host: str, port: int, key_type: str, fingerprint: str, raw_key: bytes) -> None:
-        norm_fp = _normalize_ssh_fingerprint(fingerprint)
-
-        # Lock-free fast path for already-known hosts (writer replaces `known_hosts` atomically).
-        fast_entries = _parse_known_hosts_entries(self._path)
-        fast_records = _lookup_known_host_records(fast_entries, host, port)
-        if fast_records:
-            if (key_type, norm_fp) not in fast_records:
-                raise CertificateMismatchError(
-                    f"SSH host key changed for {host}:{port} ({key_type} {norm_fp}); expected one of {fast_records}."
-                )
-            return
-
-        lock_path = self._path.parent / f".{self._path.name}.lock"
-        _ensure_ssh_parent_dir(self._path.parent)
-
-        lock_fh = None
-        try:
-            if os.path.lexists(lock_path):
-                _validate_ssh_file_security(lock_path, label="SSH known_hosts lock")
-            if sys.platform != "win32":
-                open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-                lock_fd = os.open(str(lock_path), open_flags, 0o600)
-                lock_fh = os.fdopen(lock_fd, "r+", encoding="utf-8")
-                deadline = time.monotonic() + self._lock_timeout
-                while True:
-                    try:
-                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError as exc:
-                        if time.monotonic() >= deadline:
-                            raise TrustStoreError(f"Timed out waiting for SSH known_hosts lock ({lock_path}).") from exc
-                        time.sleep(0.01)
-
-            entries = _parse_known_hosts_entries(self._path)
-            records = _lookup_known_host_records(entries, host, port)
-            if not records:
-                _append_known_host_atomic(self._path, host, port, key_type, raw_key)
-                return
-            if (key_type, norm_fp) not in records:
-                raise CertificateMismatchError(
-                    f"SSH host key changed for {host}:{port} ({key_type} {norm_fp}); expected one of {records}."
-                )
-        finally:
-            if lock_fh is not None:
-                try:
-                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-                finally:
-                    lock_fh.close()
-
-
-class StrictSshHostKeyVerifier:
-    """Strict pinned/known_hosts SSH verifier failing closed on unknown hosts or key mismatches."""
-
-    def __init__(
-        self,
-        known_hosts_path: str | Path | None = DEFAULT_SSH_KNOWN_HOSTS_PATH,
-        *,
-        pinned_fingerprints: Mapping[str, str] | None = None,
-    ) -> None:
-        self._path = Path(known_hosts_path).expanduser() if known_hosts_path else None
-        self._pinned: dict[str, str] = {}
-        if pinned_fingerprints:
-            for k, v in pinned_fingerprints.items():
-                self._pinned[k.strip()] = _normalize_ssh_fingerprint(v)
-
-    def verify(self, host: str, port: int, key_type: str, fingerprint: str, raw_key: bytes) -> None:
-        _ = raw_key
-        norm_fp = _normalize_ssh_fingerprint(fingerprint)
-        for cand in (f"{host}:{port}", f"[{host}]:{port}", host):
-            expected = self._pinned.get(cand)
-            if expected is not None:
-                if expected != norm_fp:
-                    raise CertificateMismatchError(
-                        f"SSH pinned fingerprint mismatch for {host}:{port}: got {norm_fp}, expected {expected}."
-                    )
-                return
-
-        if self._path is not None and self._path.is_file():
-            entries = _parse_known_hosts_entries(self._path)
-            records = _lookup_known_host_records(entries, host, port)
-            if records:
-                if (key_type, norm_fp) not in records:
-                    raise CertificateMismatchError(
-                        f"SSH host key mismatch for {host}:{port} ({key_type} {norm_fp}) against {self._path}."
-                    )
-                return
-
-        raise UnknownServerCertificateError(f"Strict SSH host-key verification rejected unknown host {host}:{port}.")
-
-
-def _build_default_verifier(
-    policy: SshHostKeyPolicy,
-    known_hosts_path: str | Path,
-) -> SshHostKeyVerifier:
-    if policy == "tofu":
-        return TofuSshHostKeyVerifier(known_hosts_path)
-    if policy == "strict":
-        return StrictSshHostKeyVerifier(known_hosts_path)
-    return KnownHostsSshVerifier(known_hosts_path)
-
-
-def _extract_key_material(key: Any) -> tuple[str, str, bytes]:
-    key_type = str(key.get_algorithm()) if hasattr(key, "get_algorithm") else "unknown"
-    raw_bytes = bytes(key.export_public_key("openssh")) if hasattr(key, "export_public_key") else b""
-    if hasattr(key, "get_fingerprint"):
-        fp = str(key.get_fingerprint("sha256"))
-    else:
-        fp = compute_ssh_host_key_fingerprint(raw_bytes)
-    return key_type, fp, raw_bytes
-
-
-def _is_stale_connection_error(exc: BaseException, ssh_mod: Any | None) -> bool:
-    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, EOFError)):
-        return True
-    if isinstance(exc, OSError) and not isinstance(exc, TimeoutError):
-        return True
-    if ssh_mod is not None:
-        ssh_errs = tuple(
-            cls
-            for cls in (
-                getattr(ssh_mod, "DisconnectError", None),
-                getattr(ssh_mod, "ConnectionLost", None),
-                getattr(ssh_mod, "ChannelOpenError", None),
-            )
-            if isinstance(cls, type)
-        )
-        if ssh_errs and isinstance(exc, ssh_errs):
-            return True
-    return False
-
-
-@dataclass(slots=True)
-class _PooledSshEntry:
-    conn: Any
-    last_used: float
 
 
 class AsyncSshGatewayCliAdapter:
@@ -431,6 +90,8 @@ class AsyncSshGatewayCliAdapter:
         host_key_policy: SshHostKeyPolicy | None = None,
         known_hosts_path: str | Path | None = None,
         host_key_verifier: SshHostKeyVerifier | None = None,
+        peer_address_policy: PeerAddressPolicy | None = None,
+        max_output_bytes: int | None = None,
         monotonic_fn: Callable[[], float] = time.monotonic,
         connect_fn: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
@@ -459,17 +120,31 @@ class AsyncSshGatewayCliAdapter:
         else:
             self._client_keys = None
 
-        self._port = int(port) if port is not None else (int(settings.gateway_ssh_port) if settings else 22)
-        self._connect_timeout = (
-            float(connect_timeout)
+        raw_port = port if port is not None else (settings.gateway_ssh_port if settings else 22)
+        self._port = _validate_port(raw_port, label="AsyncSshGatewayCliAdapter.port")
+        raw_ctmo = (
+            connect_timeout
             if connect_timeout is not None
-            else (float(settings.gateway_ssh_connect_timeout) if settings else 10.0)
+            else (settings.gateway_ssh_connect_timeout if settings else 10.0)
         )
-        self._idle_ttl = (
-            float(idle_ttl)
-            if idle_ttl is not None
-            else (float(settings.gateway_ssh_pool_idle_ttl) if settings else 300.0)
+        self._connect_timeout = _validate_positive_float(
+            raw_ctmo, label="AsyncSshGatewayCliAdapter.connect_timeout", allow_zero=False
         )
+        raw_ttl = idle_ttl if idle_ttl is not None else (settings.gateway_ssh_pool_idle_ttl if settings else 300.0)
+        self._idle_ttl = _validate_positive_float(raw_ttl, label="AsyncSshGatewayCliAdapter.idle_ttl", allow_zero=True)
+
+        if max_output_bytes is not None and (
+            isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int) or max_output_bytes <= 0
+        ):
+            raise ValidationError(
+                f"AsyncSshGatewayCliAdapter.max_output_bytes must be a positive integer (got {max_output_bytes!r})."
+            )
+        self._max_output_bytes = max_output_bytes
+
+        if peer_address_policy is not None and not isinstance(peer_address_policy, PeerAddressPolicy):
+            raise ConfigurationError(f"Expected PeerAddressPolicy or None, got {type(peer_address_policy).__name__}.")
+        self._peer_address_policy = peer_address_policy
+
         eff_policy: SshHostKeyPolicy = (
             host_key_policy
             if host_key_policy is not None
@@ -485,8 +160,30 @@ class AsyncSshGatewayCliAdapter:
         )
         self._monotonic = monotonic_fn
         self._pool: dict[tuple[str, int, str], _PooledSshEntry] = {}
-        self._connect_locks: dict[tuple[str, int, str], asyncio.Lock] = {}
+        self._loop_states: WeakKeyDictionary[asyncio.AbstractEventLoop, _SshLoopState] = WeakKeyDictionary()
+        self._fallback_state = _SshLoopState()
         self._closed = False
+
+    def __repr__(self) -> str:
+        return (
+            f"AsyncSshGatewayCliAdapter(port={self._port}, username={self._username!r}, "
+            f"has_password={self._password is not None}, has_passphrase={self._passphrase is not None}, "
+            f"closed={self._closed})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+    def _state(self) -> _SshLoopState:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover
+            return self._fallback_state
+        st = self._loop_states.get(loop)
+        if st is None:
+            st = _SshLoopState()
+            self._loop_states[loop] = st
+        return st
 
     @property
     def name(self) -> str:
@@ -507,10 +204,58 @@ class AsyncSshGatewayCliAdapter:
         return redact_sid(text, known_sids=self._known_secrets())
 
     def _resolve_target_endpoint(self, target: GatewayCliTarget) -> tuple[str, int, str]:
-        host = (target.node_ipv4 or target.node_name or "").strip()
-        port = int(target.ssh_port) if target.ssh_port is not None else self._port
+        raw_host = (target.node_ipv4 or target.node_name or "").strip()
+        try:
+            host = _validate_ssh_host_token(raw_host)
+        except TrustStoreError as exc:
+            raise ValidationError(str(exc)) from exc
+        port = (
+            _validate_port(target.ssh_port, label="GatewayCliTarget.ssh_port")
+            if target.ssh_port is not None
+            else self._port
+        )
         username = (self._username or os.environ.get("USER") or "admin").strip()
         return host, port, username
+
+    async def _resolve_connect_host(self, host: str, port: int) -> str:
+        policy = self._peer_address_policy
+        if policy is None:
+            return host
+        if is_normalized_ip_literal(host):
+            return policy.validate_peer_ip(host, host=host, port=port)
+        pinned = policy.check_hostname_pin_requirement(host, port=port)
+        if pinned is not None:
+            validated = [policy.validate_peer_ip(cand, host=host, port=port) for cand in pinned]
+            return validated[0]
+
+        loop = asyncio.get_running_loop()
+        candidates: dict[str, None] = {}
+        try:
+            infos = await asyncio.wait_for(
+                loop.getaddrinfo(host, port, type=socket.SOCK_STREAM),
+                timeout=self._connect_timeout,
+            )
+            for info in infos:
+                sockaddr = info[4]
+                if isinstance(sockaddr, tuple) and sockaddr and isinstance(sockaddr[0], str):
+                    candidates[sockaddr[0]] = None
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            raise PeerAddressBlockedError(
+                f"Failed to resolve SSH hostname {host!r}:{port} under PeerAddressPolicy: {exc}",
+                host=host,
+                port=port,
+            ) from exc
+
+        if not candidates:
+            raise PeerAddressBlockedError(
+                f"SSH hostname {host!r}:{port} resolved to no addresses under PeerAddressPolicy.",
+                host=host,
+                port=port,
+            )
+        validated_ips = [policy.validate_peer_ip(cand, host=host, port=port) for cand in candidates]
+        return validated_ips[0]
 
     async def _close_conn(self, conn: Any) -> None:
         close_fn = getattr(conn, "close", None)
@@ -522,11 +267,25 @@ class AsyncSshGatewayCliAdapter:
         if callable(wait_closed):
             await shielded_best_effort(wait_closed())
 
-    async def _open_connection(self, host: str, port: int, username: str) -> Any:
+    async def _open_connection_unlocked(self, host: str, port: int, username: str) -> Any:
         verifier = self._verifier
+        if isinstance(verifier, (KnownHostsSshVerifier, StrictSshHostKeyVerifier)) and verifier._path is not None:
+            _parse_known_hosts_entries(verifier._path)
+        connect_host = await self._resolve_connect_host(host, port)
         if self._connect_fn is not None:
             return await asyncio.wait_for(
                 self._connect_fn(
+                    connect_host,
+                    port=port,
+                    username=username,
+                    password=self._password,
+                    client_keys=self._client_keys,
+                    passphrase=self._passphrase,
+                    verifier=verifier,
+                    logical_host=host,
+                )
+                if connect_host != host
+                else self._connect_fn(
                     host,
                     port=port,
                     username=username,
@@ -541,25 +300,29 @@ class AsyncSshGatewayCliAdapter:
         ssh_mod = self._ssh_mod or _require_asyncssh()
         base_client_cls: type[asyncssh.SSHClient] = ssh_mod.SSHClient
         identity_error: list[ServerIdentityError] = []
+        logical_host = host
+        logical_port = port
 
         class _VerifyingSshClient(base_client_cls):  # type: ignore[valid-type, misc]
             def validate_host_public_key(self, c_host: str, addr: str, c_port: int, key: Any) -> bool:
                 _ = (c_host, addr, c_port)
                 try:
                     key_type, fp, raw_bytes = _extract_key_material(key)
-                    verifier.verify(host, port, key_type, fp, raw_bytes)
+                    verifier.verify(logical_host, logical_port, key_type, fp, raw_bytes)
                 except ServerIdentityError as exc:
                     identity_error.append(exc)
                     return False
                 except Exception as exc:
-                    identity_error.append(TrustStoreError(f"SSH host-key extraction failed for {host}:{port}: {exc}"))
+                    identity_error.append(
+                        TrustStoreError(f"SSH host-key extraction failed for {logical_host}:{logical_port}: {exc}")
+                    )
                     return False
                 return True
 
         # Pass `([], [], [])` so asyncssh initializes `_trusted_host_keys = set()`
         # and ALWAYS invokes `_VerifyingSshClient.validate_host_public_key` (`known_hosts=None` bypasses it).
         connect_kwargs: dict[str, Any] = {
-            "host": host,
+            "host": connect_host,
             "port": port,
             "username": username,
             "known_hosts": ([], [], []),
@@ -583,10 +346,21 @@ class AsyncSshGatewayCliAdapter:
                 raise ServerIdentityError(f"SSH host key could not be verified for {host}:{port}: {exc}") from exc
             raise
 
+    async def _open_connection(self, host: str, port: int, username: str) -> Any:
+        verifier = self._verifier
+        if isinstance(verifier, TofuSshHostKeyVerifier):
+            entries = _parse_known_hosts_entries(verifier._path)
+            if not _lookup_known_host_records(entries, host, port):
+                resolved_path = verifier._path.resolve() if verifier._path.parent.exists() else verifier._path
+                tofu_lock = self._state().tofu_locks.setdefault((resolved_path, host, port), asyncio.Lock())
+                async with tofu_lock:
+                    return await self._open_connection_unlocked(host, port, username)
+        return await self._open_connection_unlocked(host, port, username)
+
     async def _acquire_entry(self, key: tuple[str, int, str]) -> tuple[_PooledSshEntry, bool]:
         if self._closed:
             raise RuntimeError("AsyncSshGatewayCliAdapter is closed.")
-        lock = self._connect_locks.setdefault(key, asyncio.Lock())
+        lock = self._state().connect_locks.setdefault(key, asyncio.Lock())
         async with lock:
             if self._closed:
                 raise RuntimeError("AsyncSshGatewayCliAdapter is closed.")
@@ -610,19 +384,86 @@ class AsyncSshGatewayCliAdapter:
             return new_entry, False
 
     async def _evict_entry(self, key: tuple[str, int, str], entry: _PooledSshEntry) -> None:
-        lock = self._connect_locks.setdefault(key, asyncio.Lock())
+        lock = self._state().connect_locks.setdefault(key, asyncio.Lock())
         async with lock:
             if self._pool.get(key) is entry:
                 self._pool.pop(key, None)
             await self._close_conn(entry.conn)
 
-    async def _run_on_entry(self, entry: _PooledSshEntry, script: str, timeout: float) -> GatewayCliResult:
-        proc = await asyncio.wait_for(entry.conn.run("/bin/bash -s", input=script), timeout=timeout)
-        entry.last_used = self._monotonic()
-        rc = getattr(proc, "exit_status", getattr(proc, "returncode", 0))
-        eff_rc = 0 if rc is None else int(rc)
-        stdout = self._scrub_text(str(getattr(proc, "stdout", "") or ""))
-        stderr = self._scrub_text(str(getattr(proc, "stderr", "") or ""))
+    async def _run_bounded_process(self, conn: Any, script: str, timeout: float) -> GatewayCliResult:
+        limit = self._max_output_bytes
+        assert limit is not None
+        out_task: asyncio.Task[tuple[str, bool]] | None = None
+        err_task: asyncio.Task[tuple[str, bool]] | None = None
+        proc: Any = None
+        try:
+            async with asyncio.timeout(timeout):
+                proc = await conn.create_process("/bin/bash -s")
+                proc.stdin.write(script)
+                proc.stdin.write_eof()
+                remaining = [limit]
+                out_task = asyncio.create_task(_read_bounded_stream(proc.stdout, remaining))
+                err_task = asyncio.create_task(_read_bounded_stream(proc.stderr, remaining))
+                pending: set[asyncio.Task[tuple[str, bool]]] = {out_task, err_task}
+                raw_out, raw_err = "", ""
+                truncated = False
+                while pending:
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        text, is_trunc = await task
+                        if task is out_task:
+                            raw_out = text
+                        else:
+                            raw_err = text
+                        if is_trunc:
+                            truncated = True
+                    if truncated:
+                        for sib in pending:
+                            sib.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        msg = f"SSH command output exceeded max_output_bytes={limit}."
+                        return GatewayCliResult(
+                            success=False,
+                            stdout=self._scrub_text(raw_out),
+                            stderr=self._scrub_text(raw_err) or msg,
+                            exit_code=1,
+                            executor="ssh",
+                            error_code="ssh_output_limit_exceeded",
+                            error_message=msg,
+                        )
+                await proc.wait()
+                return self._build_process_result(proc, raw_out, raw_err)
+        finally:
+            active: list[asyncio.Task[tuple[str, bool]]] = []
+            for reader in (out_task, err_task):
+                if reader is not None and not reader.done():
+                    reader.cancel()
+                    active.append(reader)
+            if active:
+                await asyncio.gather(*active, return_exceptions=True)
+            if proc is not None:
+                close_fn = getattr(proc, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+    def _build_process_result(self, proc: Any, raw_out: str, raw_err: str) -> GatewayCliResult:
+        stdout = self._scrub_text(raw_out)
+        stderr = self._scrub_text(raw_err)
+        rc = proc.exit_status if hasattr(proc, "exit_status") else getattr(proc, "returncode", 0)
+        if rc is None:
+            sig_code, sig_name = _signal_exit_code(getattr(proc, "exit_signal", None))
+            sig_msg = f"SSH command terminated by signal {sig_name} without exit status."
+            return GatewayCliResult(
+                success=False,
+                stdout=stdout,
+                stderr=stderr or sig_msg,
+                exit_code=sig_code,
+                executor="ssh",
+                error_code="ssh_signal_terminated",
+                error_message=sig_msg if not stderr else f"{sig_msg} {stderr.strip()}",
+            )
+        eff_rc = int(rc)
         ok = eff_rc == 0
         err_msg = None if ok else (stderr.strip() or f"SSH command exited with code {eff_rc}")
         return GatewayCliResult(
@@ -634,6 +475,72 @@ class AsyncSshGatewayCliAdapter:
             error_message=err_msg,
         )
 
+    async def _run_on_entry(self, entry: _PooledSshEntry, script: str, timeout: float) -> GatewayCliResult:
+        if self._max_output_bytes is not None and callable(getattr(entry.conn, "create_process", None)):
+            res = await self._run_bounded_process(entry.conn, script, timeout)
+            entry.last_used = self._monotonic()
+            return res
+
+        proc = await asyncio.wait_for(entry.conn.run("/bin/bash -s", input=script), timeout=timeout)
+        entry.last_used = self._monotonic()
+        raw_out = str(getattr(proc, "stdout", "") or "")
+        raw_err = str(getattr(proc, "stderr", "") or "")
+        if self._max_output_bytes is not None:
+            out_bytes = len(raw_out.encode("utf-8"))
+            err_bytes = len(raw_err.encode("utf-8"))
+            if out_bytes + err_bytes > self._max_output_bytes:
+                msg = f"SSH command output exceeded max_output_bytes={self._max_output_bytes}."
+                return GatewayCliResult(
+                    success=False,
+                    stdout=self._scrub_text(
+                        raw_out.encode("utf-8")[: self._max_output_bytes].decode("utf-8", errors="ignore")
+                    ),
+                    stderr=self._scrub_text(raw_err) or msg,
+                    exit_code=1,
+                    executor="ssh",
+                    error_code="ssh_output_limit_exceeded",
+                    error_message=msg,
+                )
+        return self._build_process_result(proc, raw_out, raw_err)
+
+    def _should_retry_stale(
+        self,
+        exc: BaseException,
+        *,
+        is_reused: bool,
+        allow_stale_retry: bool | None,
+        bundle: GatewayCommandBundle | None,
+    ) -> bool:
+        if not is_reused:
+            return False
+        if allow_stale_retry is False:
+            return False
+        if allow_stale_retry is True:
+            return _is_stale_connection_error(exc, self._ssh_mod)
+        return _is_pre_exec_channel_error(exc, self._ssh_mod) or (
+            bundle is not None and _is_stale_connection_error(exc, self._ssh_mod)
+        )
+
+    def _format_failure_result(self, exc: BaseException, *, timeout: float) -> GatewayCliResult:
+        if isinstance(exc, TimeoutError):
+            msg = f"SSH execution timed out after {timeout:g}s."
+            return GatewayCliResult(
+                success=False,
+                stderr=msg,
+                exit_code=1,
+                executor="ssh",
+                error_code="ssh_timeout",
+                error_message=msg,
+            )
+        msg = self._scrub_text(str(exc)) or f"SSH execution failed ({type(exc).__name__})"
+        return GatewayCliResult(
+            success=False,
+            stderr=msg,
+            exit_code=1,
+            executor="ssh",
+            error_message=msg,
+        )
+
     async def execute(
         self,
         target: GatewayCliTarget,
@@ -642,9 +549,17 @@ class AsyncSshGatewayCliAdapter:
         timeout: float = 30.0,
         bundle: GatewayCommandBundle | None = None,
         repository_script_name: str | None = None,
+        allow_stale_retry: bool | None = None,
     ) -> GatewayCliResult:
         """Execute `script` on `target` via `/bin/bash -s` using the multiplexed SSH connection pool."""
-        _ = (bundle, repository_script_name)
+        _ = repository_script_name
+        eff_timeout = _validate_positive_float(timeout, label="AsyncSshGatewayCliAdapter.execute.timeout")
+        if allow_stale_retry is not None and not isinstance(allow_stale_retry, bool):
+            raise ValidationError(
+                f"AsyncSshGatewayCliAdapter.execute.allow_stale_retry must be bool or None (got {allow_stale_retry!r})."
+            )
+        if not isinstance(script, str) or "\x00" in script:
+            raise ValidationError("SSH script must be a string without NUL bytes.")
         if not self.supports_target(target):
             return GatewayCliResult(
                 success=False,
@@ -662,53 +577,39 @@ class AsyncSshGatewayCliAdapter:
         except ServerIdentityError:
             raise
         except Exception as exc:
-            msg = self._scrub_text(str(exc))
-            return GatewayCliResult(
-                success=False,
-                stderr=msg,
-                exit_code=1,
-                executor="ssh",
-                error_message=msg,
-            )
+            return self._format_failure_result(exc, timeout=eff_timeout)
 
         try:
-            return await self._run_on_entry(entry, script, timeout)
+            return await self._run_on_entry(entry, script, eff_timeout)
         except ServerIdentityError:
             await self._evict_entry(key, entry)
             raise
         except Exception as exc:
-            if is_reused and _is_stale_connection_error(exc, self._ssh_mod):
+            if self._should_retry_stale(
+                exc,
+                is_reused=is_reused,
+                allow_stale_retry=allow_stale_retry,
+                bundle=bundle,
+            ):
                 await self._evict_entry(key, entry)
                 fresh_entry: _PooledSshEntry | None = None
                 try:
                     fresh_entry, _ = await self._acquire_entry(key)
-                    return await self._run_on_entry(fresh_entry, script, timeout)
+                    return await self._run_on_entry(fresh_entry, script, eff_timeout)
                 except ServerIdentityError:
                     if fresh_entry is not None:
                         await self._evict_entry(key, fresh_entry)
                     raise
                 except Exception as retry_exc:
-                    if fresh_entry is not None and _is_stale_connection_error(retry_exc, self._ssh_mod):
+                    if fresh_entry is not None and (
+                        isinstance(retry_exc, TimeoutError) or _is_stale_connection_error(retry_exc, self._ssh_mod)
+                    ):
                         await self._evict_entry(key, fresh_entry)
-                    msg = self._scrub_text(str(retry_exc))
-                    return GatewayCliResult(
-                        success=False,
-                        stderr=msg,
-                        exit_code=1,
-                        executor="ssh",
-                        error_message=msg,
-                    )
+                    return self._format_failure_result(retry_exc, timeout=eff_timeout)
 
-            if _is_stale_connection_error(exc, self._ssh_mod):
+            if isinstance(exc, TimeoutError) or _is_stale_connection_error(exc, self._ssh_mod):
                 await self._evict_entry(key, entry)
-            msg = self._scrub_text(str(exc))
-            return GatewayCliResult(
-                success=False,
-                stderr=msg,
-                exit_code=1,
-                executor="ssh",
-                error_message=msg,
-            )
+            return self._format_failure_result(exc, timeout=eff_timeout)
 
     async def execute_command(
         self,
@@ -721,17 +622,36 @@ class AsyncSshGatewayCliAdapter:
         return await self.execute(target, command, timeout=timeout)
 
     async def close(self) -> None:
-        """Close all pooled SSH connections deterministically, synchronizing with in-flight connects."""
+        """Close all pooled SSH connections deterministically, completing cleanup before propagating `CancelledError`."""
         self._closed = True
-        for key, lock in list(self._connect_locks.items()):
-            async with lock:
+        pending_cancel: asyncio.CancelledError | None = None
+        state = self._state()
+        for key, lock in list(state.connect_locks.items()):
+            try:
+                async with lock:
+                    entry = self._pool.pop(key, None)
+                    if entry is not None:
+                        await self._close_conn(entry.conn)
+            except asyncio.CancelledError as exc:
+                if pending_cancel is None:
+                    pending_cancel = exc
                 entry = self._pool.pop(key, None)
                 if entry is not None:
-                    await self._close_conn(entry.conn)
+                    try:
+                        await self._close_conn(entry.conn)
+                    except asyncio.CancelledError as inner_exc:
+                        if pending_cancel is None:
+                            pending_cancel = inner_exc
         remaining = list(self._pool.values())
         self._pool.clear()
         for entry in remaining:
-            await self._close_conn(entry.conn)
+            try:
+                await self._close_conn(entry.conn)
+            except asyncio.CancelledError as exc:
+                if pending_cancel is None:
+                    pending_cancel = exc
+        if pending_cancel is not None:
+            raise pending_cancel
 
 
 __all__ = [
@@ -739,5 +659,10 @@ __all__ = [
     "KnownHostsSshVerifier",
     "StrictSshHostKeyVerifier",
     "TofuSshHostKeyVerifier",
+    "_append_known_host_atomic",
+    "_host_tokens",
+    "_is_stale_connection_error",
+    "_parse_known_hosts_entries",
+    "_primary_host_token",
     "compute_ssh_host_key_fingerprint",
 ]

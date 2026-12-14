@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Mapping
+import shlex
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -18,11 +20,197 @@ VsScope = Literal["auto", "all", "vs0"]
 _SAFE_BUNDLE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_COMMAND_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_VS_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$")
+_GLOBAL_WRAPPER_COMMANDS: frozenset[str] = frozenset({"g_cppcap", "g_fw", "g_tcpdump", "g_all", "gexec", "gclish"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_SHELL_SEP_RE = re.compile(r"(?:&&|\|\||[;\n|()&])")
+_INLINE_SUBSHELL_RE = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
+
+
+def _strip_shell_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        return token[1:-1]
+    return token
+
+
+def _split_unquoted_segments(script: str) -> list[str]:
+    """Split a shell command string on unquoted `;`, `&&`, `||`, `|`, `(`, `)`, `&`, and newlines."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if script[i : i + 2] in ("&&", "||"):
+                segments.append("".join(buf))
+                buf.clear()
+                i += 2
+                continue
+            if ch in (";", "\n", "|", "(", ")", "&"):
+                segments.append("".join(buf))
+                buf.clear()
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        segments.append("".join(buf))
+    return segments
+
+
+def _tokenize_segment(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment, posix=True)
+    except ValueError:
+        return [_strip_shell_quotes(tok) for tok in segment.split()]
+
+
+def _skip_timeout_prefix(tokens: Sequence[str], idx: int) -> int:
+    idx += 1
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        flag = tokens[idx]
+        idx += 1
+        if flag in ("-s", "--signal", "-k", "--kill-after") and idx < len(tokens):
+            idx += 1
+    if idx < len(tokens):
+        idx += 1  # duration token
+    return idx
+
+
+def _extract_inline_payloads(tokens: Sequence[str], cmd_name: str, cmd_idx: int) -> list[str]:
+    payloads: list[str] = []
+    if cmd_name == "eval":
+        rest = " ".join(tokens[cmd_idx + 1 :]).strip()
+        if rest:
+            payloads.append(rest)
+    elif cmd_name in ("bash", "sh", "zsh", "dash", "ksh"):
+        j = cmd_idx + 1
+        while j < len(tokens):
+            tok = tokens[j]
+            if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
+                if j + 1 < len(tokens):
+                    payloads.append(tokens[j + 1])
+                break
+            if not tok.startswith("-"):
+                break
+            j += 1
+    elif cmd_name == "xargs":
+        j = cmd_idx + 1
+        while j < len(tokens) and tokens[j].startswith("-"):
+            flag = tokens[j]
+            j += 1
+            if flag in ("-n", "-P", "-L", "-I", "-d", "-s", "-E") and j < len(tokens):
+                j += 1
+        if j < len(tokens):
+            payloads.append(" ".join(tokens[j:]))
+    return payloads
+
+
+def _detect_nested_global_wrapper(command: str, *, _depth: int = 0) -> str | None:
+    """Return the offending global wrapper name if `command` statically invokes one at command position."""
+    if _depth > 3 or not command:
+        return None
+    for match in _INLINE_SUBSHELL_RE.finditer(command):
+        inner = match.group(1) if match.group(1) is not None else match.group(2)
+        if inner:
+            found = _detect_nested_global_wrapper(inner, _depth=_depth + 1)
+            if found is not None:
+                return found
+
+    for segment in _split_unquoted_segments(command):
+        tokens = _tokenize_segment(segment)
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in ("then", "do", "else", "elif", "if", "while", "until", "!", "{"):
+                idx += 1
+                continue
+            if _ENV_ASSIGN_RE.match(tok):
+                idx += 1
+                continue
+            base = os.path.basename(tok)
+            if base in ("env", "nohup", "time", "exec"):
+                idx += 1
+                while idx < len(tokens) and (tokens[idx].startswith("-") or _ENV_ASSIGN_RE.match(tokens[idx])):
+                    idx += 1
+                continue
+            if base == "nice":
+                idx += 1
+                if idx < len(tokens) and tokens[idx] == "-n":
+                    idx += 2
+                elif idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx][1:].isdigit():
+                    idx += 1
+                continue
+            if base == "sudo":
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    if tokens[idx] in ("-u", "-g", "-C", "-h", "-p") and idx + 1 < len(tokens):
+                        idx += 2
+                    else:
+                        idx += 1
+                continue
+            if base == "command":
+                j = idx + 1
+                is_lookup = False
+                while j < len(tokens) and tokens[j].startswith("-"):
+                    if "v" in tokens[j] or "V" in tokens[j]:
+                        is_lookup = True
+                    j += 1
+                if is_lookup:
+                    break
+                idx = j
+                continue
+            if base == "timeout":
+                idx = _skip_timeout_prefix(tokens, idx)
+                continue
+            if base in _GLOBAL_WRAPPER_COMMANDS:
+                return base
+            for inline_payload in _extract_inline_payloads(tokens, base, idx):
+                found = _detect_nested_global_wrapper(inline_payload, _depth=_depth + 1)
+                if found is not None:
+                    return found
+            break
+    return None
+
+
+def validate_no_nested_global_wrappers(command: str, *, label: str = "GatewayCommand.command") -> None:
+    """Reject global cluster wrappers inside `all_sgms`/`gexec` commands to prevent N-squared blade fan-out."""
+    found = _detect_nested_global_wrapper(command)
+    if found is not None:
+        raise ValidationError(
+            f"{label} invokes global cluster wrapper {found!r} inside sgm_scope='all_sgms' / shell='gexec', "
+            "which causes N-squared fan-out; use sgm_scope='local' or 'global' instead."
+        )
 
 
 def validate_vs_token(name: str, *, label: str = "vs_name") -> str:
     """Validate that a Virtual System name/token matches the shell-safe ASCII allow-list."""
-    cleaned = str(name).strip()
+    if not isinstance(name, str):
+        raise ValidationError(f"{label} must be a string, got {type(name).__name__} ({name!r}).")
+    cleaned = name.strip()
     if not cleaned or not _SAFE_VS_TOKEN_RE.fullmatch(cleaned):
         raise ValidationError(
             f"{label} {name!r} is invalid: must be 1–64 chars of ASCII letters, digits, '_', '.', '-', "
@@ -34,6 +222,8 @@ def validate_vs_token(name: str, *, label: str = "vs_name") -> str:
 def _validate_gexec_timeout(value: int | None, *, label: str) -> None:
     if value is None:
         return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{label} must be an integer between 5 and 600 seconds (got {value!r}).")
     if not (5 <= value <= 600):
         raise ValidationError(f"{label} must be an integer between 5 and 600 seconds (got {value!r}).")
 
@@ -41,14 +231,55 @@ def _validate_gexec_timeout(value: int | None, *, label: str) -> None:
 def _validate_vs_scope(vs_scope: VsScope | list[int | str], *, label: str) -> None:
     if isinstance(vs_scope, str):
         return
+    if isinstance(vs_scope, bool) or not isinstance(vs_scope, Sequence):
+        raise ValidationError(f"{label} must be 'auto', 'all', 'vs0', or a non-empty list (got {vs_scope!r}).")
     if not vs_scope:
         raise ValidationError(f"{label} explicit list must not be empty.")
     for item in vs_scope:
-        if isinstance(item, int) and not isinstance(item, bool):
+        if isinstance(item, bool):
+            raise ValidationError(f"{label} must not contain boolean values (got {item!r}).")
+        if isinstance(item, int):
             if item < 0:
                 raise ValidationError(f"{label} VSID must be >= 0 (got {item!r}).")
             continue
-        validate_vs_token(str(item), label=label)
+        if not isinstance(item, str):
+            raise ValidationError(f"{label} items must be int or str, got {type(item).__name__} ({item!r}).")
+        validate_vs_token(item, label=label)
+
+
+def _reject_bool_value(value: Any, *, label: str) -> None:
+    if isinstance(value, bool):
+        raise ValidationError(f"{label} must not be boolean (got {value!r}).")
+
+
+def _reject_command_bools(data: Mapping[str, Any]) -> None:
+    if "gexec_timeout" in data:
+        val = data["gexec_timeout"]
+        if isinstance(val, bool) or (val is not None and not isinstance(val, int)):
+            raise ValidationError(
+                f"GatewayCommand.gexec_timeout must be an integer between 5 and 600 seconds (got {val!r})."
+            )
+    if "vs_scope" in data:
+        vs_val = data["vs_scope"]
+        _reject_bool_value(vs_val, label="GatewayCommand.vs_scope")
+        if isinstance(vs_val, Sequence) and not isinstance(vs_val, (str, bytes)):
+            for item in vs_val:
+                _reject_bool_value(item, label="GatewayCommand.vs_scope")
+
+
+def _reject_bundle_bools(data: Mapping[str, Any]) -> None:
+    if "gexec_timeout" in data:
+        val = data["gexec_timeout"]
+        if isinstance(val, bool) or (val is not None and not isinstance(val, int)):
+            raise ValidationError(
+                f"GatewayCommandBundle.gexec_timeout must be an integer between 5 and 600 seconds (got {val!r})."
+            )
+    if "vs_scope" in data:
+        vs_val = data["vs_scope"]
+        _reject_bool_value(vs_val, label="GatewayCommandBundle.vs_scope")
+        if isinstance(vs_val, Sequence) and not isinstance(vs_val, (str, bytes)):
+            for item in vs_val:
+                _reject_bool_value(item, label="GatewayCommandBundle.vs_scope")
 
 
 class GatewayCommand(BaseModel):
@@ -65,6 +296,7 @@ class GatewayCommand(BaseModel):
     description: str = ""
 
     def __init__(self, **data: Any) -> None:
+        _reject_command_bools(data)
         super().__init__(**data)
         self._validate_definition()
 
@@ -80,6 +312,8 @@ class GatewayCommand(BaseModel):
         by_alias: bool | None = None,
         by_name: bool | None = None,
     ) -> Self:
+        if isinstance(obj, Mapping):
+            _reject_command_bools(obj)
         instance = super().model_validate(
             obj,
             strict=strict,
@@ -99,6 +333,8 @@ class GatewayCommand(BaseModel):
             raise ValidationError("GatewayCommand.command must not contain NUL bytes.")
         _validate_gexec_timeout(self.gexec_timeout, label="GatewayCommand.gexec_timeout")
         _validate_vs_scope(self.vs_scope, label="GatewayCommand.vs_scope")
+        if self.sgm_scope == "all_sgms" or self.shell == "gexec":
+            validate_no_nested_global_wrappers(self.command, label="GatewayCommand.command")
 
 
 class GatewayCommandBundle(BaseModel):
@@ -128,6 +364,7 @@ class GatewayCommandBundle(BaseModel):
         return coerced
 
     def __init__(self, **data: Any) -> None:
+        _reject_bundle_bools(data)
         super().__init__(**data)
         self._validate_definition()
 
@@ -143,6 +380,8 @@ class GatewayCommandBundle(BaseModel):
         by_alias: bool | None = None,
         by_name: bool | None = None,
     ) -> Self:
+        if isinstance(obj, Mapping):
+            _reject_bundle_bools(obj)
         instance = super().model_validate(
             obj,
             strict=strict,
@@ -170,6 +409,9 @@ class GatewayCommandBundle(BaseModel):
                     "without whitespace or control characters."
                 )
             cmd._validate_definition()
+            eff_sgm: SgmScope = cmd.sgm_scope if "sgm_scope" in cmd.model_fields_set else self.sgm_scope
+            if cmd.shell == "gexec" or eff_sgm == "all_sgms":
+                validate_no_nested_global_wrappers(cmd.command, label=f"GatewayCommandBundle.commands[{key!r}]")
         _validate_gexec_timeout(self.gexec_timeout, label="GatewayCommandBundle.gexec_timeout")
         _validate_vs_scope(self.vs_scope, label="GatewayCommandBundle.vs_scope")
 
@@ -301,6 +543,10 @@ class RawSshTarget(BaseModel):
     target_role: str = "raw_ssh"
 
     def __init__(self, **data: Any) -> None:
+        if "port" in data:
+            port_val = data["port"]
+            if isinstance(port_val, bool) or (port_val is not None and not isinstance(port_val, int)):
+                raise ValidationError(f"RawSshTarget.port must be between 1 and 65535 (got {port_val!r}).")
         super().__init__(**data)
         self._validate_definition()
 
@@ -316,6 +562,10 @@ class RawSshTarget(BaseModel):
         by_alias: bool | None = None,
         by_name: bool | None = None,
     ) -> Self:
+        if isinstance(obj, Mapping) and "port" in obj:
+            port_val = obj["port"]
+            if isinstance(port_val, bool) or (port_val is not None and not isinstance(port_val, int)):
+                raise ValidationError(f"RawSshTarget.port must be between 1 and 65535 (got {port_val!r}).")
         instance = super().model_validate(
             obj,
             strict=strict,
@@ -329,13 +579,17 @@ class RawSshTarget(BaseModel):
         return instance
 
     def _validate_definition(self) -> None:
-        cleaned_host = self.host.strip() if isinstance(self.host, str) else ""
-        if not cleaned_host:
-            raise ValidationError("RawSshTarget.host must not be blank.")
+        if not isinstance(self.host, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in self.host):
+            raise ValidationError(f"RawSshTarget.host {self.host!r} contains forbidden control characters.")
+        cleaned_host = self.host.strip()
+        if not cleaned_host or any(ch.isspace() for ch in cleaned_host):
+            raise ValidationError(f"RawSshTarget.host {self.host!r} must not be blank or contain internal whitespace.")
         self.host = cleaned_host
+        if "\x00" in self.name or any(ord(ch) < 32 or ord(ch) == 127 for ch in self.name):
+            raise ValidationError("RawSshTarget.name contains forbidden control characters.")
         if not self.name.strip():
             self.name = cleaned_host
-        if self.port is not None and not (1 <= self.port <= 65535):
+        if self.port is not None and (isinstance(self.port, bool) or not (1 <= self.port <= 65535)):
             raise ValidationError(f"RawSshTarget.port must be between 1 and 65535 (got {self.port!r}).")
 
 
@@ -351,5 +605,6 @@ __all__ = [
     "SgmScope",
     "VsExecutionResult",
     "VsScope",
+    "validate_no_nested_global_wrappers",
     "validate_vs_token",
 ]

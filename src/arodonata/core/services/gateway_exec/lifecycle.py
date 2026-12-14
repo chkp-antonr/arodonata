@@ -129,8 +129,13 @@ def build_mgmt_cli_bootstrap_script(
                 continue
             if st.exists:
                 pending.append((st.domain_name, "outdated"))
-            elif st.error_code in (None, "repository_script_not_found"):
+            elif st.error_code in (None, "repository_script_not_found", "generic_err_object_not_found"):
                 pending.append((st.domain_name, "missing"))
+            else:
+                raise ValidationError(
+                    f"Cannot build mgmt_cli bootstrap script for {st.mgmt_name}/{st.domain_name}: "
+                    f"status check failed ({st.error_code}): {st.error or 'unknown error'}"
+                )
 
     lines = [
         "#!/bin/bash",

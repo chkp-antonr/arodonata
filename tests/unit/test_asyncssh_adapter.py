@@ -255,7 +255,7 @@ async def test_ssh_host_key_verification_fails_closed_without_cprid_fallback(
 @pytest.mark.spec("SCN-GWEXEC-007-3")
 @pytest.mark.asyncio
 async def test_broken_pooled_connection_evicts_and_retries_once_on_smo_failover() -> None:
-    """SCN-GWEXEC-007-3: Stale pooled connection failing with BrokenPipeError is evicted and retried once."""
+    """SCN-GWEXEC-007-3: Stale pooled connection retries once for declarative bundles/ChannelOpenError, never ad-hoc post-dispatch."""
     conns: list[Any] = []
     secret_pw = "SshSecretPass!42"
 
@@ -298,22 +298,61 @@ async def test_broken_pooled_connection_evicts_and_retries_once_on_smo_failover(
         node_name="sgsin-vsn8220-78",
         node_ipv4="192.0.2.78",
     )
+    bundle = GatewayCommandBundle(name="failover-chk", commands={"v": "echo after-failover"})
 
-    first = await adapter.execute(target, "echo warm")
+    first = await adapter.execute(target, "echo warm", bundle=bundle)
     assert first.success and "member-ok-1" in first.stdout
 
-    # Second call reuses conn #1, hits BrokenPipeError, evicts conn #1, opens conn #2 and succeeds!
-    second = await adapter.execute(target, "echo after-failover")
+    # Second call with declarative bundle reuses conn #1, hits BrokenPipeError, evicts conn #1, opens conn #2 and succeeds!
+    second = await adapter.execute(target, "echo after-failover", bundle=bundle)
     assert second.success and "member-ok-2" in second.stdout
     assert conns[0].closed is True
     assert len(conns) == 2
 
-    # Scrubbing check when even fresh retry fails
+    # Ad-hoc script (bundle=None) hitting post-dispatch BrokenPipeError MUST evict without re-executing!
+    async def _adhoc_broken(cmd: str, *, input: str = "") -> SimpleNamespace:  # noqa: A002
+        _ = (cmd, input)
+        raise BrokenPipeError("mid-stream disconnect")
+
+    conns[1].run = _adhoc_broken  # type: ignore[method-assign]
+    adhoc_res = await adapter.execute(target, "echo adhoc-once")
+    assert adhoc_res.success is False
+    assert conns[1].closed is True
+    assert len(conns) == 2  # Never opened conn #3 for ad-hoc post-dispatch retry!
+
+    # Pre-exec ChannelOpenError on reused connection retries once even for bundle=None
+    pre_exec_calls = 0
+
+    async def _pre_exec_conn_factory(host: str, **kwargs: Any) -> _FailoverConn:
+        nonlocal pre_exec_calls
+        _ = (host, kwargs)
+        c = _FailoverConn(len(conns) + 1)
+        conns.append(c)
+        if pre_exec_calls == 0:
+            orig_run = c.run
+
+            async def _run_with_chan_err(cmd: str, *, input: str = "") -> SimpleNamespace:  # noqa: A002
+                nonlocal pre_exec_calls
+                pre_exec_calls += 1
+                if pre_exec_calls == 2:
+                    raise asyncssh.ChannelOpenError(1, "open failed")
+                return await orig_run(cmd, input=input)
+
+            c.run = _run_with_chan_err  # type: ignore[method-assign]
+        return c
+
+    adapter._connect_fn = _pre_exec_conn_factory
+    warm_adhoc = await adapter.execute(target, "echo warm-chan")
+    assert warm_adhoc.success is True
+    retry_chan = await adapter.execute(target, "echo retry-chan")
+    assert retry_chan.success is True
+    assert len(conns) == 4
+
+    # Scrubbing check when even fresh retry fails on bundle
     fail_all = [False]
-    orig_connect = _connect_fn
 
     async def _maybe_fail_connect(host: str, **kwargs: Any) -> _FailoverConn:
-        c = await orig_connect(host, **kwargs)
+        c = await _connect_fn(host, **kwargs)
         if fail_all[0]:
 
             async def _broken(cmd: str, *, input: str = "") -> SimpleNamespace:  # noqa: A002
@@ -325,8 +364,9 @@ async def test_broken_pooled_connection_evicts_and_retries_once_on_smo_failover(
 
     adapter._connect_fn = _maybe_fail_connect
     fail_all[0] = True
-    conns[1].run = (await _maybe_fail_connect("192.0.2.78")).run  # type: ignore[method-assign]
-    third = await adapter.execute(target, "echo fail")
+    pooled_conn = conns[-1]
+    pooled_conn.run = (await _maybe_fail_connect("192.0.2.78")).run  # type: ignore[method-assign]
+    third = await adapter.execute(target, "echo fail", bundle=bundle)
     assert third.success is False
     assert secret_pw not in (third.error_message or "")
     assert secret_pw not in third.stderr
@@ -605,3 +645,288 @@ async def test_ssh_adapter_closed_state_trust_store_symlink_and_mode_hygiene(
     with pytest.raises(TrustStoreError):
         await adapter_ok.execute_command(target, "echo hi")
     await adapter_ok.close()
+
+
+@pytest.mark.spec("SCN-GWEXEC-011-1", "SCN-GWEXEC-011-4")
+@pytest.mark.asyncio
+async def test_ssh_signal_exit_timeout_max_output_and_cancellation_safe_close() -> None:
+    """SCN-GWEXEC-011-1/4: exit_status=None fails closed, TimeoutError -> ssh_timeout, output cap, cancel-safe close."""
+    from arodonata.core.errors import ValidationError
+
+    class _FakeConn:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+            self.closed = False
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        async def run(self, cmd: str, *, input: str = "") -> SimpleNamespace:  # noqa: A002
+            _ = (cmd, input)
+            if self.mode == "signal":
+                return SimpleNamespace(
+                    exit_status=None, exit_signal=("TERM", False, "killed", ""), stdout="part", stderr=""
+                )
+            if self.mode == "timeout":
+                await asyncio.sleep(0.2)
+                return SimpleNamespace(exit_status=0, stdout="late", stderr="")
+            if self.mode == "big":
+                return SimpleNamespace(exit_status=0, stdout="X" * 200, stderr="")
+            return SimpleNamespace(exit_status=0, stdout="ok", stderr="")
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            if self.mode == "slow_close":
+                await asyncio.sleep(0.05)
+
+    modes: list[str] = ["signal"]
+    created: list[_FakeConn] = []
+
+    async def _connect_fn(host: str, **kwargs: Any) -> _FakeConn:
+        _ = (host, kwargs)
+        c = _FakeConn(modes[0])
+        created.append(c)
+        return c
+
+    target = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="DomA",
+        gateway_uid="u-1",
+        gateway_name="gw1",
+        gateway_type="simple-gateway",
+        node_uid="u-1",
+        node_name="gw1",
+        node_ipv4="192.0.2.10",
+    )
+
+    # 1. exit_status=None with exit_signal=("TERM", ...) fails closed with 128 + 15 = 143
+    adapter_sig = AsyncSshGatewayCliAdapter(username="admin", connect_fn=_connect_fn)
+    res_sig = await adapter_sig.execute(target, "echo hi")
+    assert res_sig.success is False
+    assert res_sig.error_code == "ssh_signal_terminated"
+    assert res_sig.exit_code == 143
+    assert "TERM" in (res_sig.error_message or "")
+    await adapter_sig.close()
+
+    # 2. TimeoutError -> error_code="ssh_timeout" with non-empty stderr/error_message
+    modes[0] = "timeout"
+    adapter_tmo = AsyncSshGatewayCliAdapter(username="admin", connect_fn=_connect_fn)
+    res_tmo = await adapter_tmo.execute(target, "sleep 5", timeout=0.02)
+    assert res_tmo.success is False
+    assert res_tmo.error_code == "ssh_timeout"
+    assert res_tmo.stderr.strip() != ""
+    assert (res_tmo.error_message or "").strip() != ""
+    await adapter_tmo.close()
+
+    # 3. max_output_bytes cap fails closed immediately even if sibling stream stays open
+    modes[0] = "big"
+    adapter_cap = AsyncSshGatewayCliAdapter(username="admin", max_output_bytes=32, connect_fn=_connect_fn)
+    res_cap = await adapter_cap.execute(target, "cat big")
+    assert res_cap.success is False
+    assert res_cap.error_code == "ssh_output_limit_exceeded"
+    assert len(res_cap.stdout.encode("utf-8")) <= 32
+
+    class _HangingStderrStream:
+        async def read(self, _n: int) -> str:
+            await asyncio.sleep(10)
+            return ""
+
+    class _OverflowStdoutStream:
+        async def read(self, _n: int) -> str:
+            return "X" * 128
+
+    class _StallProc:
+        def __init__(self) -> None:
+            self.stdin = SimpleNamespace(write=lambda _s: None, write_eof=lambda: None)
+            self.stdout = _OverflowStdoutStream()
+            self.stderr = _HangingStderrStream()
+            self.exit_status = None
+            self.closed = False
+
+        async def wait(self) -> None:
+            await asyncio.sleep(10)
+
+        def close(self) -> None:
+            self.closed = True
+
+    stall_proc = _StallProc()
+
+    async def _stall_conn_fn(*_a: Any, **_kw: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            is_closed=lambda: False,
+            create_process=lambda _cmd: asyncio.sleep(0, result=stall_proc),
+            close=lambda: None,
+            wait_closed=lambda: asyncio.sleep(0),
+        )
+
+    adapter_stall = AsyncSshGatewayCliAdapter(username="admin", max_output_bytes=16, connect_fn=_stall_conn_fn)
+    res_stall = await asyncio.wait_for(adapter_stall.execute(target, "yes", timeout=2.0), timeout=0.5)
+    assert res_stall.success is False
+    assert res_stall.error_code == "ssh_output_limit_exceeded"
+    assert stall_proc.closed is True
+    await adapter_stall.close()
+    await adapter_cap.close()
+
+    # 4. Constructor & execute validation checks (bool/bounds/NUL)
+    with pytest.raises(ValidationError):
+        AsyncSshGatewayCliAdapter(port=True, connect_fn=_connect_fn)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        AsyncSshGatewayCliAdapter(connect_timeout=float("nan"), connect_fn=_connect_fn)
+    with pytest.raises(ValidationError):
+        AsyncSshGatewayCliAdapter(max_output_bytes=0, connect_fn=_connect_fn)
+    with pytest.raises(ValidationError):
+        await adapter_cap.execute(target, "echo hi", allow_stale_retry="yes")  # type: ignore[arg-type]
+
+    # 5. Cancellation-safe close() closes ALL pooled connections before propagating CancelledError
+    modes[0] = "slow_close"
+    c1, c2 = _FakeConn("slow_close"), _FakeConn("slow_close")
+
+    async def _two_conns(host: str, **kwargs: Any) -> _FakeConn:
+        _ = kwargs
+        return c1 if host == "192.0.2.11" else c2
+
+    adapter_close = AsyncSshGatewayCliAdapter(username="admin", connect_fn=_two_conns)
+    t1 = target.model_copy(update={"node_ipv4": "192.0.2.11"})
+    t2 = target.model_copy(update={"node_ipv4": "192.0.2.12"})
+    await adapter_close.execute(t1, "echo 1")
+    await adapter_close.execute(t2, "echo 2")
+
+    close_task = asyncio.create_task(adapter_close.close())
+    await asyncio.sleep(0.01)
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+    assert c1.closed is True and c2.closed is True
+
+
+@pytest.mark.spec("SCN-GWEXEC-011-2", "SCN-GWEXEC-011-3")
+@pytest.mark.asyncio
+async def test_ssh_peer_address_policy_loopback_logical_host_and_tofu_concurrency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-GWEXEC-011-2/3: PeerAddressPolicy pins IP while recording logical host in known_hosts; multi-host TOFU overlaps."""
+    from arodonata import PeerAddressBlockedError, PeerAddressPolicy
+    from arodonata.core.errors import TrustStoreError
+
+    key1 = asyncssh.generate_private_key("ssh-ed25519")
+
+    class _LoopbackSshServer(asyncssh.SSHServer):
+        def begin_auth(self, username: str) -> bool:
+            _ = username
+            return True
+
+        def password_auth_supported(self) -> bool:
+            return True
+
+        def validate_password(self, username: str, password: str) -> bool:
+            return username == "admin" and password == "secret"
+
+    async def _process_factory(process: asyncssh.SSHServerProcess[str]) -> None:
+        await process.stdin.read()
+        process.stdout.write("pinned-ok\n")
+        process.exit(0)
+
+    server = await asyncssh.create_server(
+        _LoopbackSshServer,
+        "127.0.0.1",
+        0,
+        server_host_keys=[key1],
+        process_factory=_process_factory,
+    )
+    port = int(server.sockets[0].getsockname()[1])
+    kh_path = tmp_path / "pinned_known_hosts"
+    policy = PeerAddressPolicy(
+        pinned_ips={"gw-pinned.corp": ["127.0.0.1"]},
+        require_pinned_hostnames=True,
+    )
+    adapter = AsyncSshGatewayCliAdapter(
+        username="admin",
+        password="secret",
+        host_key_policy="tofu",
+        known_hosts_path=kh_path,
+        peer_address_policy=policy,
+    )
+    try:
+        # 1. Allowed pinned hostname connects to 127.0.0.1 but stores logical hostname in known_hosts
+        t_ok = GatewayCliTarget(
+            mgmt_name="mds1",
+            domain_name="DomA",
+            gateway_uid="u-pin",
+            gateway_name="gw-pinned.corp",
+            gateway_type="simple-gateway",
+            node_uid="u-pin",
+            node_name="gw-pinned.corp",
+            ssh_port=port,
+        )
+        res = await adapter.execute(t_ok, "echo hi")
+        assert res.success and "pinned-ok" in res.stdout
+        kh_text = kh_path.read_text(encoding="utf-8")
+        assert f"[gw-pinned.corp]:{port}" in kh_text
+        assert f"[127.0.0.1]:{port}" not in kh_text
+
+        # 2. Unpinned / blocked hostname fails closed with PeerAddressBlockedError
+        t_evil = t_ok.model_copy(update={"node_name": "evil.corp", "gateway_uid": "u-evil"})
+        with pytest.raises(PeerAddressBlockedError):
+            await adapter.execute(t_evil, "echo blocked")
+
+        # 3. Distinct hosts under TOFU overlap concurrently without serializing behind one known_hosts lock
+        in_flight = 0
+        max_in_flight = 0
+        orig_connect = asyncssh.connect
+
+        async def _overlapping_connect(**kwargs: Any) -> Any:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.03)
+            try:
+                return await orig_connect(**kwargs)
+            finally:
+                in_flight -= 1
+
+        monkeypatch.setattr(asyncssh, "connect", _overlapping_connect)
+        kh_multi = tmp_path / "multi_known_hosts"
+        multi_policy = PeerAddressPolicy(
+            pinned_ips={"host-a.corp": ["127.0.0.1"], "host-b.corp": ["127.0.0.1"]},
+            require_pinned_hostnames=True,
+        )
+        multi_adapter = AsyncSshGatewayCliAdapter(
+            username="admin",
+            password="secret",
+            host_key_policy="tofu",
+            known_hosts_path=kh_multi,
+            peer_address_policy=multi_policy,
+        )
+        try:
+            r_a, r_b = await asyncio.gather(
+                multi_adapter.execute(
+                    t_ok.model_copy(update={"node_name": "host-a.corp", "gateway_uid": "a"}), "echo a"
+                ),
+                multi_adapter.execute(
+                    t_ok.model_copy(update={"node_name": "host-b.corp", "gateway_uid": "b"}), "echo b"
+                ),
+            )
+            assert r_a.success and r_b.success
+            assert max_in_flight == 2
+        finally:
+            await multi_adapter.close()
+    finally:
+        await adapter.close()
+        server.close()
+        await server.wait_closed()
+
+    # 4. StrictSshHostKeyVerifier rejects broken symlinks and host/key_type newline injection
+    broken_sym = tmp_path / "broken_kh"
+    broken_sym.symlink_to(tmp_path / "does_not_exist")
+    strict_sym = StrictSshHostKeyVerifier(broken_sym)
+    with pytest.raises(TrustStoreError):
+        strict_sym.verify("10.0.0.1", 22, "ssh-ed25519", "SHA256:abc", b"raw")
+
+    tofu_inj = TofuSshHostKeyVerifier(tmp_path / "inj_kh")
+    with pytest.raises(TrustStoreError):
+        tofu_inj.verify("10.0.0.1\nevil.com", 22, "ssh-ed25519", "SHA256:abc", b"raw")
+    with pytest.raises(TrustStoreError):
+        tofu_inj.verify("10.0.0.1", 22, "ssh-ed25519\nevil", "SHA256:abc", b"raw")

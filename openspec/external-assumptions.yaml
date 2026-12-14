@@ -380,3 +380,37 @@
     none: true
     note: "Verified offline against Gaia CLI/gclish route parser fixtures and Hypothesis fuzzing; live Gaia IPv6 default-route capture on bare '::' or 'default dev <if>' is pending a dedicated IPv6-enabled live gateway probe."
   refs: [REQ-TOPO-039]
+
+- id: EA-028
+  statement: 'On Maestro, ElasticXL, and VSNext Scalable Platforms, gexec [-a] [-x <sec>] -c "echo <b64> | base64 -d | bash" prefixes per-blade stdout with [<chassis>_<sgm>] (e.g. [1_01], [2_01]) and may exit non-zero even after one or more SGMs emit partial lines; invoking global cluster wrappers (g_cppcap, g_fw, g_tcpdump, g_all, gexec, gclish) inside sgm_scope="all_sgms" triggers N-squared fan-out, whereas g_cppcap MUST run once on the SMO (sgm_scope="local"), lacks some newer cppcap flags (e.g. -l KERN -d out), duplicates -I lo packets 2–8x across DPDK/KERN, leaves 0-byte (< 24 byte) .pcap files on idle SGMs, and supports -s <sec> only on R82.10+ (use timeout -s INT <sec> cross-version).'
+  status: unverified
+  evidence:
+    none: true
+    note: "Manually observed on live ElasticXL/VSNext/VSX lab (10.192.11.74, 10.192.11.76, 10.192.11.78) on 2026-12-14; offline compiler/parser/property tests and b8 read-only smoke tests cover core gexec behavior pending an automated multi-SGM g_cppcap integration probe."
+  refs: [REQ-GWEXEC-010]
+
+- id: EA-029
+  statement: "On VSX and VSNext gateways, sshd runs on the parent SMO chassis (VS 0) rather than individual Virtual Gateway IPs, vsenv <vsid> does not propagate across remote SGMs, every active SGM in an ElasticXL/Maestro security group hosts every configured Virtual System, and L2 Virtual Switches can carry any VSID (not only VSID 500, e.g. VSID 1 vsw207 on VSX) so Virtual Switches must always be filtered by 'Type: Virtual Switch' (vsx stat -l) / AssetRole.VIRTUAL_SWITCH."
+  status: unverified
+  evidence:
+    none: true
+    note: "Manually observed on live VSX/ElasticXL/VSNext lab (10.192.11.74 VSID 1 vsw207, 10.192.11.76, 10.192.11.78) on 2026-12-14; offline compiler, resolver, and property tests enforce Type: Virtual Switch and AssetRole.VIRTUAL_SWITCH filtering pending an automated VSX/VSNext integration probe."
+  refs: [REQ-GWEXEC-004, REQ-GWEXEC-010]
+
+- id: EA-030
+  statement: 'Check Point Management API run-script and R82+ show-repository-script encode task outputs and script bodies in Base64 (responseMessage / script-body), permit read-only execution of pre-provisioned zero-argument repository scripts only when "args" is omitted (never args=""), and expose both outer tasks[].status and per-detail task-details[].statusCode, both of which must succeed for a valid execution.'
+  status: live-verified
+  evidence:
+    live: tests/integration/b3/test_repository_scripts_live.py::test_repository_script_lifecycle_and_revert_to_baseline
+    note: "Verified in live B3 repository-script lifecycle and B8 read-only repository-script tests (tests/integration/b8/test_gateway_exec_readonly.py::test_preprovisioned_repository_script_readonly)."
+  refs: [REQ-GWEXEC-006, REQ-GWEXEC-012]
+
+- id: EA-031
+  statement: Standard Gaia OS (R81.x / R82+) runs non-interactive scripts via /bin/bash -s over stdin (so redirecting </dev/null on the bash consumer of a pipe truncates piped stdin to 0 bytes), and asyncssh sets SSHCompletedProcess.exit_status = None (populating exit_signal) when a remote process terminates via signal or abrupt channel drop.
+  status: docs-verified
+  evidence:
+    docs:
+      - https://asyncssh.readthedocs.io/en/latest/api.html#asyncssh.SSHCompletedProcess
+      - https://www.gnu.org/software/bash/manual/html_node/Redirections.html
+    note: "Official AsyncSSH SSHCompletedProcess documentation specifies exit_status=None on signal termination (exit_signal set), GNU Bash redirection semantics confirm stdin pipe override by </dev/null, and live Gaia /bin/bash -s execution is exercised in tests/integration/b8/test_gateway_exec_readonly.py::test_gateway_command_bundle_over_ssh."
+  refs: [REQ-GWEXEC-010, REQ-GWEXEC-011]

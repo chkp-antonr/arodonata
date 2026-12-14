@@ -1521,3 +1521,118 @@ async def test_script_repository_forwards_active_write_session_sid_and_server_ip
     for _cmd, call_sid, call_ip in recorded_calls:
         assert call_sid == "ws-script-sid-1"
         assert call_ip == "10.9.9.9"
+
+
+@pytest.mark.spec("SCN-GWEXEC-012-3", "SCN-GWEXEC-012-4", "SCN-GWEXEC-013-1", "SCN-GWEXEC-013-2")
+@pytest.mark.asyncio
+async def test_cprid_and_script_fail_closed_validation_and_sid_redaction() -> None:
+    """SCN-GWEXEC-012-3/4, SCN-GWEXEC-013-1/2: fail-closed task parsing, validation guards, and regex SID redaction."""
+    from arodonata.core.errors import RepositoryScriptError, ValidationError
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.core.models.scripts import RepositoryScriptExecutionOutcome
+    from arodonata.core.models.topology import GatewayCliResult
+    from arodonata.core.services.gateway_exec._cprid_executor import (
+        decode_cprid_task_output,
+        finalize_cli_result,
+        scrub_known_sids,
+    )
+    from arodonata.core.services.script_service import ScriptRepositoryService
+    from arodonata.core.services.scripts.errors import _scrub_and_map_session_exception
+    from arodonata.core.services.scripts.execution import _decode_run_script_tasks
+
+    # 1. CPRID task decoder fails closed on empty tasks, missing task status, and failed outer task even if detail succeeded
+    ok_empty, _out, err_empty = decode_cprid_task_output({"tasks": []})
+    assert ok_empty is False and "cprid_empty_payload" in err_empty
+
+    ok_missing, _out2, _err2 = decode_cprid_task_output({"tasks": [{"task-details": [{"responseMessage": "b2s="}]}]})
+    assert ok_missing is False
+
+    ok_outer_fail, _out3, _err3 = decode_cprid_task_output(
+        {"tasks": [{"status": "failed", "task-details": [{"statusCode": "succeeded", "responseMessage": "b2s="}]}]}
+    )
+    assert ok_outer_fail is False
+
+    # 2. Script _decode_run_script_tasks fails closed on missing status & failed outer status vs succeeded detail
+    res_missing_st = ApiCallResult(
+        success=True,
+        status_code=200,
+        data={"tasks": [{"task-id": "t1", "task-details": [{"statusCode": "succeeded", "responseMessage": "b2s="}]}]},
+    )
+    out_missing = _decode_run_script_tasks(
+        res_missing_st,
+        mgmt_name="mds1",
+        dom_key="Corp",
+        ref="demo",
+        args_str="",
+        target_list=["gw1"],
+        known_sids=None,
+    )
+    assert out_missing.success is False
+
+    res_outer_fail = ApiCallResult(
+        success=True,
+        status_code=200,
+        data={
+            "tasks": [
+                {
+                    "task-id": "t2",
+                    "status": "failed",
+                    "task-details": [{"statusCode": "succeeded", "responseMessage": "b2s="}],
+                }
+            ]
+        },
+    )
+    out_outer = _decode_run_script_tasks(
+        res_outer_fail,
+        mgmt_name="mds1",
+        dom_key="Corp",
+        ref="demo",
+        args_str="",
+        target_list=["gw1"],
+        known_sids=None,
+    )
+    assert out_outer.success is False
+
+    # 3. Unconditional regex SID redaction without known_sids across scripts, outcomes, and finalize_cli_result
+    leaked_sid = "sid=AbCdEf0123456789_secret"
+    assert leaked_sid not in scrub_known_sids(f"output {leaked_sid}", None)
+    cli_res = GatewayCliResult(success=False, stdout=f"x {leaked_sid}", stderr=f"e {leaked_sid}", exit_code=1)
+    scrubbed_cli = finalize_cli_result(cli_res, known_sids=None)
+    assert leaked_sid not in scrubbed_cli.stdout
+    assert leaked_sid not in scrubbed_cli.stderr
+
+    outcome = RepositoryScriptExecutionOutcome(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        script_ref="demo",
+        args=f"--token {leaked_sid}",
+        success=True,
+    )
+    assert leaked_sid not in outcome.args
+
+    mapped_exc, suppress = _scrub_and_map_session_exception(
+        RuntimeError(f"boom {leaked_sid}"),
+        mgmt_name="mds1",
+        dom_key="Corp",
+        ref="demo",
+        operation="run-script",
+        known_sids=None,
+    )
+    assert suppress is True and isinstance(mapped_exc, RepositoryScriptError)
+    assert leaked_sid not in str(mapped_exc)
+
+    # 4. ScriptRepositoryService input validation guards (bool/bounds/NUL)
+    class _DummyApi:
+        pass
+
+    svc = ScriptRepositoryService(api=_DummyApi())  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        await svc.list_repository_scripts("mds1", limit=True)
+    with pytest.raises(ValidationError):
+        await svc.list_repository_scripts("mds1", limit=0)
+    with pytest.raises(ValidationError):
+        await svc.ensure_repository_script("mds1", "demo", "echo hi\x00bad")
+    with pytest.raises(ValidationError):
+        await svc.run_repository_script("mds1", "demo", "gw1", timeout=float("nan"))
+    with pytest.raises(ValidationError):
+        await svc.run_repository_script("mds1", "demo", "gw1", script_timeout=True)

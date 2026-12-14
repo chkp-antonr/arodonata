@@ -1,7 +1,7 @@
 component: GatewayExecutionService
 symbol: arodonata.core.services.gateway_exec.orchestrator.GatewayExecutionService
-intent: Orchestrate read-only and ad-hoc command execution across Check Point gateways via SSH and CPRID ports.
-adr: []
+intent: Orchestrate read-only and ad-hoc command execution across Check Point gateways via SSH and CPRID ports with deterministic static framing, fail-closed parsing, split concurrency ceilings, and SID scrubbing.
+adr: [ADR-005, ADR-010]
 boundaries:
   forbidden_imports:
     - arodonata.adapters           # transport and CLI only via GatewayCliPort / GatewayTransportPort
@@ -10,31 +10,54 @@ boundaries:
     - asyncssh
     - aiohttp
     - sqlalchemy
+    - sqlmodel
+concurrency:
+  model: per-instance loop-scoped single-flight VsxNodeCoalescer (cross-domain SSH vs domain-scoped CPRID fallback) with shared SSH and per-management CPRID ceiling semaphores and optional per-call outer-first narrowing semaphores plus per-node asyncio.Lock serialization
+  cancel_cleanup: close() marks service closed before shielded cleanup of all transports/CLI handles and re-raises first CancelledError; failed or cancelled coalescer leader futures reclaim their slot without unretrieved-exception warnings
 lifecycle:
   states: [unconfigured, ready, closed]
   forbidden_transitions:
-    - closed -> ready              # close() releases owned transports deterministically
+    - closed -> ready              # close() releases owned transports deterministically and rejects subsequent calls fail-closed
 invariants:
   - id: INV-GWEXEC-001
-    statement: Invalid VS tokens and unsafe script names raise ValidationError before any transport call.
+    statement: Invalid VS tokens, static N^2 global wrappers inside all_sgms/gexec, bool/bounds/NUL parameters, and unsafe script names raise ValidationError before any transport call.
     check_kind: property
   - id: INV-GWEXEC-002
-    statement: VSX and VSNext node coalescing reclaims in-flight slots cleanly on error or cancellation.
-    check_kind: unit
+    statement: VSX and VSNext node coalescing handles cancelled/failed leader futures without crashing on .exception() or emitting unretrieved-exception warnings, and reclaims in-flight slots cleanly across SSH and CPRID flights.
+    check_kind: property
   - id: INV-GWEXEC-003
-    statement: Failed gexec or malformed bundle outputs fail closed rather than silently succeeding.
-    check_kind: unit
+    statement: Non-gexec bash pipe fallback, static trailing newline end-marker separation, unresolvable VS sentinel (-1 / unresolved:<name>), duplicate vs_key error preservation, strict _GEXEC_LINE_RE, partial-SGM gexec_errors, slice_sgms_for_vs() SGM failure preservation, and global -> local -> all_sgms section ordering fail closed without false success.
+    check_kind: property
   - id: INV-GWEXEC-004
-    statement: Known management SIDs are scrubbed from CLI results and formatted errors before returning.
+    statement: Known management SIDs, adapter passwords/passphrases, and regex SID patterns are scrubbed unconditionally across CLI results, TaskGroup exceptions, and NodeExecutionResult fields even when known_sids is empty.
+    check_kind: property
+  - id: INV-GWEXEC-005
+    statement: Closed GatewayExecutionService instances reject collect_gateway_commands, run_gateway_script, set_gateway_cli, and set_gateway_transport fail-closed; shared SSH/CPRID ceilings cannot be exceeded by larger per-call concurrency overrides.
     check_kind: property
 public_contracts:
   - method: collect_gateway_commands
-    forbids: [mutating gateway config on read-only collection, leaking raw SIDs in results]
-    fail_mode: typed_error
+    forbids: [mutating gateway config on read-only collection, leaking raw SIDs or SSH secrets, exceeding shared SSH/CPRID concurrency ceilings, slicing global-only bundles per VS, executing after close()]
+    guarantees: [byte-deterministic zero-arg compilation, global -> local -> all_sgms ordering, fail-closed gexec/bundle/SGM aggregation, scrubbed outcomes and exceptions]
+    enforces: [INV-GWEXEC-001, INV-GWEXEC-002, INV-GWEXEC-003, INV-GWEXEC-004, INV-GWEXEC-005]
+    fail_mode: raise
   - method: run_gateway_script
-    forbids: [writing ad-hoc scripts to ScriptRepositoryService, bypassing VS token validation]
-    fail_mode: typed_error
+    forbids: [writing ad-hoc scripts to ScriptRepositoryService, retrying post-dispatch stale SSH failures, parsing raw wrap_vs_context=False stdout as bundle output, executing after close()]
+    guarantees: [strict VS token and script validation, allow_stale_retry=False propagation where supported, full SgmExecutionResult + VsExecutionResult error surfacing when wrapped]
+    enforces: [INV-GWEXEC-001, INV-GWEXEC-004, INV-GWEXEC-005]
+    fail_mode: raise
+  - method: set_gateway_cli
+    forbids: [mutating default CLI adapter after close()]
+    guarantees: [fail-closed RuntimeError when service is closed]
+    enforces: [INV-GWEXEC-005]
+    fail_mode: raise
+  - method: set_gateway_transport
+    forbids: [registering or removing transports after close(), accepting blank transport names]
+    guarantees: [fail-closed RuntimeError when closed and ValidationError on blank names]
+    enforces: [INV-GWEXEC-001, INV-GWEXEC-005]
+    fail_mode: raise
   - method: close
     forbids: [swallowing CancelledError while closing owned transports]
+    guarantees: [transitions state to closed immediately and closes every registered transport and gateway_cli before re-raising first CancelledError]
+    enforces: [INV-GWEXEC-005]
     fail_mode: best_effort
-assumptions: [EA-016]
+assumptions: [EA-016, EA-P1, EA-028, EA-029, EA-030, EA-031]

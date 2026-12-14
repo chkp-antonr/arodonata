@@ -1081,3 +1081,307 @@ async def test_vsx_node_coalescer_error_cancel_and_reclaim_paths() -> None:
     with pytest.raises(asyncio.CancelledError):
         await t_lead_c
     assert "cancelled" in await t_follow_c
+
+
+@pytest.mark.spec("SCN-GWEXEC-010-3", "SCN-GWEXEC-012-1", "SCN-GWEXEC-012-2")
+@pytest.mark.asyncio
+async def test_orchestrator_lifecycle_shared_semaphores_coalescer_reclaim_and_global_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-GWEXEC-010-3, SCN-GWEXEC-012-1/2: closed lifecycle, shared+narrowing ceilings, reclaim, and global bypass."""
+    import gc
+
+    from arodonata.core.errors import ValidationError
+    from arodonata.core.models.gateway_exec import GatewayCommand
+    from arodonata.core.services.gateway_exec import CliPortGatewayTransport
+    from arodonata.core.services.gateway_exec._coalescer import CoalescedFlightPayload, VsxNodeCoalescer
+
+    # 1. Coalescer SSH flight reclaims cancelled/failed slots by default & emits zero unretrieved-exception warnings
+    t1 = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="DomA",
+        gateway_uid="gw-1",
+        gateway_name="VS1",
+        gateway_type="vsx",
+        node_uid="chassis-1",
+        node_name="chassis-1",
+        vsid=1,
+        vs_name="VS1",
+    )
+    t2 = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="DomB",
+        gateway_uid="gw-2",
+        gateway_name="VS2",
+        gateway_type="vsx",
+        node_uid="chassis-1",
+        node_name="chassis-1",
+        vsid=2,
+        vs_name="VS2",
+    )
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    orig_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _lp, ctx: loop_errors.append(ctx))
+    try:
+        coal: VsxNodeCoalescer[str] = VsxNodeCoalescer([t1, t2], cross_domain_ssh=True)
+        started = asyncio.Event()
+
+        async def _cancellable_leader() -> CoalescedFlightPayload[str]:
+            started.set()
+            await asyncio.sleep(10)
+            return CoalescedFlightPayload(value="never", leader_domain_key="doma")
+
+        t_c = asyncio.create_task(
+            coal.run_ssh_flight(
+                t1,
+                leader_fn=_cancellable_leader,
+                follower_fn=lambda p: asyncio.sleep(0, result=p.value),  # type: ignore[arg-type, return-value]
+                cprid_fallback_fn=lambda: asyncio.sleep(0, result="fb"),  # type: ignore[arg-type, return-value]
+                on_leader_error=lambda exc: f"err:{exc}",
+            )
+        )
+        await started.wait()
+        t_c.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_c
+        # Reclaim on cancelled SSH future (0 followers) succeeds!
+        res_reclaimed = await coal.run_ssh_flight(
+            t2,
+            leader_fn=lambda: asyncio.sleep(  # type: ignore[arg-type, return-value]
+                0, result=CoalescedFlightPayload(value="ssh-reclaimed", leader_domain_key="domb")
+            ),
+            follower_fn=lambda p: asyncio.sleep(0, result=p.value),  # type: ignore[arg-type, return-value]
+            cprid_fallback_fn=lambda: asyncio.sleep(0, result="fb"),  # type: ignore[arg-type, return-value]
+            on_leader_error=lambda exc: f"err:{exc}",
+        )
+        assert res_reclaimed == "ssh-reclaimed"
+        del coal
+        gc.collect()
+        await asyncio.sleep(0)
+        assert not [c for c in loop_errors if "exception was never retrieved" in str(c.get("message", ""))]
+    finally:
+        loop.set_exception_handler(orig_handler)
+
+    # 2. Shared ceiling semaphore + outer-first narrowing semaphore + global-only VS bypass
+    db, cache, api, svc = await _make_exec_service()
+    svc._settings = svc._settings.model_copy(update={"gateway_ssh_concurrency": 2, "gateway_cprid_concurrency": 2})
+    try:
+        active_ssh = 0
+        max_ssh = 0
+        narrow_active = 0
+        max_narrow = 0
+
+        async def _slow_cli(target: GatewayCliTarget, command: str) -> GatewayCliResult:
+            nonlocal active_ssh, max_ssh, narrow_active, max_narrow
+            active_ssh += 1
+            max_ssh = max(max_ssh, active_ssh)
+            if "narrow" in command:
+                narrow_active += 1
+                max_narrow = max(max_narrow, narrow_active)
+            await asyncio.sleep(0.03)
+            active_ssh -= 1
+            if "narrow" in command:
+                narrow_active -= 1
+            return GatewayCliResult(
+                success=True,
+                stdout=(
+                    "===ARODONATA_EXEC_START===\n"
+                    "===ARODONATA_SGM_START id=global===\n"
+                    "===ARODONATA_CMD_START ver===\n"
+                    "R82\n"
+                    "===ARODONATA_CMD_END ver rc=0===\n"
+                    "===ARODONATA_SGM_END===\n"
+                    "===ARODONATA_EXEC_END===\n"
+                ),
+                exit_code=0,
+                executor="ssh",
+            )
+
+        svc.set_gateway_cli(_slow_cli)
+        global_bundle = GatewayCommandBundle(
+            name="global-ver",
+            commands={"ver": GatewayCommand(command="show version all", shell="gclish", sgm_scope="global")},
+        )
+        raw_t = [RawSshTarget(host=f"192.0.2.{i}", vsid=i, vs_name=f"VS{i}") for i in range(10, 14)]
+        raw_t_b = [RawSshTarget(host=f"192.0.2.{i}", vsid=i, vs_name=f"VS{i}") for i in range(20, 23)]
+
+        # Combined active SSH across two concurrent callers (wide=4, narrow=1) MUST stay <= ceiling(2), narrow <= 1!
+        out_wide, out_narrow = await asyncio.gather(
+            svc.collect_gateway_commands(global_bundle, raw_targets=raw_t, ssh_concurrency=4),
+            svc.run_gateway_script("echo narrow", raw_targets=raw_t_b, ssh_concurrency=1),
+        )
+        assert out_wide.succeeded_targets == 4
+        assert all("global" in n.sgms and n.success for n in out_wide.nodes)
+        assert out_narrow.succeeded_targets == 3
+        assert max_ssh <= 2
+        assert max_narrow == 1
+
+        # 3. CliPortGatewayTransport callable enforces timeout via asyncio.wait_for
+        async def _hanging_cli(target: GatewayCliTarget, script: str) -> str:
+            _ = (target, script)
+            await asyncio.sleep(1.0)
+            return "late"
+
+        tr_hang = CliPortGatewayTransport(_hanging_cli)
+        tmo_res = await tr_hang.execute(t1, "echo wait", timeout=0.02)
+        assert tmo_res.success is False
+        assert tmo_res.error_code == "cli_timeout"
+
+        # 4. Parameter validation guards (bool, <=0, NaN, NUL, blank repository_script_name)
+        for bad_kwargs in (
+            {"timeout": True},
+            {"timeout": 0},
+            {"timeout": float("nan")},
+            {"ssh_concurrency": True},
+            {"ssh_concurrency": 0},
+            {"cprid_concurrency": False},
+            {"gexec_timeout": True},
+            {"repository_script_name": "   "},
+        ):
+            with pytest.raises(ValidationError):
+                await svc.collect_gateway_commands(global_bundle, raw_targets=raw_t[:1], **bad_kwargs)  # type: ignore[arg-type]
+
+        # 5. Cancellation-safe close() closes remaining transports and closed service fails closed
+        closed_flags: list[str] = []
+
+        class _CancelFirstTransport:
+            name = "t-first"
+
+            def supports_target(self, target: GatewayCliTarget) -> bool:
+                return False
+
+            async def execute(self, *args: Any, **kwargs: Any) -> GatewayCliResult:  # pragma: no cover
+                raise NotImplementedError
+
+            async def close(self) -> None:
+                closed_flags.append("first")
+                raise asyncio.CancelledError
+
+        class _SecondTransport:
+            name = "t-second"
+
+            def supports_target(self, target: GatewayCliTarget) -> bool:
+                return False
+
+            async def execute(self, *args: Any, **kwargs: Any) -> GatewayCliResult:  # pragma: no cover
+                raise NotImplementedError
+
+            async def close(self) -> None:
+                closed_flags.append("second")
+
+        svc.set_gateway_transport(_CancelFirstTransport())
+        svc.set_gateway_transport(_SecondTransport())
+        with pytest.raises(asyncio.CancelledError):
+            await svc.close()
+        assert closed_flags == ["first", "second"]
+
+        with pytest.raises(RuntimeError, match="closed"):
+            await svc.collect_gateway_commands(global_bundle, raw_targets=raw_t[:1])
+        with pytest.raises(RuntimeError, match="closed"):
+            await svc.run_gateway_script("echo x", raw_targets=raw_t[:1])
+        with pytest.raises(RuntimeError, match="closed"):
+            svc.set_gateway_cli(None)
+        with pytest.raises(RuntimeError, match="closed"):
+            svc.set_gateway_transport("x", None)
+    finally:
+        await api.close()
+        await db.close()
+
+
+@pytest.mark.spec("SCN-GWEXEC-010-3", "SCN-GWEXEC-012-2", "SCN-GWEXEC-013-2")
+@pytest.mark.asyncio
+async def test_adhoc_raw_vs_wrapped_error_non_retry_and_adapter_taskgroup_scrubbing() -> None:
+    """SCN-GWEXEC-010-3, SCN-GWEXEC-012-2, SCN-GWEXEC-013-2: wrap_vs_context, ad-hoc non-retry, and secret scrubbing."""
+    from types import SimpleNamespace
+
+    from arodonata.adapters.ssh.asyncssh_adapter import AsyncSshGatewayCliAdapter
+    from arodonata.core.errors import UnknownServerCertificateError
+
+    db, cache, api, svc = await _make_exec_service()
+    secret_pw = "SshOrchestratorPass!77"
+    try:
+        # 1. wrap_vs_context=False keeps raw stdout unparsed (sgms == {}); wrap_vs_context=True surfaces VsExecutionResult.error
+        async def _vs_cli(target: GatewayCliTarget, script: str) -> GatewayCliResult:
+            _ = target
+            if "ARODONATA_VS_START" in script:
+                return GatewayCliResult(
+                    success=True,
+                    stdout=(
+                        "===ARODONATA_VS_START vsid=2 name=VS2===\n"
+                        "===ARODONATA_VS_ERROR vsid=2 name=VS2 error=vsenv 2 failed (rc=12)===\n"
+                        "===ARODONATA_VS_END===\n"
+                    ),
+                    exit_code=0,
+                    executor="ssh",
+                )
+            return GatewayCliResult(
+                success=True,
+                stdout="[FW1] ad-hoc literal output without markers\n",
+                exit_code=0,
+                executor="ssh",
+            )
+
+        svc.set_gateway_cli(_vs_cli)
+        t_vs = [RawSshTarget(host="192.0.2.30", vsid=2, vs_name="VS2")]
+        raw_res = await svc.run_gateway_script("echo raw", raw_targets=t_vs, wrap_vs_context=False)
+        assert raw_res.nodes[0].sgms == {}
+        assert "[FW1]" in raw_res.nodes[0].raw_stdout
+
+        vs_err_res = await svc.run_gateway_script("echo wrapped", raw_targets=t_vs, wrap_vs_context=True, vs_scope=[2])
+        assert vs_err_res.nodes[0].success is False
+        assert "12" in (vs_err_res.nodes[0].error_message or "")
+
+        # 2. run_gateway_script passes allow_stale_retry=False -> pre-exec ChannelOpenError NOT retried
+        import asyncssh
+
+        calls = 0
+
+        class _ChanFailConn:
+            def is_closed(self) -> bool:
+                return False
+
+            async def run(self, cmd: str, *, input: str = "") -> SimpleNamespace:  # noqa: A002
+                nonlocal calls
+                _ = (cmd, input)
+                calls += 1
+                if calls == 2:
+                    raise asyncssh.ChannelOpenError(1, f"leaked {secret_pw}")
+                return SimpleNamespace(exit_status=0, stdout="ok\n", stderr="")
+
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+        conn = _ChanFailConn()
+
+        async def _conn_factory(host: str, **kwargs: Any) -> _ChanFailConn:
+            _ = (host, kwargs)
+            return conn
+
+        ssh_adapter = AsyncSshGatewayCliAdapter(username="admin", password=secret_pw, connect_fn=_conn_factory)
+        svc.set_gateway_cli(ssh_adapter)
+        warm = await svc.run_gateway_script("echo warm", raw_targets=[RawSshTarget(host="192.0.2.40")])
+        assert warm.succeeded_targets == 1
+        second = await svc.run_gateway_script("echo sec", raw_targets=[RawSshTarget(host="192.0.2.40")])
+        assert second.failed_targets == 1
+        assert secret_pw not in (second.nodes[0].error_message or "")
+        assert secret_pw not in second.nodes[0].stderr
+        assert calls == 2  # allow_stale_retry=False skipped retry
+
+        # 3. TaskGroup escaping ServerIdentityError ALSO gets adapter secret scrubbed while preserving class
+        async def _bad_cert_connect(host: str, **kwargs: Any) -> _ChanFailConn:
+            _ = (host, kwargs)
+            raise UnknownServerCertificateError(f"cert bad with password={secret_pw}")
+
+        ssh_bad = AsyncSshGatewayCliAdapter(username="admin", password=secret_pw, connect_fn=_bad_cert_connect)
+        svc.set_gateway_cli(ssh_bad)
+        with pytest.raises(UnknownServerCertificateError) as exc_info:
+            await svc.run_gateway_script("echo fail-id", raw_targets=[RawSshTarget(host="192.0.2.41")])
+        assert secret_pw not in str(exc_info.value)
+    finally:
+        await svc.close()
+        await api.close()
+        await db.close()

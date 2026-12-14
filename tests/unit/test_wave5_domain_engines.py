@@ -1167,3 +1167,99 @@ def test_wave5_compat_imports_logger_traced_parity_and_loc_limits() -> None:
     for rel_path in refactored_files:
         line_count = len((_SRC_ROOT / rel_path).read_text(encoding="utf-8").splitlines())
         assert line_count <= 700, f"{rel_path} exceeds 700 LOC ({line_count})"
+
+
+@pytest.mark.spec("SCN-GWEXEC-014-1")
+def test_wave2d_gateway_exec_scripts_ssh_loc_reexports_and_traced_parity() -> None:
+    """SCN-GWEXEC-014-1: Enforce <=700 LOC and MMP_v2/FPCR_v2 re-export/@traced parity across Wave 2D modules."""
+    import arodonata
+    from arodonata import adapters as _adapters
+    from arodonata.adapters import ssh as ssh_pkg
+    from arodonata.adapters.ssh import asyncssh_adapter, host_key_verifiers
+    from arodonata.core.services import gateway_exec as gw_pkg
+    from arodonata.core.services import script_service as script_shim
+    from arodonata.core.services.gateway_exec import _transports, orchestrator
+    from arodonata.core.services.scripts import _validation
+    from arodonata.core.services.scripts import service as script_service_mod
+
+    _ = _adapters
+
+    # 1. Dynamic <= 700 LOC ceiling across every module in gateway_exec, scripts, and adapters/ssh
+    for rel_dir in ("core/services/gateway_exec", "core/services/scripts", "adapters/ssh"):
+        py_files = sorted((_SRC_ROOT / rel_dir).glob("*.py"))
+        assert py_files, f"Expected Python files under {rel_dir}"
+        for py_path in py_files:
+            line_count = len(py_path.read_text(encoding="utf-8").splitlines())
+            assert line_count <= 700, f"{rel_dir}/{py_path.name} exceeds 700 LOC ({line_count})"
+
+    # 2. MMP_v2 PyInstaller paths & top-level / module re-export identity parity
+    assert (
+        arodonata.AsyncSshGatewayCliAdapter
+        is ssh_pkg.AsyncSshGatewayCliAdapter
+        is asyncssh_adapter.AsyncSshGatewayCliAdapter
+    )
+    assert asyncssh_adapter.TofuSshHostKeyVerifier is host_key_verifiers.TofuSshHostKeyVerifier
+    assert asyncssh_adapter.StrictSshHostKeyVerifier is host_key_verifiers.StrictSshHostKeyVerifier
+    assert asyncssh_adapter.KnownHostsSshVerifier is host_key_verifiers.KnownHostsSshVerifier
+    assert arodonata.GatewayExecutionService is gw_pkg.GatewayExecutionService is orchestrator.GatewayExecutionService
+    assert (
+        arodonata.CpridGatewayTransport
+        is gw_pkg.CpridGatewayTransport
+        is orchestrator.CpridGatewayTransport
+        is _transports.CpridGatewayTransport
+    )
+    assert gw_pkg.CliPortGatewayTransport is orchestrator.CliPortGatewayTransport is _transports.CliPortGatewayTransport
+    assert (
+        arodonata.ScriptRepositoryService
+        is script_shim.ScriptRepositoryService
+        is script_service_mod.ScriptRepositoryService
+    )
+    assert script_shim._metadata_matches is script_service_mod._metadata_matches is _validation._metadata_matches
+
+    # 3. @traced wrapper and module attribution parity across decomposed services
+    expected_traced = [
+        (
+            orchestrator.GatewayExecutionService.collect_gateway_commands,
+            "arodonata.core.services.gateway_exec.orchestrator",
+            "GatewayExecutionService.collect_gateway_commands",
+        ),
+        (
+            orchestrator.GatewayExecutionService.run_gateway_script,
+            "arodonata.core.services.gateway_exec.orchestrator",
+            "GatewayExecutionService.run_gateway_script",
+        ),
+        (
+            script_service_mod.ScriptRepositoryService.get_repository_script,
+            "arodonata.core.services.script_service",
+            "ScriptRepositoryService.get_repository_script",
+        ),
+        (
+            script_service_mod.ScriptRepositoryService.list_repository_scripts,
+            "arodonata.core.services.script_service",
+            "ScriptRepositoryService.list_repository_scripts",
+        ),
+        (
+            script_service_mod.ScriptRepositoryService.check_repository_script,
+            "arodonata.core.services.script_service",
+            "ScriptRepositoryService.check_repository_script",
+        ),
+        (
+            script_service_mod.ScriptRepositoryService.ensure_repository_script,
+            "arodonata.core.services.script_service",
+            "ScriptRepositoryService.ensure_repository_script",
+        ),
+        (
+            script_service_mod.ScriptRepositoryService.delete_repository_script,
+            "arodonata.core.services.script_service",
+            "ScriptRepositoryService.delete_repository_script",
+        ),
+        (
+            script_service_mod.ScriptRepositoryService.run_repository_script,
+            "arodonata.core.services.script_service",
+            "ScriptRepositoryService.run_repository_script",
+        ),
+    ]
+    for fn, mod_name, qual_name in expected_traced:
+        assert hasattr(fn, "__wrapped__"), f"{mod_name}.{qual_name} missing @traced wrapper"
+        assert fn.__module__ == mod_name
+        assert fn.__qualname__ == qual_name

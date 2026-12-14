@@ -5074,10 +5074,10 @@ Gateway execution SHALL support an ordered pluggable transport chain (default `[
 ### Requirement: Optional Pooled Async SSH Gateway CLI Adapter
 
 **ID**: REQ-GWEXEC-007\
-**Intent**: Provide fast, zero-MDS-load multiplexed SSH execution out of the box behind `arodonata[ssh]` with strict host-key verification and SMO failover resilience.\
+**Intent**: Provide fast, zero-MDS-load multiplexed SSH execution out of the box behind `arodonata[ssh]` with strict host-key verification and safe failover resilience.\
 **Non-goals**: Supporting interactive `/etc/cli.sh` PTY login shells lacking `/bin/bash`.
 
-`AsyncSshGatewayCliAdapter` (`arodonata[ssh]`) SHALL maintain a pooled, multiplexed `asyncssh` connection pool per `(host, port, username)` executing over `/bin/bash` with idle TTL cleanup and deterministic `close()`, enforce pluggable `SshHostKeyVerifier` verification (`known_hosts`/`tofu`/`strict`) failing closed on mismatches, and evict broken pooled connections for one fresh retry on SMO VIP failover.
+`AsyncSshGatewayCliAdapter` (`arodonata[ssh]`) SHALL pool `asyncssh` connections per `(host, port, username)` over `/bin/bash -s` with idle TTL cleanup and deterministic `close()`, enforce `SshHostKeyVerifier` (`known_hosts`/`tofu`/`strict`) failing closed on mismatches, and permit stale mid-stream retry by default only for declarative bundles (`bundle is not None`) and pre-exec `ChannelOpenError`, never re-executing ad-hoc scripts after command dispatch.
 
 #### Scenario: SCN-GWEXEC-007-1 — Connection pool reuses multiplexed SSH connections and disposes cleanly on close
 
@@ -5094,9 +5094,9 @@ Gateway execution SHALL support an ordered pluggable transport chain (default `[
 
 #### Scenario: SCN-GWEXEC-007-3 — Broken pooled connection triggers eviction and single fresh reconnect on SMO failover
 
-- **GIVEN** an active pooled SSH connection to an ElasticXL SMO VIP whose underlying peer failed over (`BrokenPipeError` / channel disconnect on reuse)
-- **WHEN** `AsyncSshGatewayCliAdapter` attempts to execute a command on that pooled connection
-- **THEN** the adapter SHALL evict the dead connection from the pool and retry once on a fresh SSH connection before reporting failure
+- **GIVEN** an active pooled SSH connection to an ElasticXL SMO VIP whose underlying peer fails over on reuse
+- **WHEN** `AsyncSshGatewayCliAdapter` executes a declarative bundle (`bundle is not None`) or hits pre-exec `ChannelOpenError` vs. an ad-hoc script (`bundle is None` / `allow_stale_retry=False`) encountering post-dispatch `BrokenPipeError`
+- **THEN** declarative bundles and pre-exec `ChannelOpenError` SHALL evict the dead connection and retry once on a fresh connection, whereas ad-hoc scripts SHALL evict without re-executing
 
 ### Requirement: Gateway Execution Shell Safety, Fail-Closed Outcomes, Transport Isolation, and SSH Hardening
 
@@ -5161,6 +5161,143 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 - **GIVEN** names such as `VS_1`, `vs-edge-01`, `DMZ.vsx`, and `VS0`
 - **WHEN** they are validated
 - **THEN** each SHALL be accepted unchanged apart from surrounding whitespace removal
+
+### Requirement: Deterministic Bundle Framing, Sentinel Separation, and N-Squared Fan-Out Guard
+
+**ID**: REQ-GWEXEC-010\
+**Intent**: Ensure non-`gexec` `all_sgms` fallbacks, non-newline outputs, duplicate/unresolvable VS markers, `gexec` partial failures, ad-hoc outputs, and nested global wrappers behave deterministically and fail closed.\
+**Non-goals**: Introducing randomized runtime nonces that break deterministic compilation (`REQ-GWEXEC-001`) or altering `arodonata-collect-routes-v1` markers (`REQ-TOPO-030`).
+
+`compile_gateway_command_bundle()` SHALL run non-`gexec` fallback `bash` without `</dev/null`, emit `\n` before static end markers, use `vsid=-1` (`unresolved:<name>`) for unresolvable VSs, order sections `global` then `local` then `all_sgms`, and reject static global wrappers inside `all_sgms`/`gexec` with `ValidationError`. `parse_bundle_stdout()`, `slice_sgms_for_vs()`, and `run_gateway_script()` SHALL keep errors, bypass `global`-only slicing, and skip unwrapped parsing.
+
+#### Scenario: SCN-GWEXEC-010-1 — Non-gexec fallback executes piped bash and preserves non-newline command output
+
+- **GIVEN** a bundle with `sgm_scope="all_sgms"` and a command lacking a trailing newline (`printf "ok"`) executed in an environment without `gexec`
+- **WHEN** the compiled script executes its `else`-branch directly under `bash` and stdout is passed to `parse_bundle_stdout()`
+- **THEN** the piped Base64 inner script SHALL execute in full without `</dev/null` truncation and emit `===ARODONATA_CMD_END ... rc=0===` on its own line
+- **AND** `parse_bundle_stdout()` SHALL return `success=True`, `exit_code=0`, and `stdout="ok"` while preserving byte-identical compilation across repeated calls
+
+#### Scenario: SCN-GWEXEC-010-2 — Unresolvable VS sentinel, duplicate VS error preservation, and partial-SGM gexec failures
+
+- **GIVEN** an unresolvable VS name in explicit `vs_scope`, duplicate `vs_key` slices where the first failed, or `gexec` emitting partial `[1_01]` lines followed by `===ARODONATA_GEXEC_ERROR rc=7===`
+- **WHEN** `compile_gateway_command_bundle()` and `parse_bundle_stdout()` process the script and stdout
+- **THEN** unresolvable VS names SHALL emit `vsid=-1` (`unresolved:<name>`) without colliding with `VS0`, duplicate VS merges SHALL retain prior `error`, `raw_stdout`, and `success=False`, and `gexec_errors` SHALL fail closed even when `gexec_saw_sgm=True`
+
+#### Scenario: SCN-GWEXEC-010-3 — Strict gexec line regex, fail-closed VS slicing, global-only bypass, and ad-hoc parsing
+
+- **GIVEN** `[FW1]`/`[CPUpdates]`/`[ERROR]` lines in stdout, a multi-SGM bundle where one SGM failed or lacks the requested VS, a `global`-only bundle on a VS target, or `run_gateway_script()` with `wrap_vs_context=False` vs. `True`
+- **WHEN** `parse_bundle_stdout()`, `slice_sgms_for_vs()`, and `run_gateway_script()` execute
+- **THEN** `_GEXEC_LINE_RE` SHALL NOT misclassify `[FW1]`/`[CPUpdates]`/`[ERROR]` as SGM IDs, `slice_sgms_for_vs()` SHALL fail closed (`overall_ok=False`) on failed or missing SGMs while `global`-only bundles bypass VS slicing, `wrap_vs_context=False` SHALL skip `parse_bundle_stdout()`, and `wrap_vs_context=True` SHALL collect `VsExecutionResult.error`
+
+#### Scenario: SCN-GWEXEC-010-4 — Deterministic global-local-all_sgms ordering and static N-squared misuse guard
+
+- **GIVEN** a bundle combining `global`, `local`, and `all_sgms` commands, plus a command invoking `g_cppcap`, `g_fw`, `g_tcpdump`, `g_all`, `gexec`, or `gclish` directly at command position or inside `bash -c`/`sh -c`/`eval`/`$(...)`/backticks/`xargs` within `sgm_scope="all_sgms"` or `shell="gexec"` vs. harmless text arguments (`echo g_all`, `command -v gexec`)
+- **WHEN** `GatewayCommand` / `compile_gateway_command_bundle()` validates and compiles the bundle
+- **THEN** valid mixed bundles SHALL emit sections strictly in `global` then `local` then `all_sgms` order, statically detected global wrappers inside `all_sgms`/`gexec` SHALL raise `ValidationError`, and non-command mentions (`echo`, `grep`, `command -v`, file paths) SHALL remain accepted
+
+### Requirement: SSH Adapter SSRF Pinning, Signal/Timeout Semantics, Bounded Output, and Trust-Store Hygiene
+
+**ID**: REQ-GWEXEC-011\
+**Intent**: Eliminate SSH silent signal-exit success, SSRF/DNS-rebinding exposure, `known_hosts` injection/TOCTOU/symlink/event-loop-blocking hazards, unbounded output OOM, and cancellation leaks.\
+**Non-goals**: Changing `SshHostKeyVerifier.verify()` from synchronous to async or adding interactive SSH PTY support (`REQ-GWEXEC-007`).
+
+`AsyncSshGatewayCliAdapter` SHALL map `exit_status=None` to `ssh_signal_terminated`, `TimeoutError` to `ssh_timeout`, enforce optional `PeerAddressPolicy` pinning (`PeerAddressBlockedError` without CPRID fallback), optional `max_output_bytes`, `allow_stale_retry`, and cancellation-safe `close()`. Host/`key_type` checks and `known_hosts` verifiers SHALL reject newline/control injection, refuse symlinks (`TrustStoreError`), use `O_NOFOLLOW` + `fstat`, and serialize per-host TOFU connects.
+
+#### Scenario: SCN-GWEXEC-011-1 — Signal-terminated and timed-out SSH commands fail closed with explicit error codes
+
+- **GIVEN** an SSH process completing with `exit_status=None` (`exit_signal="TERM"`) or exceeding `timeout` (`TimeoutError`)
+- **WHEN** `AsyncSshGatewayCliAdapter.execute()` processes the completion or timeout
+- **THEN** signal termination SHALL return `success=False`, non-zero `exit_code`, and `error_code="ssh_signal_terminated"`, and timeout SHALL return `success=False`, `error_code="ssh_timeout"`, and non-empty `stderr`/`error_message`
+
+#### Scenario: SCN-GWEXEC-011-2 — PeerAddressPolicy pins resolved SSH IP and fails closed without CPRID fallback
+
+- **GIVEN** an `AsyncSshGatewayCliAdapter(..., peer_address_policy=policy)` targeting a hostname or IP blocked by `policy` or unpinned when `require_pinned_hostnames=True`
+- **WHEN** `execute()` or `GatewayExecutionService.collect_gateway_commands(..., fallback=True)` connects
+- **THEN** allowed hostnames SHALL connect to the policy-pinned IP literal while verifying host keys against logical `(host, port)`, and blocked peers SHALL raise `PeerAddressBlockedError` before TCP connect without falling back to CPRID
+
+#### Scenario: SCN-GWEXEC-011-3 — Host/key-type injection guard, symlink/TOCTOU refusal, and loop-scoped per-host TOFU serialization
+
+- **GIVEN** a host or `key_type` containing whitespace/newlines/control/NUL bytes, a symlinked `known_hosts` under `StrictSshHostKeyVerifier`, an unwritable lock file, or concurrent in-process TOFU connections across same and distinct hosts
+- **WHEN** `RawSshTarget`, `host_key_verifiers`, or `AsyncSshGatewayCliAdapter._open_connection()` validate or persist keys
+- **THEN** unsafe host/`key_type` tokens SHALL raise `ValidationError`/`TrustStoreError`, `StrictSshHostKeyVerifier` symlink/FIFO targets and lock-file `OSError` SHALL raise `TrustStoreError`, reads/appends SHALL use `O_RDONLY | O_NOFOLLOW` + `os.fstat(fd)`, and concurrent unknown-host TOFU connects SHALL serialize per `(known_hosts_path, host, port)` on loop-scoped locks while distinct hosts overlap concurrently
+
+#### Scenario: SCN-GWEXEC-011-4 — Bounded SSH output cap and cancellation-safe pool close
+
+- **GIVEN** an `AsyncSshGatewayCliAdapter(..., max_output_bytes=N)` receiving output exceeding `N` bytes or `adapter.close()` cancelled mid-cleanup across pooled connections
+- **WHEN** `execute()` or `close()` runs
+- **THEN** oversized output SHALL be bounded fail-closed without unbounded memory growth, and `close()` SHALL finish closing every pooled connection before re-raising `CancelledError`
+
+### Requirement: Lifecycle, Coalescer Slot Reclamation, Unified Semaphores, and Fail-Closed CPRID/Bootstrap
+
+**ID**: REQ-GWEXEC-012\
+**Intent**: Ensure closed orchestrators, cancelled coalescer flights, callable transports, shared concurrency pools, CPRID/script task decoders, and offline bootstrap generation fail closed without leaks or race bypasses.\
+**Non-goals**: Altering `GatewayTransportPort` or `GatewayCliPort` method signatures (`REQ-GWEXEC-005`).
+
+`GatewayExecutionService` SHALL reject post-`close()` calls fail-closed, close transports before raising `CancelledError`, bound callables by `timeout`, and enforce shared SSH/CPRID semaphores. Multi-VS coalescing SHALL reclaim cancelled/failed slots without unretrieved-future warnings. CPRID/script decoding SHALL fail closed on empty `tasks`, missing `status`, or failed outer `task_status`, and `build_mgmt_cli_bootstrap_script()` SHALL raise `ValidationError` on errored statuses.
+
+#### Scenario: SCN-GWEXEC-012-1 — Closed GatewayExecutionService, cancellation-safe close, callable timeout, and unified semaphores
+
+- **GIVEN** a `GatewayExecutionService` after `await svc.close()`, a cancellation during `close()`, a `GatewayCliCallable` hanging past `timeout`, or concurrent calls passing differing `ssh_concurrency`/`cprid_concurrency` values
+- **WHEN** methods execute or `close()` is invoked
+- **THEN** post-`close()` executions SHALL fail closed, `close()` SHALL finish closing all transports before propagating `CancelledError`, `CliPortGatewayTransport` SHALL enforce `timeout` on callables, and per-call concurrency overrides SHALL never exceed the service's shared SSH or per-management CPRID semaphore ceiling
+
+#### Scenario: SCN-GWEXEC-012-2 — VsxNodeCoalescer handles cancelled futures and reclaims failed SSH/CPRID slots cleanly
+
+- **GIVEN** a `VsxNodeCoalescer` flight where the leader is cancelled or fails with 0 or N followers
+- **WHEN** another caller subsequently targets the same SSH or domain CPRID key
+- **THEN** checking existing futures SHALL NOT raise `CancelledError` on `.exception()`, failed/cancelled slots SHALL be reclaimed cleanly across both `run_ssh_flight` and `run_domain_cprid_flight`, and no `"Future exception was never retrieved"` warning SHALL be emitted
+
+#### Scenario: SCN-GWEXEC-012-3 — CPRID and ScriptRepositoryService task decoders fail closed on empty or contradictory statuses
+
+- **GIVEN** a `run-script` response with `{"tasks": []}`, a task entry lacking `"status"`, or an outer `task["status"] == "failed"` paired with `detail["statusCode"] == "succeeded"`
+- **WHEN** `decode_cprid_task_output()` or `_decode_run_script_tasks()` decodes the response
+- **THEN** decoding SHALL return `success=False` (`cprid_empty_payload` / `task_failed`) and never allow an inner `"succeeded"` detail to override a failed outer `task_status`
+
+#### Scenario: SCN-GWEXEC-012-4 — Offline mgmt_cli bootstrap fails closed on errored RepositoryScriptStatus
+
+- **GIVEN** a `RepositoryScriptStatus` sequence containing `exists=False` with `error_code="repository_script_permission_denied"` or `"repository_script_unsupported"`
+- **WHEN** `build_mgmt_cli_bootstrap_script()` evaluates the statuses
+- **THEN** it SHALL raise `ValidationError` instead of skipping the errored domain or emitting `"# All target domains already match."`
+
+### Requirement: Strict Numeric/String Input Validation and Unconditional Secret/SID Hygiene
+
+**ID**: REQ-GWEXEC-013\
+**Intent**: Block `bool`-to-`int` coercion, `NaN`/`inf`, non-positive limits, NUL bytes, port-blind target deduplication, and silent SID/SSH credential leaks even when `known_sids` is empty.\
+**Non-goals**: Rejecting outer whitespace in `SCN-GWEXEC-009-3` or altering `AsyncSshGatewayCliAdapter._password` / `_passphrase` test attributes.
+
+Numeric, boolean, and string inputs across gateway execution, `ScriptRepositoryService`, and `AsyncSshGatewayCliAdapter` SHALL reject `bool`, `NaN`/`inf`, non-positive bounds/ports, and NUL bytes with `ValidationError` (preserving `SCN-GWEXEC-009-3`), keep `ssh_port` in `RawSshTarget` dedupe, apply regex `redact_sid()` even when `known_sids` is empty, collect SSH secrets, scrub `vs_name`/`sgm_id`/`args`/exceptions, and mask secrets in `AsyncSshGatewayCliAdapter` `repr`/`str`.
+
+#### Scenario: SCN-GWEXEC-013-1 — Bool coercion, invalid bounds, NUL bytes, and port-distinct RawSshTarget deduplication
+
+- **GIVEN** `bool` (`True`/`False`), `<= 0`, `NaN`/`inf`, or NUL byte inputs to `RawSshTarget`, `GatewayCommand`, `GatewayCommandBundle`, `validate_vs_token`, `compile_adhoc_vs_wrapped_script`, `compile_gateway_command_bundle`, `GatewayExecutionService`, `ScriptRepositoryService`, `AsyncSshGatewayCliAdapter`, or two `RawSshTarget` entries sharing a host with different ports
+- **WHEN** validation or target resolution executes
+- **THEN** invalid inputs SHALL raise `ValidationError` while `SCN-GWEXEC-009-3` trimmed strings remain valid, and distinct `(host, port)` `RawSshTarget` entries SHALL NOT collapse into one target
+
+#### Scenario: SCN-GWEXEC-013-2 — Unconditional regex SID redaction, adapter secret collection, and safe repr/str
+
+- **GIVEN** regex-patterned SIDs when `known_sids` is `None`/empty, SSH secrets on an `AsyncSshGatewayCliAdapter` instance, sensitive tokens in `vs_name`/`sgm_id`/`RepositoryScriptExecutionOutcome.args`/`TaskGroup` errors, or `repr(adapter)` / `str(adapter)`
+- **WHEN** scrubbers, orchestrator error propagation, or `test_secret_canary.py` run
+- **THEN** regex `redact_sid()` SHALL redact patterned SIDs unconditionally, `_collect_known_secrets()` SHALL include adapter secrets, `vs_name`/`sgm_id`/`args`/`TaskGroup` exceptions SHALL be scrubbed, and `AsyncSshGatewayCliAdapter` SHALL pass `test_secret_canary.py` leak checks
+
+### Requirement: Modular Decomposition Under 700 LOC and v2 Class Contracts with Property Oracles
+
+**ID**: REQ-GWEXEC-014\
+**Intent**: Keep all `gateway_exec`, `scripts`, and `adapters/ssh` modules maintainable under 700 LOC without breaking `MMP_v2`/`FPCR_v2` imports, and enforce architectural boundaries and invariants via v2 contracts and Hypothesis oracles.\
+**Non-goals**: Breaking top-level `arodonata` exports or PyInstaller paths `arodonata.adapters.ssh` and `arodonata.core.services.gateway_exec`.
+
+The gateway-execution, script-repository, and SSH adapter packages SHALL remain modular at `<= 700` LOC per file while preserving all public `arodonata` exports, `arodonata.adapters.ssh` and `arodonata.core.services.gateway_exec` package paths, `@traced` span metadata, and logger names. `GatewayExecutionService`, `ScriptRepositoryService`, and `AsyncSshGatewayCliAdapter` SHALL enforce v2 class contracts backed by `ADR-010`, external assumptions, and Hypothesis property invariants.
+
+#### Scenario: SCN-GWEXEC-014-1 — Module decomposition stays <= 700 LOC with full MMP_v2 and FPCR_v2 import compatibility
+
+- **GIVEN** decomposed modules under `arodonata.core.services.gateway_exec`, `arodonata.core.services.scripts`, and `arodonata.adapters.ssh`
+- **WHEN** `test_wave5_domain_engines.py` checks LOC ceilings and downstream imports (`arodonata.*`, `arodonata.adapters.ssh.*`, `arodonata.core.services.gateway_exec.*`)
+- **THEN** every module SHALL be `<= 700` LOC and all public/test re-exports, `@traced` metadata, and logger names SHALL remain identical
+
+#### Scenario: SCN-GWEXEC-014-2 — v2 class contracts and Hypothesis property oracles validate boundaries and invariants
+
+- **GIVEN** `GatewayExecutionService.yaml`, `ScriptRepositoryService.yaml`, `AsyncSshGatewayCliAdapter.yaml`, `docs/adr/ADR-010-gateway-exec-hardening-and-ssh-contracts.md`, and property suites in `tests/property/`
+- **WHEN** `scripts/check_contracts.py`, `scripts/check_external_assumptions.py`, `scripts/check_spec_traceability.py`, and `pytest` execute
+- **THEN** all `INV-GWEXEC-*`, `INV-SCRIPT-*`, and `INV-SSH-*` invariants SHALL be verified by property/unit tests and all contract, ADR, assumption, and traceability gates SHALL pass
 
 
 ---
@@ -8912,6 +9049,21 @@ Every session and routing decision SHALL treat a domain as exactly one of: syste
 - **WHEN** sessions are opened for `"Global"`, `"System Data"`, and a regular customer domain
 - **THEN** `login` SHALL carry `"domain": "Global"` routed to the server reported by `show-global-domain`, no `domain` for the system context, and the customer domain name respectively
 
+### Requirement: Defensive Explicit Server IP and Normalized IP-Literal Checks in Target Resolution
+
+**ID**: REQ-SESS-027\
+**Intent**: Ensure empty explicit server overrides fail immediately with `ValidationError` before inventory refreshes and normalized IPv4/IPv6 endpoint literals never trigger unnecessary DNS lookups.\
+**Non-goals**: Redesigning `target_resolver.py` architecture or altering `PinnedTarget` fields (`REQ-SESS-024`, `REQ-TRANS-016`).
+
+`validate_explicit_server_ip()` in `arodonata.adapters.checkpoint.target_resolver` SHALL reject blank or whitespace-only `explicit_server_ip` with `ValidationError` before invoking `collect_hosts_fn` or `refresh_domain_fn`, and SHALL recognize `endpoint.host` as an IP literal using `_is_ip_literal(endpoint.host) or is_normalized_ip_literal(endpoint.host)` so bracketed, scoped, or IPv4-mapped IP literals bypass DNS resolution.
+
+#### Scenario: SCN-SESS-027-1 — Blank explicit_server_ip fails fast and normalized IP literals skip DNS resolution
+
+- **GIVEN** a call to `validate_explicit_server_ip()` with `explicit_server_ip="   "` or with `endpoint.host` formatted as a normalized IPv6/IPv4-mapped literal (such as `"[::ffff:10.0.0.1]"` or `"fe80::1%eth0"`)
+- **WHEN** `validate_explicit_server_ip()` validates inputs and resolves endpoint addresses
+- **THEN** blank `explicit_server_ip` SHALL raise `ValidationError` before `collect_hosts_fn` or `refresh_domain_fn` is called
+- **AND** normalized IP literals on `endpoint.host` SHALL be treated as IP literals without invoking `_resolve_hostname_ips()`
+
 
 ---
 
@@ -9745,6 +9897,40 @@ Adopt strict interval algebra, backward-compatible closed enums, extraction-stag
 
 ---
 
+### `ADR-010-gateway-exec-hardening-and-ssh-contracts.md`
+
+# ADR-010: Gateway Execution Hardening, Safe SSH Retry/TOFU Boundaries, and v2 Contracts
+
+**Status:** Accepted · **Date:** 2026-12-14 · **Related:** REQ-GWEXEC-007, REQ-GWEXEC-010, REQ-GWEXEC-011, REQ-GWEXEC-012, REQ-GWEXEC-013, REQ-GWEXEC-014, REQ-SESS-027, EA-016, EA-P1, EA-028, EA-029, EA-030, EA-031, ADR-005
+
+## Context
+
+Auditing `src/arodonata/core/services/gateway_exec/`, `src/arodonata/adapters/ssh/asyncssh_adapter.py`, `src/arodonata/core/services/scripts/`, `src/arodonata/core/models/gateway_exec.py`, and `src/arodonata/adapters/checkpoint/target_resolver.py` alongside live lab observations (`10.192.11.74`, `.76`, `.78` on `2026-12-14`) uncovered multiple correctness, security, concurrency, and size-ceiling issues: non-scalable `all_sgms` fallback redirecting stdin from `/dev/null` on the `bash` pipe consumer; missing newline separators before command end markers; colliding `vsid=0` error markers for unresolvable VS names and duplicate VS overwriting; permissive `_GEXEC_LINE_RE`, partial-SGM `gexec_errors` suppression, and silent SGM drops in `slice_sgms_for_vs()`; `N²` cluster fan-out risk from global wrappers inside `all_sgms`; `AsyncSshGatewayCliAdapter` treating `exit_status is None` as `exit_code=0`, lacking `PeerAddressPolicy` SSRF pinning and `max_output_bytes`, permitting `known_hosts` newline injection and `StrictSshHostKeyVerifier` symlink traversal via `.is_file()`, blindly retrying non-idempotent ad-hoc scripts on mid-stream disconnect, and polling `fcntl.flock` on the event loop; `VsxNodeCoalescer` calling `.exception()` on cancelled futures; `GatewayExecutionService` lacking real `_closed` enforcement and unified semaphore ceilings; CPRID/scripts decoding treating `{"tasks": []}`, missing `task["status"]`, and failing outer `task_status` with `"statusCode": "succeeded"` as success; `build_mgmt_cli_bootstrap_script` emitting `"# All target domains already match."` when errored statuses are skipped; `bool` coercion and empty-`known_sids` redaction gaps; and modules exceeding 700 LOC (`orchestrator.py` at 1,206 LOC, `asyncssh_adapter.py` at 743 LOC).
+
+## Decision
+
+Adopt a unified hardening, boundary-isolation, and contract-v2 architecture preserving 100% downstream compatibility for `MMP_v2` and `FPCR_v2`:
+
+- **Deterministic Static Framing, Sentinel Separation, and Static `N²` Misuse Guard:** Prefix command end markers with `\n` (`printf '\n%s\n'`) using static markers so `compile_gateway_command_bundle()` stays byte-deterministic (`REQ-GWEXEC-001`) and compatible with pre-provisioned Script Repository entries. Emit `vsid=-1` (`unresolved:<name>`) for unresolvable VS names so they never collide with `VS0` (using `"unresolved:<name>"` string keys in `SgmExecutionResult.vs_results`; verified no callers cast `vs_results` keys to `int`), preserve accumulated errors/stdout across duplicate `vs_key` slices, enforce strict `_GEXEC_LINE_RE` (`^\[\d+_\d+\]` or explicit `global`/`local`), preserve `gexec_errors` even when partial SGMs output lines, fail closed on failed/missing SGMs in `slice_sgms_for_vs()` (bypassing VS slicing for `global`-only bundles), and lock `global -> local -> all_sgms` section ordering while rejecting statically detectable global wrapper invocations (`g_cppcap`, `g_fw`, `g_tcpdump`, `g_all`, `gexec`, `gclish` at command position or inside `bash -c` / `sh -c` / `eval` / `$(...)` / backticks / `xargs`) inside `all_sgms` / `gexec` with `ValidationError`.
+- **Scoped SSH Retry (`allow_stale_retry`), SSRF Pinning, and Sync-KEX / Loop-Scoped TOFU Serialization:** Add optional `peer_address_policy: PeerAddressPolicy | None = None` to `AsyncSshGatewayCliAdapter` (pre-connect DNS/IP pinning raising `PeerAddressBlockedError` without CPRID fallback, binding logical `(host, port)` into `_VerifyingSshClient.validate_host_public_key`) and `allow_stale_retry: bool | None = None` strictly on `AsyncSshGatewayCliAdapter.execute()` (`None` enables mid-stream retry for declarative bundles `bundle is not None` and pre-exec `ChannelOpenError` for all calls, while `bundle is None` ad-hoc scripts – including `GatewayExecutionService.run_gateway_script()`, without changing frozen `GatewayTransportPort.execute` signatures – never re-execute after `conn.run` starts). Handle `exit_status is None` fail-closed (`ssh_signal_terminated`, normalizing `exit_signal[0]` with `SIG` prefix when needed), classify `TimeoutError` as `ssh_timeout`, enforce optional `max_output_bytes`, make `close()` cancellation-safe, keep `_password`/`_passphrase` attributes with safe `__repr__`/`__str__`, and enforce host/key-type character guards, `lstat`/non-symlink checks in `StrictSshHostKeyVerifier`, `O_RDONLY | O_NOFOLLOW` + `os.fstat(fd)`, and loop-scoped `WeakKeyDictionary` `asyncio.Lock` keyed by `(known_hosts_path, host, port)` (taken only when pre-check finds no entry for `(host, port)`) plus loop-scoped `_connect_locks` while keeping `SshHostKeyVerifier.verify()` synchronous for `asyncssh` KEX.
+- **Fail-Closed Orchestration, Unified Semaphores, Strict Validation, and Unconditional SID Scrubbing:** Enforce `_closed` state and unified shared SSH/CPRID semaphores (creating at most one per-call narrowing semaphore acquired first/outer before the shared ceiling second/inner) in `GatewayExecutionService`, timeout-bounded `GatewayCliCallable`, cancelled-future-safe `VsxNodeCoalescer` slot reclamation, fail-closed CPRID/script decoding (`{"tasks": []}`, missing `task["status"]`, outer `task_status`), fail-closed `ValidationError` in `build_mgmt_cli_bootstrap_script` for errored `RepositoryScriptStatus` (since `add-repository-script` vs. `set-repository-script` cannot be guessed without RO read access; callers needing blind offline provisioning pass explicit `Mapping[str, str]`), `bool`/bounds/`\x00` guards across models/services without mutating `SCN-GWEXEC-009-3` strings, unconditional regex `redact_sid()` when `known_sids` is empty, and `<= 700 LOC` decomposition (`orchestrator.py` + `_transports.py` + `_hydration.py`; `asyncssh_adapter.py` + `host_key_verifiers.py`; `scripts/service.py` + helper module) with full `MMP_v2`/`FPCR_v2` re-export parity.
+- **v2 Contracts (`GatewayExecutionService.yaml`, `ScriptRepositoryService.yaml`, `AsyncSshGatewayCliAdapter.yaml`):** Upgrade `GatewayExecutionService.yaml` to schema v2 and add v2 contracts for `ScriptRepositoryService` and `AsyncSshGatewayCliAdapter` backed by Hypothesis property suites and real `bash` execution of the non-`gexec` `all_sgms` branch.
+
+## Rejected Alternatives
+
+- **Random per-compilation framing nonces:** Breaks byte-for-byte determinism (`REQ-GWEXEC-001`) and invalidates pre-provisioned Script Repository checksums on every run.
+- **Deferring SSH host-key verification post-connect or holding OS `flock` across TCP+KEX:** Post-connect verification leaks passwords/keys before KEX verification completes; holding OS file locks across network I/O stalls concurrent SSH handshakes.
+- **Retrying arbitrary `bundle=None` scripts on mid-stream `BrokenPipeError`:** Risks double-executing mutating ad-hoc gateway scripts after remote execution has already started.
+- **Silently skipping errored domains in `build_mgmt_cli_bootstrap_script()` or adding an opt-in bypass for `N²` global wrappers:** Emitting `"# All target domains already match."` on permission/API errors masks broken deployments; permitting nested global wrappers inside `all_sgms` risks `N²` SGM overload on production Scalable Platforms.
+
+## Consequences
+
+- `SCN-GWEXEC-007-3` (`test_asyncssh_adapter.py`) and `SCN-GWEXEC-008-1` (`test_gateway_exec_models_and_compiler.py`) update to match scoped ad-hoc retry (`bundle=...` / `ChannelOpenError`) and `vsid=-1` unresolved sentinel markers, while `MMP_v2` and `FPCR_v2` public seams remain 100% compatible.
+- All modules under `gateway_exec/`, `scripts/`, and `adapters/ssh/` remain `<= 700 LOC` and are enforced by `test_wave5_domain_engines.py`, `scripts/check_contracts.py`, `scripts/check_external_assumptions.py`, and `scripts/check_spec_traceability.py`.
+
+
+---
+
 ## Part 6: Class Contracts (`openspec/contracts/`)
 
 
@@ -9795,6 +9981,63 @@ public_contracts:
     enforces: [INV-TRANS-004]
     fail_mode: best_effort
 assumptions: [EA-002, EA-T1, EA-T3]
+```
+
+---
+
+### `AsyncSshGatewayCliAdapter.yaml`
+
+```yaml
+component: AsyncSshGatewayCliAdapter
+symbol: arodonata.adapters.ssh.asyncssh_adapter.AsyncSshGatewayCliAdapter
+intent: Pooled, multiplexed SSH gateway CLI transport with PeerAddressPolicy SSRF pinning, symlink/TOCTOU-safe host-key verification, loop-scoped TOFU serialization, bounded output capture, and safe retry boundaries.
+adr: [ADR-005, ADR-010]
+boundaries:
+  forbidden_imports:
+    - aiohttp
+    - sqlalchemy
+    - sqlmodel
+    - arodonata.cpcrud
+    - arodonata.mcp
+    - arodonata.reports
+    - arodonata.client
+concurrency:
+  model: per-adapter loop-scoped connection pool (_PooledSshEntry) with per-(host, port, username) asyncio.Lock connect serialization and per-(known_hosts_path, host, port) asyncio.Lock TOFU serialization acquired only on known_hosts cache miss, backed by cross-process non-blocking fcntl.flock with locked re-read
+  cancel_cleanup: close() marks adapter closed and awaits shielded closure of every pooled SSH connection even across multiple CancelledError signals before re-raising first CancelledError
+lifecycle:
+  states: [ready, closed]
+  forbidden_transitions:
+    - closed -> ready              # closed adapter rejects all new execute/execute_command acquires fail-closed
+invariants:
+  - id: INV-SSH-001
+    statement: Pre-connect PeerAddressPolicy validates literal targets and DNS/pinned addresses fail-closed raising PeerAddressBlockedError without CPRID fallback while binding logical (host, port) in _VerifyingSshClient.validate_host_public_key.
+    check_kind: property
+  - id: INV-SSH-002
+    statement: Host tokens, key types, and Strict/KnownHosts/Tofu trust stores reject whitespace/newline/control/NUL injection, symlinks via lstat and O_NOFOLLOW + fstat(fd), unsafe directory/file permissions, and lock-open OSErrors with TrustStoreError.
+    check_kind: property
+  - id: INV-SSH-003
+    statement: Signal-terminated processes (exit_status is None) return success=False with ssh_signal_terminated and non-zero exit code; TimeoutError maps to ssh_timeout; max_output_bytes truncates boundedly fail-closed; post-dispatch stale retries happen only for declarative bundles or allow_stale_retry=True (never ad-hoc bundle=None unless pre-exec ChannelOpenError).
+    check_kind: property
+  - id: INV-SSH-004
+    statement: Safe __repr__/__str__ never expose _password/_passphrase while preserving credentials attributes for compatibility; close() closes all pooled connections deterministically across cancellation and rejects subsequent calls fail-closed.
+    check_kind: property
+public_contracts:
+  - method: execute
+    forbids: [retaining exit_code=0 when exit_status is None, blindly retrying ad-hoc post-dispatch BrokenPipeError, following known_hosts symlinks, leaking SSH password/passphrase in errors or repr]
+    guarantees: [PeerAddressPolicy IP pinning before connect, fail-closed TrustStoreError/ServerIdentityError propagation, ssh_signal_terminated/ssh_timeout classification, bounded stream capture]
+    enforces: [INV-SSH-001, INV-SSH-002, INV-SSH-003, INV-SSH-004]
+    fail_mode: raise
+  - method: execute_command
+    forbids: [bypassing execute() trust-store, SSRF, or validation checks]
+    guarantees: [GatewayCliPort compliance delegating cleanly to execute()]
+    enforces: [INV-SSH-001, INV-SSH-002, INV-SSH-003, INV-SSH-004]
+    fail_mode: raise
+  - method: close
+    forbids: [leaving open pooled sockets on CancelledError or partial close failure]
+    guarantees: [idempotent closed transition and complete pool drain before re-raising first CancelledError]
+    enforces: [INV-SSH-004]
+    fail_mode: best_effort
+assumptions: [EA-016, EA-031]
 ```
 
 ---
@@ -9967,8 +10210,8 @@ assumptions: [EA-009, EA-010, EA-025, EA-S5]
 ```yaml
 component: GatewayExecutionService
 symbol: arodonata.core.services.gateway_exec.orchestrator.GatewayExecutionService
-intent: Orchestrate read-only and ad-hoc command execution across Check Point gateways via SSH and CPRID ports.
-adr: []
+intent: Orchestrate read-only and ad-hoc command execution across Check Point gateways via SSH and CPRID ports with deterministic static framing, fail-closed parsing, split concurrency ceilings, and SID scrubbing.
+adr: [ADR-005, ADR-010]
 boundaries:
   forbidden_imports:
     - arodonata.adapters           # transport and CLI only via GatewayCliPort / GatewayTransportPort
@@ -9977,34 +10220,57 @@ boundaries:
     - asyncssh
     - aiohttp
     - sqlalchemy
+    - sqlmodel
+concurrency:
+  model: per-instance loop-scoped single-flight VsxNodeCoalescer (cross-domain SSH vs domain-scoped CPRID fallback) with shared SSH and per-management CPRID ceiling semaphores and optional per-call outer-first narrowing semaphores plus per-node asyncio.Lock serialization
+  cancel_cleanup: close() marks service closed before shielded cleanup of all transports/CLI handles and re-raises first CancelledError; failed or cancelled coalescer leader futures reclaim their slot without unretrieved-exception warnings
 lifecycle:
   states: [unconfigured, ready, closed]
   forbidden_transitions:
-    - closed -> ready              # close() releases owned transports deterministically
+    - closed -> ready              # close() releases owned transports deterministically and rejects subsequent calls fail-closed
 invariants:
   - id: INV-GWEXEC-001
-    statement: Invalid VS tokens and unsafe script names raise ValidationError before any transport call.
+    statement: Invalid VS tokens, static N^2 global wrappers inside all_sgms/gexec, bool/bounds/NUL parameters, and unsafe script names raise ValidationError before any transport call.
     check_kind: property
   - id: INV-GWEXEC-002
-    statement: VSX and VSNext node coalescing reclaims in-flight slots cleanly on error or cancellation.
-    check_kind: unit
+    statement: VSX and VSNext node coalescing handles cancelled/failed leader futures without crashing on .exception() or emitting unretrieved-exception warnings, and reclaims in-flight slots cleanly across SSH and CPRID flights.
+    check_kind: property
   - id: INV-GWEXEC-003
-    statement: Failed gexec or malformed bundle outputs fail closed rather than silently succeeding.
-    check_kind: unit
+    statement: Non-gexec bash pipe fallback, static trailing newline end-marker separation, unresolvable VS sentinel (-1 / unresolved:<name>), duplicate vs_key error preservation, strict _GEXEC_LINE_RE, partial-SGM gexec_errors, slice_sgms_for_vs() SGM failure preservation, and global -> local -> all_sgms section ordering fail closed without false success.
+    check_kind: property
   - id: INV-GWEXEC-004
-    statement: Known management SIDs are scrubbed from CLI results and formatted errors before returning.
+    statement: Known management SIDs, adapter passwords/passphrases, and regex SID patterns are scrubbed unconditionally across CLI results, TaskGroup exceptions, and NodeExecutionResult fields even when known_sids is empty.
+    check_kind: property
+  - id: INV-GWEXEC-005
+    statement: Closed GatewayExecutionService instances reject collect_gateway_commands, run_gateway_script, set_gateway_cli, and set_gateway_transport fail-closed; shared SSH/CPRID ceilings cannot be exceeded by larger per-call concurrency overrides.
     check_kind: property
 public_contracts:
   - method: collect_gateway_commands
-    forbids: [mutating gateway config on read-only collection, leaking raw SIDs in results]
-    fail_mode: typed_error
+    forbids: [mutating gateway config on read-only collection, leaking raw SIDs or SSH secrets, exceeding shared SSH/CPRID concurrency ceilings, slicing global-only bundles per VS, executing after close()]
+    guarantees: [byte-deterministic zero-arg compilation, global -> local -> all_sgms ordering, fail-closed gexec/bundle/SGM aggregation, scrubbed outcomes and exceptions]
+    enforces: [INV-GWEXEC-001, INV-GWEXEC-002, INV-GWEXEC-003, INV-GWEXEC-004, INV-GWEXEC-005]
+    fail_mode: raise
   - method: run_gateway_script
-    forbids: [writing ad-hoc scripts to ScriptRepositoryService, bypassing VS token validation]
-    fail_mode: typed_error
+    forbids: [writing ad-hoc scripts to ScriptRepositoryService, retrying post-dispatch stale SSH failures, parsing raw wrap_vs_context=False stdout as bundle output, executing after close()]
+    guarantees: [strict VS token and script validation, allow_stale_retry=False propagation where supported, full SgmExecutionResult + VsExecutionResult error surfacing when wrapped]
+    enforces: [INV-GWEXEC-001, INV-GWEXEC-004, INV-GWEXEC-005]
+    fail_mode: raise
+  - method: set_gateway_cli
+    forbids: [mutating default CLI adapter after close()]
+    guarantees: [fail-closed RuntimeError when service is closed]
+    enforces: [INV-GWEXEC-005]
+    fail_mode: raise
+  - method: set_gateway_transport
+    forbids: [registering or removing transports after close(), accepting blank transport names]
+    guarantees: [fail-closed RuntimeError when closed and ValidationError on blank names]
+    enforces: [INV-GWEXEC-001, INV-GWEXEC-005]
+    fail_mode: raise
   - method: close
     forbids: [swallowing CancelledError while closing owned transports]
+    guarantees: [transitions state to closed immediately and closes every registered transport and gateway_cli before re-raising first CancelledError]
+    enforces: [INV-GWEXEC-005]
     fail_mode: best_effort
-assumptions: [EA-016]
+assumptions: [EA-016, EA-P1, EA-028, EA-029, EA-030, EA-031]
 ```
 
 ---
@@ -10142,6 +10408,72 @@ public_contracts:
     forbids: [raising unhandled exceptions instead of recording per-domain failures in RefreshOutcome.failed_domains]
     fail_mode: typed_error
 assumptions: [EA-008, EA-R1]
+```
+
+---
+
+### `ScriptRepositoryService.yaml`
+
+```yaml
+component: ScriptRepositoryService
+symbol: arodonata.core.services.scripts.service.ScriptRepositoryService
+intent: Idempotent Check Point Script Repository CRUD, status classification, and fail-closed run-script execution with strict RO/RW WriteSession isolation and SID/args redaction.
+adr: [ADR-005, ADR-010]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # API transport only via ApiPort
+    - arodonata.cpcrud
+    - arodonata.mcp
+    - arodonata.reports
+    - asyncssh
+    - aiohttp
+    - sqlalchemy
+    - sqlmodel
+concurrency:
+  model: stateless async operations with isolated auto-published WriteSession for mutations and non-publishing dedicated or active-session routing for read-only and run-script calls
+  cancel_cleanup: auto-opened WriteSession discards/logs out cleanly on exception or cancellation and forwards domain cache invalidation hook
+invariants:
+  - id: INV-SCRIPT-001
+    statement: Read-only repository script queries (get_repository_script, list_repository_scripts, check_repository_script) never open mutating publish transactions, and run_repository_script omits empty args to preserve RO execution privileges.
+    check_kind: property
+  - id: INV-SCRIPT-002
+    statement: ensure_repository_script and delete_repository_script isolate writes inside active or dedicated WriteSessions without mutating shared overlays on permission/unsupported failures, and validate all script names, bodies, limits, and timeouts strictly rejecting bool/<=0/NaN/NUL.
+    check_kind: property
+  - id: INV-SCRIPT-003
+    statement: 'CPRID and repository run-script task decoders fail closed on empty {"tasks": []}, missing/blank task["status"], or failed outer task_status even when detail["statusCode"] == "succeeded", and scrub regex/explicit SIDs unconditionally across stdout, stderr, args, and errors.'
+    check_kind: property
+public_contracts:
+  - method: get_repository_script
+    forbids: [accepting blank or NUL script refs, publishing or discarding sessions]
+    guarantees: [typed RepositoryScript mapping with redacted diagnostics]
+    enforces: [INV-SCRIPT-001, INV-SCRIPT-002]
+    fail_mode: raise
+  - method: list_repository_scripts
+    forbids: [bool or <=0 pagination limits]
+    guarantees: [strict integer validation on limit and normalized RepositoryScript list]
+    enforces: [INV-SCRIPT-001, INV-SCRIPT-002]
+    fail_mode: raise
+  - method: check_repository_script
+    forbids: [treating permission denied or unsupported commands as absent without setting explicit error_code]
+    guarantees: [read-only existence and normalized script_body comparison with explicit error_code taxonomy]
+    enforces: [INV-SCRIPT-001, INV-SCRIPT-002]
+    fail_mode: raise
+  - method: ensure_repository_script
+    forbids: [publishing when script body and metadata already match, proceeding with NUL or blank script_body, ignoring permission/unsupported pre-check status]
+    guarantees: [idempotent no-op vs add/set mutation isolated inside WriteSession]
+    enforces: [INV-SCRIPT-002]
+    fail_mode: raise
+  - method: delete_repository_script
+    forbids: [accepting blank or NUL script refs]
+    guarantees: [WriteSession-isolated deletion returning boolean status]
+    enforces: [INV-SCRIPT-002]
+    fail_mode: raise
+  - method: run_repository_script
+    forbids: [coercing bool timeout/script_timeout, passing empty args in run-script payload, marking failed outer task_status or empty tasks as succeeded, leaking SIDs in outcome.args]
+    guarantees: [fail-closed task decoding, strict bounds validation, unconditional SID redaction across outcome fields]
+    enforces: [INV-SCRIPT-001, INV-SCRIPT-002, INV-SCRIPT-003]
+    fail_mode: raise
+assumptions: [EA-016, EA-030]
 ```
 
 ---
@@ -10657,4 +10989,38 @@ assumptions: [EA-016, EA-P1, EA-026, EA-027]
     none: true
     note: "Verified offline against Gaia CLI/gclish route parser fixtures and Hypothesis fuzzing; live Gaia IPv6 default-route capture on bare '::' or 'default dev <if>' is pending a dedicated IPv6-enabled live gateway probe."
   refs: [REQ-TOPO-039]
+
+- id: EA-028
+  statement: 'On Maestro, ElasticXL, and VSNext Scalable Platforms, gexec [-a] [-x <sec>] -c "echo <b64> | base64 -d | bash" prefixes per-blade stdout with [<chassis>_<sgm>] (e.g. [1_01], [2_01]) and may exit non-zero even after one or more SGMs emit partial lines; invoking global cluster wrappers (g_cppcap, g_fw, g_tcpdump, g_all, gexec, gclish) inside sgm_scope="all_sgms" triggers N-squared fan-out, whereas g_cppcap MUST run once on the SMO (sgm_scope="local"), lacks some newer cppcap flags (e.g. -l KERN -d out), duplicates -I lo packets 2–8x across DPDK/KERN, leaves 0-byte (< 24 byte) .pcap files on idle SGMs, and supports -s <sec> only on R82.10+ (use timeout -s INT <sec> cross-version).'
+  status: unverified
+  evidence:
+    none: true
+    note: "Manually observed on live ElasticXL/VSNext/VSX lab (10.192.11.74, 10.192.11.76, 10.192.11.78) on 2026-12-14; offline compiler/parser/property tests and b8 read-only smoke tests cover core gexec behavior pending an automated multi-SGM g_cppcap integration probe."
+  refs: [REQ-GWEXEC-010]
+
+- id: EA-029
+  statement: "On VSX and VSNext gateways, sshd runs on the parent SMO chassis (VS 0) rather than individual Virtual Gateway IPs, vsenv <vsid> does not propagate across remote SGMs, every active SGM in an ElasticXL/Maestro security group hosts every configured Virtual System, and L2 Virtual Switches can carry any VSID (not only VSID 500, e.g. VSID 1 vsw207 on VSX) so Virtual Switches must always be filtered by 'Type: Virtual Switch' (vsx stat -l) / AssetRole.VIRTUAL_SWITCH."
+  status: unverified
+  evidence:
+    none: true
+    note: "Manually observed on live VSX/ElasticXL/VSNext lab (10.192.11.74 VSID 1 vsw207, 10.192.11.76, 10.192.11.78) on 2026-12-14; offline compiler, resolver, and property tests enforce Type: Virtual Switch and AssetRole.VIRTUAL_SWITCH filtering pending an automated VSX/VSNext integration probe."
+  refs: [REQ-GWEXEC-004, REQ-GWEXEC-010]
+
+- id: EA-030
+  statement: 'Check Point Management API run-script and R82+ show-repository-script encode task outputs and script bodies in Base64 (responseMessage / script-body), permit read-only execution of pre-provisioned zero-argument repository scripts only when "args" is omitted (never args=""), and expose both outer tasks[].status and per-detail task-details[].statusCode, both of which must succeed for a valid execution.'
+  status: live-verified
+  evidence:
+    live: tests/integration/b3/test_repository_scripts_live.py::test_repository_script_lifecycle_and_revert_to_baseline
+    note: "Verified in live B3 repository-script lifecycle and B8 read-only repository-script tests (tests/integration/b8/test_gateway_exec_readonly.py::test_preprovisioned_repository_script_readonly)."
+  refs: [REQ-GWEXEC-006, REQ-GWEXEC-012]
+
+- id: EA-031
+  statement: Standard Gaia OS (R81.x / R82+) runs non-interactive scripts via /bin/bash -s over stdin (so redirecting </dev/null on the bash consumer of a pipe truncates piped stdin to 0 bytes), and asyncssh sets SSHCompletedProcess.exit_status = None (populating exit_signal) when a remote process terminates via signal or abrupt channel drop.
+  status: docs-verified
+  evidence:
+    docs:
+      - https://asyncssh.readthedocs.io/en/latest/api.html#asyncssh.SSHCompletedProcess
+      - https://www.gnu.org/software/bash/manual/html_node/Redirections.html
+    note: "Official AsyncSSH SSHCompletedProcess documentation specifies exit_status=None on signal termination (exit_signal set), GNU Bash redirection semantics confirm stdin pipe override by </dev/null, and live Gaia /bin/bash -s execution is exercised in tests/integration/b8/test_gateway_exec_readonly.py::test_gateway_command_bundle_over_ssh."
+  refs: [REQ-GWEXEC-010, REQ-GWEXEC-011]
 ```

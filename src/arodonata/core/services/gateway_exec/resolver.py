@@ -51,7 +51,7 @@ def _extract_raw_vsid(asset: Asset) -> int | None:
     """Extract an integer VSID from `asset.raw_data` or trailing/delimited `VS_<n>` name token."""
     for key in ("vsid", "vs-id", "vs_id", "virtual-system-id"):
         raw_vsid = asset.raw_data.get(key)
-        if raw_vsid is not None and raw_vsid != "":
+        if raw_vsid is not None and raw_vsid != "" and not isinstance(raw_vsid, bool):
             try:
                 return int(raw_vsid)
             except (TypeError, ValueError):
@@ -415,7 +415,7 @@ def resolve_execution_targets(
 ) -> list[GatewayCliTarget]:
     """Resolve Check Point inventory assets and explicit raw SSH hosts into deduplicated `GatewayCliTarget` items."""
     resolved: list[GatewayCliTarget] = []
-    seen_keys: set[tuple[str, str, str, str, int | None, str | None]] = set()
+    seen_keys: set[tuple[str, str, str, str, int | None, str | None, int | None]] = set()
 
     def _append(target: GatewayCliTarget) -> None:
         key = (
@@ -425,6 +425,7 @@ def resolve_execution_targets(
             target.node_uid or target.node_name,
             target.vsid,
             target.vs_name,
+            target.ssh_port,
         )
         if key not in seen_keys:
             seen_keys.add(key)

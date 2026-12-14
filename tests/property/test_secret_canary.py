@@ -16,6 +16,7 @@ import pytest
 from pydantic import BaseModel, Field, SecretBytes, SecretStr
 
 import arodonata
+from arodonata.adapters.ssh.asyncssh_adapter import AsyncSshGatewayCliAdapter
 from arodonata.adapters.storage.tables import SIDCacheRecord
 from arodonata.core.config import ArodonataSettings, ServerEndpointConfig
 from arodonata.core.context import AuthContext, WriteSession
@@ -156,6 +157,12 @@ SECRET_CARRIERS: dict[type[Any], Callable[[str], object]] = {
         payload={"user": "admin", "password": c, "api-key": c},
         domain="Corp",
         sid=c,
+    ),
+    AsyncSshGatewayCliAdapter: lambda c: AsyncSshGatewayCliAdapter(
+        username="admin",
+        password=c,
+        passphrase=c,
+        connect_fn=lambda *a, **kw: None,  # type: ignore[arg-type, return-value]
     ),
 }
 

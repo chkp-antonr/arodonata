@@ -248,3 +248,61 @@ def test_mgmt_cli_bootstrap_and_cleanup_scripts_escape_and_validate() -> None:
         build_mgmt_cli_cleanup_script(bundle, ["Dom\rBad"])
     with pytest.raises(ValidationError):
         build_mgmt_cli_cleanup_script("", ["DomA"])
+
+
+@pytest.mark.spec("SCN-GWEXEC-012-4", "SCN-GWEXEC-013-1")
+def test_bootstrap_fails_closed_on_errored_status_and_resolver_port_dedupe() -> None:
+    """SCN-GWEXEC-012-4, SCN-GWEXEC-013-1: bootstrap rejects errored status; resolver rejects bool vsid and preserves port."""
+    from arodonata.core.models.assets import Asset
+    from arodonata.core.models.gateway_exec import GatewayCommand, RawSshTarget
+    from arodonata.core.services.gateway_exec.resolver import _extract_raw_vsid, resolve_execution_targets
+
+    bundle = GatewayCommandBundle(
+        name="pqc-audit-v1",
+        commands={"ver": GatewayCommand(command="show version all", shell="clish")},
+    )
+    with pytest.raises(ValidationError, match="permission_denied"):
+        build_mgmt_cli_bootstrap_script(
+            bundle,
+            [
+                RepositoryScriptStatus(
+                    mgmt_name="mds1",
+                    domain_name="DomA",
+                    script_ref="pqc-audit-v1",
+                    exists=False,
+                    error_code="repository_script_permission_denied",
+                    error="insufficient privileges",
+                )
+            ],
+        )
+    with pytest.raises(ValidationError, match="unsupported"):
+        build_mgmt_cli_bootstrap_script(
+            bundle,
+            [
+                RepositoryScriptStatus(
+                    mgmt_name="mds1",
+                    domain_name="DomA",
+                    script_ref="pqc-audit-v1",
+                    exists=False,
+                    error_code="repository_script_unsupported",
+                    error="R80.40 unsupported",
+                )
+            ],
+        )
+
+    asset_bool = Asset.from_cp_dict(
+        "mds1",
+        "DomA",
+        {"uid": "u-bool", "name": "gw-normal", "type": "simple-gateway", "virtual-system-id": True},
+    )
+    assert _extract_raw_vsid(asset_bool) is None
+
+    targets = resolve_execution_targets(
+        (),
+        (),
+        raw_targets=[
+            RawSshTarget(host="192.0.2.90", port=22),
+            RawSshTarget(host="192.0.2.90", port=2222),
+        ],
+    )
+    assert [(t.node_ipv4, t.ssh_port) for t in targets] == [("192.0.2.90", 22), ("192.0.2.90", 2222)]

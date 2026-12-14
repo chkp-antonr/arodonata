@@ -27,6 +27,15 @@ from arodonata.core.models.scripts import (
 )
 from arodonata.core.ports import ApiPort
 from arodonata.core.primitives import is_uuid
+from arodonata.core.services.scripts._validation import (
+    _metadata_matches,
+    build_script_extra_fields,
+    ensure_status_writable,
+    validate_optional_timeout,
+    validate_positive_int,
+    validate_script_body,
+    validate_script_ref,
+)
 from arodonata.core.services.scripts.errors import _classify_api_error, _map_script_session_errors
 from arodonata.core.services.scripts.execution import (
     _decode_run_script_tasks,
@@ -36,26 +45,6 @@ from arodonata.core.services.scripts.execution import (
 from arodonata.core.telemetry import span_attrs, traced
 
 _SCRIPT_TRACE_MODULE = "arodonata.core.services.script_service"
-
-
-def _metadata_matches(
-    existing: RepositoryScript,
-    *,
-    comments: str | None,
-    color: str | None,
-    tags: Sequence[str] | None,
-) -> bool:
-    """Return True if all explicitly supplied metadata fields match `existing`."""
-    if comments is not None and existing.comments != comments:
-        return False
-    if color is not None and existing.color.strip().lower() != color.strip().lower():
-        return False
-    if tags is not None:
-        expected_tags = sorted(str(t).strip() for t in tags if str(t).strip())
-        existing_tags = sorted(t.strip() for t in existing.tags if t.strip())
-        if existing_tags != expected_tags:
-            return False
-    return True
 
 
 class ScriptRepositoryService:
@@ -188,9 +177,7 @@ class ScriptRepositoryService:
         details_level: str = "full",
     ) -> RepositoryScript:
         """Fetch a single repository script by name or UID (`show-repository-script`)."""
-        ref = script_name_or_uid.strip()
-        if not ref:
-            raise ValidationError("script_name_or_uid must not be blank.")
+        ref = validate_script_ref(script_name_or_uid)
         dom_key = normalize_domain_key(domain)
         span_attrs(mgmt_name=mgmt_name, domain=dom_key, script_ref=ref)
 
@@ -238,6 +225,7 @@ class ScriptRepositoryService:
         limit: int = 300,
     ) -> list[RepositoryScript]:
         """List repository scripts in `domain` (`show-repository-scripts`)."""
+        eff_limit = validate_positive_int(limit, label="list_repository_scripts.limit")
         dom_key = normalize_domain_key(domain)
         span_attrs(mgmt_name=mgmt_name, domain=dom_key, details_level=details_level)
 
@@ -256,7 +244,7 @@ class ScriptRepositoryService:
                 sid=eff_sid,
                 server_ip=eff_ip,
                 details_level=details_level,
-                limit=limit,
+                limit=eff_limit,
             )
         if not query_res.success:
             err_res = ApiCallResult(
@@ -290,9 +278,7 @@ class ScriptRepositoryService:
         or when the Management API does not support Script Repository commands (`error_code='repository_script_unsupported'`).
         Callers MUST inspect `error_code` before treating `exists=False` as absence of the script.
         """
-        ref = script_name_or_uid.strip()
-        if not ref:
-            raise ValidationError("script_name_or_uid must not be blank.")
+        ref = validate_script_ref(script_name_or_uid)
         dom_key = normalize_domain_key(domain)
         span_attrs(mgmt_name=mgmt_name, domain=dom_key, script_ref=ref)
 
@@ -376,11 +362,8 @@ class ScriptRepositoryService:
         tags: Sequence[str] | None = None,
     ) -> EnsureRepositoryScriptResult:
         """Idempotently ensure `script_name` exists with `script_body`, avoiding writes when already matching."""
-        clean_name = script_name.strip()
-        if not clean_name:
-            raise ValidationError("script_name must not be blank.")
-        if not script_body or not script_body.strip():
-            raise ValidationError("script_body must not be blank.")
+        clean_name = validate_script_ref(script_name, label="script_name")
+        validate_script_body(script_body)
         dom_key = normalize_domain_key(domain)
         span_attrs(mgmt_name=mgmt_name, domain=dom_key, script_name=clean_name)
 
@@ -390,22 +373,7 @@ class ScriptRepositoryService:
             domain=dom_key,
             expected_body=script_body,
         )
-        if status.error_code == "repository_script_permission_denied":
-            raise RepositoryScriptPermissionError(
-                mgmt_name,
-                dom_key,
-                clean_name,
-                operation="check",
-                message=status.error,
-            )
-        if status.error_code == "repository_script_unsupported":
-            raise RepositoryScriptUnsupportedError(
-                mgmt_name,
-                dom_key,
-                clean_name,
-                operation="ensure-repository-script",
-                message=status.error,
-            )
+        ensure_status_writable(status, mgmt_name=mgmt_name, dom_key=dom_key, script_name=clean_name)
         if (
             status.exists
             and status.matches_expected
@@ -420,13 +388,7 @@ class ScriptRepositoryService:
                 published=False,
             )
 
-        extra_fields: dict[str, Any] = {}
-        if comments is not None:
-            extra_fields["comments"] = comments
-        if color is not None:
-            extra_fields["color"] = color
-        if tags is not None:
-            extra_fields["tags"] = list(tags)
+        extra_fields = build_script_extra_fields(comments=comments, color=color, tags=tags)
 
         async def _apply_in_session(
             session_sids: list[str] | None,
@@ -552,9 +514,7 @@ class ScriptRepositoryService:
         domain: str | None = None,
     ) -> bool:
         """Delete a repository script from `domain` (`delete-repository-script`)."""
-        ref = script_name_or_uid.strip()
-        if not ref:
-            raise ValidationError("script_name_or_uid must not be blank.")
+        ref = validate_script_ref(script_name_or_uid)
         dom_key = normalize_domain_key(domain)
         span_attrs(mgmt_name=mgmt_name, domain=dom_key, script_ref=ref)
 
@@ -618,9 +578,13 @@ class ScriptRepositoryService:
         or VSX assumptions, running in a dedicated non-read-only session (without `publish` or `discard`)
         unless an explicit `sid` or matching active `WriteSession` is already bound.
         """
-        ref = script_name_or_uid.strip()
-        if not ref:
-            raise ValidationError("script_name_or_uid must not be blank.")
+        ref = validate_script_ref(script_name_or_uid)
+        eff_timeout = validate_optional_timeout(timeout, label="run_repository_script.timeout")
+        eff_script_timeout = (
+            validate_positive_int(script_timeout, label="run_repository_script.script_timeout")
+            if script_timeout is not None
+            else None
+        )
         if isinstance(targets, str):
             target_list = [targets.strip()] if targets.strip() else []
         else:
@@ -644,8 +608,8 @@ class ScriptRepositoryService:
             payload["args"] = args_str
         if comments is not None:
             payload["comments"] = comments
-        if script_timeout is not None:
-            payload["timeout"] = int(script_timeout)
+        if eff_script_timeout is not None:
+            payload["timeout"] = eff_script_timeout
 
         active_ws = None if sid is not None else get_write_session(mgmt_name=mgmt_name, domain_name=dom_key)
         res, known_sids = await _invoke_run_script_with_session(
@@ -654,7 +618,7 @@ class ScriptRepositoryService:
             dom_key=dom_key,
             ref=ref,
             payload=payload,
-            timeout=timeout,
+            timeout=eff_timeout,
             sid=sid,
             server_ip=server_ip,
             active_ws=active_ws,

@@ -100,6 +100,22 @@ def test_drill_transport_failure_rejects_contradictory_flags() -> None:
         TransportError("boom", phase="connect", request_sent=True)
 
 
+def test_drill_gateway_exec_n2_guard_and_ssh_host_injection_fail_closed() -> None:
+    """Barrier drill: nested N^2 global wrappers in all_sgms and SSH newline host injection fail closed."""
+    from arodonata import GatewayCommand, GatewayCommandBundle
+    from arodonata.adapters.ssh.host_key_verifiers import _validate_ssh_host_token
+    from arodonata.core.errors import TrustStoreError, ValidationError
+
+    with pytest.raises(ValidationError):
+        GatewayCommandBundle(
+            name="drill-n2",
+            sgm_scope="all_sgms",
+            commands={"cap": GatewayCommand(command="g_cppcap -i eth0")},
+        )
+    with pytest.raises(TrustStoreError):
+        _validate_ssh_host_token("192.0.2.1 ssh-ed25519 AAAA\n* ")
+
+
 def test_drill_peer_address_policy_blocks_ssrf_and_ipv4_mapped() -> None:
     """Barrier drill: PeerAddressPolicy blocks IPv4-mapped loopback and unpinned hostnames."""
     policy = PeerAddressPolicy(pinned_ips={"mds.corp": ["10.0.0.5"]}, require_pinned_hostnames=True)

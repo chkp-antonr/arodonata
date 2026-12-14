@@ -62,3 +62,46 @@ async def test_dual_stack_dns_pinning_preserves_getaddrinfo_order(monkeypatch: p
         refresh_domain_fn=_refresh,
     )
     assert (exp_target, exp_mds, exp_port) == ("203.0.113.5", "203.0.113.5", 443)
+
+
+@pytest.mark.spec("SCN-SESS-027-1")
+@pytest.mark.asyncio
+async def test_validate_explicit_server_ip_rejects_blank_and_handles_ipv6_literal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-SESS-027-1: Blank explicit_server_ip fails fast and IPv6 endpoint.host is treated as IP literal."""
+    from arodonata.core.errors import ValidationError
+
+    endpoint = ServerEndpointConfig(name="mds1", host="2001:db8::1", port=443)
+
+    async def _collect(_mgmt: str, _ep: str) -> tuple[set[str], list[DomainInfo]]:
+        return ({"2001:db8::1"}, [])
+
+    async def _refresh(_mgmt: str, _dom: str) -> DomainInfo | None:
+        return None
+
+    for bad_ip in ("", "   "):
+        with pytest.raises(ValidationError, match="explicit_server_ip"):
+            await target_resolver.validate_explicit_server_ip(
+                mgmt_name="mds1",
+                domain=None,
+                explicit_server_ip=bad_ip,
+                endpoint=endpoint,
+                collect_hosts_fn=_collect,
+                refresh_domain_fn=_refresh,
+            )
+
+    # IPv6 literal endpoint.host must not invoke DNS resolution
+    async def _no_dns(*_args: Any, **_kwargs: Any) -> list[str]:  # pragma: no cover
+        raise AssertionError("DNS resolution must not be called for IPv6 literal endpoint.host")
+
+    monkeypatch.setattr(target_resolver, "_resolve_hostname_ips", _no_dns)
+    resolved = await target_resolver.validate_explicit_server_ip(
+        mgmt_name="mds1",
+        domain=None,
+        explicit_server_ip="2001:db8::1",
+        endpoint=endpoint,
+        collect_hosts_fn=_collect,
+        refresh_domain_fn=_refresh,
+    )
+    assert resolved == ("2001:db8::1", "2001:db8::1", 443)
