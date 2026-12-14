@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
+from arodonata.core.domain_target import GlobalDomain, classify_domain_key
 from arodonata.core.errors import redact_sid
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
@@ -60,10 +61,12 @@ async def _lookup_error_action(
 
 def _is_inherited_global_entity(domain_name: str, existing: CPObject | CPService) -> bool:
     """Return `True` when `existing` is an inherited read-only Global entity viewed from a local domain."""
-    return bool(
-        domain_name
-        and domain_name != "Global"
-        and (existing.original_domain == "Global" or existing.domain_name == "Global")
+    if not domain_name or not domain_name.strip():
+        return False
+    if isinstance(classify_domain_key(domain_name, None), GlobalDomain):
+        return False
+    return isinstance(classify_domain_key(existing.original_domain or "", None), GlobalDomain) or isinstance(
+        classify_domain_key(existing.domain_name or "", None), GlobalDomain
     )
 
 

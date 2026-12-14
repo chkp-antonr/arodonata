@@ -35,6 +35,7 @@ Validated in CI by `uv run python scripts/check_contracts.py`.
 | [ADR-008](ADR-008-reports-hardening-and-contract-schema-v2.md) | Change Reports Hardening, Algebraic Types, `known_sids` Hygiene, and Contract Schema v2 | Accepted |
 | [ADR-009](ADR-009-topology-ipv6-invariants-and-interval-algebra.md) | Topology IPv6 Invariants, Interval Algebra, and `TopologyService` Contract | Accepted |
 | [ADR-010](ADR-010-gateway-exec-hardening-and-ssh-contracts.md) | Gateway Execution Hardening, Safe SSH Retry/TOFU Boundaries, and v2 Contracts | Accepted |
+| [ADR-011](ADR-011-cpcrud-write-session-hardening-and-contracts.md) | CPCRUD and WriteSession Hardening, Algebraic Lifecycle, and v2 Contracts | Accepted |
 
 ## Template (35–50 lines)
 

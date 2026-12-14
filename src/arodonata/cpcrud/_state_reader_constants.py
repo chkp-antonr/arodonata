@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal
 
-from arodonata.core.context import SYSTEM_DOMAIN_KEY
+from arodonata.core.domain_target import GlobalDomain, SystemData, classify_domain_key
 from arodonata.core.errors import ArodonataError, ServerIdentityError, ValidationError, redact_sid
 from arodonata.core.errors import is_not_found_error as is_not_found_error
 from arodonata.core.models.common import parse_cp_publish_timestamp, to_naive_utc, utc_now
@@ -320,9 +320,18 @@ def extract_range_bounds(spec: Mapping[str, Any]) -> tuple[str | None, str | Non
     return f4, l4, f6, l6
 
 
+def _is_global_domain_name(domain_name: str | None) -> bool:
+    """Return `True` when `domain_name` classifies as `GlobalDomain` (`ADR-003`)."""
+    if not domain_name or not domain_name.strip():
+        return False
+    return isinstance(classify_domain_key(domain_name, None), GlobalDomain)
+
+
 def _is_local_mdsm_domain(domain_name: str) -> bool:
     """Return `True` when `domain_name` identifies a local MDSM domain eligible for `Global` inheritance."""
-    return bool(domain_name) and domain_name not in ("Global", SYSTEM_DOMAIN_KEY)
+    if not domain_name or not domain_name.strip():
+        return False
+    return not isinstance(classify_domain_key(domain_name, None), (GlobalDomain, SystemData))
 
 
 async def fetch_domain_stamp(
@@ -408,7 +417,7 @@ def _apply_live_entity_overlay[T: (CPObject, CPService)](
 ) -> T | None:
     """Apply `Global` (when inherited) and local intra-plan overlays to a live-fetched entity."""
     eff: T | None = parsed
-    if _is_local_mdsm_domain(domain_name) and parsed.original_domain == "Global":
+    if _is_local_mdsm_domain(domain_name) and _is_global_domain_name(parsed.original_domain):
         eff = _apply_fetched_entity_overlay(entity_type, parsed, global_del_set, global_virt_map)
         if eff is None:
             return None
@@ -558,8 +567,8 @@ def _merge_entity_overlays_for_domain[T: (CPObject, CPService)](
         local_items = list(base_list)
         global_items = list(global_base_list)
     else:
-        local_items = [item for item in base_list if item.original_domain != "Global"]
-        global_items = [item for item in base_list if item.original_domain == "Global"]
+        local_items = [item for item in base_list if not _is_global_domain_name(item.original_domain)]
+        global_items = [item for item in base_list if _is_global_domain_name(item.original_domain)]
 
     if global_base_list is not None or g_del or g_virt:
         eff_global = _merge_entity_overlay(entity_type, global_items, g_del, g_virt)

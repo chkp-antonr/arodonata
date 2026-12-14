@@ -21,7 +21,6 @@ from arodonata.cpcrud._planner_helpers import (
     _build_add_group_payload,
     _build_add_object_payload,
     _build_add_service_payload,
-    _extract_add_url_list,
     _make_error_action,
     _normalize_verb,
 )
@@ -29,6 +28,8 @@ from arodonata.cpcrud._planner_object_matching import (
     _find_object_value_matches,
     _resolve_dual_or_single_value_conflict,
 )
+from arodonata.cpcrud._validation import extract_add_url_list as _extract_add_url_list
+from arodonata.cpcrud._validation import extract_strict_int
 from arodonata.cpcrud.models import ConflictPolicy, NamingPrefixes, Outcome, PlannedAction
 from arodonata.cpcrud.state_reader import HybridStateReader, StateLookupError
 
@@ -483,17 +484,14 @@ async def plan_service_step(
             port_matches = await reader.find_service_by_port(mgmt_name, domain_name, svc_type, port_str, proto_str)
             auto_name = prefixes.format_tcp(port_str) if svc_type == "service-tcp" else prefixes.format_udp(port_str)
         elif svc_type in ("service-icmp", "service-icmp6"):
-            icmp_t = spec.get("icmp_type") if "icmp_type" in spec else spec.get("icmp-type")
-            icmp_c = spec.get("icmp_code") if "icmp_code" in spec else spec.get("icmp-code")
-            if isinstance(icmp_t, int):
-                port_matches = await reader.find_icmp_service(
-                    mgmt_name, domain_name, svc_type, icmp_t, icmp_c if isinstance(icmp_c, int) else None
-                )
-                icmp_code_opt = icmp_c if isinstance(icmp_c, int) else None
+            icmp_t = extract_strict_int(spec, "icmp-type", "icmp_type", min_value=0, max_value=255)
+            icmp_c = extract_strict_int(spec, "icmp-code", "icmp_code", min_value=0, max_value=255)
+            if icmp_t is not None:
+                port_matches = await reader.find_icmp_service(mgmt_name, domain_name, svc_type, icmp_t, icmp_c)
                 auto_name = (
-                    prefixes.format_icmp6(icmp_t, icmp_code_opt)
+                    prefixes.format_icmp6(icmp_t, icmp_c)
                     if svc_type == "service-icmp6"
-                    else prefixes.format_icmp(icmp_t, icmp_code_opt)
+                    else prefixes.format_icmp(icmp_t, icmp_c)
                 )
 
         target_create_name = req_name

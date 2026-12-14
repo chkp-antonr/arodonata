@@ -55,11 +55,15 @@ from arodonata.core.context import (
 )
 from arodonata.core.context import (
     AuthContext,
+    PublishOutcomeKind,
     SessionOverlay,
     UserContext,
     WriteSession,
+    classify_publish_outcome,
     get_user_context,
     get_write_session,
+    is_self_discard_payload,
+    is_write_session_mutating_command,
     run_write_session_lifecycle,
     update_overlay_from_command,
 )
@@ -699,16 +703,36 @@ class AMgmtClient:
             is_readonly=is_readonly,
         )
 
+        target_ws = ctx.active_ws if (ctx.active_ws is not None and (sid is None or sid == ctx.active_ws.sid)) else None
+        tracked_mut = target_ws is not None and is_write_session_mutating_command(clean_cmd)
+        if tracked_mut and target_ws is not None:
+            target_ws.begin_mutation()
+
         is_system = _is_system_target(classify_domain_key(dom_key, None))
         try:
             res = await self._execute_with_readonly_retry(mgmt_name, dom_key, clean_cmd, payload, ctx, call_budget)
         except (ServerIdentityError, RateLimitTimeoutError):
+            if tracked_mut and target_ws is not None:
+                target_ws.finish_mutation(presend_failed=False)
+                tracked_mut = False
             raise
         except (ApiTimeoutError, TransportError) as exc:
-            # If a domain's cached active_ip became unreachable on connect for a read-only command,
-            # attempt failover resolution once (never retry post-send or mutating commands - C8)
+            if tracked_mut and target_ws is not None:
+                presend_only = isinstance(exc, TransportError) and not exc.request_sent
+                target_ws.finish_mutation(presend_failed=presend_only)
+                tracked_mut = False
+            if clean_cmd == "publish" and classify_publish_outcome(exc) in (
+                PublishOutcomeKind.INDETERMINATE,
+                PublishOutcomeKind.PARTIAL_FAILURE,
+            ):
+                eff_domain = domain or (ctx.active_ws.domain_name if ctx.active_ws is not None else None)
+                self.invalidate_domain(mgmt_name, eff_domain)
+            # If a domain's cached active_ip became unreachable on connect for a read-only cached-SID call,
+            # attempt failover resolution once (never retry post-send, active WriteSession, or dedicated SIDs - C8)
             can_retry_failover = (
                 is_readonly
+                and ctx.active_ws is None
+                and ctx.using_cached_sid
                 and isinstance(exc, TransportError)
                 and not exc.request_sent
                 and exc.phase == "connect"
@@ -731,6 +755,17 @@ class AMgmtClient:
                     raise
             else:
                 raise
+        except BaseException as exc:
+            if tracked_mut and target_ws is not None:
+                target_ws.finish_mutation(presend_failed=False)
+                tracked_mut = False
+            if clean_cmd == "publish" and classify_publish_outcome(exc) in (
+                PublishOutcomeKind.INDETERMINATE,
+                PublishOutcomeKind.PARTIAL_FAILURE,
+            ):
+                eff_domain = domain or (ctx.active_ws.domain_name if ctx.active_ws is not None else None)
+                self.invalidate_domain(mgmt_name, eff_domain)
+            raise
 
         # Handle session expiration on cached read-only session -> evict SID, re-login, and retry once
         is_self_show_session = clean_cmd.lower() == "show-session" and not (payload and payload.get("uid"))
@@ -749,9 +784,11 @@ class AMgmtClient:
                 call_budget,
             )
 
-        # Handle domain failover error code returned in HTTP response (read-only commands only - C8)
+        # Handle domain failover error code returned in HTTP response (read-only cached-SID calls only - C8)
         if (
             is_readonly
+            and ctx.active_ws is None
+            and ctx.using_cached_sid
             and not res.success
             and server_ip is None
             and not is_system
@@ -773,14 +810,38 @@ class AMgmtClient:
         if clean_cmd == "keepalive" and not res.success and ctx.using_cached_sid:
             await self._login_coordinator.evict_cached_sid(mgmt_name, dom_key, auth_identity=ctx.active_auth_identity)
 
-        res = await self._poll_task_if_needed(res, clean_cmd, wait_for_task, task_timeout, ctx)
+        try:
+            res = await self._poll_task_if_needed(res, clean_cmd, wait_for_task, task_timeout, ctx)
+        except BaseException as exc:
+            if tracked_mut and target_ws is not None:
+                target_ws.finish_mutation(presend_failed=False)
+                tracked_mut = False
+            if clean_cmd == "publish" and classify_publish_outcome(exc) in (
+                PublishOutcomeKind.INDETERMINATE,
+                PublishOutcomeKind.PARTIAL_FAILURE,
+            ):
+                eff_domain = domain or (ctx.active_ws.domain_name if ctx.active_ws is not None else None)
+                self.invalidate_domain(mgmt_name, eff_domain)
+            raise
 
-        # Update WriteSession overlay on mutation commands
-        if ctx.active_ws is not None and (sid is None or sid == ctx.active_ws.sid):
-            update_overlay_from_command(ctx.active_ws.overlay, clean_cmd, payload, res)
+        if tracked_mut and target_ws is not None:
+            target_ws.finish_mutation(presend_failed=False)
+            tracked_mut = False
 
-        # Invalidate domain freshness memo on successful publish
-        if clean_cmd == "publish" and res.success:
+        # Update WriteSession overlay and in-block checkpoints
+        if target_ws is not None:
+            update_overlay_from_command(target_ws.overlay, clean_cmd, payload, res)
+            if clean_cmd == "publish" and res.success:
+                target_ws.record_checkpoint_publish()
+            elif clean_cmd == "discard" and res.success and is_self_discard_payload(target_ws, payload):
+                target_ws.record_checkpoint_discard()
+
+        # Invalidate domain freshness memo on published or indeterminate publish outcome
+        if clean_cmd == "publish" and classify_publish_outcome(res) in (
+            PublishOutcomeKind.PUBLISHED,
+            PublishOutcomeKind.INDETERMINATE,
+            PublishOutcomeKind.PARTIAL_FAILURE,
+        ):
             eff_domain = domain or (ctx.active_ws.domain_name if ctx.active_ws is not None else None)
             self.invalidate_domain(mgmt_name, eff_domain)
 
@@ -863,6 +924,7 @@ class AMgmtClient:
         session_name: str | None = None,
         session_description: str | None = None,
         publish_on_exit: bool = True,
+        discard_on_exit: bool = True,
     ) -> AsyncIterator[WriteSession]:
         """Open a context-bound isolated `WriteSession` outside `sid_cache`.
 
@@ -911,6 +973,7 @@ class AMgmtClient:
             logout_fn=self.logout_sid,
             domain=domain,
             publish_on_exit=publish_on_exit,
+            discard_on_exit=discard_on_exit,
             on_domain_invalidated=self.invalidate_domain,
         ) as bound_ws:
             yield bound_ws

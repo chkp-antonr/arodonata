@@ -1,42 +1,89 @@
 component: CPCRUDService
 symbol: arodonata.cpcrud.service.CPCRUDService
 intent: Declarative validate, plan, apply, inverse, publish, and discard facade over Check Point Management objects and rules.
-adr: [ADR-002]
+adr: [ADR-001, ADR-002, ADR-005, ADR-011]
 boundaries:
   forbidden_imports:
-    - arodonata.adapters           # API calls only via ApiPort; cache reads via _PlannerCachePort
-    - arodonata.mcp
-    - sqlalchemy
+    - arodonata.adapters           # core/cpcrud must only see ApiPort / CachePort
     - aiohttp
+    - sqlalchemy
+    - sqlmodel
+concurrency:
+  model: per-Executor loop-scoped StagedRegistryGuard (asyncio.Lock + in_flight_keys + closed guard) serializing publish_staged_session, discard_staged_session, capacity eviction (>256 entries), and close() without dropping remote keep_session=True staged sessions
+  cancel_cleanup: Executor write sessions and adopted staged sessions execute discard/logout steps via run_cancel_resilient_cleanup, notifying notify_sid_logged_out even on cleanup failure and preserving remote staged sessions across CPCRUDService.close()
 lifecycle:
-  states: [idle, planned, staged, published, discarded]
+  states: [idle, planned, staged, published, discarded, publish_indeterminate, closed]
   forbidden_transitions:
-    - published -> discarded       # committed session cannot be reverted by discard
-    - discarded -> published       # discarded staged session cannot be published
+    - published -> discarded             # committed session cannot be reverted by discard
+    - discarded -> published             # discarded staged session cannot be published
+    - publish_indeterminate -> discarded # indeterminate post-send publish MUST invalidate cache without issuing discard
+    - closed -> planned                  # closed service rejects plan/validate/apply fail-closed
+    - closed -> staged                   # closed service rejects staged publish/discard fail-closed
 invariants:
   - id: INV-CPCRUD-001
-    statement: Plan/apply/publish/discard sequences preserve state-machine invariants without dangling staged state.
+    statement: Re-planning or applying an unchanged desired template produces only UNCHANGED or REUSE actions (idempotence).
     check_kind: property
   - id: INV-CPCRUD-002
-    statement: Write-session failure emits at most one discard warning and clears active session flags cleanly.
+    statement: Every executor apply run either publishes cleanly, stages with keep_session=True, discards cleanly, or classifies post-send indeterminate publish failure without discard-racing while mandating domain cache invalidation and excluding the indeterminate domain from retry_remaining replays.
     check_kind: property
   - id: INV-CPCRUD-003
-    statement: Staged publish/discard wrappers respect session ownership and detach cleanly on logout notification.
-    check_kind: unit
+    statement: Staged publish/discard operations serialize concurrent in-flight keys fail-closed, single-clean up on registration failure, respect session ownership and pre-takeover baselines, clear dead SIDs on logout notification, and close() detaches local SID references without discarding remote keep_session=True sessions.
+    check_kind: property
+  - id: INV-CPCRUD-004
+    statement: Invalid bool-as-int positions/ICMP/timeouts, non-bool policy/rule flags, blank or whitespace members, contradictory {add, remove} deltas, invalid retry_remaining/timeout, and blank/NUL identifiers fail closed with ValidationError or DiffSafetyError before dispatching API writes.
+    check_kind: property
+  - id: INV-CPCRUD-005
+    statement: StagedSessionInfo, ApplyReport, PlannedAction, DomainStamp, and executor/planner SID redaction never leak raw SIDs or canary secrets in repr, str, dumps, warnings, or exceptions.
+    check_kind: canary
 public_contracts:
+  - method: validate
+    forbids: [mutating management server state, invoking ApiPort]
+    guarantees: [rejects malformed templates and schema violations fail-closed]
+    enforces: [INV-CPCRUD-004]
+    fail_mode: raise
   - method: plan
-    forbids: [mutating Check Point Management state during planning]
+    forbids: [executing write commands on Check Point management API, reading outside CachePort/ApiPort read methods, running after close()]
+    guarantees: [captures DomainStamp per target domain before diffing, produces deterministic ordered Plan with no secret leaks]
+    enforces: [INV-CPCRUD-001, INV-CPCRUD-004]
     fail_mode: raise
   - method: apply
-    forbids: [silently ignoring failed write operations, publishing when auto_publish is False]
+    forbids: [silently auto-retaking foreign staged sessions without allow_foreign=True, running after close()]
+    guarantees: [executes Plan inside isolated per-domain WriteSessions, enforces stamp staleness checks unless force=True, honors ADR-001 on indeterminate publish and retry exclusions, returns single cumulative ApplyReport]
+    enforces: [INV-CPCRUD-001, INV-CPCRUD-002, INV-CPCRUD-003, INV-CPCRUD-004, INV-CPCRUD-005]
+    fail_mode: typed_error
+  - method: stream_apply
+    forbids: [yielding events after failing pre-flight retry_remaining validation, running after close()]
+    guarantees: [streams structured CPCRUDEvent lifecycle events, honors ADR-001 indeterminate publish invariants, records staged sessions on keep_session=True]
+    enforces: [INV-CPCRUD-002, INV-CPCRUD-003, INV-CPCRUD-004, INV-CPCRUD-005]
+    fail_mode: typed_error
+  - method: inverse
+    forbids: [mutating management server state, accepting bool rule positions]
+    guarantees: [builds rollback template preserving prior values and rejecting invalid inverse positions]
+    enforces: [INV-CPCRUD-004]
     fail_mode: raise
   - method: publish_staged_session
-    forbids: [publishing an unknown or already-discarded staged session]
-    fail_mode: raise
+    forbids: [publishing drifted domain without allow_stale=True, concurrent publish/discard on same session_uid, running after close()]
+    guarantees: [verifies session ownership and domain head baseline, logs out adopted SID via cancel-safe cleanup, invalidates cache on success or indeterminate outcome]
+    enforces: [INV-CPCRUD-002, INV-CPCRUD-003, INV-CPCRUD-004, INV-CPCRUD-005]
+    fail_mode: typed_error
+  - method: stream_publish_staged_session
+    forbids: [concurrent publish/discard on same session_uid, running after close()]
+    guarantees: [streams staged publish progress events and returns final outcome via per-call local result capture without cross-coroutine state races]
+    enforces: [INV-CPCRUD-002, INV-CPCRUD-003, INV-CPCRUD-004, INV-CPCRUD-005]
+    fail_mode: typed_error
   - method: discard_staged_session
-    forbids: [leaving a discarded session registered in staged state]
-    fail_mode: raise
+    forbids: [adopting another user session without allow_foreign=True, concurrent discard/publish on same session_uid, running after close()]
+    guarantees: [discards staged session cleanly, logs out SIDs under cancel-resilient cleanup, and clears tracked dead SIDs]
+    enforces: [INV-CPCRUD-003, INV-CPCRUD-004, INV-CPCRUD-005]
+    fail_mode: typed_error
   - method: notify_sid_logged_out
-    forbids: [retaining a logged-out SID as an active staged session]
+    forbids: [leaving revoked SID references active in _staged_sessions]
+    guarantees: [clears _sid on all matching StagedSessionInfo entries]
+    enforces: [INV-CPCRUD-003]
     fail_mode: best_effort
-assumptions: [EA-003, EA-006, EA-015, EA-018, EA-019]
+  - method: close
+    forbids: [discarding remote keep_session=True staged sessions on Check Point server]
+    guarantees: [idempotently marks service and Executor closed and clears local SID references]
+    enforces: [INV-CPCRUD-003]
+    fail_mode: best_effort
+assumptions: [EA-002, EA-003, EA-004, EA-005, EA-006, EA-015, EA-018, EA-019, EA-021, EA-032]

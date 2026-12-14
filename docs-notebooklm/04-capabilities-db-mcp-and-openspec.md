@@ -4915,6 +4915,125 @@ For any sequence of CPCRUD add, set, delete, publish, and discard steps with API
 - **THEN** exactly one `discard` call SHALL have been sent for that session
 - **AND** the run result SHALL contain a discard-failure warning free of session identifiers
 
+### Requirement: Closed CPCRUD Algebraic Enums and Domain-Target Classification
+
+**ID**: REQ-CPCRUD-033\
+**Intent**: Enforce closed algebraic enums and `ADR-003` domain classification while preserving `Literal` aliases.\
+**Non-goals**: Changing `ConflictPolicy` defaults or breaking `typing.get_args()`.
+
+`arodonata.cpcrud.models` SHALL define closed `StrEnum` types `NameConflictPolicyKind`, `IpConflictPolicyKind`, `OperationVerb`, and `PublishOutcomeKind` while keeping flat `Literal` aliases `NameConflictPolicy` and `IpConflictPolicy`. CPCRUD SHALL classify domains via `classify_domain_key()` and normalize staged `dom_label` and `head_check` domain keys.
+
+#### Scenario: SCN-CPCRUD-033-1 — Closed StrEnums preserve Literal aliases and typing.get_args
+
+- **GIVEN** callers importing `NameConflictPolicy`, `IpConflictPolicy`, `NameConflictPolicyKind`, `IpConflictPolicyKind`, `OperationVerb`, and `PublishOutcomeKind` from `arodonata.cpcrud.models`
+- **WHEN** `typing.get_args(NameConflictPolicy)` and `typing.get_args(IpConflictPolicy)` are inspected or `ConflictPolicy` accepts enum values
+- **THEN** `typing.get_args()` SHALL return `("update", "reuse", "error")` and `("reuse", "create_new", "error")`
+- **AND** `StrEnum` members SHALL serialize and compare equal to their canonical lowercase strings
+
+#### Scenario: SCN-CPCRUD-033-2 — Domain classification and staged head checks use normalized domain keys
+
+- **GIVEN** an MDSM domain target, an inherited `Global` entity, or a staged publish targeting `domain=None` (`System Data`) or a named domain
+- **WHEN** CPCRUD classifies local vs. `Global` scope or invokes `check_domain_head` during staged publishing
+- **THEN** scope checks SHALL delegate to `classify_domain_key()` (`ADR-003`) instead of raw `"Global"` or `SYSTEM_DOMAIN_KEY` comparisons
+- **AND** `head_check` SHALL receive normalized `(mgmt_name, dom_key)` and emit `f"{mgmt_name}:{dom_key}"` labels while matching legacy `domain_name=""` entries in `Plan.domain_stamps`
+
+### Requirement: Strict Fail-Closed CPCRUD Input, Position, Schema, and Diff Validation
+
+**ID**: REQ-CPCRUD-034\
+**Intent**: Reject `bool`-as-`int`, non-`bool` flags, invalid rule positions, invalid `Executor` args, blank `members`, and `{add, remove}` conflicts.\
+**Non-goals**: Altering valid schema-conforming CPCRUD templates or disjoint incremental deltas.
+
+CPCRUD SHALL fail closed with `ValidationError` or `DiffSafetyError` before executing API mutations on invalid integers (`bool`, out-of-range `icmp-type`/`icmp-code`/`session-timeout`/`retry_remaining`), non-finite/non-positive `timeout`, blank/NUL `mgmt_name`/`session_uid`, non-`bool` flags, invalid `resolve_rule_position()` inputs, blank `members`, or `{add, remove}` intersections.
+
+#### Scenario: SCN-CPCRUD-034-1 — Bool-as-int, numeric bounds, non-bool flags, and position validation fail closed
+
+- **GIVEN** a CPCRUD spec, inverse template, or rule position supplying `True`/`False` for integer fields, out-of-range `icmp-type`/`icmp-code` (`0..255`) or `session-timeout` (`< 0`), non-`bool` values such as `"false"` for boolean flags (`enabled`, `*_negate`, `is-sub-domain`, `urls-defined-as-regular-expression`, `ignore-warnings`, `set-if-exists`, `match-for-any`), or invalid positions (`0`, `-1`, `"²"`, `"custom-anchor"`, `["unexpected"]`, unknown dict keys, empty anchors)
+- **WHEN** `resolve_rule_position()`, `validate_template()`, `compute_object_diff()`, `compute_service_diff()`, `compute_rule_diff()`, `Planner.decide()`, or `build_inverse_template()` runs
+- **THEN** the engine SHALL raise `ValidationError` before issuing any API mutation
+- **AND** valid `"top"`, `"bottom"`, ASCII positive ints/strings (`>= 1`), and single-key `{top|bottom|above|below: non-blank str}` anchors SHALL succeed
+
+#### Scenario: SCN-CPCRUD-034-2 — Executor rejects invalid retry_remaining, timeout, mgmt_name, and session_uid
+
+- **GIVEN** calls to `apply()`, `stream_apply()`, `publish_staged_session()`, `stream_publish_staged_session()`, or `discard_staged_session()` with `retry_remaining=True`/`-1`/`1.5`, `timeout=True`/`0`/`-5`/`nan`/`inf`, or blank/NUL `mgmt_name` or `session_uid`
+- **WHEN** `CPCRUDService` or `Executor` validates arguments
+- **THEN** it SHALL raise `ValidationError` immediately without opening a session or calling `ApiPort`
+
+#### Scenario: SCN-CPCRUD-034-3 — Blank members and contradictory add/remove deltas fail closed
+
+- **GIVEN** a template or diff containing `members` with empty/whitespace-only items (including `add`/`remove`) or an incremental `{add: [X], remove: [X]}` overlap on `members` or a rule list cell
+- **WHEN** `validate_template()`, `compute_object_diff()`, or `compute_rule_diff()` evaluates the input
+- **THEN** `checkpoint_ops_schema.json` (`minLength: 1`, `pattern: "\\S"`) and `validate_template()` SHALL reject blank/whitespace `members`
+- **AND** diff computation SHALL raise `DiffSafetyError` when `{add, remove}` items overlap on the same normalized target
+
+### Requirement: Executor Staged Concurrency, ADR-001 Indeterminate Publish Safety, and Close Lifecycle
+
+**ID**: REQ-CPCRUD-035\
+**Intent**: Prevent double discard/logout, concurrent staged races, dead-SID retention, `ADR-001` publish-indeterminacy bugs, and missing `close()` cleanup.\
+**Non-goals**: Discarding remote `keep_session=True` staged sessions during local `CPCRUDService.close()`.
+
+`Executor` SHALL clean up failed staged registrations once, serialize staged publish/discard/eviction, notify SID logout on adopted cleanup, obey `ADR-001` on indeterminate `publish` (no discard race, invalidate cache, exclude whole domain from `retry_remaining`), avoid `assert self._last_*`, log redacted errors without suppressing `ServerIdentityError`, and provide idempotent `CPCRUDService.close()`.
+
+#### Scenario: SCN-CPCRUD-035-1 — Failed staged registration cleans up once and concurrent staged finalization serializes
+
+- **GIVEN** staged registration failure (missing `session_uid` or full registry) or concurrent `publish_staged_session()` / `discard_staged_session()` calls targeting the same `(mgmt_name, domain_key, session_uid)`
+- **WHEN** `apply(no_publish=True, keep_session=True)` or concurrent staged calls execute
+- **THEN** failed registration SHALL perform at most one `discard` and one `logout_sid` call, and capacity eviction SHALL skip `in_flight` keys while discarding/logging out evicted entries
+- **AND** concurrent finalization for the same staged key SHALL fail closed without double-publishing or corrupting `_staged_sessions`, while failed adopted calls SHALL clear dead SIDs via `notify_sid_logged_out()`
+
+#### Scenario: SCN-CPCRUD-035-2 — Indeterminate publish obeys ADR-001 and invalidates domain cache
+
+- **GIVEN** a `publish` call failing with `CancelledError`, `TransportError(request_sent=True)`, `ApiTimeoutError`, `TaskTimeoutError`, `TaskPollError`, `task_partially_succeeded`, `task_partial_failure_indeterminate`, `task_unknown`, `invalid_json_response`, or HTTP `502`/`503`/`504`
+- **WHEN** `Executor` finalizes the domain batch (with or without `retry_remaining > 0`) via the shared `classify_publish_outcome()` helper
+- **THEN** `Executor` SHALL NOT invoke `_shielded_discard`, SHALL call `invalidate_domain()` for the affected domain, and SHALL exclude the entire indeterminate `(mgmt_name, dom_key)` from subsequent `retry_remaining` passes
+- **AND** `apply()` and `publish_staged_session()` SHALL return the per-call result without relying on `assert self._last_*`
+
+#### Scenario: SCN-CPCRUD-035-3 — CPCRUDService.close() is idempotent and preserves remote staged sessions
+
+- **GIVEN** an `ArodonataClient` or `CPCRUDService` holding local `_staged_sessions` entries created with `keep_session=True`
+- **WHEN** `await client.close()` or `await client.cpcrud.close()` executes under the staged registry lock
+- **THEN** `CPCRUDService.close()` SHALL set `_closed = True` under lock before `_api.close()`, clear local SID tracking without issuing `discard` against intentionally kept remote staged sessions, prevent in-flight re-insertion, and be idempotent
+- **AND** subsequent `plan()`, `apply()`, `stream_apply()`, `publish_staged_session()`, `stream_publish_staged_session()`, and `discard_staged_session()` calls on the closed service SHALL fail closed
+
+### Requirement: Complete CPCRUD SID Redaction and Secret Canary Verification
+
+**ID**: REQ-CPCRUD-036\
+**Intent**: Prevent raw SIDs from leaking via `ApplyReport`, `PlannedAction`, executor errors, or secret-carrier models.\
+**Non-goals**: Altering non-secret diagnostic structure or changing `REDACTED_PLACEHOLDER`.
+
+`ApplyReport` and `PlannedAction` SHALL scrub SIDs in `warnings`, `message`, and `error`, and executor failures SHALL pass `known_sids` to `redact_sid()`. `StagedSessionInfo`, `ApplyReport`, `PlannedAction`, `DomainStamp`, and `WriteSession` SHALL pass Secret Canary checks (`INV-CPCRUD-005`).
+
+#### Scenario: SCN-CPCRUD-036-1 — Model post-init and executor errors scrub SIDs across known_sids
+
+- **GIVEN** an active or newly allocated SID embedded in `ApplyReport.warnings`, `PlannedAction.message`/`error`, or domain-head/session-open failure text
+- **WHEN** models are constructed or executor batch execution records the failure
+- **THEN** the resulting strings SHALL replace every SID with `REDACTED_PLACEHOLDER` and SHALL NOT contain the raw SID
+
+#### Scenario: SCN-CPCRUD-036-2 — Secret Canary verifies CPCRUD models and WriteSession
+
+- **GIVEN** canary secrets injected into `StagedSessionInfo`, `ApplyReport`, `PlannedAction`, `DomainStamp`, and `WriteSession`
+- **WHEN** `tests/property/test_secret_canary.py` inspects `repr()`, `str()`, logs, and tracebacks
+- **THEN** no canary string SHALL appear in any output and `(CPCRUDCompletedEvent, "report")` SHALL carry an accurate exemption rationale
+
+### Requirement: CPCRUDService v2 Contract, Wave-5 Module Bounds, and Property Invariants
+
+**ID**: REQ-CPCRUD-037\
+**Intent**: Upgrade `CPCRUDService` to contract schema v2, keep Wave-5 modules `<= 700` LOC, and enforce invariants via Hypothesis.\
+**Non-goals**: Breaking any `MMP_v2`, `FPCR_v2`, or `MMP` public signature or legacy `CPCRUDService` constructor attribute.
+
+`openspec/contracts/CPCRUDService.yaml` SHALL conform to schema v2 (`INV-CPCRUD-001..005` with `INV-CPCRUD-003` as `property` and `INV-CPCRUD-005` as `canary`). Wave-5 `cpcrud` modules SHALL stay `<= 700` LOC with unchanged `@traced` identities and re-exports, backed by Hypothesis property suites.
+
+#### Scenario: SCN-CPCRUD-037-1 — Contract v2, Wave-5 LOC, @traced, and downstream seams pass
+
+- **GIVEN** the updated `CPCRUDService.yaml` v2 contract and refactored `cpcrud` private helper modules (`_validation.py`, `_executor_lifecycle.py`)
+- **WHEN** `scripts/check_contracts.py`, `test_wave5_domain_engines.py`, and `test_architecture_boundaries.py` run
+- **THEN** every `cpcrud` Wave-5 module SHALL be `<= 700` LOC, all `@traced` qualnames/modules and public re-exports SHALL match identically, and all v2 contract invariants SHALL be covered by matching tests
+
+#### Scenario: SCN-CPCRUD-037-2 — Hypothesis suites verify CPCRUD state machine and fail-closed validation
+
+- **GIVEN** randomized staged-session sequences, publish/discard races, indeterminate publish faults, and invalid validation inputs
+- **WHEN** `tests/property/test_cpcrud_state_machine.py` and `tests/property/test_cpcrud_validation_invariants.py` execute
+- **THEN** `INV-CPCRUD-001` through `INV-CPCRUD-004` SHALL hold across all generated sequences with zero leaked locks, zero `ADR-001` retries, and zero API mutations on invalid inputs
+
 
 ---
 
@@ -9064,6 +9183,55 @@ Every session and routing decision SHALL treat a domain as exactly one of: syste
 - **THEN** blank `explicit_server_ip` SHALL raise `ValidationError` before `collect_hosts_fn` or `refresh_domain_fn` is called
 - **AND** normalized IP literals on `endpoint.host` SHALL be treated as IP literals without invoking `_resolve_hostname_ips()`
 
+### Requirement: WriteSession Algebraic Lifecycle, Dirty Lock-Leak Guard, Failover Pinning, and Cancel-Safe Cleanup
+
+**ID**: REQ-SESS-028\
+**Intent**: Prevent object lock leaks (`EA-003`), stale cache reads after indeterminate publish, IP-hopping, and dropped logouts.\
+**Non-goals**: Changing synchronous `ArodonataClient.write_session(...)` return type or discarding zero-write `publish_on_exit=False` blocks.
+
+`WriteSession` SHALL enforce `WriteSessionState(StrEnum)`, `is_closed`, `has_uncommitted_writes`, and idempotent `.published`/`.discarded` properties. Active `WriteSession` SHALL block non-cached failover IP-hopping, sync in-block `publish`/self-`discard` checkpoints, auto-discard dirty `publish_on_exit=False` exits unless `discard_on_exit=False`, invalidate cache without discard on indeterminate `publish`, run cancel-safe cleanup, and meet `WriteSession.yaml` v2.
+
+#### Scenario: SCN-SESS-028-1 — WriteSessionState transitions, idempotent flags, and in-block manual publish/self-discard checkpoints
+
+- **GIVEN** an active `WriteSession` whose caller runs `api_call("publish")`, self-`discard` (`uid` absent or matching `ws.session_uid` case-insensitively), or foreign/unknown-UID `discard {"uid": ...}`, or assigns `.published` / `.discarded` directly
+- **WHEN** the command completes or the block exits
+- **THEN** in-block manual `publish` and self-`discard` SHALL record a checkpoint keeping `ws.state == ACTIVE` (so subsequent calls in the same block remain bound to `ws`) while clearing `ws.overlay` and `has_uncommitted_writes`, and foreign/unknown-UID `discard` SHALL leave `ws` unchanged
+- **AND** clean exit without further writes SHALL finalize `PUBLISHED`/`DISCARDED` without duplicate API calls, `clear_sid()` SHALL transition `active -> closed` and set `is_closed = True`, `get_write_session()` SHALL return `None` when `state != ACTIVE` or `is_closed`, and forbidden transitions (`published <-> discarded`, `publish_indeterminate -> discarded`, `closed -> published|discarded`) SHALL raise `SessionStateError`
+
+#### Scenario: SCN-SESS-028-2 — Dirty publish_on_exit=False auto-discards by default and indeterminate publish invalidates cache
+
+- **GIVEN** a `write_session(..., publish_on_exit=False)` block with `discard_on_exit=True` vs. `discard_on_exit=False` that dispatches mutating writes vs. non-mutating commands (`show-*`, `verify-policy`, `install-policy`, `run-script`, `revert-to-revision`, `take-over-session`), or a `publish` failing with `CancelledError` / `TransportError(request_sent=True)` / `ApiTimeoutError` / `TaskTimeoutError` / `TaskPollError` / `task_partially_succeeded` / `task_partial_failure_indeterminate` / `task_unknown` / `invalid_json_response` / `502..504`
+- **WHEN** the `write_session()` block exits
+- **THEN** dirty `publish_on_exit=False` exits with `discard_on_exit=True` SHALL run shielded `discard` before `logout` (`EA-003`) while zero-write or `discard_on_exit=False` blocks SHALL exit without `discard`
+- **AND** indeterminate `publish` (via shared `classify_publish_outcome()`) SHALL transition `ws` to `publish_indeterminate`, skip `discard`, and invoke `on_domain_invalidated()`
+
+#### Scenario: SCN-SESS-028-3 — Non-cached sessions disable failover IP-hopping, _mutate_object gates discard, and nested cancellation completes logout
+
+- **GIVEN** an active `WriteSession` or explicit dedicated `sid` (`not ctx.using_cached_sid`) hitting a read-only connect/failover condition inside `AMgmtClient.api_call()`, a failing `ClientInventoryMixin._mutate_object()` discard, or a second `asyncio.CancelledError` arriving during `discard`
+- **WHEN** `api_call()`, `_mutate_object()`, or `run_write_session_lifecycle()` executes cleanup
+- **THEN** `AMgmtClient.api_call()` SHALL trigger failover only when `ctx.active_ws is None and ctx.using_cached_sid`, `_mutate_object()` SHALL set `ws.discarded = True` only on confirmed `discard_res.success`, and `logout_sid` SHALL still run deterministically before re-raising `CancelledError`
+
+### Requirement: SessionOverlay Partial-Update Merge and Synthetic Rename Fidelity
+
+**ID**: REQ-SESS-029\
+**Intent**: Ensure `SessionOverlay` preserves previously known object/service fields across partial `set-*` responses and eliminates duplicate synthetic `overlay:<type>:<old_name>` entries on rename.\
+**Non-goals**: Modeling server-side validation rules inside `SessionOverlay` or persisting overlay entries across `publish` / `discard`.
+
+`SessionOverlay` updates via `update_overlay_from_command()` SHALL merge partial `set-*` payloads/responses onto any existing overlay entry without erasing previously recorded attributes (such as `ipv4_address`) and SHALL remove stale synthetic `overlay:<type>:<old_name>` entries on rename (`new-name`) without leaving duplicates.
+
+#### Scenario: SCN-SESS-029-1 — Partial set-* preserves prior fields and rename removes stale synthetic key
+
+- **GIVEN** a `SessionOverlay` containing a newly added or updated object/service with `ipv4_address` (under a real or synthetic `overlay:<type>:<old_name>` UID)
+- **WHEN** a partial `set-*` updates only `comments` or renames the entity via `new-name` with a minimal API response
+- **THEN** the merged overlay entry SHALL retain `ipv4_address` alongside the updated fields
+- **AND** renaming SHALL delete the stale `overlay:<type>:<old_name>` entry so no duplicate entity appears in `apply_to_objects()` / `apply_to_services()`
+
+#### Scenario: SCN-SESS-029-2 — Stateful property oracle verifies SessionOverlay against reference model
+
+- **GIVEN** arbitrary sequences of `add`, partial `set`, `rename`, `delete`, and `clear` operations generated by a Hypothesis `RuleBasedStateMachine`
+- **WHEN** `tests/property/test_write_session_invariants.py` (`INV-WS-001..003`) runs against `SessionOverlay` and `WriteSession`
+- **THEN** `SessionOverlay` lookup and merge views SHALL match the reference model on every step with zero stale synthetic duplicates
+
 
 ---
 
@@ -9931,6 +10099,40 @@ Adopt a unified hardening, boundary-isolation, and contract-v2 architecture pres
 
 ---
 
+### `ADR-011-cpcrud-write-session-hardening-and-contracts.md`
+
+# ADR-011: CPCRUD and WriteSession Hardening, Algebraic Lifecycle, and v2 Contracts
+
+**Status:** Accepted · **Date:** 2026-12-14 · **Related:** REQ-CPCRUD-033, REQ-CPCRUD-034, REQ-CPCRUD-035, REQ-CPCRUD-036, REQ-CPCRUD-037, REQ-SESS-028, REQ-SESS-029, EA-002, EA-003, EA-004, EA-005, EA-006, EA-015, EA-018, EA-019, EA-021, EA-032, EA-033, ADR-001, ADR-002, ADR-003, ADR-005, ADR-008
+
+## Context
+
+Auditing `core/context.py`, `adapters/checkpoint/client.py`, `client/lifecycle.py`, `client/inventory.py`, and `src/arodonata/cpcrud/` uncovered concrete safety, concurrency, validation, and contract gaps: untyped `WriteSession` boolean flags with object-lock leaks on dirty `publish_on_exit=False` exits (`EA-003`), `SessionOverlay` partial-`set-*` field clobbering and synthetic rename duplicates, read-failover IP-hopping for non-cached/write SIDs, sequential `shielded_best_effort` cleanup vulnerable to repeated cancellation, `cleaned_up_ref.append(True)` causing double `discard`+`logout_sid`, unserialized `Executor._staged_sessions` and dead-SID retention after failed adopted calls, `ADR-001` violations where `CancelledError` or indeterminate `publish` outcomes race `_shielded_discard`, omit `invalidate_domain()`, or replay via `retry_remaining`, `assert self._last_*` fallbacks disappearing under `-O`, missing `CPCRUDService.close()`, permissive `bool`-as-`int` / `bool("false")` / `position_helper` / whitespace `members` / `{add: [X], remove: [X]}` handling, raw `"Global"` / `SYSTEM_DOMAIN_KEY` checks (`ADR-003`) and `dom_label` mismatches, incomplete Secret Canary / SID redaction coverage, and tight Wave-5 `<= 700 LOC` headroom.
+
+## Decision
+
+Adopt algebraic lifecycle state, fail-closed validation, serialized staged-session concurrency, `ADR-001`-compliant publish indeterminacy handling, and v2 contracts while keeping `MMP_v2`, `FPCR_v2`, and `MMP` public seams compatible:
+
+- **Closed `StrEnum`s and `WriteSession` state machine (`ADR-008` pattern):** Define `WriteSessionState(StrEnum)` (`active`, `published`, `discarded`, `publish_indeterminate`, `closed`), `PublishOutcomeKind(StrEnum)` (`published`, `discarded`, `failed`, `indeterminate`, `partial_failure`), and a single shared `classify_publish_outcome()` in `core/context.py` (re-exported in `cpcrud/models.py` alongside `NameConflictPolicyKind`, `IpConflictPolicyKind`, and `OperationVerb` with flat `Literal` aliases intact for `typing.get_args()`). Keep `ws.state == ACTIVE` across in-block manual `publish` / self-`discard` checkpoints (case-insensitive `uid`, treating unknown `ws.session_uid` as foreign), transitioning to terminal `PUBLISHED` / `DISCARDED` on exit when no new dirty writes occurred, and `active -> closed` on `clear_sid()` / logout alongside orthogonal `is_closed: bool`. Add keyword-only `discard_on_exit: bool = True` to `write_session(...)` so dirty `publish_on_exit=False` blocks auto-discard by default (`EA-003`) with explicit opt-out. Replace raw `"Global"` / `SYSTEM_DOMAIN_KEY` checks in `_state_reader_constants.py` and `_planner_diff.py` with `classify_domain_key` (`ADR-003`), and unify `dom_label = f"{mgmt_name}:{dom_key}"` and `head_check(mgmt_name, dom_key)` in `executor.py` (preserving legacy `domain_name=""` stamp lookup).
+- **Strict fail-closed validation (`cpcrud/_validation.py`, `<= 700 LOC`):** Reject `bool` as `int` and out-of-range values (`0..255` ICMP, `>= 0` `session-timeout`); make `resolve_rule_position` fail closed (`ValidationError` on `bool`, `<= 0`, non-ASCII digits, unknown strings/keys, empty anchors, or non-scalar/dict inputs); raise `ValidationError` on any non-`bool`, non-`None` flag (`enabled`, `*_negate`, `is-sub-domain`, `urls-defined-as-regular-expression`, `ignore-warnings`, `set-if-exists`, `match-for-any`); strictly validate `Executor` parameters (`retry_remaining`, `timeout`, `mgmt_name`, `session_uid`); reject whitespace/empty `members` (`minLength: 1` + `pattern: "\\S"` in schema + differ/planner) and contradictory `{add: [X], remove: [X]}` deltas via `DiffSafetyError`.
+- **`SessionOverlay`, `WriteSession`, and `Executor` concurrency / `ADR-001` hardening (`cpcrud/_executor_lifecycle.py`):** Merge partial `set-*` updates over existing overlay entries and prune stale `overlay:<type>:<old_name>` keys on rename; call `mark_dirty()` prior to dispatching non-excluded mutating commands (restoring only on pre-send `TransportError(request_sent=False)`); gate read-failover on `ctx.active_ws is None and ctx.using_cached_sid`; gate `ClientInventoryMixin._mutate_object` discard flag on `discard_res.success`; use cancel-resilient cleanup; fix `cleaned_up_ref[0] = True`; serialize `Executor._staged_sessions` with loop-scoped `asyncio.Lock` + `in_flight` keys (including `close()` and capacity eviction skipping `in_flight` keys); call `notify_sid_logged_out` in `_run_on_adopted_staged_session` `finally:`; treat `CancelledError`, `TransportError(request_sent=True)`, `ApiTimeoutError`, `TaskTimeoutError`, `TaskPollError`, `task_partially_succeeded`, `task_partial_failure_indeterminate`, `task_unknown`, `invalid_json_response`, and `502`/`503`/`504` during `publish` as indeterminate (skip `discard`, call `invalidate_domain()`, exclude whole indeterminate `(mgmt_name, dom_key)` from `retry_remaining`); remove `assert self._last_*`; add idempotent `CPCRUDService.close()` preserving remote `keep_session=True` sessions; log redacted errors instead of silent `except Exception: pass` and never suppress `ServerIdentityError`.
+- **v2 Contracts, Secret Canary, and Property Oracles:** Upgrade `CPCRUDService.yaml` to v2 (`INV-CPCRUD-001..005`), add `WriteSession.yaml` v2 (`INV-WS-001..003`), scrub SIDs across `ApplyReport`/`PlannedAction`/`_executor_pass.py`, expand Secret Canary coverage, and add/expand Hypothesis property and stateful suites.
+
+## Rejected Alternatives
+
+- **Transitioning `ws.state` to terminal `PUBLISHED`/`DISCARDED` on in-block manual `publish`/self-`discard`:** Breaks sessions that perform multiple publish checkpoints or subsequent mutations inside one `write_session(...)` block.
+- **Silently preserving dirty sessions on `publish_on_exit=False` without opt-in:** Leaks dangling Check Point object locks (`EA-003`); defaulting `discard_on_exit=True` prevents silent lock leaks while giving explicit callers `discard_on_exit=False`.
+- **Discarding on `CancelledError` or indeterminate 502/503/504/task errors during `publish`:** Violates `ADR-001` by racing an in-flight server commit.
+- **Keeping `resolve_rule_position` permissive for `"custom-anchor"` / `["unexpected"]`:** Contradicts `checkpoint_ops_schema.json` `RulePosition` and silently falls back to `"bottom"`.
+
+## Consequences
+
+- `test_cpcrud_position_and_service.py:94-95` is updated to assert fail-closed `ValidationError`, and dirty `publish_on_exit=False` callers desiring disconnected retention pass `discard_on_exit=False` explicitly.
+- All Wave-5 `cpcrud/` modules (including `_validation.py` and `_executor_lifecycle.py`) stay `<= 700 LOC`, enforced alongside `CPCRUDService.yaml` and `WriteSession.yaml` by `test_wave5_domain_engines.py`, `scripts/check_contracts.py`, `scripts/check_external_assumptions.py`, and `scripts/check_spec_traceability.py`.
+
+
+---
+
 ## Part 6: Class Contracts (`openspec/contracts/`)
 
 
@@ -10048,45 +10250,92 @@ assumptions: [EA-016, EA-031]
 component: CPCRUDService
 symbol: arodonata.cpcrud.service.CPCRUDService
 intent: Declarative validate, plan, apply, inverse, publish, and discard facade over Check Point Management objects and rules.
-adr: [ADR-002]
+adr: [ADR-001, ADR-002, ADR-005, ADR-011]
 boundaries:
   forbidden_imports:
-    - arodonata.adapters           # API calls only via ApiPort; cache reads via _PlannerCachePort
-    - arodonata.mcp
-    - sqlalchemy
+    - arodonata.adapters           # core/cpcrud must only see ApiPort / CachePort
     - aiohttp
+    - sqlalchemy
+    - sqlmodel
+concurrency:
+  model: per-Executor loop-scoped StagedRegistryGuard (asyncio.Lock + in_flight_keys + closed guard) serializing publish_staged_session, discard_staged_session, capacity eviction (>256 entries), and close() without dropping remote keep_session=True staged sessions
+  cancel_cleanup: Executor write sessions and adopted staged sessions execute discard/logout steps via run_cancel_resilient_cleanup, notifying notify_sid_logged_out even on cleanup failure and preserving remote staged sessions across CPCRUDService.close()
 lifecycle:
-  states: [idle, planned, staged, published, discarded]
+  states: [idle, planned, staged, published, discarded, publish_indeterminate, closed]
   forbidden_transitions:
-    - published -> discarded       # committed session cannot be reverted by discard
-    - discarded -> published       # discarded staged session cannot be published
+    - published -> discarded             # committed session cannot be reverted by discard
+    - discarded -> published             # discarded staged session cannot be published
+    - publish_indeterminate -> discarded # indeterminate post-send publish MUST invalidate cache without issuing discard
+    - closed -> planned                  # closed service rejects plan/validate/apply fail-closed
+    - closed -> staged                   # closed service rejects staged publish/discard fail-closed
 invariants:
   - id: INV-CPCRUD-001
-    statement: Plan/apply/publish/discard sequences preserve state-machine invariants without dangling staged state.
+    statement: Re-planning or applying an unchanged desired template produces only UNCHANGED or REUSE actions (idempotence).
     check_kind: property
   - id: INV-CPCRUD-002
-    statement: Write-session failure emits at most one discard warning and clears active session flags cleanly.
+    statement: Every executor apply run either publishes cleanly, stages with keep_session=True, discards cleanly, or classifies post-send indeterminate publish failure without discard-racing while mandating domain cache invalidation and excluding the indeterminate domain from retry_remaining replays.
     check_kind: property
   - id: INV-CPCRUD-003
-    statement: Staged publish/discard wrappers respect session ownership and detach cleanly on logout notification.
-    check_kind: unit
+    statement: Staged publish/discard operations serialize concurrent in-flight keys fail-closed, single-clean up on registration failure, respect session ownership and pre-takeover baselines, clear dead SIDs on logout notification, and close() detaches local SID references without discarding remote keep_session=True sessions.
+    check_kind: property
+  - id: INV-CPCRUD-004
+    statement: Invalid bool-as-int positions/ICMP/timeouts, non-bool policy/rule flags, blank or whitespace members, contradictory {add, remove} deltas, invalid retry_remaining/timeout, and blank/NUL identifiers fail closed with ValidationError or DiffSafetyError before dispatching API writes.
+    check_kind: property
+  - id: INV-CPCRUD-005
+    statement: StagedSessionInfo, ApplyReport, PlannedAction, DomainStamp, and executor/planner SID redaction never leak raw SIDs or canary secrets in repr, str, dumps, warnings, or exceptions.
+    check_kind: canary
 public_contracts:
+  - method: validate
+    forbids: [mutating management server state, invoking ApiPort]
+    guarantees: [rejects malformed templates and schema violations fail-closed]
+    enforces: [INV-CPCRUD-004]
+    fail_mode: raise
   - method: plan
-    forbids: [mutating Check Point Management state during planning]
+    forbids: [executing write commands on Check Point management API, reading outside CachePort/ApiPort read methods, running after close()]
+    guarantees: [captures DomainStamp per target domain before diffing, produces deterministic ordered Plan with no secret leaks]
+    enforces: [INV-CPCRUD-001, INV-CPCRUD-004]
     fail_mode: raise
   - method: apply
-    forbids: [silently ignoring failed write operations, publishing when auto_publish is False]
+    forbids: [silently auto-retaking foreign staged sessions without allow_foreign=True, running after close()]
+    guarantees: [executes Plan inside isolated per-domain WriteSessions, enforces stamp staleness checks unless force=True, honors ADR-001 on indeterminate publish and retry exclusions, returns single cumulative ApplyReport]
+    enforces: [INV-CPCRUD-001, INV-CPCRUD-002, INV-CPCRUD-003, INV-CPCRUD-004, INV-CPCRUD-005]
+    fail_mode: typed_error
+  - method: stream_apply
+    forbids: [yielding events after failing pre-flight retry_remaining validation, running after close()]
+    guarantees: [streams structured CPCRUDEvent lifecycle events, honors ADR-001 indeterminate publish invariants, records staged sessions on keep_session=True]
+    enforces: [INV-CPCRUD-002, INV-CPCRUD-003, INV-CPCRUD-004, INV-CPCRUD-005]
+    fail_mode: typed_error
+  - method: inverse
+    forbids: [mutating management server state, accepting bool rule positions]
+    guarantees: [builds rollback template preserving prior values and rejecting invalid inverse positions]
+    enforces: [INV-CPCRUD-004]
     fail_mode: raise
   - method: publish_staged_session
-    forbids: [publishing an unknown or already-discarded staged session]
-    fail_mode: raise
+    forbids: [publishing drifted domain without allow_stale=True, concurrent publish/discard on same session_uid, running after close()]
+    guarantees: [verifies session ownership and domain head baseline, logs out adopted SID via cancel-safe cleanup, invalidates cache on success or indeterminate outcome]
+    enforces: [INV-CPCRUD-002, INV-CPCRUD-003, INV-CPCRUD-004, INV-CPCRUD-005]
+    fail_mode: typed_error
+  - method: stream_publish_staged_session
+    forbids: [concurrent publish/discard on same session_uid, running after close()]
+    guarantees: [streams staged publish progress events and returns final outcome via per-call local result capture without cross-coroutine state races]
+    enforces: [INV-CPCRUD-002, INV-CPCRUD-003, INV-CPCRUD-004, INV-CPCRUD-005]
+    fail_mode: typed_error
   - method: discard_staged_session
-    forbids: [leaving a discarded session registered in staged state]
-    fail_mode: raise
+    forbids: [adopting another user session without allow_foreign=True, concurrent discard/publish on same session_uid, running after close()]
+    guarantees: [discards staged session cleanly, logs out SIDs under cancel-resilient cleanup, and clears tracked dead SIDs]
+    enforces: [INV-CPCRUD-003, INV-CPCRUD-004, INV-CPCRUD-005]
+    fail_mode: typed_error
   - method: notify_sid_logged_out
-    forbids: [retaining a logged-out SID as an active staged session]
+    forbids: [leaving revoked SID references active in _staged_sessions]
+    guarantees: [clears _sid on all matching StagedSessionInfo entries]
+    enforces: [INV-CPCRUD-003]
     fail_mode: best_effort
-assumptions: [EA-003, EA-006, EA-015, EA-018, EA-019]
+  - method: close
+    forbids: [discarding remote keep_session=True staged sessions on Check Point server]
+    guarantees: [idempotently marks service and Executor closed and clears local SID references]
+    enforces: [INV-CPCRUD-003]
+    fail_mode: best_effort
+assumptions: [EA-002, EA-003, EA-004, EA-005, EA-006, EA-015, EA-018, EA-019, EA-021, EA-032]
 ```
 
 ---
@@ -10604,6 +10853,94 @@ assumptions: [EA-016, EA-P1, EA-026, EA-027]
 
 ---
 
+### `WriteSession.yaml`
+
+```yaml
+component: WriteSession
+symbol: arodonata.core.context.WriteSession
+intent: Explicit transactional state machine, overlay coherence guard, and cancel-safe lifecycle owner for Check Point write sessions.
+adr: [ADR-001, ADR-003, ADR-011]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters
+    - arodonata.cpcrud
+    - arodonata.mcp
+    - aiohttp
+    - sqlalchemy
+    - sqlmodel
+concurrency:
+  model: asyncio-task scoped WriteSession bound via contextvar (active_ws) disabling cached-SID read-failover IP hopping while an active write session is bound
+  cancel_cleanup: run_write_session_lifecycle classifies CancelledError during publish as publish_indeterminate without discard while mandating domain invalidation; exit discard/logout runs via run_cancel_resilient_cleanup so nested cancellation completes logout and clear_sid()
+lifecycle:
+  states: [active, published, discarded, publish_indeterminate, closed]
+  forbidden_transitions:
+    - published -> discarded             # committed session cannot transition to discarded
+    - discarded -> published             # discarded session cannot transition to published
+    - publish_indeterminate -> discarded # ADR-001 forbids discard race after indeterminate publish
+    - publish_indeterminate -> published # ambiguous publish cannot be retroactively confirmed without verification
+    - closed -> published                # closed session cannot commit
+    - closed -> discarded                # closed session cannot discard
+invariants:
+  - id: INV-WS-001
+    statement: WriteSession enforces valid WriteSessionState transitions with idempotent repeat assignment of published/discarded, tracks uncommitted mutations strictly before dispatch, handles in-block publish/self-discard checkpoints while ignoring foreign discard payloads, and never clears SID before cleanup starts.
+    check_kind: property
+  - id: INV-WS-002
+    statement: run_write_session_lifecycle prevents EA-003 session lock leaks by auto-discarding dirty publish_on_exit=False sessions (marked via ArodonataClient/AMgmtClient wrappers or explicit mark_dirty()) unless discard_on_exit=False, invalidates domain caches on indeterminate publish (including CancelledError and non-Exception interrupts) without discarding, suppresses failover IP-hopping while WriteSession is active, and guarantees bounded cancel-resilient logout + clear_sid() across nested CancelledError.
+    check_kind: property
+  - id: INV-WS-003
+    statement: SessionOverlay preserves field integrity across partial set-* merges and eliminates stale synthetic overlay:<type>:<old_name> entries across renames identically to a reference state dictionary.
+    check_kind: property
+public_contracts:
+  - method: mark_dirty
+    forbids: [mutating a session already closed or in non-active terminal state]
+    guarantees: [marks has_uncommitted_writes=True and clears any prior in-block checkpoint]
+    enforces: [INV-WS-001]
+    fail_mode: raise
+  - method: mark_published
+    forbids: [transitioning from discarded, publish_indeterminate, or closed]
+    guarantees: [sets state to published idempotently, clears overlay and dirty flag]
+    enforces: [INV-WS-001]
+    fail_mode: raise
+  - method: mark_discarded
+    forbids: [transitioning from published, publish_indeterminate, or closed]
+    guarantees: [sets state to discarded idempotently, clears overlay and dirty flag]
+    enforces: [INV-WS-001]
+    fail_mode: raise
+  - method: mark_publish_indeterminate
+    forbids: [transitioning from discarded or closed]
+    guarantees: [sets state to publish_indeterminate, clears dirty flag, preserves no-discard invariant]
+    enforces: [INV-WS-001, INV-WS-002]
+    fail_mode: raise
+  - method: record_checkpoint_publish
+    forbids: [recording checkpoint outside active state]
+    guarantees: [keeps state active while resetting has_uncommitted_writes, clearing overlay, and recording published checkpoint]
+    enforces: [INV-WS-001]
+    fail_mode: raise
+  - method: record_checkpoint_discard
+    forbids: [recording checkpoint outside active state or on foreign session uid]
+    guarantees: [keeps state active while resetting has_uncommitted_writes, clearing overlay, and recording discarded checkpoint]
+    enforces: [INV-WS-001]
+    fail_mode: raise
+  - method: suppress_exit_auto_actions
+    forbids: [overwriting explicit failure cleanup decisions with a second exit discard]
+    guarantees: [sets exit_auto_actions_suppressed=True so run_write_session_lifecycle skips redundant exit publish/discard]
+    enforces: [INV-WS-002]
+    fail_mode: best_effort
+  - method: clear_sid
+    forbids: [retaining raw SID material after session close]
+    guarantees: [redacts in-memory SID, sets is_closed=True, and transitions active state to closed]
+    enforces: [INV-WS-001, INV-WS-002]
+    fail_mode: best_effort
+  - method: matches_scope
+    forbids: [none]
+    guarantees: [returns True only when active, unclosed, and matching normalized management and domain scope]
+    enforces: [INV-WS-001]
+    fail_mode: best_effort
+assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
+```
+
+---
+
 ## Part 7: External Assumption Registry (`openspec/external-assumptions.yaml`)
 
 ```yaml
@@ -11023,4 +11360,22 @@ assumptions: [EA-016, EA-P1, EA-026, EA-027]
       - https://www.gnu.org/software/bash/manual/html_node/Redirections.html
     note: "Official AsyncSSH SSHCompletedProcess documentation specifies exit_status=None on signal termination (exit_signal set), GNU Bash redirection semantics confirm stdin pipe override by </dev/null, and live Gaia /bin/bash -s execution is exercised in tests/integration/b8/test_gateway_exec_readonly.py::test_gateway_command_bundle_over_ssh."
   refs: [REQ-GWEXEC-010, REQ-GWEXEC-011]
+
+- id: EA-032
+  statement: In Check Point Management Web API, publish executes asynchronously so post-send transport errors, task timeouts/poll failures, task_unknown/invalid_json_response, or partially succeeded tasks leave remote commit state indeterminate; Arodonata prohibits discard races or mutation replay and mandates domain cache invalidation in those outcomes.
+  status: policy
+  evidence:
+    adr: [ADR-001, ADR-011]
+    note: "Safety invariant policy extending ADR-001 to publish and write-session exit paths."
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-CPCRUD-035, REQ-SESS-028]
+
+- id: EA-033
+  statement: Check Point Management write session SIDs are pinned to the server IP where login occurred; cross-MDS failover IP-hopping during an active WriteSession invalidates or mismatches session state.
+  status: unverified
+  evidence:
+    none: true
+    note: "Guarded offline by C8 failover pinning tests (ctx.active_ws is None and ctx.using_cached_sid); pending a dedicated live multi-MDS active write-session failover probe."
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-SESS-028]
 ```

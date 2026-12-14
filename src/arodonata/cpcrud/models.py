@@ -9,12 +9,38 @@ from typing import Any, Literal, TypedDict
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from arodonata.core.config import NamingPrefixes
-from arodonata.core.context import AuthContext, UserContext
+from arodonata.core.context import AuthContext, PublishOutcomeKind, UserContext
 from arodonata.core.errors import REDACTED_PLACEHOLDER, redact_sid, sanitize_mapping
 from arodonata.core.models.common import to_naive_utc, utc_now
 
 NameConflictPolicy = Literal["update", "reuse", "error"]
 IpConflictPolicy = Literal["reuse", "create_new", "error"]
+
+
+class NameConflictPolicyKind(StrEnum):
+    """Closed algebraic enum of CPCRUD name conflict policies."""
+
+    UPDATE = "update"
+    REUSE = "reuse"
+    ERROR = "error"
+
+
+class IpConflictPolicyKind(StrEnum):
+    """Closed algebraic enum of CPCRUD IP/value conflict policies."""
+
+    REUSE = "reuse"
+    CREATE_NEW = "create_new"
+    ERROR = "error"
+
+
+class OperationVerb(StrEnum):
+    """Closed algebraic enum of CPCRUD declarative operation verbs."""
+
+    PRESENT = "present"
+    ABSENT = "absent"
+    ADD = "add"
+    SET = "set"
+    DELETE = "delete"
 
 
 class Outcome(StrEnum):
@@ -111,6 +137,10 @@ class PlannedAction(BaseModel):
             self.resolved_name = self.name
         if not self.status:
             self.status = str(self.outcome.value)
+        if self.message:
+            self.message = redact_sid(self.message)
+        if self.error:
+            self.error = redact_sid(self.error)
 
     @property
     def is_write_action(self) -> bool:
@@ -241,6 +271,8 @@ class ApplyReport(BaseModel):
     def model_post_init(self, __context: Any) -> None:
         self.started_at = to_naive_utc(self.started_at) or utc_now()
         self.completed_at = to_naive_utc(self.completed_at) or utc_now()
+        if self.warnings:
+            self.warnings = [redact_sid(w) for w in self.warnings]
 
     @property
     def success(self) -> bool:
@@ -316,11 +348,15 @@ __all__ = [
     "DomainStamp",
     "FieldChange",
     "IpConflictPolicy",
+    "IpConflictPolicyKind",
     "NameConflictPolicy",
+    "NameConflictPolicyKind",
     "NamingPrefixes",
+    "OperationVerb",
     "Outcome",
     "Plan",
     "PlannedAction",
+    "PublishOutcomeKind",
     "StagedSessionDiscardOptions",
     "StagedSessionInfo",
     "StagedSessionPublishOptions",

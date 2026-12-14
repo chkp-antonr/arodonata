@@ -7,7 +7,12 @@ from collections.abc import AsyncIterator, Sequence
 from typing import Any, Literal
 
 from arodonata.client.lifecycle import ClientLifecycleMixin
-from arodonata.core.context import get_write_session, normalize_domain_key
+from arodonata.core.context import (
+    WriteSessionState,
+    _await_shielded_step,
+    get_write_session,
+    normalize_domain_key,
+)
 from arodonata.core.errors import ValidationError
 from arodonata.core.events import SyncProgressEvent
 from arodonata.core.models.assets import Asset
@@ -589,17 +594,26 @@ class ClientInventoryMixin(ClientLifecycleMixin):
                     sid=ws.sid,
                     server_ip=server_ip or ws.server_ip,
                 )
-                if not res.success and not ws.discarded and not ws.published:
-                    await self.api_call(
-                        mgmt_name,
-                        "discard",
-                        {},
-                        domain=domain,
-                        sid=ws.sid,
-                        server_ip=ws.server_ip,
+                if not res.success and ws.state == WriteSessionState.ACTIVE:
+                    ws.suppress_exit_auto_actions()
+                    disc_res, pending_cancel = await _await_shielded_step(
+                        self.api_call(
+                            mgmt_name,
+                            "discard",
+                            {},
+                            domain=domain,
+                            sid=ws.sid,
+                            server_ip=ws.server_ip,
+                        ),
+                        known_sids=[ws.sid] if ws.sid else None,
+                        label="mutate_object.discard",
                     )
-                    ws.discarded = True
-                    ws.overlay.clear()
+                    if disc_res is not None and disc_res.success:
+                        ws.mark_discarded()
+                    else:
+                        ws.overlay.clear()
+                    if pending_cancel is not None:
+                        raise pending_cancel
                 return res
         return await self.api_call(
             mgmt_name,

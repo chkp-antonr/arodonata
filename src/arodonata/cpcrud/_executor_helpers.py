@@ -232,18 +232,19 @@ def _select_staged_eviction_key(
     owner_key: str,
     *,
     exclude_key: tuple[str, str, str] | None = None,
+    exclude_keys: set[tuple[str, str, str]] | frozenset[tuple[str, str, str]] = frozenset(),
 ) -> tuple[str, str, str] | None:
-    """Pick the LRU staged session to evict while protecting single-session peer callers (`DA-033`)."""
+    """Pick the LRU staged session to evict while protecting single-session peer callers (`DA-033`) and in-flight keys."""
     if owner_key:
         for k, entry in staged_registry.items():
-            if k != exclude_key and entry.owner_key == owner_key:
+            if k != exclude_key and k not in exclude_keys and entry.owner_key == owner_key:
                 return k
     owner_counts: dict[str, int] = defaultdict(int)
     for k, entry in staged_registry.items():
-        if k != exclude_key:
+        if k != exclude_key and k not in exclude_keys:
             owner_counts[entry.owner_key] += 1
     for k, entry in staged_registry.items():
-        if k != exclude_key and owner_counts.get(entry.owner_key, 0) > 1:
+        if k != exclude_key and k not in exclude_keys and owner_counts.get(entry.owner_key, 0) > 1:
             return k
     return None
 

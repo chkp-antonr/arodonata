@@ -88,11 +88,13 @@ def test_position_helper_cleanup_anchors_and_section_inference() -> None:
     assert is_cleanup_rule(trailing_any_rule) is True
     assert is_cleanup_rule(specific_acc_rule) is False
 
-    # resolve_rule_position int, digit string, unknown str, unsupported type, section via sec.rule_uids
+    # resolve_rule_position int, digit string, fail-closed invalid str / unsupported type, section via sec.rule_uids
     assert resolve_rule_position(3, [specific_acc_rule]) == 3
     assert resolve_rule_position("7", [specific_acc_rule]) == 7
-    assert resolve_rule_position("custom-anchor", [specific_acc_rule]) == "custom-anchor"
-    assert resolve_rule_position(["unexpected"], [specific_acc_rule]) == "bottom"
+    with pytest.raises(ValidationError, match="Unsupported rule position"):
+        resolve_rule_position("custom-anchor", [specific_acc_rule])
+    with pytest.raises(ValidationError, match="Invalid rule position type"):
+        resolve_rule_position(["unexpected"], [specific_acc_rule])
 
     sec = RulebaseSectionEntry(
         mgmt_name="mds1",

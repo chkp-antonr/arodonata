@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from arodonata.core.errors import ValidationError
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.rulebase import (
     AccessRuleEntry,
@@ -27,6 +26,16 @@ from arodonata.cpcrud._state_reader_constants import (
     normalize_app_site_url_key,
     normalize_mask_length,
 )
+from arodonata.cpcrud._validation import (
+    DiffSafetyError as DiffSafetyError,
+)
+from arodonata.cpcrud._validation import (
+    check_no_contradictory_delta,
+    extract_strict_bool,
+    extract_strict_int,
+    require_strict_bool,
+    validate_member_items,
+)
 from arodonata.cpcrud.models import FieldChange
 from arodonata.cpcrud.rule_identity import (
     RuleEntryUnion,
@@ -36,10 +45,6 @@ from arodonata.cpcrud.rule_identity import (
     normalize_nat_traffic_ref,
     normalize_traffic_list,
 )
-
-
-class DiffSafetyError(ValidationError):
-    """Raised when an incremental diff violates Check Point safety invariants."""
 
 
 def resolve_member_reference(
@@ -263,13 +268,11 @@ def _diff_application_site(
             if isinstance(fallback_urls, list):
                 raw_exist_urls = fallback_urls
         exist_urls = list(dict.fromkeys(str(u).strip() for u in raw_exist_urls if str(u).strip()))
-        raw_req_regex_for_url = (
-            desired.get("urls-defined-as-regular-expression")
-            if "urls-defined-as-regular-expression" in desired
-            else desired.get("urls_defined_as_regular_expression")
+        raw_req_regex_for_url = extract_strict_bool(
+            desired, "urls-defined-as-regular-expression", "urls_defined_as_regular_expression"
         )
         eff_is_regex = (
-            bool(raw_req_regex_for_url)
+            raw_req_regex_for_url
             if raw_req_regex_for_url is not None
             else bool(existing.urls_defined_as_regular_expression)
         )
@@ -290,22 +293,16 @@ def _diff_application_site(
             update_payload=update_payload,
         )
 
-    if "urls-defined-as-regular-expression" in desired or "urls_defined_as_regular_expression" in desired:
-        raw_req_regex = (
-            desired.get("urls-defined-as-regular-expression")
-            if "urls-defined-as-regular-expression" in desired
-            else desired.get("urls_defined_as_regular_expression")
-        )
-        if raw_req_regex is not None:
-            req_regex = bool(raw_req_regex)
-            exist_regex = bool(existing.urls_defined_as_regular_expression)
-            if req_regex != exist_regex:
-                diffs["urls-defined-as-regular-expression"] = FieldChange(
-                    field="urls-defined-as-regular-expression",
-                    old_value=existing.urls_defined_as_regular_expression,
-                    new_value=req_regex,
-                )
-                update_payload["urls-defined-as-regular-expression"] = req_regex
+    req_regex = extract_strict_bool(desired, "urls-defined-as-regular-expression", "urls_defined_as_regular_expression")
+    if req_regex is not None:
+        exist_regex = bool(existing.urls_defined_as_regular_expression)
+        if req_regex != exist_regex:
+            diffs["urls-defined-as-regular-expression"] = FieldChange(
+                field="urls-defined-as-regular-expression",
+                old_value=existing.urls_defined_as_regular_expression,
+                new_value=req_regex,
+            )
+            update_payload["urls-defined-as-regular-expression"] = req_regex
 
     if "description" in desired and desired["description"] is not None:
         req_desc = str(desired["description"])
@@ -375,7 +372,7 @@ def compute_object_diff(
     elif obj_type == "address-range":
         _diff_address_range(desired, existing, diffs, update_payload)
     elif obj_type == "dns-domain":
-        req_sub_dom = desired.get("is_sub_domain") if "is_sub_domain" in desired else desired.get("is-sub-domain")
+        req_sub_dom = extract_strict_bool(desired, "is-sub-domain", "is_sub_domain")
         exist_sub_dom = existing.is_sub_domain
         if exist_sub_dom is None and isinstance(existing.raw_data, Mapping):
             raw_sub = (
@@ -385,7 +382,7 @@ def compute_object_diff(
             )
             if isinstance(raw_sub, bool):
                 exist_sub_dom = raw_sub
-        if isinstance(req_sub_dom, bool) and exist_sub_dom is not None and req_sub_dom != exist_sub_dom:
+        if req_sub_dom is not None and exist_sub_dom is not None and req_sub_dom != exist_sub_dom:
             diffs["is-sub-domain"] = FieldChange(
                 field="is-sub-domain",
                 old_value=exist_sub_dom,
@@ -465,18 +462,18 @@ def compute_service_diff(
             else:
                 update_payload["protocol"] = req_proto
 
-    req_icmp_type = desired.get("icmp_type") if "icmp_type" in desired else desired.get("icmp-type")
-    if isinstance(req_icmp_type, int) and req_icmp_type != existing.icmp_type:
+    req_icmp_type = extract_strict_int(desired, "icmp-type", "icmp_type", min_value=0, max_value=255)
+    if req_icmp_type is not None and req_icmp_type != existing.icmp_type:
         diffs["icmp-type"] = FieldChange(field="icmp-type", old_value=existing.icmp_type, new_value=req_icmp_type)
         update_payload["icmp-type"] = req_icmp_type
 
-    req_icmp_code = desired.get("icmp_code") if "icmp_code" in desired else desired.get("icmp-code")
-    if isinstance(req_icmp_code, int) and req_icmp_code != existing.icmp_code:
+    req_icmp_code = extract_strict_int(desired, "icmp-code", "icmp_code", min_value=0, max_value=255)
+    if req_icmp_code is not None and req_icmp_code != existing.icmp_code:
         diffs["icmp-code"] = FieldChange(field="icmp-code", old_value=existing.icmp_code, new_value=req_icmp_code)
         update_payload["icmp-code"] = req_icmp_code
 
-    req_timeout = desired.get("session_timeout") if "session_timeout" in desired else desired.get("session-timeout")
-    if isinstance(req_timeout, int) and req_timeout != existing.session_timeout:
+    req_timeout = extract_strict_int(desired, "session-timeout", "session_timeout", min_value=0)
+    if req_timeout is not None and req_timeout != existing.session_timeout:
         diffs["session-timeout"] = FieldChange(
             field="session-timeout",
             old_value=existing.session_timeout,
@@ -484,8 +481,8 @@ def compute_service_diff(
         )
         update_payload["session-timeout"] = req_timeout
 
-    req_mfa = desired.get("match_for_any") if "match_for_any" in desired else desired.get("match-for-any")
-    if isinstance(req_mfa, bool) and req_mfa != existing.match_for_any:
+    req_mfa = extract_strict_bool(desired, "match-for-any", "match_for_any")
+    if req_mfa is not None and req_mfa != existing.match_for_any:
         diffs["match-for-any"] = FieldChange(
             field="match-for-any",
             old_value=existing.match_for_any,
@@ -558,7 +555,8 @@ def _compute_group_members_diff(
     current_set = set(current_names) | current_uids
 
     if isinstance(req_members, list):
-        resolved_req = [resolve_member_reference(str(m), name_resolutions) for m in req_members]
+        cleaned_members = validate_member_items(field_key, req_members)
+        resolved_req = [resolve_member_reference(m, name_resolutions) for m in cleaned_members]
         uid_to_name = _build_member_uid_to_name_map(existing_members, raw_data, current_names, key=field_key)
         canonical_req = [uid_to_name.get(m, m) for m in resolved_req]
         # Compare order-insensitively across both resolved names and UIDs
@@ -581,8 +579,15 @@ def _compute_group_members_diff(
             )
             update_payload[field_key] = resolved_req
     elif isinstance(req_members, dict):
-        to_add = [resolve_member_reference(str(m), name_resolutions) for m in (req_members.get("add") or [])]
-        to_remove = [resolve_member_reference(str(m), name_resolutions) for m in (req_members.get("remove") or [])]
+        to_add = [
+            resolve_member_reference(m, name_resolutions)
+            for m in validate_member_items(f"{field_key}.add", req_members.get("add"))
+        ]
+        to_remove = [
+            resolve_member_reference(m, name_resolutions)
+            for m in validate_member_items(f"{field_key}.remove", req_members.get("remove"))
+        ]
+        check_no_contradictory_delta(field_key, to_add, to_remove)
         missing_adds = list(dict.fromkeys(m for m in to_add if m not in current_set))
         present_removes = list(dict.fromkeys(m for m in to_remove if m in current_set))
         if missing_adds or present_removes:
@@ -736,6 +741,7 @@ def _compute_rule_list_cell_diff(
             eff_obj_dict=eff_obj_dict,
             name_resolutions=name_resolutions,
         )
+        check_no_contradictory_delta(field_key, req_adds, req_removes)
 
         if any(x.lower() == "any" for x in req_adds):
             raise DiffSafetyError(
@@ -953,11 +959,10 @@ def _diff_access_rule_specifics(
         ("destination_negate", "destination-negate", existing.destination_negate),
         ("service_negate", "service-negate", existing.service_negate),
     ):
-        if snake_k in desired or kebab_k in desired:
-            raw_neg = desired.get(snake_k) if snake_k in desired else desired.get(kebab_k)
-            if raw_neg is not None and bool(raw_neg) != bool(exist_neg):
-                diffs[kebab_k] = FieldChange(field=kebab_k, old_value=bool(exist_neg), new_value=bool(raw_neg))
-                update_payload[kebab_k] = bool(raw_neg)
+        raw_neg = extract_strict_bool(desired, kebab_k, snake_k)
+        if raw_neg is not None and raw_neg != bool(exist_neg):
+            diffs[kebab_k] = FieldChange(field=kebab_k, old_value=bool(exist_neg), new_value=raw_neg)
+            update_payload[kebab_k] = raw_neg
 
     if "inline_layer" in desired or "inline-layer" in desired:
         req_inline = desired["inline_layer"] if "inline_layer" in desired else desired.get("inline-layer")
@@ -1108,7 +1113,7 @@ def compute_rule_diff(
             update_payload["new-name"] = req_name
 
     if "enabled" in desired and desired["enabled"] is not None:
-        req_en = bool(desired["enabled"])
+        req_en = require_strict_bool(desired["enabled"], field_name="enabled")
         if req_en != existing.enabled:
             diffs["enabled"] = FieldChange(field="enabled", old_value=existing.enabled, new_value=req_en)
             update_payload["enabled"] = req_en

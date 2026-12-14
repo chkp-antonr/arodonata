@@ -23,7 +23,7 @@ async def create_dedicated_session(self, mgmt_name: str, domain: str | None = No
 def logout_sid(self, mgmt_name: str, sid: str, *, server_ip: str | None = None) -> Awaitable[bool]
 def auth_context(self, auth: AuthContext | None = None, *, username: str | None = None, password: str | None = None, api_key: str | None = None, user_id: str | None = None) -> Iterator[AuthContext]
 def user_context(self, user: UserContext | None = None, *, user_id: str | None = None, username: str | None = None, session_name: str | None = None, session_description: str | None = None, client_id: str | None = None, extra: dict[str, Any] | None = None) -> Iterator[UserContext]
-async def write_session(self, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, publish_on_exit: bool = True) -> AsyncIterator[WriteSession]
+async def write_session(self, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, publish_on_exit: bool = True, discard_on_exit: bool = True) -> AsyncIterator[WriteSession]
 async def publish_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionPublishOptions]) -> ApiCallResult
 async def discard_staged_session(self, mgmt_name: str, domain: str | None = None, *, session_uid: str, **options: Unpack[StagedSessionDiscardOptions]) -> ApiCallResult
 ```
@@ -344,6 +344,7 @@ async def run_repository_script(self, mgmt_name: str, script_name_or_uid: str, t
 
 ```python
 def __init__(self, *, settings: ArodonataSettings, api: ApiPort, cache: _PlannerCachePort, on_domain_invalidated: Callable[[str, str | None], None] | None = None, ensure_initialized: Callable[[], Any] | None = None, now_fn: Callable[[], datetime] = utc_now) -> None
+async def close(self) -> None
 @property def planner(self) -> Planner
 @property def executor(self) -> Executor
 @property def last_report(self) -> ApplyReport | None

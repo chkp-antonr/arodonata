@@ -16,9 +16,10 @@ Implements `Planner` (`Planner.decide`):
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 from datetime import datetime
 from typing import Any, Protocol
+
+import arlogi
 
 from arodonata.core.context import normalize_domain_key
 from arodonata.core.errors import ValidationError
@@ -44,7 +45,6 @@ from arodonata.cpcrud._planner_helpers import (
     _build_prior_object_state,
     _build_prior_rule_state,
     _build_prior_service_state,
-    _extract_add_url_list,
     _extract_group_references,
     _extract_parent_group_references,
     _extract_rule_references,
@@ -52,8 +52,10 @@ from arodonata.cpcrud._planner_helpers import (
     _normalize_verb,
     _resolve_rulebase_type,
 )
+from arodonata.cpcrud._planner_object_matching import collect_planner_known_sids
 from arodonata.cpcrud._planner_rule_steps import plan_rule_step
 from arodonata.cpcrud._state_reader_constants import fetch_domain_stamp
+from arodonata.cpcrud._validation import extract_add_url_list as _extract_add_url_list
 from arodonata.cpcrud.models import (
     ConflictPolicy,
     DomainStamp,
@@ -65,6 +67,8 @@ from arodonata.cpcrud.models import (
     PlannedAction,
 )
 from arodonata.cpcrud.state_reader import OBJECT_ITEM_TYPES, SERVICE_ITEM_TYPES, HybridStateReader
+
+logger = arlogi.get_logger(__name__)
 
 
 class _PlannerCachePort(ObjectCachePort, ServiceCachePort, SidCachePort, SyncStatePort, Protocol):
@@ -97,25 +101,7 @@ class Planner:
 
     async def _collect_known_sids(self, mgmt_name: str) -> list[str]:
         """Collect cached and active SIDs for `mgmt_name` so `redact_sid` can scrub non-header tokens."""
-        sids: list[str] = []
-        with suppress(Exception):
-            rows = await self._cache.list_sids(mgmt_name=mgmt_name)
-            for row in rows:
-                if row.sid:
-                    sids.append(row.sid)
-        with suppress(Exception):
-            list_known = getattr(self._api, "list_known_sids", None)
-            if callable(list_known):
-                for s in await list_known(mgmt_name=mgmt_name):
-                    if s and s not in sids:
-                        sids.append(s)
-        with suppress(Exception):
-            active = getattr(self._api, "active_sids", None)
-            if callable(active):
-                sids.extend(s for s in active(mgmt_name) if s)
-            elif isinstance(active, (list, tuple, set)):
-                sids.extend(str(s) for s in active if s)
-        return sids
+        return await collect_planner_known_sids(self._api, self._cache, mgmt_name, logger)
 
     async def _capture_domain_stamp(self, mgmt_name: str, domain_name: str) -> DomainStamp:
         """Read `show-last-published-session` for `(mgmt_name, domain_name)` BEFORE any domain lookups."""

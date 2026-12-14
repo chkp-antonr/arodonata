@@ -414,3 +414,21 @@
       - https://www.gnu.org/software/bash/manual/html_node/Redirections.html
     note: "Official AsyncSSH SSHCompletedProcess documentation specifies exit_status=None on signal termination (exit_signal set), GNU Bash redirection semantics confirm stdin pipe override by </dev/null, and live Gaia /bin/bash -s execution is exercised in tests/integration/b8/test_gateway_exec_readonly.py::test_gateway_command_bundle_over_ssh."
   refs: [REQ-GWEXEC-010, REQ-GWEXEC-011]
+
+- id: EA-032
+  statement: In Check Point Management Web API, publish executes asynchronously so post-send transport errors, task timeouts/poll failures, task_unknown/invalid_json_response, or partially succeeded tasks leave remote commit state indeterminate; Arodonata prohibits discard races or mutation replay and mandates domain cache invalidation in those outcomes.
+  status: policy
+  evidence:
+    adr: [ADR-001, ADR-011]
+    note: "Safety invariant policy extending ADR-001 to publish and write-session exit paths."
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-CPCRUD-035, REQ-SESS-028]
+
+- id: EA-033
+  statement: Check Point Management write session SIDs are pinned to the server IP where login occurred; cross-MDS failover IP-hopping during an active WriteSession invalidates or mismatches session state.
+  status: unverified
+  evidence:
+    none: true
+    note: "Guarded offline by C8 failover pinning tests (ctx.active_ws is None and ctx.using_cached_sid); pending a dedicated live multi-MDS active write-session failover probe."
+  quirks_doc: "1. Session Lifecycle & Login Throttling"
+  refs: [REQ-SESS-028]
