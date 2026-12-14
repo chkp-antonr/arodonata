@@ -31,7 +31,7 @@ compiled_bash = client.compile_gateway_command_bundle(bundle, gexec_timeout=30)
 - **Zero-Argument Portability:** Works identically over direct SSH (`bash -s`) and Check Point Script Repository (`cprid` `run-script` with `script-type="repository"` and empty `args`), avoiding `eval "$1"` RBAC issues.
 - **Virtual System Name Allow-List (`REQ-GWEXEC-009`):** `vs_name` and string `vs_scope` entries are trimmed of surrounding whitespace and validated before script compilation or transport execution against `^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$` (1–64 ASCII letters, digits, `_`, `.`, `-`, and never starting with `-`). Any other input raises `ValidationError`.
 - **Self-Detecting Environment:** Sources `/etc/profile.d/CP.sh` and `/etc/profile.d/vsenv.sh` when available, enumerates active IPv4/IPv6/L3 Virtual Systems safely via `vsx stat -l` / `ip netns` (`vsenv <vsid>` or `ip netns exec CTX<vsid>` fallback), and never hardcodes platform assumptions.
-- **Scalable Platform (`gexec`) Fan-Out:** Commands with `sgm_scope="all_sgms"` or `sgm_scope="global"` base64-encode an inner bash payload into `gexec [-a] -x <timeout> -c "bash -c 'echo <b64> | base64 -d | bash'"` (bounded by `MAX_GEXEC_INNER_BYTES`), falling back cleanly to `local` execution on non-Scalable Platforms.
+- **Scalable Platform (`gexec`) Fan-Out:** Commands with `sgm_scope="all_sgms"` (or `shell="gexec"`) base64-encode an inner bash payload into `gexec [-a] -x <timeout> -c "echo <b64> | base64 -d | bash"` (bounded by `MAX_GEXEC_INNER_BYTES`), falling back cleanly to `local` execution on non-Scalable Platforms, while `sgm_scope="global"` commands emit inline in the global SGM section.
 - **Structured Markers:** Emits `===ARODONATA_EXEC_BUNDLE_START===`, `===ARODONATA_SGM_START id=...===`, `===ARODONATA_VS_START vsid=... name=...===`, and `===ARODONATA_CMD_START <key>===` / `===ARODONATA_CMD_END <key> rc=<code>===` markers parsed into typed `GatewayExecutionOutcome -> NodeExecutionResult -> SgmExecutionResult -> VsExecutionResult -> CommandExecutionResult` models.
 
 ## 2. Executing Bundles & Ad-Hoc Scripts
@@ -71,9 +71,9 @@ When SSH credentials (`gateway_ssh_username` with `gateway_ssh_password` or `gat
 
 Supported host-key verification policies (`SshHostKeyPolicy` / `ARODONATA_GATEWAY_SSH_HOST_KEY_POLICY`):
 
-- `"tofu"` (default): Trust on First Use persisted atomically (`0600`) to `gateway_ssh_known_hosts_path` (`~/.config/arodonata/ssh_known_hosts`), raising `TrustStoreError` on key mismatch.
-- `"pinned"`: Strict SHA-256 fingerprint match against `gateway_ssh_host_key_fingerprints` (`host=SHA256:...` or bare fingerprint) or pre-seeded `known_hosts`.
-- `"lab-memory"`: Ephemeral in-memory verification for short-lived test labs.
+- `"known_hosts"` (default): Fail-closed match against pre-seeded entries in `gateway_ssh_known_hosts_path` (`~/.config/arodonata/ssh_known_hosts`), raising `UnknownServerCertificateError` or `CertificateMismatchError` (subclasses of `ServerIdentityError`) when a host is unknown or its key changes (`TrustStoreError` is raised for trust-store file I/O or permission/symlink errors).
+- `"tofu"`: Trust on First Use persisted atomically (`0600`) to `gateway_ssh_known_hosts_path`, raising `CertificateMismatchError` (`ServerIdentityError`) on key mismatch and `TrustStoreError` on trust-store file errors.
+- `"strict"`: Strict SHA-256 fingerprint match against pre-seeded `gateway_ssh_known_hosts_path` entries (or programmatic `StrictSshHostKeyVerifier(..., pinned_fingerprints=...)`), raising `UnknownServerCertificateError` / `CertificateMismatchError` (`ServerIdentityError`) on unknown or mismatched keys.
 
 Custom verifiers can implement the `SshHostKeyVerifier` protocol and be passed directly to `AsyncSshGatewayCliAdapter(..., host_key_verifier=...)`.
 

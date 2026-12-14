@@ -125,7 +125,7 @@ class PooledSocketEntry:
 
 
 class VerifiedConnectionPool:
-    """Pools fingerprint-verified keep-alive connections per `(server_ip, port, scope)` for up to 10s idle.
+    """Pools fingerprint-verified keep-alive connections per `(server_ip, port, scope, tls_sni_host)` for up to 10s idle.
 
     Reuses connections for read-only `show-*` commands under shared scope (`""`) and for
     non-boundary commands under dedicated `session_scope` tags; session-boundary commands

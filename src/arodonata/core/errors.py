@@ -654,7 +654,7 @@ def is_not_found_error(
     error_code: str | None,
     error_message: str | None,
 ) -> bool:
-    """Return `True` if a Check Point API response specifically indicates 'object not found'."""
+    """Return `True` if a Check Point API response indicates not-found (any HTTP `404` status, `not_found` error code, or `'not found'` message)."""
     if status_code == 404:
         return True
     code_low = (error_code or "").strip().lower()

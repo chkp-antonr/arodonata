@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Mapping, Sequence
 
 from arodonata.core.config import TopologyConfidenceWeights
 from arodonata.core.models.assets import Asset
@@ -16,9 +15,7 @@ from arodonata.core.models.topology import (
     STATIC_TOPOLOGY_SOURCES,
     GatewayTopologyEntry,
     TopologyAnnotation,
-    TopologyDiagnosticSeverity,
     TopologyDiscrepancy,
-    TopologyDiscrepancyType,
     TopologyNetworkExclusion,
     TopologyReconciliationReport,
 )
@@ -29,15 +26,18 @@ from arodonata.core.services.topology._exclusions import (
     is_interval_excluded,
     load_enabled_network_exclusions,
 )
+from arodonata.core.services.topology._interval_index import ContainingIntervalIndex, MergedIntervalIndex
 from arodonata.core.services.topology._shared import (
     RepositoryScriptArgsCallable,
     _CollectRoutesFn,
+    _make_discrepancy,
     _matches_gateway_filter,
     _normalize_gateway_filter_tokens,
     _NormalizedInterface,
     _RefreshTopologyFn,
     _TopologyServiceCachePort,
     is_policy_enforcing_gateway,
+    run_in_topology_executor,
 )
 from arodonata.core.services.topology.diagnostics import get_topology_diagnostics
 from arodonata.core.services.topology.normalizer import _normalize_gateway_interfaces
@@ -49,50 +49,21 @@ from arodonata.core.services.topology.policy_rules import (
 from arodonata.core.services.topology.scoring import (
     _build_effective_gateway_entries,
     _index_annotations_for_gateway,
-    _is_cidr_covered_by_entries,
     _lookup_topology_annotation,
 )
 from arodonata.core.telemetry import span_attrs
 
+_RECONCILE_THREAD_THRESHOLD = 256
 
-def _make_discrepancy(
-    gw_asset: Asset,
-    *,
-    discrepancy_type: TopologyDiscrepancyType,
-    severity: TopologyDiagnosticSeverity,
-    interface_name: str,
-    cidr_or_range: str,
-    static_sources: Sequence[str],
-    route_sources: Sequence[str],
-    message: str,
-    routed_interface_name: str | None = None,
-    annotation_disposition: Any = None,
-    suppressed_by_annotation: bool = False,
-    confidence_delta: float = 0.0,
-    member_details: dict[str, Any] | None = None,
-) -> TopologyDiscrepancy:
-    """Build a `TopologyDiscrepancy` with shared gateway identity fields."""
-    return TopologyDiscrepancy(
-        mgmt_name=gw_asset.mgmt_name,
-        domain_name=gw_asset.domain_name,
-        gateway_id=gw_asset.id,
-        gateway_asset_id=gw_asset.asset_id,
-        gateway_uid=gw_asset.uid,
-        gateway_name=gw_asset.name,
-        gateway_type=gw_asset.type,
-        discrepancy_type=discrepancy_type,
-        severity=severity,
-        interface_name=interface_name,
-        routed_interface_name=routed_interface_name,
-        cidr_or_range=cidr_or_range,
-        static_sources=list(static_sources),
-        route_sources=list(route_sources),
-        annotation_disposition=annotation_disposition,
-        suppressed_by_annotation=suppressed_by_annotation,
-        confidence_delta=confidence_delta,
-        member_details=member_details or {},
-        message=message,
-    )
+type _PolicyPayload = tuple[
+    list[GatewayTopologyEntry],
+    list[TopologyAnnotation],
+    list[GatewayTopologyEntry],
+    list[GatewayTopologyEntry],
+    dict[tuple[str, str], TopologyAnnotation],
+    dict[str, TopologyAnnotation],
+]
+type _GatewayBatchItem = tuple[Asset, list[TopologyDiscrepancy], _PolicyPayload | None]
 
 
 def _reconcile_default_route(
@@ -168,32 +139,32 @@ def _reconcile_static_against_routes(
     seen_static_pairs: set[tuple[str, str]] = set()
     mismatched_routed_if_cidrs: set[tuple[str, str]] = set()
 
+    route_idx_by_if = {if_name: MergedIntervalIndex.from_entries(r_list) for if_name, r_list in route_by_if.items()}
+    all_route_idx = (
+        MergedIntervalIndex.from_entries(route_internal)
+        if any(se.interface_name == "vpn-domain" for se in static_internal)
+        else None
+    )
+    eff_containing_idx = ContainingIntervalIndex.from_grouped_entries(route_by_if)
+
     for se in static_internal:
         pair_key = (se.interface_name, se.cidr_or_range)
         if pair_key in seen_static_pairs:
             continue
         seen_static_pairs.add(pair_key)
 
-        same_if_routes = (
-            [r for r in route_internal if r.ip_version == se.ip_version]
-            if se.interface_name == "vpn-domain"
-            else route_by_if.get(se.interface_name, [])
-        )
-        if _is_cidr_covered_by_entries(se.ip_first_int, se.ip_last_int, same_if_routes, ip_version=se.ip_version):
+        same_if_idx = all_route_idx if se.interface_name == "vpn-domain" else route_idx_by_if.get(se.interface_name)
+        if same_if_idx is not None and same_if_idx.covers(se.ip_version, se.ip_first_int, se.ip_last_int):
             continue
 
         other_if_matches: list[GatewayTopologyEntry] = []
         if se.interface_name != "vpn-domain":
-            for other_if, r_list in route_by_if.items():
-                if other_if == se.interface_name:
-                    continue
-                for r_entry in r_list:
-                    if (
-                        r_entry.ip_version == se.ip_version
-                        and r_entry.ip_first_int <= se.ip_first_int
-                        and se.ip_last_int <= r_entry.ip_last_int
-                    ):
-                        other_if_matches.append(r_entry)
+            other_if_matches = eff_containing_idx.query_containing(
+                se.ip_version,
+                se.ip_first_int,
+                se.ip_last_int,
+                exclude_interface=se.interface_name,
+            )
 
         ann_match = _lookup_topology_annotation(se.interface_name, se.cidr_or_range, ann_by_if_cidr, ann_by_if_wildcard)
         disp = ann_match.disposition if ann_match else None
@@ -266,6 +237,7 @@ def _reconcile_routes_against_static(
     """Phase 3: Check each live route interval against static topology and cluster member drift."""
     discrepancies: list[TopologyDiscrepancy] = []
     seen_route_pairs: set[tuple[str, str]] = set()
+    static_idx_by_if = {if_name: MergedIntervalIndex.from_entries(s_list) for if_name, s_list in static_by_if.items()}
 
     for re_entry in route_entries:
         r_pair = (re_entry.interface_name, re_entry.cidr_or_range)
@@ -301,8 +273,9 @@ def _reconcile_routes_against_static(
             continue
 
         same_if_static = static_by_if.get(re_entry.interface_name, [])
-        if _is_cidr_covered_by_entries(
-            re_entry.ip_first_int, re_entry.ip_last_int, same_if_static, ip_version=re_entry.ip_version
+        same_if_static_idx = static_idx_by_if.get(re_entry.interface_name)
+        if same_if_static_idx is not None and same_if_static_idx.covers(
+            re_entry.ip_version, re_entry.ip_first_int, re_entry.ip_last_int
         ):
             continue
 
@@ -426,16 +399,15 @@ async def _reconcile_policy_against_topology(
         require_gateway_specific_install_on=True,
     )
 
+    effective_idx = MergedIntervalIndex.from_entries(effective_internal)
     discrepancies: list[TopologyDiscrepancy] = []
     seen_mismatch_rules: set[str] = set()
     for rule in targeted_rules:
         if rule.rule_uid in seen_mismatch_rules:
             continue
         any_internal_overlap = any(
-            ie.ip_version == ep.ip_version
-            and not (ie.ip_last_int < ep.ip_first_int or ie.ip_first_int > ep.ip_last_int)
+            effective_idx.overlaps(ep.ip_version, ep.ip_first_int, ep.ip_last_int)
             for ep in (*rule.source_intervals, *rule.destination_intervals)
-            for ie in effective_internal
         )
         if any_internal_overlap:
             continue
@@ -483,6 +455,95 @@ async def _reconcile_policy_against_topology(
             )
         )
     return discrepancies
+
+
+def _reconcile_gateways_routes_batch_sync(
+    sorted_gateways: Sequence[Asset],
+    entries_by_gw_uid: Mapping[tuple[str, str, str], Sequence[GatewayTopologyEntry]],
+    anns_by_gw_uid: Mapping[tuple[str, str, str], Sequence[TopologyAnnotation]],
+    weights: TopologyConfidenceWeights,
+    *,
+    check_policy: bool,
+) -> list[_GatewayBatchItem]:
+    """Run synchronous Phases 1–3 across all gateways and return fresh per-gateway result tuples."""
+    results: list[_GatewayBatchItem] = []
+
+    for gw_asset in sorted_gateways:
+        gw_key = (gw_asset.mgmt_name, gw_asset.domain_name, gw_asset.uid)
+        gw_entries = list(entries_by_gw_uid.get(gw_key, ()))
+        gw_anns = list(anns_by_gw_uid.get(gw_key, ()))
+        gw_trust_static, if_trust_static, ann_by_if_cidr, ann_by_if_wildcard = _index_annotations_for_gateway(gw_anns)
+
+        static_entries = [e for e in gw_entries if e.source_type in STATIC_TOPOLOGY_SOURCES]
+        route_entries = [e for e in gw_entries if e.source_type in LIVE_ROUTE_SOURCES]
+        static_internal = [e for e in static_entries if e.topology_zone == "internal"]
+        route_internal = [e for e in route_entries if e.topology_zone == "internal"]
+
+        if not route_entries and not check_policy:
+            continue
+
+        gw_discs: list[TopologyDiscrepancy] = []
+        if route_entries:
+            collected_afs = {r.ip_version for r in route_entries}
+            af_static_entries = [e for e in static_entries if e.ip_version in collected_afs]
+            af_static_internal = [e for e in static_internal if e.ip_version in collected_afs]
+            norm_ifs_by_name: dict[str, _NormalizedInterface] = {
+                norm.interface_name: norm for norm in _normalize_gateway_interfaces(gw_asset)
+            }
+            static_by_if: dict[str, list[GatewayTopologyEntry]] = defaultdict(list)
+            for se in af_static_internal:
+                static_by_if[se.interface_name].append(se)
+
+            route_by_if: dict[str, list[GatewayTopologyEntry]] = defaultdict(list)
+            for re_entry in route_internal:
+                route_by_if[re_entry.interface_name].append(re_entry)
+
+            gw_discs.extend(
+                _reconcile_default_route(
+                    gw_asset,
+                    static_entries=af_static_entries,
+                    route_entries=route_entries,
+                    ann_by_if_cidr=ann_by_if_cidr,
+                    ann_by_if_wildcard=ann_by_if_wildcard,
+                    gw_trust_static=gw_trust_static,
+                    if_trust_static=if_trust_static,
+                    weights=weights,
+                )
+            )
+            static_discs, mismatched_routed_if_cidrs = _reconcile_static_against_routes(
+                gw_asset,
+                static_internal=af_static_internal,
+                route_internal=route_internal,
+                route_by_if=route_by_if,
+                ann_by_if_cidr=ann_by_if_cidr,
+                ann_by_if_wildcard=ann_by_if_wildcard,
+                gw_trust_static=gw_trust_static,
+                if_trust_static=if_trust_static,
+                weights=weights,
+            )
+            gw_discs.extend(static_discs)
+            gw_discs.extend(
+                _reconcile_routes_against_static(
+                    gw_asset,
+                    route_entries=route_entries,
+                    static_by_if=static_by_if,
+                    norm_ifs_by_name=norm_ifs_by_name,
+                    mismatched_routed_if_cidrs=mismatched_routed_if_cidrs,
+                    ann_by_if_cidr=ann_by_if_cidr,
+                    ann_by_if_wildcard=ann_by_if_wildcard,
+                    gw_trust_static=gw_trust_static,
+                    if_trust_static=if_trust_static,
+                    weights=weights,
+                )
+            )
+
+        policy_payload = (
+            (gw_entries, gw_anns, static_internal, route_internal, ann_by_if_cidr, ann_by_if_wildcard)
+            if check_policy
+            else None
+        )
+        results.append((gw_asset, gw_discs, policy_payload))
+    return results
 
 
 async def reconcile_gateway_topology(
@@ -579,77 +640,30 @@ async def reconcile_gateway_topology(
     for ann in annotations:
         anns_by_gw_uid[(ann.mgmt_name, ann.domain_name, ann.gateway_uid)].append(ann)
 
+    sorted_gateways = sorted(policy_gateways, key=lambda a: (a.mgmt_name, a.domain_name, a.name))
+    if len(topo_entries) >= _RECONCILE_THREAD_THRESHOLD:
+        batch_results = await run_in_topology_executor(
+            _reconcile_gateways_routes_batch_sync,
+            sorted_gateways,
+            entries_by_gw_uid,
+            anns_by_gw_uid,
+            weights,
+            check_policy=check_policy,
+        )
+    else:
+        batch_results = _reconcile_gateways_routes_batch_sync(
+            sorted_gateways,
+            entries_by_gw_uid,
+            anns_by_gw_uid,
+            weights,
+            check_policy=check_policy,
+        )
+
     discrepancies: list[TopologyDiscrepancy] = []
-
-    for gw_asset in sorted(policy_gateways, key=lambda a: (a.mgmt_name, a.domain_name, a.name)):
-        gw_key = (gw_asset.mgmt_name, gw_asset.domain_name, gw_asset.uid)
-        gw_entries = entries_by_gw_uid.get(gw_key, [])
-        gw_anns = anns_by_gw_uid.get(gw_key, [])
-        gw_trust_static, if_trust_static, ann_by_if_cidr, ann_by_if_wildcard = _index_annotations_for_gateway(gw_anns)
-
-        static_entries = [e for e in gw_entries if e.source_type in STATIC_TOPOLOGY_SOURCES]
-        route_entries = [e for e in gw_entries if e.source_type in LIVE_ROUTE_SOURCES]
-        static_internal = [e for e in static_entries if e.topology_zone == "internal"]
-        route_internal = [e for e in route_entries if e.topology_zone == "internal"]
-
-        if not route_entries and not check_policy:
-            continue
-
-        if route_entries:
-            collected_afs = {r.ip_version for r in route_entries}
-            af_static_entries = [e for e in static_entries if e.ip_version in collected_afs]
-            af_static_internal = [e for e in static_internal if e.ip_version in collected_afs]
-            norm_ifs_by_name: dict[str, _NormalizedInterface] = {
-                norm.interface_name: norm for norm in _normalize_gateway_interfaces(gw_asset)
-            }
-            static_by_if: dict[str, list[GatewayTopologyEntry]] = defaultdict(list)
-            for se in af_static_internal:
-                static_by_if[se.interface_name].append(se)
-
-            route_by_if: dict[str, list[GatewayTopologyEntry]] = defaultdict(list)
-            for re_entry in route_internal:
-                route_by_if[re_entry.interface_name].append(re_entry)
-
-            discrepancies.extend(
-                _reconcile_default_route(
-                    gw_asset,
-                    static_entries=af_static_entries,
-                    route_entries=route_entries,
-                    ann_by_if_cidr=ann_by_if_cidr,
-                    ann_by_if_wildcard=ann_by_if_wildcard,
-                    gw_trust_static=gw_trust_static,
-                    if_trust_static=if_trust_static,
-                    weights=weights,
-                )
-            )
-            static_discs, mismatched_routed_if_cidrs = _reconcile_static_against_routes(
-                gw_asset,
-                static_internal=af_static_internal,
-                route_internal=route_internal,
-                route_by_if=route_by_if,
-                ann_by_if_cidr=ann_by_if_cidr,
-                ann_by_if_wildcard=ann_by_if_wildcard,
-                gw_trust_static=gw_trust_static,
-                if_trust_static=if_trust_static,
-                weights=weights,
-            )
-            discrepancies.extend(static_discs)
-            discrepancies.extend(
-                _reconcile_routes_against_static(
-                    gw_asset,
-                    route_entries=route_entries,
-                    static_by_if=static_by_if,
-                    norm_ifs_by_name=norm_ifs_by_name,
-                    mismatched_routed_if_cidrs=mismatched_routed_if_cidrs,
-                    ann_by_if_cidr=ann_by_if_cidr,
-                    ann_by_if_wildcard=ann_by_if_wildcard,
-                    gw_trust_static=gw_trust_static,
-                    if_trust_static=if_trust_static,
-                    weights=weights,
-                )
-            )
-
-        if check_policy:
+    for gw_asset, gw_discs, policy_payload in batch_results:
+        discrepancies.extend(gw_discs)
+        if check_policy and policy_payload is not None:
+            gw_entries, gw_anns, static_internal, route_internal, ann_by_if_cidr, ann_by_if_wildcard = policy_payload
             discrepancies.extend(
                 await _reconcile_policy_against_topology(
                     cache=cache,

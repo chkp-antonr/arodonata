@@ -112,7 +112,7 @@ Before typing your prompt, answer whichever of these apply:
 Use the `arodonata-aibuilder` skill.
 Create `SPEC.md` first and wait for my confirmation before writing code.
 
-Goal: Build a single-file Python 3.13 CLI script (`inventory.py`) that connects to our Check Point MDSM using `ArodonataSettings` (loading `.env` automatically if present via `python-dotenv` or `--env-file`), discovers all user domains (excluding `Global`), refreshes gateway assets, and outputs a JSON/CSV/table report separating:
+Goal: Build a single-file Python 3.13 CLI script (`inventory.py`) that connects to our Check Point MDSM using `ArodonataSettings` (loading `.env` explicitly beforehand via `python-dotenv` or `--env-file`, since `ArodonataSettings` never reads `.env` implicitly), discovers all user domains (excluding `Global`), refreshes gateway assets, and outputs a JSON/CSV/table report separating:
 - Policy targets (`is_policy_target=True`) vs. OS execution targets (`is_execution_target=True`)
 - Platform families (`gaia`, `gaia_embedded`, `maestro`, `cloudguard`, `open_server`)
 - Failed domains (`failed_domains`) so unreachable domains are reported cleanly instead of silently showing zero gateways.

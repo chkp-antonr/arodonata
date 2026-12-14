@@ -18,6 +18,7 @@ async with ArodonataClient() as client:
         mgmt_name="mdsm-prod",
         domain="Domain4",
         session_uids=["4a8b9c10-..."],
+        # Optional: pass owned_sessions=[OwnedSession(...)] for live unpublished numbering
     )
 
     # Option B: Inspect all published sessions within a UTC time window or session range
@@ -53,7 +54,7 @@ async with ArodonataClient() as client:
 A key capability in Arodonata v2 is accurate SmartConsole rule numbering (`1`, `2.1`, `3`) even for **uncommitted rules inside an open `WriteSession` or staged CPCRUD session**:
 
 1. **Live Unpublished Session (`OwnedSession`)**:
-   - When you pass `owned_sessions=[OwnedSession(mgmt_name=..., domain=..., session_uid=..., sid=ws.sid, server_ip=ws.server_ip)]` in `RenderOptions`, the collector reads the rulebase directly through that unpublished `sid` (strictly read-only `show-*` calls) so newly added or moved rules receive their exact post-change SmartConsole rule numbers before `publish`!
+   - When you pass `owned_sessions=[OwnedSession(mgmt_name=..., domain=..., session_uid=..., sid=ws.sid, server_ip=ws.server_ip)]` in `SessionScope` (or `RangeScope`), the collector reads the rulebase directly through that unpublished `sid` (strictly read-only `show-*` calls) so newly added or moved rules receive their exact post-change SmartConsole rule numbers before `publish`!
    - The `OwnedSession.sid` is never stored in `ChangeReport` and is redacted in `__repr__` and all rendered outputs.
 2. **Published Session Fallback**:
    - For already-published sessions (or when no `OwnedSession` is provided), the collector resolves rule numbers and layer locations from the cached rulebase snapshot (`arodonata_rulebase_*`), complemented by bounded (`MAX_UID_LOOKUPS = 200`) live `show-object` UID resolution for referenced objects.

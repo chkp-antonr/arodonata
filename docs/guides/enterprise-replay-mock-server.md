@@ -106,7 +106,7 @@ Use `snapshot_state()` and `restore_state(snapshot)` on either `FileReplayApiMoc
 
 ### Opt-In HTTP Test-Control Endpoints (`--enable-test-control`)
 
-Programmatic `CheckPointReplayHttpServer(..., enable_test_control=True)` (default `False` in both the constructor and CLI; opt-in via `--enable-test-control`, optionally with `--test-control-token`) requires authentication on all control endpoints via either `X-Arodonata-Test-Token: <server.test_control_token>` or an active `X-chkp-sid` header, and exposes:
+Programmatic `CheckPointReplayHttpServer(..., enable_test_control=True)` (default `False` in both the constructor and CLI; opt-in via `--enable-test-control`, optionally with `--test-control-token`) requires authentication on all control endpoints via `X-Arodonata-Test-Token: <server.test_control_token>` (an active `X-chkp-sid` header is accepted only when the server was started without an explicit `--test-control-token`/`test_control_token`), and exposes:
 
 - `POST /__testing__/reset`: Resets all server state back to dataset baseline.
 - `POST /__testing__/snapshot`: Saves a named snapshot (`{"name": "..."}`, defaults to `"default"`).

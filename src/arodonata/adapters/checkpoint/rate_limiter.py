@@ -242,7 +242,8 @@ class LoginGate:
         self._monotonic = monotonic_fn
         self._sleep = sleep_fn
         self._local_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._next_allowed_at: dict[str, float] = defaultdict(float)
+        self._cooldown_until: dict[str, float] = defaultdict(float)
+        self._next_slot_at: dict[str, float] = defaultdict(float)
         self._owner_prefix = f"lg-{uuid.uuid4().hex[:8]}"
 
     @property
@@ -257,8 +258,8 @@ class LoginGate:
         wait_sec = max(0.0, float(cooldown_seconds))
         clean_principal = principal.strip() if isinstance(principal, str) and principal.strip() else None
         candidate = self._monotonic() + wait_sec
-        if candidate > self._next_allowed_at[target_ip]:
-            self._next_allowed_at[target_ip] = candidate
+        if candidate > self._cooldown_until[target_ip]:
+            self._cooldown_until[target_ip] = candidate
             if clean_principal:
                 logger.warning(
                     f"LoginGate entering cooldown for MDS '{target_ip}' ({wait_sec:.1f}s, user='{clean_principal}').",
@@ -286,38 +287,81 @@ class LoginGate:
         budget = max(0.01, float(wait_timeout))
         deadline = self._monotonic() + budget
         local_lock = self._local_locks[target_ip]
+        local_held = False
+        reserved_slot: float | None = None
 
         try:
-            async with asyncio.timeout(budget):
-                await local_lock.acquire()
-        except TimeoutError as exc:
-            raise AuthenticationError(
-                f"Timed out after {budget}s waiting for local LoginGate on MDS member {target_ip!r}."
-            ) from exc
-
-        try:
-            cooldown_wait = self._next_allowed_at[target_ip] - self._monotonic()
-            if cooldown_wait > 0:
-                remaining_pre = max(0.01, deadline - self._monotonic())
-                if self._monotonic() + cooldown_wait > deadline:
-                    raise AuthenticationError(
-                        f"LoginGate cooldown ({cooldown_wait:.1f}s) on MDS member {target_ip!r} "
-                        f"exceeds remaining wait_timeout ({remaining_pre:.1f}s)."
-                    )
-                await self._sleep(cooldown_wait)
-
-            remaining = max(0.01, deadline - self._monotonic())
-            if self._lock_port is None:
-                if self._min_login_interval > 0:
-                    self._next_allowed_at[target_ip] = max(
-                        self._next_allowed_at[target_ip],
-                        self._monotonic() + self._min_login_interval,
-                    )
-                yield target_ip
-                return
-
-            lock_key = f"login_gate:{target_ip}"
             while True:
+                remaining = deadline - self._monotonic()
+                if remaining <= 0:
+                    raise AuthenticationError(
+                        f"Timed out after {budget}s waiting for local LoginGate on MDS member {target_ip!r}."
+                    )
+                try:
+                    async with asyncio.timeout(remaining):
+                        await local_lock.acquire()
+                        local_held = True
+                except TimeoutError as exc:
+                    raise AuthenticationError(
+                        f"Timed out after {budget}s waiting for local LoginGate on MDS member {target_ip!r}."
+                    ) from exc
+
+                now = self._monotonic()
+                if reserved_slot is None:
+                    slot = max(now, self._cooldown_until[target_ip], self._next_slot_at[target_ip])
+                    if slot >= deadline:
+                        cooldown_rem = max(0.0, self._cooldown_until[target_ip] - now)
+                        wait_rem = max(0.0, slot - now)
+                        remaining_pre = max(0.01, deadline - now)
+                        reason = (
+                            f"LoginGate cooldown ({cooldown_rem:.1f}s)"
+                            if cooldown_rem >= wait_rem and cooldown_rem > 0
+                            else f"LoginGate rate-limit slot wait ({wait_rem:.1f}s)"
+                        )
+                        raise AuthenticationError(
+                            f"{reason} on MDS member {target_ip!r} "
+                            f"exceeds remaining wait_timeout ({remaining_pre:.1f}s)."
+                        )
+                    reserved_slot = slot
+                    if self._min_login_interval > 0:
+                        self._next_slot_at[target_ip] = slot + self._min_login_interval
+                    if slot > now:
+                        local_lock.release()
+                        local_held = False
+                        await self._sleep(slot - now)
+                        continue
+                else:
+                    target_wake = max(reserved_slot, self._cooldown_until[target_ip])
+                    if target_wake > now:
+                        if target_wake >= deadline:
+                            cooldown_rem = max(0.0, self._cooldown_until[target_ip] - now)
+                            wait_rem = max(0.0, target_wake - now)
+                            remaining_pre = max(0.01, deadline - now)
+                            reason = (
+                                f"LoginGate cooldown ({cooldown_rem:.1f}s)"
+                                if cooldown_rem >= wait_rem and cooldown_rem > 0
+                                else f"LoginGate rate-limit slot wait ({wait_rem:.1f}s)"
+                            )
+                            raise AuthenticationError(
+                                f"{reason} on MDS member {target_ip!r} "
+                                f"exceeds remaining wait_timeout ({remaining_pre:.1f}s)."
+                            )
+                        reserved_slot = target_wake
+                        if self._min_login_interval > 0:
+                            self._next_slot_at[target_ip] = max(
+                                self._next_slot_at[target_ip],
+                                target_wake + self._min_login_interval,
+                            )
+                        local_lock.release()
+                        local_held = False
+                        await self._sleep(target_wake - now)
+                        continue
+
+                if self._lock_port is None:
+                    yield target_ip
+                    return
+
+                lock_key = f"login_gate:{target_ip}"
                 remaining = max(0.01, deadline - self._monotonic())
                 lock_cm = self._lock_port.lock(
                     lock_key,
@@ -331,31 +375,39 @@ class LoginGate:
                     raise AuthenticationError(
                         f"Timed out after {budget}s waiting for distributed LoginGate on MDS member {target_ip!r}: {exc}"
                     ) from exc
-                cooldown_wait = self._next_allowed_at[target_ip] - self._monotonic()
+
+                now_in = self._monotonic()
+                cooldown_wait = self._cooldown_until[target_ip] - now_in
                 if cooldown_wait > 0:
-                    await lock_cm.__aexit__(None, None, None)
-                    if self._monotonic() + cooldown_wait > deadline:
+                    await asyncio.shield(lock_cm.__aexit__(None, None, None))
+                    target_wake = self._cooldown_until[target_ip]
+                    if target_wake >= deadline:
                         raise AuthenticationError(
                             f"LoginGate cooldown ({cooldown_wait:.1f}s) on MDS member {target_ip!r} "
                             f"exceeds remaining wait_timeout."
                         )
+                    reserved_slot = max(reserved_slot, target_wake)
+                    if self._min_login_interval > 0:
+                        self._next_slot_at[target_ip] = max(
+                            self._next_slot_at[target_ip],
+                            target_wake + self._min_login_interval,
+                        )
+                    local_lock.release()
+                    local_held = False
                     await self._sleep(cooldown_wait)
                     continue
+
                 try:
-                    if self._min_login_interval > 0:
-                        self._next_allowed_at[target_ip] = max(
-                            self._next_allowed_at[target_ip],
-                            self._monotonic() + self._min_login_interval,
-                        )
                     yield target_ip
                 except BaseException as exc:
-                    if not await lock_cm.__aexit__(type(exc), exc, exc.__traceback__):
+                    if not await asyncio.shield(lock_cm.__aexit__(type(exc), exc, exc.__traceback__)):
                         raise
                 else:
-                    await lock_cm.__aexit__(None, None, None)
+                    await asyncio.shield(lock_cm.__aexit__(None, None, None))
                 return
         finally:
-            local_lock.release()
+            if local_held:
+                local_lock.release()
 
 
 __all__ = [

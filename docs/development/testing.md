@@ -1,6 +1,6 @@
 # Testing & Quality Gates
 
-Arodonata v2 enforces strict offline unit test coverage, static typing, linting, OpenSpec specification validation, and a 7-bucket live Check Point MDSM integration suite.
+Arodonata v2 enforces strict offline unit test coverage, static typing, linting, OpenSpec specification validation, and an 8-bucket live Check Point MDSM integration suite.
 
 ## 1. Unified Test Runner (`./pytest.sh`)
 

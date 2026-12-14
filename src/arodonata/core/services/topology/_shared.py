@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
+import os
+import threading
 from collections.abc import Awaitable, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 from weakref import WeakKeyDictionary
@@ -20,6 +25,9 @@ from arodonata.core.models.topology import (
     ConfidenceDelta,
     GatewayCliTarget,
     RouteCollectionOutcome,
+    TopologyDiagnosticSeverity,
+    TopologyDiscrepancy,
+    TopologyDiscrepancyType,
     TopologyZone,
 )
 from arodonata.core.ports import (
@@ -44,6 +52,79 @@ route_logger = arlogi.get_logger("arodonata.core.services.route_collector")
 
 TOPOLOGY_OBJECT_LOOKUP_CONCURRENCY = 8
 _TOPOLOGY_OBJECT_SYNC_TYPES: tuple[str, ...] = ("group", "network", "host", "address-range")
+
+_TOPOLOGY_EXECUTOR_LOCK = threading.Lock()
+_TOPOLOGY_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _reset_topology_executor_in_child() -> None:
+    """Reset inherited parent executor references after fork so child processes recreate fresh workers."""
+    global _TOPOLOGY_EXECUTOR, _TOPOLOGY_EXECUTOR_LOCK
+    _TOPOLOGY_EXECUTOR = None
+    _TOPOLOGY_EXECUTOR_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_topology_executor_in_child)
+
+
+def _get_topology_executor() -> ThreadPoolExecutor:
+    """Lazily create the bounded 2-worker topology CPU executor on first offload."""
+    global _TOPOLOGY_EXECUTOR
+    if _TOPOLOGY_EXECUTOR is None:
+        with _TOPOLOGY_EXECUTOR_LOCK:
+            if _TOPOLOGY_EXECUTOR is None:
+                _TOPOLOGY_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="arodonata-topo")
+    return _TOPOLOGY_EXECUTOR
+
+
+async def run_in_topology_executor[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """Run a CPU-bound topology function on the dedicated lazy executor with ContextVars propagated."""
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    call = functools.partial(fn, *args, **kwargs)
+    return await loop.run_in_executor(_get_topology_executor(), ctx.run, call)
+
+
+def _make_discrepancy(
+    gw_asset: Asset,
+    *,
+    discrepancy_type: TopologyDiscrepancyType,
+    severity: TopologyDiagnosticSeverity,
+    interface_name: str,
+    cidr_or_range: str,
+    static_sources: Sequence[str],
+    route_sources: Sequence[str],
+    message: str,
+    routed_interface_name: str | None = None,
+    annotation_disposition: Any = None,
+    suppressed_by_annotation: bool = False,
+    confidence_delta: float = 0.0,
+    member_details: dict[str, Any] | None = None,
+) -> TopologyDiscrepancy:
+    """Build a `TopologyDiscrepancy` with shared gateway identity fields."""
+    return TopologyDiscrepancy(
+        mgmt_name=gw_asset.mgmt_name,
+        domain_name=gw_asset.domain_name,
+        gateway_id=gw_asset.id,
+        gateway_asset_id=gw_asset.asset_id,
+        gateway_uid=gw_asset.uid,
+        gateway_name=gw_asset.name,
+        gateway_type=gw_asset.type,
+        discrepancy_type=discrepancy_type,
+        severity=severity,
+        interface_name=interface_name,
+        routed_interface_name=routed_interface_name,
+        cidr_or_range=cidr_or_range,
+        static_sources=list(static_sources),
+        route_sources=list(route_sources),
+        annotation_disposition=annotation_disposition,
+        suppressed_by_annotation=suppressed_by_annotation,
+        confidence_delta=confidence_delta,
+        member_details=member_details or {},
+        message=message,
+    )
+
 
 RepositoryScriptArgsCallable = Callable[[GatewayCliTarget, int | None], Sequence[str] | str | None]
 
