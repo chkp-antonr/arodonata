@@ -126,7 +126,7 @@ def _scrub_and_map_session_exception(
     if isinstance(exc, RepositoryScriptError):
         return exc, False
     raw_msg = str(exc)
-    has_bare_sid = bool(known_sids and redact_sid(raw_msg, known_sids=known_sids) != raw_msg)
+    has_bare_sid = redact_sid(raw_msg, known_sids=known_sids) != raw_msg
     if isinstance(exc, (SessionError, SessionStateError, AuthenticationError)):
         if is_script_permission_error(None, raw_msg):
             return (

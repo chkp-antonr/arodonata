@@ -70,13 +70,17 @@ class VsxNodeCoalescer[T]:
         leader_fn: Callable[[], Awaitable[CoalescedFlightPayload[T]]],
         handle_payload: Callable[[CoalescedFlightPayload[T]], Awaitable[T]],
         on_leader_error: Callable[[BaseException], T],
-        reclaim_on_failed_future: bool = False,
+        reclaim_on_failed_future: bool = True,
     ) -> T:
         fut: asyncio.Future[CoalescedFlightPayload[T]] | None = None
         is_leader = False
         async with locks[key]:
             existing = flights.get(key)
-            if existing is None or (reclaim_on_failed_future and existing.done() and existing.exception() is not None):
+            if existing is None or (
+                reclaim_on_failed_future
+                and existing.done()
+                and (existing.cancelled() or existing.exception() is not None)
+            ):
                 fut = asyncio.get_running_loop().create_future()
                 flights[key] = fut
                 is_leader = True
@@ -105,6 +109,7 @@ class VsxNodeCoalescer[T]:
                     fut.set_exception(RuntimeError("Coalescing leader flight was cancelled"))
                 else:
                     fut.set_exception(exc)
+                _ = fut.exception()
             raise
         if not fut.done():
             fut.set_result(payload)
@@ -118,6 +123,7 @@ class VsxNodeCoalescer[T]:
         follower_fn: Callable[[CoalescedFlightPayload[T]], Awaitable[T]],
         cprid_fallback_fn: Callable[[], Awaitable[T]],
         on_leader_error: Callable[[BaseException], T],
+        reclaim_on_failed_future: bool = True,
     ) -> T:
         """Coalesce an SSH-primary VSX flight across domains, isolating CPRID fallback per domain."""
         dom_key = normalize_domain_key(target.domain_name)
@@ -134,6 +140,7 @@ class VsxNodeCoalescer[T]:
             leader_fn=leader_fn,
             handle_payload=_handle,
             on_leader_error=on_leader_error,
+            reclaim_on_failed_future=reclaim_on_failed_future,
         )
 
     async def run_domain_cprid_flight(
@@ -143,7 +150,7 @@ class VsxNodeCoalescer[T]:
         leader_fn: Callable[[], Awaitable[CoalescedFlightPayload[T]]],
         follower_fn: Callable[[CoalescedFlightPayload[T]], Awaitable[T]],
         on_leader_error: Callable[[BaseException], T],
-        reclaim_on_failed_future: bool = False,
+        reclaim_on_failed_future: bool = True,
     ) -> T:
         """Coalesce a domain-scoped CPRID flight keyed strictly by `(mgmt_name, domain_key, node_key)`."""
         return await self._run_flight(

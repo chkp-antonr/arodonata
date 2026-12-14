@@ -318,7 +318,7 @@ def test_explicit_vs_scope_quotes_variable_and_rejects_shell_metacharacters() ->
             commands={"v": "echo ok"},
         )
     )
-    assert "vsid=0 name=$_target_vs===" in safe_script
+    assert "vsid=-1 name=$_target_vs===" in safe_script
     assert "_target_vs=VS_Core" in safe_script or "_target_vs='VS_Core'" in safe_script
 
     for unsafe in ("VS Core", "VS_$(id)", "VS;rm", 'VS"bad', "VS\nnext"):
@@ -328,3 +328,127 @@ def test_explicit_vs_scope_quotes_variable_and_rejects_shell_metacharacters() ->
             compile_gateway_command_bundle(
                 GatewayCommandBundle(name="bad-vs", vs_scope=[unsafe], commands={"v": "echo ok"})
             )
+
+
+@pytest.mark.spec("SCN-GWEXEC-010-1", "SCN-GWEXEC-010-2", "SCN-GWEXEC-010-4")
+def test_non_gexec_fallback_real_bash_newline_framing_ordering_and_n2_guard(tmp_path: pytest.TempPathFactory) -> None:
+    """SCN-GWEXEC-010-1/2/4: Real bash fallback, non-newline framing, vsid=-1 sentinel, ordering, and N² guard."""
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from arodonata.core.services.gateway_exec.parser import parse_bundle_stdout
+
+    if shutil.which("bash") is None or shutil.which("base64") is None:
+        pytest.skip("bash or base64 binary unavailable")
+
+    # 1. Compile all_sgms bundle with a command emitting NO trailing newline, and execute its else-branch under bash
+    bundle = GatewayCommandBundle(
+        name="no-nl-fallback",
+        sgm_scope="all_sgms",
+        vs_scope="vs0",
+        commands={"no_nl": GatewayCommand(command='printf "ok"', sgm_scope="all_sgms", vs_scope="vs0")},
+    )
+    compiled_a = compile_gateway_command_bundle(bundle)
+    compiled_b = compile_gateway_command_bundle(bundle)
+    assert compiled_a == compiled_b  # REQ-GWEXEC-001 determinism preserved
+
+    # Run the real compiled script under bash with an empty PATH dir shadowing gexec (symlink only essential tools)
+    bin_dir = Path(str(tmp_path)) / "no_gexec_bin"
+    bin_dir.mkdir(exist_ok=True)
+    for tool in ("bash", "base64", "printf", "echo", "cat"):
+        tool_path = shutil.which(tool)
+        if tool_path:
+            link_path = bin_dir / tool
+            if not link_path.exists():
+                link_path.symlink_to(tool_path)
+
+    env = {"PATH": str(bin_dir), "HOME": os.environ.get("HOME", "/tmp")}
+    proc = subprocess.run(
+        [str(bin_dir / "bash")],
+        input=compiled_a,
+        text=True,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    sgms = parse_bundle_stdout(proc.stdout)
+    assert "local" in sgms
+    assert sgms["local"].vs_results["0"].commands["no_nl"].success is True
+    assert sgms["local"].vs_results["0"].commands["no_nl"].exit_code == 0
+    assert sgms["local"].vs_results["0"].commands["no_nl"].stdout == "ok"
+
+    # 2. Deterministic section ordering: global -> local -> all_sgms regardless of dict insertion order
+    mixed = GatewayCommandBundle(
+        name="ordered-v1",
+        vs_scope="vs0",
+        commands={
+            "blade": GatewayCommand(command="echo sgm", sgm_scope="all_sgms"),
+            "loc": GatewayCommand(command="echo local", sgm_scope="local"),
+            "glob": GatewayCommand(command="show version", shell="clish", sgm_scope="global"),
+        },
+    )
+    ordered_script = compile_gateway_command_bundle(mixed)
+    pos_global = ordered_script.index(f"{SGM_START_PREFIX}id=global===")
+    pos_local = ordered_script.index(f"{SGM_START_PREFIX}id=local===")
+    pos_gexec = ordered_script.index(GEXEC_START_MARKER)
+    assert pos_global < pos_local < pos_gexec
+
+    # 3. Static N² misuse guard rejects direct & inline global wrappers inside all_sgms/gexec, allows harmless mentions
+    for bad_cmd in (
+        "g_cppcap -i eth0",
+        "/opt/CPsuite-R82/fw1/bin/g_fw stat",
+        "timeout -s INT 10 g_tcpdump -i any",
+        "FOO=1 env g_all uname -a",
+        "gexec -c 'id'",
+        "gclish -c 'show version'",
+        "bash -c 'g_fw stat'",
+        'sh -c "g_all id"',
+        "eval 'gclish -c ver'",
+        "echo $(g_all id)",
+        "echo `gexec -c id`",
+        "echo 1 | xargs g_fw",
+    ):
+        with pytest.raises(ValidationError):
+            GatewayCommand(command=bad_cmd, sgm_scope="all_sgms")
+        with pytest.raises(ValidationError):
+            GatewayCommand(command=bad_cmd, shell="gexec")
+        with pytest.raises(ValidationError):
+            GatewayCommandBundle(name="bad-n2", sgm_scope="all_sgms", commands={"c": bad_cmd})
+
+    for safe_cmd in (
+        "echo g_all g_cppcap",
+        "grep -E 'g_fw|gexec' /var/log/messages",
+        "command -v gexec >/dev/null 2>&1 || true",
+        "ls -la /tmp/g_cppcap.pcap",
+        "g_cppcap -i any -w /tmp/out.pcap",
+    ):
+        if safe_cmd.startswith("g_cppcap"):
+            ok_cmd = GatewayCommand(command=safe_cmd, sgm_scope="local")
+        else:
+            ok_cmd = GatewayCommand(command=safe_cmd, sgm_scope="all_sgms")
+        assert ok_cmd.command == safe_cmd
+
+    # 4. Bool / invalid bounds checks on models & compiler
+    with pytest.raises(ValidationError):
+        GatewayCommand(command="uname", vs_scope=[True])  # type: ignore[list-item]
+    with pytest.raises(ValidationError):
+        GatewayCommandBundle(name="b", commands={"u": "uname"}, vs_scope=[False])  # type: ignore[list-item]
+    with pytest.raises(ValidationError):
+        GatewayCommandBundle(name="b", commands={"u": "uname"}, gexec_timeout=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        RawSshTarget(host="192.0.2.50", port=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        RawSshTarget(host="192.0.2.50\n192.0.2.51")
+    with pytest.raises(ValidationError):
+        RawSshTarget(host="192.0.2.50 192.0.2.51")
+    with pytest.raises(ValidationError):
+        compile_gateway_command_bundle(bundle, gexec_timeout=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        compile_adhoc_vs_wrapped_script("uname", vsid=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        compile_adhoc_vs_wrapped_script("uname", vsid=500)
+    with pytest.raises(ValidationError):
+        compile_adhoc_vs_wrapped_script("uname", vsid=-1)

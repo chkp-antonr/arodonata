@@ -37,6 +37,8 @@ def decode_cprid_task_output(data: dict[str, Any]) -> tuple[bool, str, str]:
     tasks: list[dict[str, Any]] = []
     if isinstance(data.get("tasks"), list):
         tasks = [t for t in data["tasks"] if isinstance(t, dict)]
+        if not tasks and not (data.get("responseMessage") or data.get("response-message") or data.get("output")):
+            return False, "", "cprid_empty_payload"
     elif "task-details" in data or "status" in data:
         tasks = [data]
 
@@ -46,13 +48,18 @@ def decode_cprid_task_output(data: dict[str, Any]) -> tuple[bool, str, str]:
 
     for task in tasks:
         st = str(task.get("status") or "").strip().lower()
-        if st and st not in ("succeeded", "ok"):
+        task_ok = st in ("succeeded", "ok")
+        if not task_ok:
             any_failed = True
         details = task.get("task-details")
         if isinstance(details, list):
             for detail in details:
                 if not isinstance(detail, dict):
                     continue
+                det_code_raw = detail.get("statusCode")
+                det_code = str(det_code_raw).strip().lower() if det_code_raw is not None else ""
+                if det_code_raw is not None and det_code not in ("succeeded", "ok"):
+                    any_failed = True
                 resp_msg = detail.get("responseMessage") or detail.get("response-message")
                 if isinstance(resp_msg, str) and resp_msg.strip():
                     stdout_parts.append(decode_base64_task_message(resp_msg))
@@ -66,7 +73,7 @@ def decode_cprid_task_output(data: dict[str, Any]) -> tuple[bool, str, str]:
                     stderr_parts.append(decode_base64_task_message(resp_err))
                 status_desc = detail.get("statusDescription")
                 if isinstance(status_desc, str) and status_desc.strip() and not resp_msg:
-                    if st and st not in ("succeeded", "ok"):
+                    if not task_ok or (det_code_raw is not None and det_code not in ("succeeded", "ok")):
                         stderr_parts.append(status_desc.strip())
                     else:
                         stdout_parts.append(status_desc.strip())
@@ -106,10 +113,10 @@ def merge_known_sids(
 
 
 def scrub_known_sids(text: str, known_sids: Sequence[str] | None) -> str:
-    """Redact explicit session identifiers when bare `known_sids` are present."""
-    if not text or not known_sids:
+    """Redact explicit session identifiers and bare regex SIDs from `text`."""
+    if not text:
         return text
-    return redact_sid(text, known_sids=known_sids)
+    return redact_sid(text, known_sids=known_sids or None)
 
 
 def format_cli_error(
@@ -133,9 +140,7 @@ def finalize_cli_result(
     *,
     known_sids: Sequence[str] | None,
 ) -> GatewayCliResult:
-    """Scrub bare `known_sids` across all text fields of `result` before returning."""
-    if not known_sids:
-        return result
+    """Scrub bare `known_sids` and regex SIDs across all text fields of `result` before returning."""
     updates: dict[str, str | None] = {}
     if result.stdout:
         scrubbed_stdout = scrub_known_sids(result.stdout, known_sids)

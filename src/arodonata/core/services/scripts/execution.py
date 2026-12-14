@@ -125,16 +125,16 @@ def _decode_task_detail(
         or ""
     )
     stdout_str = decode_base64_task_message(str(raw_msg)) if raw_msg else ""
-    if stdout_str and known_sids:
+    if stdout_str:
         stdout_str = redact_sid(stdout_str, known_sids=known_sids)
     stderr_str = decode_base64_task_message(str(raw_err)) if raw_err else ""
-    if stderr_str and known_sids:
+    if stderr_str:
         stderr_str = redact_sid(stderr_str, known_sids=known_sids)
     status_desc = str(detail.get("statusDescription") or "").strip()
-    if status_desc and known_sids:
+    if status_desc:
         status_desc = redact_sid(status_desc, known_sids=known_sids)
     detail_status = str(detail.get("statusCode") or task_status or "").strip()
-    detail_ok = detail_status.lower() in ("succeeded", "ok") if detail_status else (task_ok and bool(api_success))
+    detail_ok = bool(task_ok and api_success and detail_status.lower() in ("succeeded", "ok"))
     rev_raw = detail.get("revision")
     return ScriptTargetExecutionResult(
         target=t_label,
@@ -164,7 +164,7 @@ def _decode_single_task_entry(
     if tid and tid not in task_ids:
         task_ids.append(tid)
     task_status = str(task_dict.get("status") or "").strip()
-    task_ok = task_status.lower() in ("succeeded", "ok", "")
+    task_ok = task_status.lower() in ("succeeded", "ok")
     details = task_dict.get("task-details")
     results: list[ScriptTargetExecutionResult] = []
     if isinstance(details, list) and details:
@@ -187,7 +187,7 @@ def _decode_single_task_entry(
 
     t_label = str(task_dict.get("target") or (target_list[task_idx] if task_idx < len(target_list) else ""))
     fallback_stderr = str(res.error_message or "") if not res.success else ""
-    if fallback_stderr and known_sids:
+    if fallback_stderr:
         fallback_stderr = redact_sid(fallback_stderr, known_sids=known_sids)
     results.append(
         ScriptTargetExecutionResult(
@@ -261,7 +261,7 @@ def _decode_run_script_tasks(
         top_msg = res.data.get("responseMessage") or res.data.get("response-message") or res.data.get("output")
         if isinstance(top_msg, str) and top_msg.strip():
             top_stdout = decode_base64_task_message(top_msg)
-            if top_stdout and known_sids:
+            if top_stdout:
                 top_stdout = redact_sid(top_stdout, known_sids=known_sids)
             target_results.append(
                 ScriptTargetExecutionResult(
@@ -274,15 +274,15 @@ def _decode_run_script_tasks(
             )
 
     combined_stdout = "\n".join(r.stdout for r in target_results if r.stdout)
-    if combined_stdout and known_sids:
+    if combined_stdout:
         combined_stdout = redact_sid(combined_stdout, known_sids=known_sids)
     combined_stderr = "\n".join(r.stderr for r in target_results if r.stderr)
-    if combined_stderr and known_sids:
+    if combined_stderr:
         combined_stderr = redact_sid(combined_stderr, known_sids=known_sids)
     if not target_results:
-        err_msg = res.error_message or "Repository script execution returned an empty task payload."
-        if known_sids:
-            err_msg = redact_sid(err_msg, known_sids=known_sids)
+        err_msg = redact_sid(
+            res.error_message or "Repository script execution returned an empty task payload.", known_sids=known_sids
+        )
         return RepositoryScriptExecutionOutcome(
             mgmt_name=mgmt_name,
             domain_name=dom_key,
@@ -300,9 +300,9 @@ def _decode_run_script_tasks(
     overall_ok = bool(res.success) and all(r.success for r in target_results)
     final_err_msg: str | None = None
     if not overall_ok:
-        final_err_msg = res.error_message or combined_stderr or "Repository script execution failed."
-        if known_sids:
-            final_err_msg = redact_sid(final_err_msg, known_sids=known_sids)
+        final_err_msg = redact_sid(
+            res.error_message or combined_stderr or "Repository script execution failed.", known_sids=known_sids
+        )
 
     return RepositoryScriptExecutionOutcome(
         mgmt_name=mgmt_name,

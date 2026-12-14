@@ -171,3 +171,93 @@ def test_secret_and_sid_redaction_across_outcome_and_cli_result_fields() -> None
     for secret in secrets:
         assert secret not in cli_json
     assert REDACTED_PLACEHOLDER in cli_json
+
+
+@pytest.mark.spec("SCN-GWEXEC-010-1", "SCN-GWEXEC-010-2", "SCN-GWEXEC-010-3")
+def test_parser_hardening_sentinels_duplicate_vs_strict_gexec_and_slice_fail_closed() -> None:
+    """SCN-GWEXEC-010-1/2/3: Strict gexec regex, partial-SGM gexec_errors, duplicate VS, unresolved sentinel, fail-closed slice."""
+    # 1. [FW1], [CPUpdates], [ERROR] are NOT misclassified as SGM IDs; partial SGM + gexec rc!=0 fails closed
+    raw = "\n".join(
+        [
+            "===ARODONATA_EXEC_BUNDLE_START===",
+            "===ARODONATA_GEXEC_START===",
+            "[1_01] ===ARODONATA_VS_START vsid=0 name=VS0===",
+            "[1_01] ===ARODONATA_CMD_START pkg===",
+            "[FW1] R82.20",
+            "[CPUpdates] JHF_Take_10",
+            "[ERROR] benign line",
+            "[1_01] ===ARODONATA_CMD_END pkg rc=0===",
+            "[1_01] ===ARODONATA_VS_END===",
+            "===ARODONATA_GEXEC_ERROR rc=9===",
+            "===ARODONATA_GEXEC_END===",
+            "===ARODONATA_EXEC_BUNDLE_END===",
+        ]
+    )
+    parsed = parse_bundle_stdout(raw)
+    assert "FW1" not in parsed
+    assert "CPUpdates" not in parsed
+    assert "ERROR" not in parsed
+    assert "1_01" in parsed
+    assert parsed["local"].success is False
+    assert "gexec exited with rc=9" in (parsed["local"].error or "")
+
+    # 2. Duplicate vs_key preserves earlier failure/error/raw_stdout, and vsid=-1 uses unresolved:<name> sentinel
+    dup_and_unresolved = "\n".join(
+        [
+            "===ARODONATA_EXEC_BUNDLE_START===",
+            "===ARODONATA_SGM_START id=local===",
+            "===ARODONATA_VS_START vsid=1 name=VS_A===",
+            "===ARODONATA_VS_ERROR vsid=1 name=VS_A error=vsenv 1 failed===",
+            "===ARODONATA_CMD_START c1===",
+            "first-failed",
+            "===ARODONATA_CMD_END c1 rc=1===",
+            "===ARODONATA_VS_END===",
+            "===ARODONATA_VS_START vsid=1 name=VS_A===",
+            "===ARODONATA_CMD_START c2===",
+            "second-ok",
+            "===ARODONATA_CMD_END c2 rc=0===",
+            "===ARODONATA_VS_END===",
+            "===ARODONATA_VS_START vsid=-1 name=VS_UNKNOWN===",
+            "===ARODONATA_VS_ERROR vsid=-1 name=VS_UNKNOWN error=unable to resolve vsid for VS_UNKNOWN===",
+            "===ARODONATA_VS_END===",
+            "===ARODONATA_SGM_END===",
+            "===ARODONATA_EXEC_BUNDLE_END===",
+        ]
+    )
+    dup_parsed = parse_bundle_stdout(dup_and_unresolved)
+    vs1 = dup_parsed["local"].vs_results["1"]
+    assert vs1.success is False
+    assert "vsenv 1 failed" in (vs1.error or "")
+    assert "first-failed" in vs1.raw_stdout
+    assert "second-ok" in vs1.raw_stdout
+    assert "0" not in dup_parsed["local"].vs_results
+    assert "unresolved:VS_UNKNOWN" in dup_parsed["local"].vs_results
+    assert dup_parsed["local"].vs_results["unresolved:VS_UNKNOWN"].vsid == -1
+    assert dup_parsed["local"].vs_results["unresolved:VS_UNKNOWN"].success is False
+
+    # 3. slice_sgms_for_vs preserves failed/missing SGMs and fails closed
+    multi_sgm = {
+        "1_01": SgmExecutionResult(
+            sgm_id="1_01",
+            success=True,
+            vs_results={"1": VsExecutionResult(vsid=1, vs_name="VS_1", success=True)},
+        ),
+        "1_02": SgmExecutionResult(
+            sgm_id="1_02",
+            success=False,
+            error="sgm 1_02 timed out",
+            vs_results={},
+        ),
+    }
+    sliced, ok, err_code, err_msg = slice_sgms_for_vs(multi_sgm, vsid=1, vs_name="VS_1")
+    assert ok is False
+    assert err_code == "vs_context_error"
+    assert "1_02" in (err_msg or "")
+    assert "1_02" in sliced
+    assert sliced["1_02"].success is False
+
+    # 4. scrub_cli_result redacts patterned SIDs even when known_secrets=None
+    cli_res = GatewayCliResult(success=False, stderr="X-chkp-sid: 1234567890abcdef")
+    scrubbed_anon = scrub_cli_result(cli_res, None)
+    assert "1234567890abcdef" not in scrubbed_anon.stderr
+    assert REDACTED_PLACEHOLDER in scrubbed_anon.stderr

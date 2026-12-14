@@ -25,10 +25,10 @@ from arodonata.core.services.gateway_exec.compiler import (
 )
 
 _SGM_START_RE = re.compile(r"^===ARODONATA_SGM_START\s+id=(?P<sgm_id>[A-Za-z0-9_.-]+)===$")
-_GEXEC_LINE_RE = re.compile(r"^\[(?P<sgm_id>[A-Za-z0-9]+_[A-Za-z0-9]+|[A-Za-z0-9_.-]+)\]\s?(?P<rest>.*)$")
+_GEXEC_LINE_RE = re.compile(r"^\[(?P<sgm_id>\d+_\d+|global|local)\]\s?(?P<rest>.*)$")
 _GEXEC_ERROR_RE = re.compile(r"^===ARODONATA_GEXEC_ERROR\s+rc=(?P<rc>-?\d+)===$")
-_VS_START_RE = re.compile(r"^===ARODONATA_VS_START\s+vsid=(?P<vsid>\d+)\s+name=(?P<name>.*?)===$")
-_VS_ERROR_RE = re.compile(r"^===ARODONATA_VS_ERROR\s+vsid=\d+\s+name=.*?\s+error=(?P<err>.*?)===$")
+_VS_START_RE = re.compile(r"^===ARODONATA_VS_START\s+vsid=(?P<vsid>-?\d+)\s+name=(?P<name>.*?)===$")
+_VS_ERROR_RE = re.compile(r"^===ARODONATA_VS_ERROR\s+vsid=-?\d+\s+name=.*?\s+error=(?P<err>.*?)===$")
 _CMD_START_RE = re.compile(r"^===ARODONATA_CMD_START\s+(?P<key>[A-Za-z0-9._-]+)===$")
 _CMD_END_RE = re.compile(r"^===ARODONATA_CMD_END\s+(?P<key>[A-Za-z0-9._-]+)\s+rc=(?P<rc>-?\d+)===$")
 _DEDUPE_HEADER_LINE_RE = re.compile(
@@ -60,7 +60,6 @@ def _demux_sgm_streams(stdout: str) -> dict[str, list[str]]:
     streams: dict[str, list[str]] = {}
     in_gexec = False
     active_sgm: str | None = None
-    gexec_saw_sgm = False
     gexec_errors: list[int] = []
 
     for raw_line in stdout.splitlines():
@@ -70,10 +69,9 @@ def _demux_sgm_streams(stdout: str) -> dict[str, list[str]]:
         if stripped == GEXEC_START_MARKER:
             in_gexec = True
             active_sgm = None
-            gexec_saw_sgm = False
             continue
         if stripped == GEXEC_END_MARKER:
-            if not gexec_saw_sgm and gexec_errors:
+            if gexec_errors:
                 for rc in gexec_errors:
                     streams.setdefault("local", []).append(
                         f"{VS_ERROR_PREFIX}vsid=0 name=gexec error=gexec exited with rc={rc}==="
@@ -97,7 +95,6 @@ def _demux_sgm_streams(stdout: str) -> dict[str, list[str]]:
         if in_gexec:
             g_m = _GEXEC_LINE_RE.match(raw_line)
             if g_m:
-                gexec_saw_sgm = True
                 sid = g_m.group("sgm_id")
                 streams.setdefault(sid, []).append(g_m.group("rest"))
             elif stripped:
@@ -115,7 +112,7 @@ def _demux_sgm_streams(stdout: str) -> dict[str, list[str]]:
         elif stripped:
             streams.setdefault("local", []).append(raw_line)
 
-    if gexec_errors and not gexec_saw_sgm:
+    if gexec_errors:
         for rc in gexec_errors:
             streams.setdefault("local", []).append(
                 f"{VS_ERROR_PREFIX}vsid=0 name=gexec error=gexec exited with rc={rc}==="
@@ -169,19 +166,31 @@ def _parse_single_sgm_stream(
             return
         if active_cmd_key is not None:
             _flush_cmd(1)
-        vs_key = str(cur_vsid)
+        vs_key = f"unresolved:{cur_vs_name or 'unknown'}" if cur_vsid < 0 else str(cur_vsid)
         vs_ok = cur_vs_error is None and all(c.success for c in cur_vs_cmds.values())
-        merged_cmds = dict(vs_results[vs_key].commands) if vs_key in vs_results else {}
+        prev = vs_results.get(vs_key)
+        merged_cmds = dict(prev.commands) if prev is not None else {}
         merged_cmds.update(cur_vs_cmds)
         raw_text = _scrub("\n".join(cur_vs_raw).strip("\n"), known_secrets)
         err_text = _scrub(cur_vs_error, known_secrets) if cur_vs_error else None
+        if prev is not None:
+            err_parts = [p for p in (prev.error, err_text) if p]
+            merged_err = "; ".join(err_parts) if err_parts else None
+            merged_raw = "\n".join(p for p in (prev.raw_stdout, raw_text) if p)
+            merged_ok = prev.success and vs_ok and merged_err is None and all(c.success for c in merged_cmds.values())
+            merged_name = prev.vs_name or cur_vs_name
+        else:
+            merged_err = err_text
+            merged_raw = raw_text
+            merged_ok = vs_ok and all(c.success for c in merged_cmds.values())
+            merged_name = cur_vs_name
         vs_results[vs_key] = VsExecutionResult(
             vsid=cur_vsid,
-            vs_name=cur_vs_name,
-            success=vs_ok and all(c.success for c in merged_cmds.values()),
-            error=err_text,
+            vs_name=merged_name,
+            success=merged_ok,
+            error=merged_err,
             commands=merged_cmds,
-            raw_stdout=raw_text,
+            raw_stdout=merged_raw,
         )
         in_vs = False
         cur_vsid = 0
@@ -211,7 +220,7 @@ def _parse_single_sgm_stream(
         if vs_err:
             err_msg = vs_err.group("err").strip()
             if in_vs:
-                cur_vs_error = err_msg
+                cur_vs_error = f"{cur_vs_error}; {err_msg}" if cur_vs_error else err_msg
                 cur_vs_raw.append(raw_line)
             else:
                 sgm_errors.append(err_msg)
@@ -397,13 +406,35 @@ def slice_sgms_for_vs(
         matched = _match_vs_in_sgm(sgm, vsid=vsid, vs_name=vs_name)
         if matched is not None:
             matched_any_vs = True
-            if matched.error:
-                vs_errors.append(f"{sgm_id}: {matched.error}")
+            err_parts = [p for p in (sgm.error, matched.error) if p]
+            joined_err = "; ".join(err_parts) if err_parts else None
+            if joined_err:
+                vs_errors.append(f"{sgm_id}: {joined_err}")
+            eff_vs = (
+                matched.model_copy(
+                    update={
+                        "success": matched.success and (sgm.error is None),
+                        "error": joined_err,
+                    }
+                )
+                if err_parts
+                else matched
+            )
             sliced[sgm_id] = sgm.model_copy(
                 update={
-                    "vs_results": {str(matched.vsid): matched},
-                    "success": matched.success,
-                    "error": matched.error,
+                    "vs_results": {str(matched.vsid): eff_vs},
+                    "success": eff_vs.success and sgm.success,
+                    "error": joined_err,
+                }
+            )
+        else:
+            missing_msg = sgm.error or f"Virtual System vsid={vsid} vs_name={vs_name!r} missing on SGM {sgm_id!r}."
+            vs_errors.append(f"{sgm_id}: {missing_msg}")
+            sliced[sgm_id] = sgm.model_copy(
+                update={
+                    "vs_results": {},
+                    "success": False,
+                    "error": missing_msg,
                 }
             )
 
@@ -422,17 +453,23 @@ def slice_sgms_for_vs(
 
 def scrub_cli_result(result: GatewayCliResult, known_secrets: Sequence[str] | None) -> GatewayCliResult:
     """Scrub `known_secrets` and regex SID/secret patterns across all text fields of `GatewayCliResult`."""
-    if not known_secrets:
-        return result
     updates: dict[str, Any] = {}
     if result.stdout:
-        updates["stdout"] = _scrub(result.stdout, known_secrets)
+        scrubbed = _scrub(result.stdout, known_secrets)
+        if scrubbed != result.stdout:
+            updates["stdout"] = scrubbed
     if result.stderr:
-        updates["stderr"] = _scrub(result.stderr, known_secrets)
+        scrubbed = _scrub(result.stderr, known_secrets)
+        if scrubbed != result.stderr:
+            updates["stderr"] = scrubbed
     if result.error_message:
-        updates["error_message"] = _scrub(result.error_message, known_secrets)
+        scrubbed = _scrub(result.error_message, known_secrets)
+        if scrubbed != result.error_message:
+            updates["error_message"] = scrubbed
     if result.bundle_stdout:
-        updates["bundle_stdout"] = _scrub(result.bundle_stdout, known_secrets)
+        scrubbed = _scrub(result.bundle_stdout, known_secrets)
+        if scrubbed != result.bundle_stdout:
+            updates["bundle_stdout"] = scrubbed
     return result.model_copy(update=updates) if updates else result
 
 
@@ -440,6 +477,9 @@ def scrub_node_result(node: NodeExecutionResult, known_secrets: Sequence[str] | 
     """Recursively scrub `known_secrets` across `NodeExecutionResult` and nested SGM/VS/Command outputs."""
     new_sgms: dict[str, SgmExecutionResult] = {}
     for sgm_id, sgm in node.sgms.items():
+        clean_sgm_id = _scrub(sgm_id, known_secrets)
+        clean_sgm_field = _scrub(sgm.sgm_id, known_secrets)
+        clean_matching = [_scrub(mid, known_secrets) for mid in sgm.matching_sgm_ids]
         new_cmds = {
             ck: cv.model_copy(
                 update={
@@ -462,13 +502,16 @@ def scrub_node_result(node: NodeExecutionResult, known_secrets: Sequence[str] | 
             }
             new_vs[vk] = vv.model_copy(
                 update={
+                    "vs_name": _scrub(vv.vs_name, known_secrets),
                     "error": _scrub(vv.error, known_secrets) if vv.error else None,
                     "raw_stdout": _scrub(vv.raw_stdout, known_secrets),
                     "commands": v_cmds,
                 }
             )
-        new_sgms[sgm_id] = sgm.model_copy(
+        new_sgms[clean_sgm_id] = sgm.model_copy(
             update={
+                "sgm_id": clean_sgm_field,
+                "matching_sgm_ids": clean_matching,
                 "error": _scrub(sgm.error, known_secrets) if sgm.error else None,
                 "raw_stdout": _scrub(sgm.raw_stdout, known_secrets),
                 "commands": new_cmds,
@@ -478,6 +521,7 @@ def scrub_node_result(node: NodeExecutionResult, known_secrets: Sequence[str] | 
 
     return node.model_copy(
         update={
+            "vs_name": _scrub(node.vs_name, known_secrets) if node.vs_name else node.vs_name,
             "error_message": _scrub(node.error_message, known_secrets) if node.error_message else None,
             "stderr": _scrub(node.stderr, known_secrets),
             "raw_stdout": _scrub(node.raw_stdout, known_secrets),

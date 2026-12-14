@@ -1,0 +1,59 @@
+component: ScriptRepositoryService
+symbol: arodonata.core.services.scripts.service.ScriptRepositoryService
+intent: Idempotent Check Point Script Repository CRUD, status classification, and fail-closed run-script execution with strict RO/RW WriteSession isolation and SID/args redaction.
+adr: [ADR-005, ADR-010]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # API transport only via ApiPort
+    - arodonata.cpcrud
+    - arodonata.mcp
+    - arodonata.reports
+    - asyncssh
+    - aiohttp
+    - sqlalchemy
+    - sqlmodel
+concurrency:
+  model: stateless async operations with isolated auto-published WriteSession for mutations and non-publishing dedicated or active-session routing for read-only and run-script calls
+  cancel_cleanup: auto-opened WriteSession discards/logs out cleanly on exception or cancellation and forwards domain cache invalidation hook
+invariants:
+  - id: INV-SCRIPT-001
+    statement: Read-only repository script queries (get_repository_script, list_repository_scripts, check_repository_script) never open mutating publish transactions, and run_repository_script omits empty args to preserve RO execution privileges.
+    check_kind: property
+  - id: INV-SCRIPT-002
+    statement: ensure_repository_script and delete_repository_script isolate writes inside active or dedicated WriteSessions without mutating shared overlays on permission/unsupported failures, and validate all script names, bodies, limits, and timeouts strictly rejecting bool/<=0/NaN/NUL.
+    check_kind: property
+  - id: INV-SCRIPT-003
+    statement: 'CPRID and repository run-script task decoders fail closed on empty {"tasks": []}, missing/blank task["status"], or failed outer task_status even when detail["statusCode"] == "succeeded", and scrub regex/explicit SIDs unconditionally across stdout, stderr, args, and errors.'
+    check_kind: property
+public_contracts:
+  - method: get_repository_script
+    forbids: [accepting blank or NUL script refs, publishing or discarding sessions]
+    guarantees: [typed RepositoryScript mapping with redacted diagnostics]
+    enforces: [INV-SCRIPT-001, INV-SCRIPT-002]
+    fail_mode: raise
+  - method: list_repository_scripts
+    forbids: [bool or <=0 pagination limits]
+    guarantees: [strict integer validation on limit and normalized RepositoryScript list]
+    enforces: [INV-SCRIPT-001, INV-SCRIPT-002]
+    fail_mode: raise
+  - method: check_repository_script
+    forbids: [treating permission denied or unsupported commands as absent without setting explicit error_code]
+    guarantees: [read-only existence and normalized script_body comparison with explicit error_code taxonomy]
+    enforces: [INV-SCRIPT-001, INV-SCRIPT-002]
+    fail_mode: raise
+  - method: ensure_repository_script
+    forbids: [publishing when script body and metadata already match, proceeding with NUL or blank script_body, ignoring permission/unsupported pre-check status]
+    guarantees: [idempotent no-op vs add/set mutation isolated inside WriteSession]
+    enforces: [INV-SCRIPT-002]
+    fail_mode: raise
+  - method: delete_repository_script
+    forbids: [accepting blank or NUL script refs]
+    guarantees: [WriteSession-isolated deletion returning boolean status]
+    enforces: [INV-SCRIPT-002]
+    fail_mode: raise
+  - method: run_repository_script
+    forbids: [coercing bool timeout/script_timeout, passing empty args in run-script payload, marking failed outer task_status or empty tasks as succeeded, leaking SIDs in outcome.args]
+    guarantees: [fail-closed task decoding, strict bounds validation, unconditional SID redaction across outcome fields]
+    enforces: [INV-SCRIPT-001, INV-SCRIPT-002, INV-SCRIPT-003]
+    fail_mode: raise
+assumptions: [EA-016, EA-030]

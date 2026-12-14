@@ -416,6 +416,8 @@ async def validate_explicit_server_ip(
     closed with `ValidationError` before any connection is attempted.
     """
     cleaned_ip = explicit_server_ip.strip()
+    if not cleaned_ip:
+        raise ValidationError("explicit_server_ip must not be empty or whitespace-only.")
     canonical_ip = _canonicalize_host(cleaned_ip)
     trusted_ips, cached_domains = await collect_hosts_fn(mgmt_name, endpoint.host)
 
@@ -445,13 +447,13 @@ async def validate_explicit_server_ip(
     if _is_ip_literal(cleaned_ip) or is_normalized_ip_literal(cleaned_ip):
         if canonical_ip in trusted_ips:
             pinned_target = canonical_ip
-        elif not _is_ip_literal(endpoint.host):
+        elif not (_is_ip_literal(endpoint.host) or is_normalized_ip_literal(endpoint.host)):
             endpoint_resolved = await _resolve_endpoint_host()
             trusted_ips.update(endpoint_resolved)
             if canonical_ip in trusted_ips:
                 pinned_target = canonical_ip
     else:
-        if not _is_ip_literal(endpoint.host):
+        if not (_is_ip_literal(endpoint.host) or is_normalized_ip_literal(endpoint.host)):
             endpoint_resolved = await _resolve_endpoint_host()
             trusted_ips.update(endpoint_resolved)
         # Resolve explicit hostname: honor pinned_ips first to prevent DNS rebinding.
