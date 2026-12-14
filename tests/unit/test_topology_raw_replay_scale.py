@@ -583,6 +583,14 @@ async def test_standalone_https_mock_server_with_real_arodonata_client(tmp_path:
             assert len(domains) == 10
             assert all(d.active_ip == "127.0.0.1" for d in domains)
 
+            # Warm parent VSX chassis domains (`Regional`, `DC_Spine`, `Perimeter`) so cross-domain
+            # Virtual Systems in `Branch` and `Transit` resolve their parent chassis during route collection.
+            await client.asset_service.refresh_assets(
+                mgmt_name="mds",
+                domains=["Regional", "DC_Spine", "Perimeter"],
+                mode="force",
+            )
+
             # 2. Refresh topology & live routes across `Branch` and `Transit` over real HTTPS
             #    (including `cprid` `run-script` + `show-task` polling over HTTPS for `br-reg-gw-138..140`!)
             topo_outcome = await client.topology_service.refresh_topology(

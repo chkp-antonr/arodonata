@@ -2295,6 +2295,42 @@ Gateway interface topology, live routing reconciliation, annotations, and candid
 
 Return the built-in default global topology network exclusions seeded on initial schema creation.
 
+#### class `AddressFamily(IntEnum)`
+
+Closed IP address-family enum (`4` or `6`).
+
+#### class `TopologySourceKind(StrEnum)`
+
+Closed topology evidence source discriminator compatible with `TopologySourceType`.
+
+#### class `TopologyZoneKind(StrEnum)`
+
+Closed interface topology zone discriminator (`internal` or `external`).
+
+#### class `AntiSpoofingKind(StrEnum)`
+
+Closed Check Point interface anti-spoofing enforcement mode.
+
+#### class `FlowMatchKind(StrEnum)`
+
+Closed traffic-flow match classification.
+
+#### class `AnnotationDispositionKind(StrEnum)`
+
+Closed administrator annotation disposition.
+
+#### class `ExclusionScopeKind(StrEnum)`
+
+Closed topology network exclusion scope.
+
+#### class `DiagnosticCodeKind(StrEnum)`
+
+Closed static topology diagnostic code.
+
+#### class `DiscrepancyKind(StrEnum)`
+
+Closed static-vs-live reconciliation discrepancy type.
+
 #### class `ConfidenceDelta(BaseModel)`
 
 Single signed evidence delta contributing to an endpoint or traffic flow confidence score.
@@ -3105,9 +3141,17 @@ Return `True` only for strictly idempotent read-only `show-*` commands safe to r
 
 Validate and normalize a Check Point Web API command name against `^[a-z0-9]+(-[a-z0-9]+)*$`.
 
+##### `def strip_ipv6_scope(value: str) -> str`
+
+Strip any `%<zone_id>` scope suffix from an IPv6 literal or CIDR string while preserving `/prefix`.
+
+##### `def canonicalize_cidr_or_range(value: str) -> str`
+
+Canonicalize IPv4/IPv6 CIDR, host IP, or `lo-hi` range (stripping `%scope`), preserving `"*"` or unknown text.
+
 ##### `def canonicalize_ipv6(value: str | None) -> str | None`
 
-Return RFC-5952 compressed lowercase IPv6 literal, or `None` if invalid/empty.
+Return RFC-5952 compressed lowercase IPv6 literal (stripping `%scope`), or `None` if invalid/empty.
 
 ##### `def canonicalize_ip_str(value: str | None) -> str`
 
@@ -3163,17 +3207,17 @@ Encode an IPv4 or IPv6 integer (`0..MAX_IPV6_INT`) as a 32-char zero-padded lowe
 
 Compute an effective specificity (`0..bits`) from an IPv4 or IPv6 integer interval span.
 
-##### `def object_ip_bounds(obj: CPObject) -> list[IPInterval]`
+##### `def object_ip_bounds(obj: CPObject) -> list[AddressSpan]`
 
-Return address-family-tagged `IPInterval` bounds for IPv4, IPv6, or dual-stack `CPObject` entries.
+Return address-family-tagged `AddressSpan` bounds for IPv4, IPv6, or dual-stack `CPObject` entries.
 
 ##### `def object_ipv4_bounds(obj: CPObject) -> tuple[int, int] | None`
 
 Return `(min_ip_int, max_ip_int)` for an IPv4 `host`, `network`, or `address-range` `CPObject`.
 
-##### `def parse_ip_interval(cidr_or_range: str) -> IPInterval | None`
+##### `def parse_ip_interval(cidr_or_range: str) -> AddressSpan | None`
 
-Parse an IPv4 or IPv6 address, CIDR, or `first-last` range into an AF-tagged `IPInterval`.
+Parse an IPv4 or IPv6 address, CIDR, or `first-last` range (stripping `%scope`) into an `AddressSpan`.
 
 ##### `def parse_cidr_or_range_bounds(cidr_or_range: str, *, allow_ipv6: bool = False) -> tuple[int, int, int] | None`
 
@@ -3189,12 +3233,12 @@ Escape HTML tags, newlines, backslashes, pipes, and Markdown link/code delimiter
 
 Neutralize newlines, backticks, and GFM table pipes inside inline Markdown code spans without mangling paths.
 
-#### class `IPInterval`
+#### class `AddressSpan`
 
 ```python
 @dataclass(frozen=True, slots=True)
 ```
-Address-family-tagged integer IP interval `(lo, hi)` with effective prefix length.
+Validated address-family-tagged integer IP interval `(lo, hi)` with effective prefix length.
 
 ##### Fields / Class Variables
 
@@ -3204,6 +3248,24 @@ lo: int
 hi: int
 prefix_len: int
 ```
+##### Methods
+
+###### `def contains(self, other: Self) -> bool`
+
+Return `True` if `other` shares the same `ip_version` and lies completely within `[lo, hi]`.
+
+###### `def overlaps(self, other: Self) -> bool`
+
+Return `True` if `other` shares the same `ip_version` and intersects `[lo, hi]`.
+
+###### `def span_len(self) -> int`
+
+Return the inclusive address count `hi - lo + 1` covered by this span.
+
+###### `def is_default_route(self) -> bool`
+
+Return `True` if this span covers the entire IPv4 (`0.0.0.0/0`) or IPv6 (`::/0`) space.
+
 ### `arodonata/core/services/__init__.py`
 
 Core domain services for Arodonata v2 (`DomainService`, `DomainSyncCoordinator`,
@@ -4531,7 +4593,7 @@ Affected gateway LPM flow matching, policy rule evidence scoring, and one-arm ga
 
 #### Module-Level Functions
 
-##### `async def find_affected_gateways(*, api: ApiPort, cache: _TopologyServiceCachePort, rulebase_refresh: RulebaseRefreshPort | None, weights: TopologyConfidenceWeights, now_fn: Callable[[], datetime], refresh_topology_fn: _RefreshTopologyFn, sources: Sequence[str] | str, destinations: Sequence[str] | str, mgmt_name: str | None = None, domain: str | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, min_internal_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
+##### `async def find_affected_gateways(*, api: ApiPort, cache: _TopologyServiceCachePort, rulebase_refresh: RulebaseRefreshPort | None, weights: TopologyConfidenceWeights, now_fn: Callable[[], datetime], refresh_topology_fn: _RefreshTopologyFn, sources: Sequence[str] | str, destinations: Sequence[str] | str, mgmt_name: str | None = None, domain: str | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, min_internal_prefix_len: int | None = None, min_internal_ipv6_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
 
 Locate all policy-enforcing gateways where `sources` and `destinations` resolve to distinct interfaces (`src_interface != dst_interface`), or via explicit installed policy rules when `include_policy_inferred=True`.
 
@@ -4599,11 +4661,11 @@ Parse a multi-VS text bundle emitted by zero-argument `arodonata-collect-routes-
 
 Extract a specific Virtual System slice from VSX bundle output, or return original output if not bundled.
 
-##### `def parse_ip_route_show(output: str, *, default_ip_version: Literal[4, 6] | None = None, sync_ifs: set[str] | None = None) -> list[ParsedCliRoute]`
+##### `def parse_ip_route_show(output: str, *, default_ip_version: Literal[4, 6] | None = None, sync_ifs: set[str] | None = None, max_lines: int | None = MAX_CLI_ROUTE_SCAN_LINES) -> list[ParsedCliRoute]`
 
 Parse Linux/Gaia `ip -4/-6 route show` output into `ParsedCliRoute` items (including multi-line ECMP).
 
-##### `def parse_clish_show_route(output: str, *, default_ip_version: Literal[4, 6] | None = None, sync_ifs: set[str] | None = None) -> list[ParsedCliRoute]`
+##### `def parse_clish_show_route(output: str, *, default_ip_version: Literal[4, 6] | None = None, sync_ifs: set[str] | None = None, max_lines: int | None = MAX_CLI_ROUTE_SCAN_LINES) -> list[ParsedCliRoute]`
 
 Parse Gaia `clish -c "show route"` and `show ipv6 route` output (including R81.20/R82+/gclish/ECMP).
 
@@ -4613,13 +4675,17 @@ Parse Gaia `clish -c "show bgp peers"` output including wrapped two-line IPv6 pe
 
 ##### `def parse_combined_cli_routes_with_status(stdout: str, *, max_routes: int | None = None, require_markers: bool = False) -> tuple[list[ParsedCliRoute], bool]`
 
-Parse combined IPv4/IPv6 `ip route` and `clish` stdout and report whether `max_routes` truncated any entry.
+Parse combined IPv4/IPv6 `ip route` and `clish` stdout with independent per-address-family `max_routes` quotas.
+
+When `max_routes` is set (`> 0`), IPv4 and IPv6 each receive an independent budget of `max_routes` unique
+`(ip_version, destination, interface_name)` entries (matching `route_scripts.py`), so large IPv4 tables never
+starve IPv6 routes, and scanning is hard-capped against oversized stdout DoS.
 
 ##### `def parse_combined_cli_routes(stdout: str, *, max_routes: int | None = None) -> list[ParsedCliRoute]`
 
 Parse combined `ip -4 route show` and `clish -c "show route"` stdout, upgrading protocol specificity from clish when both report the same `(destination, interface)`.
 
-##### `def routes_to_topology_entries(*, gateway_asset: Asset, parsed_routes_by_node: dict[str, list[ParsedCliRoute]], interface_meta: Mapping[str, tuple[str | None, int | None, bool, str] | tuple[str | None, int | None, bool, str, bool]], installed_access_policy: str | None, policy_packages: list[str], now: datetime | None = None) -> tuple[list[GatewayTopologyEntry], bool, dict[tuple[str, str], list[str]]]`
+##### `def routes_to_topology_entries(*, gateway_asset: Asset, parsed_routes_by_node: dict[str, list[ParsedCliRoute]], interface_meta: Mapping[str, tuple[str | None, int | None, bool, str] | tuple[str | None, int | None, bool, str, bool] | tuple[str | None, int | None, bool, str, bool, str | None, int | None]], installed_access_policy: str | None, policy_packages: list[str], now: datetime | None = None) -> tuple[list[GatewayTopologyEntry], bool, dict[tuple[str, str], list[str]]]`
 
 Convert per-node `ParsedCliRoute` lists into `GatewayTopologyEntry` rows and detect cluster member drift.
 
@@ -4863,7 +4929,7 @@ Compare SmartConsole static topology against live gateway routing tables (and op
 ```
 Export deduplicated gateway/interface prefixes with confidence scores and IPAM annotations.
 
-###### `async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, min_internal_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
+###### `async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, min_internal_prefix_len: int | None = None, min_internal_ipv6_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
 
 ```python
 @traced
@@ -10886,7 +10952,7 @@ Stream `SyncProgressEvent` items while synchronizing gateway interface topology.
 ```
 Return cached `GatewayTopologyEntry` rows for policy-enforcing gateways.
 
-###### `async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_internal_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
+###### `async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_internal_prefix_len: int | None = None, min_internal_ipv6_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
 
 ```python
 @traced

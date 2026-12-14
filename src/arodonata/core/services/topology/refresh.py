@@ -51,6 +51,35 @@ from arodonata.core.services.topology.objects import (
 from arodonata.core.telemetry import span_attrs
 
 
+async def _collect_route_failures_by_domain(
+    coordinator: DomainSyncCoordinator,
+    outcome: Any,
+) -> dict[str, str]:
+    """Summarize redacted per-domain route collection failures when `outcome.failed_gateways > 0`."""
+    if not getattr(outcome, "failed_gateways", 0):
+        return {}
+    failed_by_dom: dict[tuple[str, str], list[Any]] = defaultdict(list)
+    for st in getattr(outcome, "gateways", ()) or ():
+        if not st.success:
+            failed_by_dom[(st.mgmt_name, st.domain_name)].append(st)
+    errors_by_label: dict[str, str] = {}
+    for (m_name, d_name), failed_gws in sorted(failed_by_dom.items()):
+        dom_label = f"{m_name}:{d_name}"
+        known_sid_list = await coordinator._collect_known_sids(m_name)
+        route_errs = [
+            redact_sid(
+                gw.error or gw.error_code or f"{gw.gateway_name}: route collection failed",
+                known_sids=known_sid_list or None,
+            )
+            for gw in failed_gws
+        ]
+        err_str = f"Live route collection failed for {len(failed_gws)} gateway(s) in {dom_label}" + (
+            f": {'; '.join(route_errs)}" if route_errs else ""
+        )
+        errors_by_label[dom_label] = err_str
+    return errors_by_label
+
+
 async def _collect_routes_for_refresh(
     *,
     settings: ArodonataSettings,
@@ -67,10 +96,10 @@ async def _collect_routes_for_refresh(
     cprid_script_mode: CpridScriptMode | None = None,
     repository_script_name: str | None = None,
     repository_script_args_fn: RepositoryScriptArgsCallable | None = None,
-) -> None:
+) -> dict[str, str]:
     """Collect live gateway routes during `refresh_topology`, skipping domains whose routes are already fresh in `smart` mode."""
     if mode == "cache":
-        return
+        return {}
     if mode == "force":
         force_domains = await coordinator.resolve_target_domains(
             mgmt_name=mgmt_name,
@@ -106,7 +135,7 @@ async def _collect_routes_for_refresh(
                     ["routes"],
                     target_seq=inv_before[1],
                 )
-        return
+        return await _collect_route_failures_by_domain(coordinator, outcome)
 
     target_domains = await coordinator.resolve_target_domains(
         mgmt_name=mgmt_name,
@@ -150,6 +179,7 @@ async def _collect_routes_for_refresh(
             if age >= eff_ttl:
                 domains_to_collect[dom.mgmt_name].append(dom.name)
 
+    all_failures: dict[str, str] = {}
     for m_name, dom_names in domains_to_collect.items():
         inv_before_by_dom = {d_name: coordinator._effective_invalidation(m_name, d_name) for d_name in dom_names}
         outcome = await collect_routes_fn(
@@ -174,6 +204,8 @@ async def _collect_routes_for_refresh(
                     ["routes"],
                     target_seq=inv_before[1],
                 )
+        all_failures.update(await _collect_route_failures_by_domain(coordinator, outcome))
+    return all_failures
 
 
 async def _stream_targeted_gateway_refresh(
@@ -496,7 +528,7 @@ async def _refresh_topology_impl(
         cache_ttl=cache_ttl,
     )
     if collect_routes and mode != "cache":
-        await _collect_routes_for_refresh(
+        route_failed_domains = await _collect_routes_for_refresh(
             settings=settings,
             cache=cache,
             coordinator=coordinator,
@@ -512,6 +544,13 @@ async def _refresh_topology_impl(
             repository_script_name=repository_script_name,
             repository_script_args_fn=repository_script_args_fn,
         )
+        if route_failed_domains:
+            for dom_label, err_str in route_failed_domains.items():
+                m_part, _, d_part = dom_label.partition(":")
+                logger.warning(err_str, mgmt_name=m_part, domain_name=d_part)
+            outcome.failed_domains.update(route_failed_domains)
+            failed_keys = set(route_failed_domains)
+            outcome.refreshed_domains = [d for d in outcome.refreshed_domains if d not in failed_keys]
     return outcome
 
 
@@ -607,7 +646,7 @@ async def stream_refresh_topology(
         yield event
 
     if collect_routes and mode != "cache":
-        await _collect_routes_for_refresh(
+        route_failed_domains = await _collect_routes_for_refresh(
             settings=settings,
             cache=cache,
             coordinator=coordinator,
@@ -623,6 +662,40 @@ async def stream_refresh_topology(
             repository_script_name=repository_script_name,
             repository_script_args_fn=repository_script_args_fn,
         )
+        if route_failed_domains:
+            for dom_label, err_str in route_failed_domains.items():
+                m_part, _, d_part = dom_label.partition(":")
+                logger.warning(err_str, mgmt_name=m_part, domain_name=d_part)
+                yield DomainSyncFailedEvent(
+                    scope="topology",
+                    mgmt_name=m_part,
+                    domain=d_part,
+                    item_type="gateway-topology",
+                    error=err_str,
+                    message=err_str,
+                )
+            if pending_completed is not None:
+                cur_refreshed = [
+                    d
+                    for d in list(pending_completed.details.get("refreshed_domains") or [])
+                    if d not in route_failed_domains
+                ]
+                cur_failed = dict(pending_completed.details.get("failed_domains") or {})
+                cur_failed.update(route_failed_domains)
+                cur_skipped = list(pending_completed.details.get("skipped_domains") or [])
+                pending_completed = pending_completed.model_copy(
+                    update={
+                        "message": (
+                            f"Completed topology refresh: {len(cur_refreshed)} refreshed, "
+                            f"{len(cur_skipped)} skipped, {len(cur_failed)} failed."
+                        ),
+                        "details": {
+                            **pending_completed.details,
+                            "refreshed_domains": cur_refreshed,
+                            "failed_domains": cur_failed,
+                        },
+                    }
+                )
 
     if pending_completed is not None:
         yield pending_completed

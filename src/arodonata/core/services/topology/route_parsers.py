@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import ipaddress
+import itertools
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -12,7 +14,7 @@ from typing import Literal
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import utc_now
 from arodonata.core.models.topology import GatewayCliResult, GatewayTopologyEntry, TopologySourceType, TopologyZone
-from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT
+from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT, strip_ipv6_scope
 from arodonata.core.services.gateway_exec._cprid_executor import (
     decode_cprid_task_output as decode_cprid_task_output,
 )
@@ -74,9 +76,21 @@ _SKIP_ROUTE_KEYWORDS: frozenset[str] = frozenset(
     }
 )
 
+MAX_CLI_ROUTE_SCAN_LINES = 500_000
+
+
+def _is_unroutable_cli_net(dest_net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    """Return `True` for loopback, multicast, IPv6 link-local, or host-unspecified `::/128` (preserving `::/0`)."""
+    if dest_net.is_loopback or dest_net.is_multicast:
+        return True
+    if dest_net.version == 6:
+        return dest_net.is_link_local or (dest_net.is_unspecified and dest_net.prefixlen > 0)
+    return False
+
+
 _CLISH_ROUTE_RE = re.compile(
     r"^(?P<code>(?:O\s+(?:IA|E[12]?|N[12]?)|B\s+D|[CSRBOKAI]))\s+"
-    r"(?P<dest>[0-9a-fA-F:.]+(?:/\d+)?|(?i:default))"
+    r"(?P<dest>[0-9a-fA-F:.%A-Za-z0-9_-]+(?:/\d+)?|(?i:default))"
     r"(?:\s+(?:(?i:is\s+directly\s+connected),\s*(?P<conn_if>\S+)"
     r"|(?i:via)\s+(?P<nh>[0-9a-fA-F:.%A-Za-z0-9_-]+),\s*(?P<via_if>[^,\s]+))|\s*$)",
 )
@@ -436,14 +450,16 @@ def parse_ip_route_show(
     *,
     default_ip_version: Literal[4, 6] | None = None,
     sync_ifs: set[str] | None = None,
+    max_lines: int | None = MAX_CLI_ROUTE_SCAN_LINES,
 ) -> list[ParsedCliRoute]:
     """Parse Linux/Gaia `ip -4/-6 route show` output into `ParsedCliRoute` items (including multi-line ECMP)."""
     eff_sync_ifs = sync_ifs if sync_ifs is not None else _extract_cphaprob_sync_interfaces(output)
     routes: list[ParsedCliRoute] = []
     active_ecmp: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, str, str] | None = None
 
-    for raw_line in output.splitlines():
-        line = _GCLISH_SGM_PREFIX_RE.sub("", raw_line).strip()
+    line_iter = itertools.islice(io.StringIO(output), max_lines) if max_lines is not None else io.StringIO(output)
+    for raw_line in line_iter:
+        line = _GCLISH_SGM_PREFIX_RE.sub("", raw_line.rstrip("\r\n")).strip()
         if not line or line.startswith("===") or line.startswith("_vs_error=") or line.startswith("#"):
             active_ecmp = None
             continue
@@ -472,11 +488,14 @@ def parse_ip_route_show(
             continue
 
         dest_tok = tokens[0]
-        clean_dest = dest_tok.split("%", 1)[0]
-        if clean_dest.lower() in {"default", "0.0.0.0"}:
-            use_v6 = clean_dest.lower() == "default" and (
-                default_ip_version == 6 or (default_ip_version is None and any(":" in tok for tok in tokens[1:]))
-            )
+        clean_dest = strip_ipv6_scope(dest_tok)
+        if clean_dest.lower() in {"default", "0.0.0.0", "::"}:
+            if clean_dest == "::":
+                use_v6 = True
+            else:
+                use_v6 = clean_dest.lower() == "default" and (
+                    default_ip_version == 6 or (default_ip_version is None and any(":" in tok for tok in tokens[1:]))
+                )
             dest_net: ipaddress.IPv4Network | ipaddress.IPv6Network = (
                 ipaddress.IPv6Network("::/0") if use_v6 else ipaddress.IPv4Network("0.0.0.0/0")
             )
@@ -486,7 +505,7 @@ def parse_ip_route_show(
             except ValueError:
                 continue
 
-        if dest_net.is_loopback or dest_net.is_multicast or (dest_net.version == 6 and dest_net.is_link_local):
+        if _is_unroutable_cli_net(dest_net):
             continue
 
         legs, proto_str, scope_str = _parse_ip_route_tokens(
@@ -507,14 +526,16 @@ def parse_clish_show_route(
     *,
     default_ip_version: Literal[4, 6] | None = None,
     sync_ifs: set[str] | None = None,
+    max_lines: int | None = MAX_CLI_ROUTE_SCAN_LINES,
 ) -> list[ParsedCliRoute]:
     """Parse Gaia `clish -c "show route"` and `show ipv6 route` output (including R81.20/R82+/gclish/ECMP)."""
     eff_sync_ifs = sync_ifs if sync_ifs is not None else _extract_cphaprob_sync_interfaces(output)
     routes: list[ParsedCliRoute] = []
     active_header: tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network] | None = None
 
-    for raw_line in output.splitlines():
-        stripped_sgm = _GCLISH_SGM_PREFIX_RE.sub("", raw_line)
+    line_iter = itertools.islice(io.StringIO(output), max_lines) if max_lines is not None else io.StringIO(output)
+    for raw_line in line_iter:
+        stripped_sgm = _GCLISH_SGM_PREFIX_RE.sub("", raw_line.rstrip("\r\n"))
         is_indented = bool(stripped_sgm) and stripped_sgm[0].isspace()
         line = stripped_sgm.strip()
         if not line or line.startswith("===") or line.startswith("Codes:") or line.startswith("_vs_error="):
@@ -549,15 +570,18 @@ def parse_clish_show_route(
             continue
 
         code = " ".join(m.group("code").split())
-        dest_raw = m.group("dest")
+        dest_raw = strip_ipv6_scope(m.group("dest"))
         conn_if = m.group("conn_if")
         nh_raw = m.group("nh")
         via_if = m.group("via_if")
 
-        if dest_raw.lower() in {"default", "0.0.0.0"}:
-            use_v6 = dest_raw.lower() == "default" and (
-                default_ip_version == 6 or (default_ip_version is None and bool(nh_raw and ":" in nh_raw))
-            )
+        if dest_raw.lower() in {"default", "0.0.0.0", "::"}:
+            if dest_raw == "::":
+                use_v6 = True
+            else:
+                use_v6 = dest_raw.lower() == "default" and (
+                    default_ip_version == 6 or (default_ip_version is None and bool(nh_raw and ":" in nh_raw))
+                )
             dest_net: ipaddress.IPv4Network | ipaddress.IPv6Network = (
                 ipaddress.IPv6Network("::/0") if use_v6 else ipaddress.IPv4Network("0.0.0.0/0")
             )
@@ -568,7 +592,7 @@ def parse_clish_show_route(
                 active_header = None
                 continue
 
-        if dest_net.is_loopback or dest_net.is_multicast or (dest_net.version == 6 and dest_net.is_link_local):
+        if _is_unroutable_cli_net(dest_net):
             active_header = None
             continue
 
@@ -658,9 +682,21 @@ def parse_combined_cli_routes_with_status(
     max_routes: int | None = None,
     require_markers: bool = False,
 ) -> tuple[list[ParsedCliRoute], bool]:
-    """Parse combined IPv4/IPv6 `ip route` and `clish` stdout and report whether `max_routes` truncated any entry."""
+    """Parse combined IPv4/IPv6 `ip route` and `clish` stdout with independent per-address-family `max_routes` quotas.
+
+    When `max_routes` is set (`> 0`), IPv4 and IPv6 each receive an independent budget of `max_routes` unique
+    `(ip_version, destination, interface_name)` entries (matching `route_scripts.py`), so large IPv4 tables never
+    starve IPv6 routes, and scanning is hard-capped against oversized stdout DoS.
+    """
     if require_markers and "===ARODONATA_IP_ROUTE_START===" not in stdout:
         raise ValueError("route_output_malformed: missing ===ARODONATA_IP_ROUTE_START=== marker.")
+
+    eff_max = (
+        int(max_routes) if max_routes is not None and not isinstance(max_routes, bool) and int(max_routes) > 0 else None
+    )
+    scan_cap = (
+        min(MAX_CLI_ROUTE_SCAN_LINES, max(eff_max * 8, 200_000)) if eff_max is not None else MAX_CLI_ROUTE_SCAN_LINES
+    )
 
     sync_ifs = _extract_cphaprob_sync_interfaces(stdout)
     has_ip_markers = "===ARODONATA_IP_ROUTE_START===" in stdout or "===ARODONATA_IP6_ROUTE_START===" in stdout
@@ -675,41 +711,73 @@ def parse_combined_cli_routes_with_status(
         clish6_section = _extract_marker_section(
             stdout, "===ARODONATA_CLISH_IP6_ROUTE_START===", "===ARODONATA_CLISH_IP6_ROUTE_END==="
         )
-        ip_routes = parse_ip_route_show(ip4_section, default_ip_version=4, sync_ifs=sync_ifs) + parse_ip_route_show(
-            ip6_section, default_ip_version=6, sync_ifs=sync_ifs
-        )
+        ip4_routes = parse_ip_route_show(ip4_section, default_ip_version=4, sync_ifs=sync_ifs, max_lines=scan_cap)
+        ip6_routes = parse_ip_route_show(ip6_section, default_ip_version=6, sync_ifs=sync_ifs, max_lines=scan_cap)
+        ip_routes = ip4_routes + ip6_routes
         clish_routes = (
-            parse_clish_show_route(clish4_section, default_ip_version=4, sync_ifs=sync_ifs) if clish4_section else []
-        ) + (parse_clish_show_route(clish6_section, default_ip_version=6, sync_ifs=sync_ifs) if clish6_section else [])
+            parse_clish_show_route(clish4_section, default_ip_version=4, sync_ifs=sync_ifs, max_lines=scan_cap)
+            if clish4_section
+            else []
+        ) + (
+            parse_clish_show_route(clish6_section, default_ip_version=6, sync_ifs=sync_ifs, max_lines=scan_cap)
+            if clish6_section
+            else []
+        )
     else:
         clish_section = _extract_marker_section(
             stdout, "===ARODONATA_CLISH_ROUTE_START===", "===ARODONATA_CLISH_ROUTE_END==="
         )
-        ip_routes = parse_ip_route_show(stdout, sync_ifs=sync_ifs)
-        clish_routes = parse_clish_show_route(clish_section or stdout, sync_ifs=sync_ifs)
+        ip_routes = parse_ip_route_show(stdout, sync_ifs=sync_ifs, max_lines=scan_cap)
+        clish_routes = parse_clish_show_route(clish_section or stdout, sync_ifs=sync_ifs, max_lines=scan_cap)
 
     clish_dests: set[tuple[int, str]] = {(cr.ip_version, str(cr.destination)) for cr in clish_routes}
 
     by_key: dict[tuple[int, str, str], ParsedCliRoute] = {}
-    eff_max = int(max_routes) if max_routes is not None and int(max_routes) > 0 else None
+    count_by_ver: dict[int, int] = {4: 0, 6: 0}
     truncated = ROUTE_LIMIT_MARKER in stdout
-    for r in ip_routes:
-        if (r.ip_version, str(r.destination)) not in clish_dests and _is_vsx_kernel_internal_subnet(r.destination):
-            continue
-        key = (r.ip_version, str(r.destination), r.interface_name)
-        if eff_max is not None and key not in by_key and len(by_key) >= eff_max:
-            truncated = True
-            break
-        by_key[key] = r
+    if sum(1 for _ in itertools.islice(io.StringIO(stdout), scan_cap + 1)) > scan_cap:
+        truncated = True
+
+    if has_ip_markers and eff_max is not None:
+        for af_routes in (ip4_routes, ip6_routes):
+            for r in af_routes:
+                if (r.ip_version, str(r.destination)) not in clish_dests and _is_vsx_kernel_internal_subnet(
+                    r.destination
+                ):
+                    continue
+                key = (r.ip_version, str(r.destination), r.interface_name)
+                if key not in by_key:
+                    if count_by_ver[r.ip_version] >= eff_max:
+                        truncated = True
+                        break
+                    count_by_ver[r.ip_version] += 1
+                by_key[key] = r
+    else:
+        for r in ip_routes:
+            if (r.ip_version, str(r.destination)) not in clish_dests and _is_vsx_kernel_internal_subnet(r.destination):
+                continue
+            key = (r.ip_version, str(r.destination), r.interface_name)
+            if eff_max is not None and key not in by_key:
+                if count_by_ver[4] >= eff_max and count_by_ver[6] >= eff_max:
+                    truncated = True
+                    break
+                if count_by_ver[r.ip_version] >= eff_max:
+                    truncated = True
+                    continue
+                count_by_ver[r.ip_version] += 1
+            elif key not in by_key:
+                count_by_ver[r.ip_version] += 1
+            by_key[key] = r
 
     for cr in clish_routes:
         key = (cr.ip_version, str(cr.destination), cr.interface_name)
         existing = by_key.get(key)
         if existing is None:
-            if eff_max is not None and len(by_key) >= eff_max:
+            if eff_max is not None and count_by_ver[cr.ip_version] >= eff_max:
                 truncated = True
                 continue
             by_key[key] = cr
+            count_by_ver[cr.ip_version] += 1
         else:
             # Authoritative clish protocol classification takes precedence over kernel/proto-7 fallback
             by_key[key] = cr
@@ -733,7 +801,9 @@ def routes_to_topology_entries(
     parsed_routes_by_node: dict[str, list[ParsedCliRoute]],
     interface_meta: Mapping[
         str,
-        tuple[str | None, int | None, bool, str] | tuple[str | None, int | None, bool, str, bool],
+        tuple[str | None, int | None, bool, str]
+        | tuple[str | None, int | None, bool, str, bool]
+        | tuple[str | None, int | None, bool, str, bool, str | None, int | None],
     ],
     installed_access_policy: str | None,
     policy_packages: list[str],
@@ -772,8 +842,12 @@ def routes_to_topology_entries(
             drift_map[(if_name, cidr_str)] = present_nodes
 
         meta_val = interface_meta.get(if_name)
+        if_ip6: str | None = None
+        if_mask6: int | None = None
         if meta_val is None:
             if_ip, if_mask, leads_dmz, anti_spoof, is_ext_if = None, None, False, "unknown", False
+        elif len(meta_val) == 7:
+            if_ip, if_mask, leads_dmz, anti_spoof, is_ext_if, if_ip6, if_mask6 = meta_val
         elif len(meta_val) == 5:
             if_ip, if_mask, leads_dmz, anti_spoof, is_ext_if = meta_val
         else:
@@ -792,6 +866,7 @@ def routes_to_topology_entries(
 
         default_cidr = "::/0" if dest_net.version == 6 else "0.0.0.0/0"
         max_ip_int = MAX_IPV6_INT if dest_net.version == 6 else MAX_IPV4_INT
+        is_v6_route = sample_route.ip_version == 6
         entries.append(
             GatewayTopologyEntry(
                 mgmt_name=gateway_asset.mgmt_name,
@@ -803,8 +878,10 @@ def routes_to_topology_entries(
                 gateway_type=gateway_asset.type,
                 interface_name=if_name,
                 ip_version=sample_route.ip_version,
-                interface_ipv4=if_ip,
-                interface_mask_length=if_mask,
+                interface_ipv4=None if is_v6_route else if_ip,
+                interface_mask_length=None if is_v6_route else if_mask,
+                interface_ipv6=if_ip6 if is_v6_route else None,
+                interface_ipv6_mask_length=if_mask6 if is_v6_route else None,
                 topology_zone=zone,
                 leads_to_dmz=leads_dmz,
                 anti_spoofing_mode=anti_spoof,  # type: ignore[arg-type]

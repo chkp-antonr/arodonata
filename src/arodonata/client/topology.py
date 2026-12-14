@@ -140,6 +140,7 @@ class ClientTopologyMixin(ClientBase):
         source_types: Sequence[TopologySourceType | str] | None = None,
         include_annotations: bool = True,
         min_internal_prefix_len: int | None = None,
+        min_internal_ipv6_prefix_len: int | None = None,
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
     ) -> list[AffectedGatewayCandidate]:
@@ -156,6 +157,7 @@ class ClientTopologyMixin(ClientBase):
             source_types=source_types,
             include_annotations=include_annotations,
             min_internal_prefix_len=min_internal_prefix_len,
+            min_internal_ipv6_prefix_len=min_internal_ipv6_prefix_len,
             cache_mode=cache_mode,
             cache_ttl=cache_ttl,
         )

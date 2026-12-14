@@ -22,7 +22,7 @@ from arodonata.core.models.topology import (
     TopologyZone,
 )
 from arodonata.core.ports import TopologyCachePort
-from arodonata.core.primitives import MAX_IPV4_INT, parse_ip_interval
+from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT, canonicalize_cidr_or_range, parse_ip_interval
 from arodonata.core.services.search_service import classify_search_term
 from arodonata.core.services.topology._exclusions import (
     filter_excluded_topology_entries,
@@ -45,7 +45,13 @@ def _lookup_topology_annotation(
     ann_by_if_wildcard: Mapping[str, TopologyAnnotation] | None = None,
 ) -> TopologyAnnotation | None:
     """Resolve an annotation matching `(if_name, cidr)`, `('*', cidr)`, `(if_name, '*')`, or `('*', '*')`."""
-    ann = ann_by_if_cidr.get((if_name, cidr)) or ann_by_if_cidr.get(("*", cidr))
+    canon_cidr = "*" if (cidr or "").strip() == "*" else canonicalize_cidr_or_range(cidr)
+    ann = (
+        ann_by_if_cidr.get((if_name, canon_cidr))
+        or ann_by_if_cidr.get(("*", canon_cidr))
+        or ann_by_if_cidr.get((if_name, cidr))
+        or ann_by_if_cidr.get(("*", cidr))
+    )
     if ann is None and ann_by_if_wildcard:
         ann = ann_by_if_wildcard.get(if_name) or ann_by_if_wildcard.get("*")
     return ann
@@ -66,16 +72,17 @@ def _index_annotations_for_gateway(
     by_if_wildcard: dict[str, TopologyAnnotation] = {}
 
     for ann in annotations:
-        if ann.interface_name == "*" and ann.cidr_or_range == "*":
+        canon_cidr = "*" if (ann.cidr_or_range or "").strip() == "*" else canonicalize_cidr_or_range(ann.cidr_or_range)
+        if ann.interface_name == "*" and canon_cidr == "*":
             by_if_wildcard["*"] = ann
             if ann.trust_static_topology is not None:
                 gw_trust_static = ann.trust_static_topology
-        elif ann.interface_name != "*" and ann.cidr_or_range == "*":
+        elif ann.interface_name != "*" and canon_cidr == "*":
             by_if_wildcard[ann.interface_name] = ann
             if ann.trust_static_topology is not None:
                 if_trust_static[ann.interface_name] = ann.trust_static_topology
-        elif ann.cidr_or_range != "*":
-            by_if_cidr[(ann.interface_name, ann.cidr_or_range)] = ann
+        elif canon_cidr != "*":
+            by_if_cidr[(ann.interface_name, canon_cidr)] = ann
             if ann.trust_static_topology is not None and ann.interface_name != "*":
                 if_trust_static[ann.interface_name] = ann.trust_static_topology
 
@@ -708,15 +715,16 @@ def _locate_intervals_on_gateway(
                         is_standby_path=is_standby,
                         confidence_factors=tuple(deltas),
                         warnings=tuple(warns),
+                        matched_ip_version=best_e.ip_version,
+                        matched_lo=best_e.ip_first_int,
+                        matched_hi=best_e.ip_last_int,
                     ),
                 )
             )
 
         scored_candidates.sort(key=lambda item: item[0])
         best_rank = scored_candidates[0][0][:5]
-        if best_rank[0] == 0:
-            return [cand for key, cand in scored_candidates if key[:5] == best_rank]
-        return [scored_candidates[0][1]]
+        return [cand for key, cand in scored_candidates if key[:5] == best_rank]
 
     # Case 2: The query interval is broader than any single internal entry (e.g. `10.0.0.0/8`, `0.0.0.0/0`, `::/0`).
     matches: list[_InterfaceMatch] = []
@@ -749,6 +757,9 @@ def _locate_intervals_on_gateway(
                     is_standby_path=is_standby,
                     confidence_factors=tuple(deltas),
                     warnings=tuple(warns),
+                    matched_ip_version=best_if_entry.ip_version,
+                    matched_lo=best_if_entry.ip_first_int,
+                    matched_hi=best_if_entry.ip_last_int,
                 )
             )
 
@@ -758,21 +769,32 @@ def _locate_intervals_on_gateway(
         [(e.ip_first_int, e.ip_last_int) for e in overlapping_internal],
     )
     if not fully_covered_internally:
-        external_entries = [e for e in af_entries if e.topology_zone == "external"]
+        external_entries = sorted(
+            (e for e in af_entries if e.topology_zone == "external"),
+            key=lambda e: (e.interface_name, e.cidr_or_range, e.source_ref),
+        )
         if external_entries:
             default_cidr = "::/0" if q_ver == 6 else "0.0.0.0/0"
-            # Prefer live default route over static external interface if both exist in this IP version
+            default_max_ip = MAX_IPV6_INT if q_ver == 6 else MAX_IPV4_INT
+            # Prefer live default routes over static external interfaces if both exist in this IP version
             default_live_ext = [
                 e
                 for e in external_entries
                 if e.source_type in LIVE_ROUTE_SOURCES and e.prefix_len == 0 and e.ip_first_int == 0
             ]
             static_ext = [e for e in external_entries if e.source_type in STATIC_TOPOLOGY_SOURCES]
-            ext = default_live_ext[0] if default_live_ext else (static_ext[0] if static_ext else external_entries[0])
-            if not any(m.interface_name == ext.interface_name for m in matches):
+            chosen_tier = default_live_ext or static_ext or external_entries
+            live_ext_ifs = {e.interface_name for e in default_live_ext}
+            static_ext_ifs = {e.interface_name for e in static_ext}
+            matched_if_names = {m.interface_name for m in matches}
+            seen_ext_ifs: set[str] = set()
+            for ext in chosen_tier:
+                if ext.interface_name in seen_ext_ifs or ext.interface_name in matched_if_names:
+                    continue
+                seen_ext_ifs.add(ext.interface_name)
                 ext_deltas: list[ConfidenceDelta] = []
                 ext_warns: list[str] = []
-                if any(e.interface_name == ext.interface_name for e in default_live_ext):
+                if ext.interface_name in live_ext_ifs:
                     ext_deltas.append(
                         ConfidenceDelta(
                             code="route_static",
@@ -780,7 +802,7 @@ def _locate_intervals_on_gateway(
                             detail=f"Live default route {default_cidr} on {ext.interface_name}",
                         )
                     )
-                if any(e.interface_name == ext.interface_name for e in static_ext):
+                if ext.interface_name in static_ext_ifs:
                     ext_deltas.append(
                         ConfidenceDelta(
                             code="topology_external_fallback",
@@ -808,6 +830,9 @@ def _locate_intervals_on_gateway(
                         is_standby_path=False,
                         confidence_factors=tuple(ext_deltas),
                         warnings=tuple(ext_warns),
+                        matched_ip_version=q_ver,
+                        matched_lo=0,
+                        matched_hi=default_max_ip,
                     )
                 )
 

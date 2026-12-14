@@ -5988,6 +5988,104 @@ Live route parsing SHALL map Gaia Linux `proto 7` without misclassifying logical
 - **WHEN** a caller passes `min_internal_prefix_len=-1`, `min_internal_prefix_len=33`, or a boolean (`True`/`False`) to `find_affected_gateways()`
 - **THEN** the call SHALL raise `ValidationError` fail-closed before reading or matching topology entries
 
+### Requirement: Algebraic AddressSpan, Topology Enums, Strict Entry Validation, and IPv6 Canonicalization
+
+**ID**: REQ-TOPO-037\
+**Intent**: Replace unvalidated integer interval bounds and inconsistent IPv6 normalization with closed algebraic types and strict Pydantic post-init validation while preserving all downstream `FPCR_v2` / `MMP_v2` schemas and `SCN-TOPO-027-1`.\
+**Non-goals**: Changing `GatewayTopologyEntry` JSON field names, adding new entries to `DEFAULT_TOPOLOGY_EXCLUDED_CIDRS`, or breaking `typing.get_args(...)` on existing `Literal` aliases.
+
+Arodonata MUST expose validated `AddressSpan` (aliased as `IPInterval`), `AddressFamily`, and closed topology `StrEnum` kinds compatible with existing `Literal` types and `STATIC_TOPOLOGY_SOURCES`. `GatewayTopologyEntry` MUST auto-derive `prefix_len` for IPv6/ranges when omitted and reject `bool`, inverted bounds, out-of-range integers, or family mismatches. Annotations, exclusions, and lookups MUST strip `%scope` and canonicalize IPv6 while keeping `len(DEFAULT_TOPOLOGY_EXCLUDED_CIDRS) == 1`.
+
+#### Scenario: SCN-TOPO-037-1 — AddressSpan invariants and topology enum compatibility
+
+- **WHEN** callers construct `AddressSpan` (or `IPInterval`) with valid IPv4/IPv6 bounds and invoke `.contains()`, `.overlaps()`, `.span_len()`, or `.is_default_route()`
+- **THEN** all operations SHALL enforce matching address families and reject `bool`, `lo > hi`, out-of-range addresses, or invalid `prefix_len` with `ValidationError`
+- **AND** `AddressFamily` and the eight topology `StrEnum`s SHALL remain 100% compatible with existing `Literal` aliases, `sorted(STATIC_TOPOLOGY_SOURCES)`, and JSON schemas
+
+#### Scenario: SCN-TOPO-037-2 — GatewayTopologyEntry auto-derives IPv6 and range prefix_len and validates bounds
+
+- **WHEN** `GatewayTopologyEntry` is instantiated without explicit `prefix_len` for an IPv6 CIDR/range or IPv4 range
+- **THEN** `prefix_len` SHALL auto-derive using `128` bits for IPv6 and `32` bits for IPv4 rather than defaulting to `32`
+- **AND** `bool` fields, `ip_first_int > ip_last_int`, out-of-range integers, or IPv4/IPv6 family mismatches SHALL raise a validation error
+
+#### Scenario: SCN-TOPO-037-3 — Annotations and exclusions strip scope IDs and canonicalize IPv6 without altering default exclusions
+
+- **GIVEN** a `TopologyAnnotation` or `TopologyNetworkExclusion` with non-canonical IPv6 (`"2001:0db8::/32"` or `"fe80::1%eth0"`)
+- **WHEN** persisted, indexed, or matched via `_lookup_topology_annotation`
+- **THEN** `%scope` suffixes SHALL be stripped and IPv6 CIDRs/ranges SHALL canonicalize (`"2001:db8::/32"`) so expanded and compressed forms match identically
+- **AND** `DEFAULT_TOPOLOGY_EXCLUDED_CIDRS` SHALL continue seeding exactly one default exclusion (`len == 1`)
+
+### Requirement: Dual-Stack Flow Isolation, Symmetric ECMP/External Scoring, and IPv6 Prefix Filtering
+
+**ID**: REQ-TOPO-038\
+**Intent**: Close cross-family one-arm policy leaks, string-tie ECMP self-matches, asymmetric static/external tie collapsing, and missing IPv6 supernet / `bool` guards in `find_affected_gateways()`.\
+**Non-goals**: Changing `min_internal_prefix_len` (`0..32`) semantics (`REQ-TOPO-036`) or altering confidence weight defaults.
+
+`find_affected_gateways()` MUST isolate one-arm inference by `ip_version`, suppress same-interval ECMP self-matches by `(ip_version, lo, hi)`, keep all tied ECMP interfaces across all sources, and emit all tied external fallback interfaces deterministically. It SHALL accept `min_internal_ipv6_prefix_len: int | None = None` (`0..128`, rejecting `bool`, preserving `external ::/0`) and reject `bool` for `min_confidence` and `cache_ttl` with `ValidationError`.
+
+#### Scenario: SCN-TOPO-038-1 — One-arm policy inference isolates address families and ECMP self-match compares interval bounds
+
+- **WHEN** a one-arm gateway evaluates dual-stack sources/destinations against rules or an ECMP tie mixes CIDR `10.0.0.0/24` and range `10.0.0.0-10.0.0.255` across identical interfaces
+- **THEN** `_infer_one_arm_policy_flows` SHALL skip pairs with `dst_ep.ip_version != src_ep.ip_version`
+- **AND** `_match_l3_cross_interface_flows` SHALL suppress ECMP self-matches whenever source and destination intervals share the same `(ip_version, lo, hi)` bounds
+
+#### Scenario: SCN-TOPO-038-2 — min_internal_ipv6_prefix_len and bool validation on find_affected_gateways
+
+- **WHEN** `find_affected_gateways()` is invoked with `min_internal_ipv6_prefix_len` in `0..128` (or `bool`/out-of-range values for `min_internal_ipv6_prefix_len`, `min_confidence`, or `cache_ttl`)
+- **THEN** internal IPv6 entries broader than `min_internal_ipv6_prefix_len` SHALL be excluded while `external ::/0` and IPv4 entries remain eligible
+- **AND** `bool` or out-of-range inputs on `min_internal_ipv6_prefix_len`, `min_confidence`, or `cache_ttl` SHALL fail closed with `ValidationError`
+
+#### Scenario: SCN-TOPO-038-3 — Symmetric ECMP tie preservation and deterministic multi-external fallback
+
+- **WHEN** multiple internal interfaces tie at the best `(tier, is_ext, best_span, -best_plen, -conf)` rank (including static/VS routes) or multiple external interfaces qualify in fallback
+- **THEN** all tied internal candidates SHALL be returned sorted deterministically by `interface_name`
+- **AND** all tied external fallback candidates not already matched internally SHALL be returned deterministically sorted by `(interface_name, cidr_or_range, source_ref)`
+
+### Requirement: Dual-Stack Normalization, Per-AF Route Quotas, Per-AF Reconciliation, and Refresh Error Propagation
+
+**ID**: REQ-TOPO-039\
+**Intent**: Eliminate IPv6 metadata drops, `%scope` leaks, IPv4-vs-IPv6 `max_routes` starvation, false cross-AF reconciliation drift, and silent route-collection errors in full `refresh_topology()`.\
+**Non-goals**: Changing OS shell script markers in `route_scripts.py` or introducing global external exclusions in `DEFAULT_TOPOLOGY_EXCLUDED_CIDRS`.
+
+Topology extraction and CLI parsers MUST strip `%scope` before IPv6 parsing, handle `prefix-length6`/`ipv6-prefix-length` and CIDR in `ipv6-address`, retain dual-stack inline `specific-network`, filter unroutable IPv6 (`fe80::/10`, `ff00::/8`, `::1/128`, `::/128`) at extraction, parse `::` as `::/0`, enforce per-family `max_routes` quotas, emit IPv6 metadata cleanly, reconcile per `ip_version`, and report `failed_gateways > 0` on full `collect_routes=True` refreshes.
+
+#### Scenario: SCN-TOPO-039-1 — Static IPv6 normalization, dual-stack inline specific-network, and non-routable IPv6 filtering
+
+- **GIVEN** Check Point interface payloads with `fe80::1%eth0`, `prefix-length6`/`ipv6-prefix-length`, CIDR-suffixed `ipv6-address`, snake_case inline group members, or dual-stack inline `specific-network` dicts
+- **WHEN** `_normalize_interface`, `_unpack_topology_raw_object`, and static extraction process the payloads
+- **THEN** `%scope` SHALL be stripped before IPv6 parsing, both IPv4 and IPv6 inline CIDRs SHALL be retained, and `fe80::/10`, `ff00::/8`, `::1/128`, and `::/128` (excluding `::/0`) SHALL be filtered out
+
+#### Scenario: SCN-TOPO-039-2 — CLI IPv6 default routes, per-family max_routes quotas, and interface_ipv6 population
+
+- **WHEN** `parse_ip_route_show`, `parse_clish_show_route`, `parse_combined_cli_routes_with_status`, and `routes_to_topology_entries` process IPv4 + IPv6 tables exceeding `max_routes` on IPv4 alongside `::` or `default dev eth0`
+- **THEN** bare `"::"` SHALL parse as `::/0`, `default dev eth0` SHALL honor `default_ip_version`, IPv4 and IPv6 SHALL each receive independent `max_routes` quotas without IPv4 starving IPv6, and `ip_version=6` entries SHALL carry `interface_ipv6` / `interface_ipv6_mask_length` without IPv4 metadata
+
+#### Scenario: SCN-TOPO-039-3 — Per-AF static-vs-live reconciliation and full refresh_topology failure propagation
+
+- **WHEN** a gateway has static IPv4 + IPv6 topology with only IPv4 live routes collected, or `refresh_topology(..., collect_routes=True)` / `stream_refresh_topology(..., collect_routes=True)` encounters `failed_gateways > 0`
+- **THEN** reconciliation SHALL compare static vs live entries per `ip_version` and SHALL NOT mark static IPv6 entries `stale_in_topology` when no IPv6 routes were collected
+- **AND** `RefreshOutcome.failed_domains` (and streaming failure events) SHALL record redacted domain errors whenever `failed_gateways > 0`
+
+### Requirement: TopologyService Class Contract v2, ADR-009, and Hypothesis Property Oracles
+
+**ID**: REQ-TOPO-040\
+**Intent**: Lock topology layer boundaries, IPv6/interval algebra, parser resilience, and SID/delete safety behind a machine-checked v2 class contract and executable Hypothesis property oracles.\
+**Non-goals**: Requiring live Check Point lab hardware in offline property suites (`tests/property/`).
+
+`TopologyService` SHALL be governed by `openspec/contracts/TopologyService.yaml` (v2 schema with `concurrency`, `guarantees`, `enforces`, and forbidden layer imports) and `ADR-009`, declaring `INV-TOPO-001` through `INV-TOPO-005` (`check_kind: property`). Every invariant MUST be verified in `tests/property/test_topology_invariants.py`, including an exact 64-address point-set oracle on `/26` IPv4 and `/122` IPv6 spaces, 128-bit SQLite round-trips, parser fuzzing, and SID/bounds safety.
+
+#### Scenario: SCN-TOPO-040-1 — TopologyService v2 contract, ADR-009, and exact 64-address point-set / AF-isolation oracles
+
+- **WHEN** `scripts/check_contracts.py` validates `openspec/contracts/TopologyService.yaml` and Hypothesis runs `tests/property/test_topology_invariants.py`
+- **THEN** all `INV-TOPO-001..005` markers SHALL trace to `tests/property/test_topology_invariants.py` and `TopologyService` SHALL contain zero forbidden imports
+- **AND** `_is_range_covered_by_intervals`, `_subtract_int_intervals`, `group-with-exclusion`, and `_locate_intervals_on_gateway` SHALL match exact 64-address point-set oracles on `10.0.0.0/26` and `2001:db8::/122`, with zero cross-AF, same-interface, external-external, or self-match flows
+
+#### Scenario: SCN-TOPO-040-2 — 128-bit SQLite round-trip, route parser fuzzing, and SID/validation safety oracles
+
+- **WHEN** Hypothesis fuzzes 128-bit IPv6 persistence through `SqlCacheAdapter`, mixed valid/malformed CLI route strings, SID-bearing CLI results, `find_affected_gateways` parameter bounds, and unfiltered delete calls
+- **THEN** values `> 2^63 - 1` up to `ffff:...:ffff/128` SHALL round-trip identically via SQLite with `ip_first_int IS NULL` for IPv6 and canonicalized annotations/exclusions
+- **AND** parsers SHALL raise zero unhandled exceptions, preserve IPv6 under IPv4 overflow, scrub SIDs from `GatewayCliResult`/`GatewayRouteCollectionStatus`, and fail closed on invalid bounds or unfiltered deletes
+
 
 ---
 
@@ -9613,6 +9711,40 @@ Adopt closed algebraic report types, end-to-end `known_sids` hygiene, a thin `Ch
 
 ---
 
+### `ADR-009-topology-ipv6-invariants-and-interval-algebra.md`
+
+# ADR-009: Topology IPv6 Invariants, Interval Algebra, and `TopologyService` Contract
+
+**Status:** Accepted · **Date:** 2026-12-14 · **Related:** REQ-TOPO-037, REQ-TOPO-038, REQ-TOPO-039, REQ-TOPO-040, EA-016, EA-P1, EA-026, EA-027, ADR-005
+
+## Context
+
+Auditing `src/arodonata/core/services/topology/` and `src/arodonata/core/models/topology.py` after Waves 1–2B revealed IPv6 and interval-algebra bug classes: `GatewayTopologyEntry.prefix_len` defaulting to `32` for IPv6 entries and unvalidated interval bounds; Python 3.13 `%scope` leakage (e.g. `fe80::1%eth0`) into `.compressed` / `str(net)` and uncanonicalized IPv6 annotations/exclusions; cross-address-family one-arm rule matching and string-based ECMP self-match checks failing on CIDR vs range ties; missing IPv6 interface metadata propagation and IPv4 leakage in `routes_to_topology_entries`, bare `"::"` parsing as `/128` instead of `::/0`, and shared `max_routes` starvation of IPv6 routes; asymmetric static ECMP tie collapsing and non-deterministic single-interface external fallback; missing per-AF live-vs-static reconciliation; and missing `failed_domains` propagation when full `refresh_topology(..., collect_routes=True)` experiences gateway route failures. Downstream consumers (`FPCR_v2`, `MMP_v2`) depend on existing `find_affected_gateways(..., min_internal_prefix_len=...)`, `STATIC_TOPOLOGY_SOURCES`, `is_policy_enforcing_gateway`, `arodonata.core.services.topology_service` shim, JSON schemas, and `SCN-TOPO-027-1` (`len(DEFAULT_TOPOLOGY_EXCLUDED_CIDRS) == 1`).
+
+## Decision
+
+Adopt strict interval algebra, backward-compatible closed enums, extraction-stage unroutable IPv6 filtering, symmetric ECMP/external resolution, per-AF route quotas and reconciliation, and a v2 class contract for `TopologyService`:
+
+- **Canonical `AddressSpan` & Backward-Compatible Closed Enums**: Define `AddressSpan(ip_version, lo, hi, prefix_len)` as a frozen, slotted dataclass in `src/arodonata/core/primitives.py` rejecting `bool`, inverted bounds, out-of-range integers, and invalid prefix lengths, exposing `.contains()`, `.overlaps()`, `.span_len()`, and `.is_default_route()`, with `IPInterval = AddressSpan` as an alias. Define `AddressFamily(IntEnum)` and eight `StrEnum`s (`TopologySourceKind`, `TopologyZoneKind`, `AntiSpoofingKind`, `FlowMatchKind`, `AnnotationDispositionKind`, `ExclusionScopeKind`, `DiagnosticCodeKind`, `DiscrepancyKind`) in `src/arodonata/core/models/topology.py` while keeping flat `Literal` type aliases, `sorted(STATIC_TOPOLOGY_SOURCES)`, and JSON schemas unchanged.
+- **Strict `GatewayTopologyEntry`, IPv6 Canonicalization & Zero-Migration Legacy Resilience**: Add `@field_validator(..., mode="before")` on numeric fields of `GatewayTopologyEntry` to reject `bool` prior to Pydantic lax coercion, auto-derive `GatewayTopologyEntry.prefix_len` via `effective_range_prefix_len(..., bits=128 if ip_version == 6 else 32)` when omitted, reject inverted/out-of-range bounds and AF mismatches, strip `%scope` and canonicalize IPv6 CIDRs/ranges in annotations, exclusions, and lookups, and filter unroutable IPv6 (`fe80::/10`, `ff00::/8`, `::1/128`, `::/128`, preserving `::/0`) at extraction/parsing so `DEFAULT_TOPOLOGY_EXCLUDED_CIDRS` retains exactly one default row (`SCN-TOPO-027-1`). Preserve `arodonata_schema_version` without a startup migration by re-deriving legacy `ip_version=6` `prefix_len=32` rows (when span != `/32`) and skipping corrupted legacy rows with warnings on read, while deduplicating legacy non-canonical IDs by logical key + canonical CIDR on annotation/exclusion upsert.
+- **Symmetric ECMP, Dual-Stack Isolation, Per-AF Quotas & Reconciliation**: Enforce `dst_ep.ip_version == src_ep.ip_version` in one-arm policy inference and interval-based `(ip_version, lo, hi)` ECMP self-match suppression; add `min_internal_ipv6_prefix_len` (`0..128`, rejecting `bool`) and reject `bool` for `min_confidence` and `cache_ttl`; return all tied ECMP candidates across all sources and all tied external fallback interfaces deterministically; budget `max_routes` independently per address family in `parse_combined_cli_routes_with_status` with a bounded line-scan ceiling; reconcile static vs live routes per `ip_version` gated on `any(r.ip_version == v for r in route_entries)` (an intentional zero-schema-change tradeoff preventing false `stale_in_topology` on IPv4-only captures); and surface `failed_gateways > 0` in full `refresh_topology(..., collect_routes=True)` outcomes.
+- **`TopologyService.yaml` v2 Contract & Exact Point-Set Oracle**: Enforce module boundaries and `INV-TOPO-001..005` (`check_kind: property`) backed by Hypothesis tests including a 64-address exact point-set oracle on `10.0.0.0/26` and `2001:db8::/122` in `tests/property/test_topology_invariants.py`.
+
+## Rejected Alternatives
+
+- **Appending `fe80::/10`, `ff00::/8`, `::1/128` to `DEFAULT_TOPOLOGY_EXCLUDED_CIDRS`**: Breaks `SCN-TOPO-027-1` (`len(exclusions) == 1` on initial DB creation) and changes seeded database state for existing deployments.
+- **Replacing flat `Literal` aliases or removing `IPInterval`**: Breaks `typing.get_args(...)` introspection, `IPInterval` imports, and `FPCR_v2` / `MMP_v2` compatibility.
+- **Splitting `max_routes` 50/50 between IPv4 and IPv6**: Breaks existing IPv4 capacity expectations (`len == 100` for `max_routes=100`) and diverges from independent `ip -4` / `ip -6` limits in `route_scripts.py`.
+
+## Consequences
+
+- Downstream consumers retain 100% compatibility with existing signatures, shims, `STATIC_TOPOLOGY_SOURCES`, and JSON schemas while gaining strict IPv6/interval invariants and dual-stack accuracy.
+- Canonicalizing bare host tokens (e.g. `"10.1.1.1"` -> `"10.1.1.1/32"`) in `TopologyAnnotation` updates composite IDs on newly persisted rows while deduplicating legacy rows by `(mgmt_name, domain_name, gateway_uid, interface_name)` and canonical CIDR during upsert.
+- Enforced by `openspec/contracts/TopologyService.yaml` (`INV-TOPO-001..005`), `tests/property/test_topology_invariants.py`, and `scripts/check_contracts.py`.
+
+
+---
+
 ## Part 6: Class Contracts (`openspec/contracts/`)
 
 
@@ -10048,6 +10180,98 @@ assumptions: [EA-011, EA-T2]
 
 ---
 
+### `TopologyService.yaml`
+
+```yaml
+component: TopologyService
+symbol: arodonata.core.services.topology.service.TopologyService
+intent: Dual-stack IPv4/IPv6 gateway topology extraction, OS/clish route collection, static-vs-live reconciliation, persistent annotations/exclusions, and LPM/policy candidate matching facade.
+adr: [ADR-005, ADR-009]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # Persistence and CLI execution strictly via CachePort and GatewayCliPort
+    - arodonata.client             # High-level client sits above topology core service
+    - arodonata.cpcrud             # Declarative policy mutation sits outside topology domain
+    - arodonata.reports            # Change reporting sits outside topology domain
+    - arodonata.mcp                # MCP transport adapters sit outside topology domain
+    - sqlalchemy                   # No direct ORM/SQL coupling in topology domain
+    - sqlmodel                     # No direct SQLModel table coupling in topology domain
+    - aiohttp                      # No direct HTTP client coupling in topology domain
+concurrency:
+  model: per-engine loop-scoped single-flight coalescing (_run_single_flight) for refresh_topology and collect_gateway_routes with bounded per-management/SSH semaphores and per-node asyncio.Lock serialization
+  cancel_cleanup: CancelledError propagates cleanly without setting exceptions on unowned shared futures; single-flight slot pops on owner exit and partial failures (failed_domains) are never marked reusable
+invariants:
+  - id: INV-TOPO-001
+    statement: AddressSpan, one-arm policy inference, and L3 flow matching strictly isolate IPv4 and IPv6 address families with zero cross-AF matches, zero same-interface flows, zero external-to-external flows, zero CIDR-vs-range ECMP self-matches, symmetric ECMP/external ties, and fail-closed bool/bounds checks on min_internal_prefix_len and min_internal_ipv6_prefix_len.
+    check_kind: property
+  - id: INV-TOPO-002
+    statement: Interval union coverage (_is_range_covered_by_intervals), interval subtraction (_subtract_int_intervals), group-with-exclusion expansion, CIDR-vs-range equivalence, and _locate_intervals_on_gateway match an exact brute-force point-set oracle on 64-address IPv4 (/26) and IPv6 (/122) spaces.
+    check_kind: property
+  - id: INV-TOPO-003
+    statement: 128-bit IPv6 intervals (including ::/0, ::1/128, fe80::*, values > 2^63 - 1 up to ffff:...:ffff/128) round-trip losslessly via SqlCacheAdapter with ip_first_int IS NULL for IPv6, IPv6/scope canonicalization on annotations and exclusions, and zero-migration legacy read/upsert resilience.
+    check_kind: property
+  - id: INV-TOPO-004
+    statement: Gaia/Linux/gclish route parsers (parse_ip_route_show, parse_clish_show_route, parse_combined_cli_routes_with_status, parse_vsx_bundle_output) handle malformed, %scope, bare ::, default dev, and oversized stdout without unhandled exceptions, preserve IPv6 under independent per-AF max_routes quotas, and populate interface_ipv6 cleanly in routes_to_topology_entries.
+    check_kind: property
+  - id: INV-TOPO-005
+    statement: GatewayCliResult, GatewayRouteCollectionStatus, and refresh_topology(collect_routes=True) failures scrub known SIDs, reject bool/out-of-range filter bounds fail-closed, and reject unfiltered delete_topology_annotations/delete_topology_network_exclusions without explicit filter or all=True.
+    check_kind: property
+public_contracts:
+  - method: refresh_topology
+    forbids: [mutating shared SQL tables during cache mode, leaking WriteSession overlays into shared topology, ignoring collect_routes failed_gateways]
+    guarantees: [single-flight coalescing without caching failed_domains, redacted route failure propagation into RefreshOutcome.failed_domains]
+    enforces: [INV-TOPO-003, INV-TOPO-004, INV-TOPO-005]
+    fail_mode: raise
+  - method: stream_refresh_topology
+    forbids: [dropping failed_gateways errors in streamed SyncCompletedEvent, leaking SIDs in progress events]
+    guarantees: [emits DomainSyncFailedEvent and updates SyncCompletedEvent.details failed_domains on route failures]
+    enforces: [INV-TOPO-004, INV-TOPO-005]
+    fail_mode: raise
+  - method: collect_gateway_routes
+    forbids: [overwriting cached live routes on empty or malformed CLI output, leaking SIDs in GatewayCliResult or GatewayRouteCollectionStatus]
+    guarantees: [independent per-AF route parsing and clean interface_ipv6 metadata with redacted diagnostics]
+    enforces: [INV-TOPO-004, INV-TOPO-005]
+    fail_mode: raise
+  - method: find_affected_gateways
+    forbids: [cross-AF matches, src_interface == dst_interface flows, external-to-external flows, CIDR-vs-range self-matches, silent bool coercion on filter bounds]
+    guarantees: [strict AF isolation, exact LPM/ECMP and symmetric multi-external resolution, fail-closed ValidationError on bool or out-of-range bounds]
+    enforces: [INV-TOPO-001, INV-TOPO-002, INV-TOPO-005]
+    fail_mode: raise
+  - method: reconcile_gateway_topology
+    forbids: [flagging static IPv6 entries stale_in_topology when only IPv4 live routes were collected]
+    guarantees: [per-address-family static-vs-live reconciliation with canonical IPv6 annotation matching]
+    enforces: [INV-TOPO-001, INV-TOPO-003]
+    fail_mode: raise
+  - method: export_topology_prefixes
+    forbids: [returning stale non-canonical IPv6 annotations or excluded intervals when include_excluded=False]
+    guarantees: [canonicalized IPv4/IPv6 IPAM export enriched with confidence factors and dispositions]
+    enforces: [INV-TOPO-002, INV-TOPO-003]
+    fail_mode: raise
+  - method: upsert_topology_annotations
+    forbids: [leaving duplicate non-canonical legacy ID rows on IPv6 canonicalization]
+    guarantees: [canonicalized CIDR/range keys and clean deduplicated persistence]
+    enforces: [INV-TOPO-003]
+    fail_mode: raise
+  - method: delete_topology_annotations
+    forbids: [unfiltered deletion of all topology annotations without annotation_ids, filter, or all=True]
+    guarantees: [fail-closed ValidationError on unfiltered delete calls]
+    enforces: [INV-TOPO-005]
+    fail_mode: raise
+  - method: upsert_topology_network_exclusions
+    forbids: [excluding 0.0.0.0/0 or ::/0, leaving duplicate non-canonical legacy ID rows]
+    guarantees: [validated canonical IPv4/IPv6 exclusion intervals without altering DEFAULT_TOPOLOGY_EXCLUDED_CIDRS]
+    enforces: [INV-TOPO-003]
+    fail_mode: raise
+  - method: delete_topology_network_exclusions
+    forbids: [unfiltered deletion of all exclusions including defaults without exclusion_ids, scope, filter, or all=True]
+    guarantees: [fail-closed ValidationError on unfiltered delete calls]
+    enforces: [INV-TOPO-005]
+    fail_mode: raise
+assumptions: [EA-016, EA-P1, EA-026, EA-027]
+```
+
+---
+
 ## Part 7: External Assumption Registry (`openspec/external-assumptions.yaml`)
 
 ```yaml
@@ -10417,4 +10641,20 @@ assumptions: [EA-011, EA-T2]
     note: "Observed on R82+ MDSMs (10.192.11.200:General total=19, 192.168.5.140:Domain4 total=21): show-sessions with details-level='full' returns published sessions in strictly descending publish-time.posix order across paginated offsets (details-level='standard' omits publish-time)."
   quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
   refs: [REQ-REPORT-001, REQ-REPORT-014, REQ-REPORT-016, REQ-REPORT-017]
+
+- id: EA-026
+  statement: Check Point Management API and show-generic-object gateway interface or inline specific-network payloads may encode IPv6 prefix lengths via ipv6-mask-length, mask-length6, prefix-length6, or ipv6-prefix-length, include CIDR suffixes in ipv6-address, or expose snake_case member keys alongside dual-stack IPv4 and IPv6 attributes.
+  status: unverified
+  evidence:
+    none: true
+    note: Defensive normalization against observed Check Point Web API / CPMI show-generic-object variations (ipv6-mask-length is present in enterprise_raw_dataset; prefix-length6, ipv6-prefix-length, snake_case inline members, and CIDR-suffixed ipv6-address are verified against offline fixture/unit profiles pending live dual-stack lab probe).
+  refs: [REQ-TOPO-039]
+
+- id: EA-027
+  statement: Gaia OS ip -6 route show and clish show ipv6 route outputs may encode IPv6 default routes as ::/0, bare ::, or default dev <if> (without colon tokens) and may attach %<zone> scope suffixes on link-local addresses.
+  status: unverified
+  evidence:
+    none: true
+    note: "Verified offline against Gaia CLI/gclish route parser fixtures and Hypothesis fuzzing; live Gaia IPv6 default-route capture on bare '::' or 'default dev <if>' is pending a dedicated IPv6-enabled live gateway probe."
+  refs: [REQ-TOPO-039]
 ```

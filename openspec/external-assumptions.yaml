@@ -364,3 +364,19 @@
     note: "Observed on R82+ MDSMs (10.192.11.200:General total=19, 192.168.5.140:Domain4 total=21): show-sessions with details-level='full' returns published sessions in strictly descending publish-time.posix order across paginated offsets (details-level='standard' omits publish-time)."
   quirks_doc: "2. Clean-Session Gate, Incremental Sync & Pagination"
   refs: [REQ-REPORT-001, REQ-REPORT-014, REQ-REPORT-016, REQ-REPORT-017]
+
+- id: EA-026
+  statement: Check Point Management API and show-generic-object gateway interface or inline specific-network payloads may encode IPv6 prefix lengths via ipv6-mask-length, mask-length6, prefix-length6, or ipv6-prefix-length, include CIDR suffixes in ipv6-address, or expose snake_case member keys alongside dual-stack IPv4 and IPv6 attributes.
+  status: unverified
+  evidence:
+    none: true
+    note: Defensive normalization against observed Check Point Web API / CPMI show-generic-object variations (ipv6-mask-length is present in enterprise_raw_dataset; prefix-length6, ipv6-prefix-length, snake_case inline members, and CIDR-suffixed ipv6-address are verified against offline fixture/unit profiles pending live dual-stack lab probe).
+  refs: [REQ-TOPO-039]
+
+- id: EA-027
+  statement: Gaia OS ip -6 route show and clish show ipv6 route outputs may encode IPv6 default routes as ::/0, bare ::, or default dev <if> (without colon tokens) and may attach %<zone> scope suffixes on link-local addresses.
+  status: unverified
+  evidence:
+    none: true
+    note: "Verified offline against Gaia CLI/gclish route parser fixtures and Hypothesis fuzzing; live Gaia IPv6 default-route capture on bare '::' or 'default dev <if>' is pending a dedicated IPv6-enabled live gateway probe."
+  refs: [REQ-TOPO-039]

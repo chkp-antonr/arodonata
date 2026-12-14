@@ -1,0 +1,85 @@
+component: TopologyService
+symbol: arodonata.core.services.topology.service.TopologyService
+intent: Dual-stack IPv4/IPv6 gateway topology extraction, OS/clish route collection, static-vs-live reconciliation, persistent annotations/exclusions, and LPM/policy candidate matching facade.
+adr: [ADR-005, ADR-009]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters           # Persistence and CLI execution strictly via CachePort and GatewayCliPort
+    - arodonata.client             # High-level client sits above topology core service
+    - arodonata.cpcrud             # Declarative policy mutation sits outside topology domain
+    - arodonata.reports            # Change reporting sits outside topology domain
+    - arodonata.mcp                # MCP transport adapters sit outside topology domain
+    - sqlalchemy                   # No direct ORM/SQL coupling in topology domain
+    - sqlmodel                     # No direct SQLModel table coupling in topology domain
+    - aiohttp                      # No direct HTTP client coupling in topology domain
+concurrency:
+  model: per-engine loop-scoped single-flight coalescing (_run_single_flight) for refresh_topology and collect_gateway_routes with bounded per-management/SSH semaphores and per-node asyncio.Lock serialization
+  cancel_cleanup: CancelledError propagates cleanly without setting exceptions on unowned shared futures; single-flight slot pops on owner exit and partial failures (failed_domains) are never marked reusable
+invariants:
+  - id: INV-TOPO-001
+    statement: AddressSpan, one-arm policy inference, and L3 flow matching strictly isolate IPv4 and IPv6 address families with zero cross-AF matches, zero same-interface flows, zero external-to-external flows, zero CIDR-vs-range ECMP self-matches, symmetric ECMP/external ties, and fail-closed bool/bounds checks on min_internal_prefix_len and min_internal_ipv6_prefix_len.
+    check_kind: property
+  - id: INV-TOPO-002
+    statement: Interval union coverage (_is_range_covered_by_intervals), interval subtraction (_subtract_int_intervals), group-with-exclusion expansion, CIDR-vs-range equivalence, and _locate_intervals_on_gateway match an exact brute-force point-set oracle on 64-address IPv4 (/26) and IPv6 (/122) spaces.
+    check_kind: property
+  - id: INV-TOPO-003
+    statement: 128-bit IPv6 intervals (including ::/0, ::1/128, fe80::*, values > 2^63 - 1 up to ffff:...:ffff/128) round-trip losslessly via SqlCacheAdapter with ip_first_int IS NULL for IPv6, IPv6/scope canonicalization on annotations and exclusions, and zero-migration legacy read/upsert resilience.
+    check_kind: property
+  - id: INV-TOPO-004
+    statement: Gaia/Linux/gclish route parsers (parse_ip_route_show, parse_clish_show_route, parse_combined_cli_routes_with_status, parse_vsx_bundle_output) handle malformed, %scope, bare ::, default dev, and oversized stdout without unhandled exceptions, preserve IPv6 under independent per-AF max_routes quotas, and populate interface_ipv6 cleanly in routes_to_topology_entries.
+    check_kind: property
+  - id: INV-TOPO-005
+    statement: GatewayCliResult, GatewayRouteCollectionStatus, and refresh_topology(collect_routes=True) failures scrub known SIDs, reject bool/out-of-range filter bounds fail-closed, and reject unfiltered delete_topology_annotations/delete_topology_network_exclusions without explicit filter or all=True.
+    check_kind: property
+public_contracts:
+  - method: refresh_topology
+    forbids: [mutating shared SQL tables during cache mode, leaking WriteSession overlays into shared topology, ignoring collect_routes failed_gateways]
+    guarantees: [single-flight coalescing without caching failed_domains, redacted route failure propagation into RefreshOutcome.failed_domains]
+    enforces: [INV-TOPO-003, INV-TOPO-004, INV-TOPO-005]
+    fail_mode: raise
+  - method: stream_refresh_topology
+    forbids: [dropping failed_gateways errors in streamed SyncCompletedEvent, leaking SIDs in progress events]
+    guarantees: [emits DomainSyncFailedEvent and updates SyncCompletedEvent.details failed_domains on route failures]
+    enforces: [INV-TOPO-004, INV-TOPO-005]
+    fail_mode: raise
+  - method: collect_gateway_routes
+    forbids: [overwriting cached live routes on empty or malformed CLI output, leaking SIDs in GatewayCliResult or GatewayRouteCollectionStatus]
+    guarantees: [independent per-AF route parsing and clean interface_ipv6 metadata with redacted diagnostics]
+    enforces: [INV-TOPO-004, INV-TOPO-005]
+    fail_mode: raise
+  - method: find_affected_gateways
+    forbids: [cross-AF matches, src_interface == dst_interface flows, external-to-external flows, CIDR-vs-range self-matches, silent bool coercion on filter bounds]
+    guarantees: [strict AF isolation, exact LPM/ECMP and symmetric multi-external resolution, fail-closed ValidationError on bool or out-of-range bounds]
+    enforces: [INV-TOPO-001, INV-TOPO-002, INV-TOPO-005]
+    fail_mode: raise
+  - method: reconcile_gateway_topology
+    forbids: [flagging static IPv6 entries stale_in_topology when only IPv4 live routes were collected]
+    guarantees: [per-address-family static-vs-live reconciliation with canonical IPv6 annotation matching]
+    enforces: [INV-TOPO-001, INV-TOPO-003]
+    fail_mode: raise
+  - method: export_topology_prefixes
+    forbids: [returning stale non-canonical IPv6 annotations or excluded intervals when include_excluded=False]
+    guarantees: [canonicalized IPv4/IPv6 IPAM export enriched with confidence factors and dispositions]
+    enforces: [INV-TOPO-002, INV-TOPO-003]
+    fail_mode: raise
+  - method: upsert_topology_annotations
+    forbids: [leaving duplicate non-canonical legacy ID rows on IPv6 canonicalization]
+    guarantees: [canonicalized CIDR/range keys and clean deduplicated persistence]
+    enforces: [INV-TOPO-003]
+    fail_mode: raise
+  - method: delete_topology_annotations
+    forbids: [unfiltered deletion of all topology annotations without annotation_ids, filter, or all=True]
+    guarantees: [fail-closed ValidationError on unfiltered delete calls]
+    enforces: [INV-TOPO-005]
+    fail_mode: raise
+  - method: upsert_topology_network_exclusions
+    forbids: [excluding 0.0.0.0/0 or ::/0, leaving duplicate non-canonical legacy ID rows]
+    guarantees: [validated canonical IPv4/IPv6 exclusion intervals without altering DEFAULT_TOPOLOGY_EXCLUDED_CIDRS]
+    enforces: [INV-TOPO-003]
+    fail_mode: raise
+  - method: delete_topology_network_exclusions
+    forbids: [unfiltered deletion of all exclusions including defaults without exclusion_ids, scope, filter, or all=True]
+    guarantees: [fail-closed ValidationError on unfiltered delete calls]
+    enforces: [INV-TOPO-005]
+    fail_mode: raise
+assumptions: [EA-016, EA-P1, EA-026, EA-027]

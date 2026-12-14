@@ -1,0 +1,36 @@
+# Tasks
+
+## 1. Algebraic Types, Closed Enums, `GatewayTopologyEntry` Validation, & IPv6 Canonicalization
+
+- [x] 1.1 Define validated `@dataclass(frozen=True, slots=True)` `AddressSpan` (with `.contains`, `.overlaps`, `.span_len`, `.is_default_route`, `bool`/bounds validation) and `strip_ipv6_scope` in `src/arodonata/core/primitives.py` keeping `IPInterval = AddressSpan` as an alias, plus `AddressFamily(IntEnum)` and the eight topology `StrEnum`s in `src/arodonata/core/models/topology.py` (re-exported in `core.models` and `arodonata`, keeping `Literal` aliases, `sorted(STATIC_TOPOLOGY_SOURCES)`, and JSON schemas compatible), and verify `SCN-TOPO-037-1` unit tests pass.
+- [x] 1.2 Harden `GatewayTopologyEntry` in `src/arodonata/core/models/topology.py` with `@field_validator(..., mode="before")` rejecting `bool` on numeric fields prior to lax coercion, auto-deriving `prefix_len` via `effective_range_prefix_len(..., bits=128 if ip_version == 6 else 32)` when omitted, and validating bounds/AF consistency; canonicalize IPv6 CIDRs/ranges and strip `%scope` in `TopologyAnnotation`, `TopologyNetworkExclusion`, and `_lookup_topology_annotation` (`scoring.py`) while keeping `len(DEFAULT_TOPOLOGY_EXCLUDED_CIDRS) == 1`; add zero-migration legacy read/upsert resilience in `mappers.py` and `adapters/storage/cache/topology.py` (re-deriving legacy `ip_version=6` `prefix_len=32` rows, skipping corrupted rows with warning, deduplicating legacy non-canonical IDs on upsert); verify `SCN-TOPO-037-2`, `SCN-TOPO-037-3`, and `SCN-TOPO-027-1` tests pass.
+
+## 2. Flow Matching, Prefix Filtering, & Symmetric ECMP / External Fallback
+
+- [x] 2.1 Add `if dst_ep.ip_version != src_ep.ip_version: continue` in `_infer_one_arm_policy_flows` and interval-bound `(ip_version, ip_first_int, ip_last_int)` ECMP self-match suppression in `_match_l3_cross_interface_flows` (`src/arodonata/core/services/topology/flow_matching.py`), and verify `SCN-TOPO-038-1` unit tests pass.
+- [x] 2.2 Add `min_internal_ipv6_prefix_len: int | None = None` (`0..128`, rejecting `bool`, preserving `external ::/0`) and reject `bool` on `min_confidence` and `cache_ttl` across `policy_matcher.py`, `service.py`, and `client/topology.py`, preserving `min_internal_prefix_len` compatibility; verify `SCN-TOPO-038-2` and `SCN-TOPO-036-1..2` tests pass.
+- [x] 2.3 Update `src/arodonata/core/services/topology/scoring.py` so Case 1 returns all tied ECMP interfaces across all sources (`L689-719`) and Case 2 returns all tied external fallback interfaces deterministically sorted by `(interface_name, cidr_or_range, source_ref)` (`L761-813`), and verify `SCN-TOPO-038-3` and existing ECMP/topology unit tests pass.
+
+## 3. Normalization, Static Extraction, Route Parsing, Reconciliation, & Refresh Propagation
+
+- [x] 3.1 Update `normalizer.py`, `objects.py`, and `extractor.py` to strip `%scope` before `IPv6Address`/`ip_network`, support `prefix-length6`/`ipv6-prefix-length` and CIDR suffixes in `ipv6-address`, retain both IPv4 and IPv6 families in inline `specific-network`, handle snake_case keys in `_unpack_topology_raw_object`, and filter unroutable IPv6 (`fe80::/10`, `ff00::/8`, `::1/128`, `::/128`, preserving `::/0`) at extraction; verify `SCN-TOPO-039-1` and offline `EA-026` payload fixture tests pass.
+- [x] 3.2 Update `route_parsers.py` and `route_collection.py` so bare `"::"` parses as `::/0`, `default dev eth0` honors `default_ip_version`, `parse_combined_cli_routes_with_status` enforces independent per-address-family `max_routes` quotas (`break` per family section / once both quotas fill, plus a hard line-scan cap against oversized stdout DoS), and `routes_to_topology_entries` populates `interface_ipv6`/`interface_ipv6_mask_length` cleanly without leaking IPv4 metadata onto `ip_version=6` rows; verify `SCN-TOPO-039-2` and offline `EA-027` CLI fixture tests pass.
+- [x] 3.3 Update `reconciler.py` (`L595-647`) to reconcile static vs live routes independently per `ip_version` (`any(r.ip_version == v for r in route_entries)`) and `refresh.py` (`L498-515`, `L609-628`) to move domains with `failed_gateways > 0` from `refreshed_domains` into `RefreshOutcome.failed_domains` and streaming failure events on full `refresh_topology(..., collect_routes=True)` (ensuring `_run_single_flight` never caches partial failures); verify `SCN-TOPO-039-3` unit tests pass.
+
+## 4. `TopologyService` Contract v2 & `ADR-009` Promotion
+
+- [x] 4.1 Create `openspec/contracts/TopologyService.yaml` (`symbol: arodonata.core.services.topology.service.TopologyService`, `adr: [ADR-005, ADR-009]`, `assumptions: [EA-016, EA-P1, EA-026, EA-027]`, v2 schema with `concurrency`, `guarantees`, `enforces`, forbidden imports, and `INV-TOPO-001..005` with `check_kind: property`), promote `docs/adr/ADR-009-topology-ipv6-invariants-and-interval-algebra.md` from `Proposed` to `Accepted` and update `docs/adr/README.md`, and verify `SCN-TOPO-040-1` contract metadata alignment.
+
+## 5. Hypothesis Property & Exact Point-Set Oracle Suite
+
+- [x] 5.1 Create `tests/property/test_topology_invariants.py` (`@pytest.mark.property`, `@pytest.mark.spec("SCN-TOPO-040-1", "SCN-TOPO-040-2")`, `@pytest.mark.invariant("INV-TOPO-001".."INV-TOPO-005")`) implementing: (a) dual-stack AF-isolation, `min_internal_*prefix_len`, and one-arm oracle (`INV-TOPO-001`); (b) exact 64-address brute-force point-set oracle on `10.0.0.0/26` and `2001:db8::/122` for `_is_range_covered_by_intervals`, `_subtract_int_intervals`, `group-with-exclusion`, CIDR-vs-range equivalence, and `_locate_intervals_on_gateway` (`INV-TOPO-002`); (c) 128-bit SQLite round-trip, IPv6 canonicalization, and zero-migration legacy `prefix_len=32`/non-canonical ID/corrupted-row resilience (`INV-TOPO-003`); (d) route parser fuzzing and DoS line-cap bounds (`INV-TOPO-004`); and (e) SID redaction, `bool`/bounds validation, and unfiltered delete guards (`INV-TOPO-005`), and verify `uv run pytest tests/property/test_topology_invariants.py` passes deterministically.
+
+## 6. Final Integration Verification & Documentation Sync
+
+- [x] 6.1 Run full Python quality gates (`uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy src`, `./pytest.sh cov` >= 85% pure branch / >= 90% combined) and verify zero failures and full `FPCR_v2` / `MMP_v2` shim compatibility (`tests/unit/test_wave3_compat_and_fixes.py`, `tests/unit/test_wave5_domain_engines.py`).
+- [x] 6.2 Rebuild NotebookLM and plugin bundles (`uv run python docs/scripts/build_notebooklm_docs.py` and `git diff --exit-code docs-notebooklm plugins/arodonata-aibuilder/skills/arodonata-aibuilder/references`) and run Markdown, OpenSpec, traceability, assumption, and contract gates (`npx markdownlint-cli "**/*.md" --ignore node_modules --ignore .venv --fix`, `openspec validate --all --strict --no-interactive`, `openspec validate --specs --strict --no-interactive`, `uv run python scripts/check_spec_traceability.py`, `uv run python scripts/check_external_assumptions.py`, `uv run python scripts/check_contracts.py`).
+
+## Workflow follow-up
+
+- Run `/openspec-gate design` once before starting `/opsx:apply`.
+- Archive the change (`openspec archive`) after implementation and verification pass, then run `/openspec-gate pr` once before opening the PR.

@@ -4,13 +4,113 @@ from __future__ import annotations
 
 import ipaddress
 from datetime import datetime
+from enum import IntEnum, StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from arodonata.core.errors import redact_sid
 from arodonata.core.models.common import to_naive_utc, utc_now
-from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT, format_composite_id, parse_ip_interval
+from arodonata.core.primitives import (
+    MAX_IPV4_INT,
+    MAX_IPV6_INT,
+    canonicalize_cidr_or_range,
+    canonicalize_ipv6,
+    effective_range_prefix_len,
+    format_composite_id,
+    parse_ip_interval,
+    strip_ipv6_scope,
+)
+
+
+class AddressFamily(IntEnum):
+    """Closed IP address-family enum (`4` or `6`)."""
+
+    IPV4 = 4
+    IPV6 = 6
+
+
+class TopologySourceKind(StrEnum):
+    """Closed topology evidence source discriminator compatible with `TopologySourceType`."""
+
+    INTERFACE_CONNECTED = "interface_connected"
+    INTERFACE_SPECIFIC = "interface_specific"
+    VPN_DOMAIN = "vpn_domain"
+    VS_STATIC_ROUTE = "vs_static_route"
+    EXTERNAL_INTERFACE = "external_interface"
+    CONNECTED_ROUTE = "connected_route"
+    GAIA_STATIC_ROUTE = "gaia_static_route"
+    CLISH_ROUTE = "clish_route"
+    BGP_ROUTE = "bgp_route"
+    OSPF_ROUTE = "ospf_route"
+    MANUAL = "manual"
+
+
+class TopologyZoneKind(StrEnum):
+    """Closed interface topology zone discriminator (`internal` or `external`)."""
+
+    INTERNAL = "internal"
+    EXTERNAL = "external"
+
+
+class AntiSpoofingKind(StrEnum):
+    """Closed Check Point interface anti-spoofing enforcement mode."""
+
+    PREVENT = "prevent"
+    DETECT = "detect"
+    OFF = "off"
+    UNKNOWN = "unknown"
+
+
+class FlowMatchKind(StrEnum):
+    """Closed traffic-flow match classification."""
+
+    INTERNAL_TO_INTERNAL = "internal_to_internal"
+    INTERNAL_TO_EXTERNAL = "internal_to_external"
+    EXTERNAL_TO_INTERNAL = "external_to_internal"
+    POLICY_INFERRED = "policy_inferred"
+
+
+class AnnotationDispositionKind(StrEnum):
+    """Closed administrator annotation disposition."""
+
+    CONFIRMED = "confirmed"
+    STANDBY_DYNAMIC = "standby_dynamic"
+    IGNORE = "ignore"
+    MANUAL = "manual"
+
+
+class ExclusionScopeKind(StrEnum):
+    """Closed topology network exclusion scope."""
+
+    GLOBAL = "global"
+    GATEWAY = "gateway"
+
+
+class DiagnosticCodeKind(StrEnum):
+    """Closed static topology diagnostic code."""
+
+    NOT_DEFINED = "not_defined"
+    ROUTING_DEFINED_WITHOUT_ROUTES = "routing_defined_without_routes"
+    ANTI_SPOOFING_DETECT_OR_OFF = "anti_spoofing_detect_or_off"
+    UNRESOLVED_SPECIFIC = "unresolved_specific"
+    EMPTY_SPECIFIC = "empty_specific"
+    MISSING_IP_MASK = "missing_ip_mask"
+    NO_INTERFACES = "no_interfaces"
+    ONE_ARM_TOPOLOGY = "one_arm_topology"
+
+
+class DiscrepancyKind(StrEnum):
+    """Closed static-vs-live reconciliation discrepancy type."""
+
+    STALE_IN_TOPOLOGY = "stale_in_topology"
+    MISSING_IN_TOPOLOGY = "missing_in_topology"
+    INTERFACE_MISMATCH = "interface_mismatch"
+    DEFAULT_ROUTE_MISMATCH = "default_route_mismatch"
+    CLUSTER_MEMBER_DRIFT = "cluster_member_drift"
+    RESOLVED_BY_ROUTING = "resolved_by_routing"
+    POLICY_TOPOLOGY_MISMATCH = "policy_topology_mismatch"
+
 
 TopologySourceType = Literal[
     "interface_connected",
@@ -130,9 +230,64 @@ class GatewayTopologyEntry(BaseModel):
     policy_packages: list[str] = Field(default_factory=list)
     updated_at: datetime = Field(default_factory=utc_now)
 
+    @field_validator(
+        "ip_version",
+        "ip_first_int",
+        "ip_last_int",
+        "prefix_len",
+        "interface_mask_length",
+        "interface_ipv6_mask_length",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_numeric_fields(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(f"Boolean value {value!r} is not valid for numeric topology fields.")
+        return value
+
     def model_post_init(self, __context: Any) -> None:
         if "ip_version" not in self.model_fields_set and (":" in self.cidr_or_range or self.ip_last_int > MAX_IPV4_INT):
             self.ip_version = 6
+        if self.ip_version not in (4, 6):
+            raise ValueError(f"ip_version must be 4 or 6, got {self.ip_version!r}.")
+
+        max_ip = MAX_IPV6_INT if self.ip_version == 6 else MAX_IPV4_INT
+        max_bits = 128 if self.ip_version == 6 else 32
+
+        if self.ip_version == 4 and (":" in self.cidr_or_range or self.ip_last_int > MAX_IPV4_INT):
+            raise ValueError(
+                f"IPv4 GatewayTopologyEntry cannot carry IPv6 cidr_or_range={self.cidr_or_range!r} "
+                f"or ip_last_int={self.ip_last_int}."
+            )
+
+        parsed_span = parse_ip_interval(self.cidr_or_range)
+        if parsed_span is not None and parsed_span.ip_version != self.ip_version:
+            raise ValueError(
+                f"GatewayTopologyEntry ip_version={self.ip_version} mismatches cidr_or_range={self.cidr_or_range!r}."
+            )
+
+        if self.ip_first_int < 0 or self.ip_last_int < 0 or self.ip_first_int > max_ip or self.ip_last_int > max_ip:
+            raise ValueError(
+                f"GatewayTopologyEntry bounds [{self.ip_first_int}, {self.ip_last_int}] out of range for IPv{self.ip_version}."
+            )
+        if self.ip_first_int > self.ip_last_int:
+            raise ValueError(
+                f"GatewayTopologyEntry requires ip_first_int <= ip_last_int, got [{self.ip_first_int}, {self.ip_last_int}]."
+            )
+
+        if "prefix_len" not in self.model_fields_set:
+            self.prefix_len = effective_range_prefix_len(self.ip_first_int, self.ip_last_int, bits=max_bits)
+        if self.prefix_len < 0 or self.prefix_len > max_bits:
+            raise ValueError(
+                f"GatewayTopologyEntry prefix_len must be in 0..{max_bits} for IPv{self.ip_version}, got {self.prefix_len!r}."
+            )
+
+        if self.interface_ipv6:
+            cleaned_if6 = strip_ipv6_scope(self.interface_ipv6)
+            self.interface_ipv6 = canonicalize_ipv6(cleaned_if6) or cleaned_if6
+        if ":" in self.cidr_or_range and "%" in self.cidr_or_range:
+            self.cidr_or_range = strip_ipv6_scope(self.cidr_or_range)
+
         if not self.gateway_id:
             self.gateway_id = format_composite_id(self.mgmt_name, self.domain_name, self.gateway_uid)
         if not self.gateway_asset_id:
@@ -420,7 +575,8 @@ class TopologyAnnotation(BaseModel):
 
     def model_post_init(self, __context: Any) -> None:
         self.interface_name = (self.interface_name or "*").strip() or "*"
-        self.cidr_or_range = (self.cidr_or_range or "*").strip() or "*"
+        raw_cidr = (self.cidr_or_range or "*").strip() or "*"
+        self.cidr_or_range = "*" if raw_cidr == "*" else canonicalize_cidr_or_range(raw_cidr)
         if not self.id:
             self.id = format_composite_id(
                 self.mgmt_name,
@@ -443,20 +599,21 @@ DEFAULT_TOPOLOGY_EXCLUDED_CIDRS: tuple[tuple[str, str], ...] = (
 
 
 def _canonicalize_exclusion_cidr_or_range(raw: str) -> tuple[str, Literal[4, 6], int, int]:
-    """Validate and canonicalize an IPv4 or IPv6 CIDR, host IP, or range into `(canonical, ip_version, lo, hi)`."""
-    clean = (raw or "").strip()
-    if not clean or clean == "*" or clean.lower() == "default":
+    """Validate and canonicalize an IPv4 or IPv6 CIDR, host IP, or range (stripping `%scope`) into `(canonical, ip_version, lo, hi)`."""
+    raw_clean = (raw or "").strip()
+    if not raw_clean or raw_clean == "*" or raw_clean.lower() == "default":
         raise ValueError("Network exclusion CIDR or IP range must be a concrete IPv4/IPv6 prefix, host, or range.")
 
-    if "-" in clean and "/" not in clean:
-        interval = parse_ip_interval(clean)
+    if "-" in raw_clean and "/" not in raw_clean:
+        interval = parse_ip_interval(raw_clean)
         if interval is None:
             raise ValueError(f"Invalid IP range for network exclusion: {raw!r}")
         addr_cls = ipaddress.IPv6Address if interval.ip_version == 6 else ipaddress.IPv4Address
-        canonical = f"{addr_cls(interval.lo)}-{addr_cls(interval.hi)}"
+        canonical = f"{addr_cls(interval.lo).compressed}-{addr_cls(interval.hi).compressed}"
         ver: Literal[4, 6] = interval.ip_version
         lo, hi = interval.lo, interval.hi
     else:
+        clean = strip_ipv6_scope(raw_clean)
         try:
             net = ipaddress.ip_network(clean, strict=False)
         except ValueError as exc:
