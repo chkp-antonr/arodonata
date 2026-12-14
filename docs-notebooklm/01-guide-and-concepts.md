@@ -1,6 +1,6 @@
 # Arodonata v2 — Concepts, Architecture & User Guide
 
-This document is the consolidated narrative guide to **Arodonata v2 (`2.9.1`)**: hexagonal architecture, the 18 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
+This document is the consolidated narrative guide to **Arodonata v2 (`2.9.1`)**: hexagonal architecture, the 22 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
 
 
 ---
@@ -47,7 +47,7 @@ asyncio.run(main())
 | Capability | Primary Entry Point | Description |
 | --- | --- | --- |
 | **Unified Async Facade** | `ArodonataClient` | Single composition root wiring transport, SQL cache, distributed locks, rulebase numbering, CPCRUD, and change reports |
-| **Database-Backed Cache** | `DatabaseManager`, `SqlCacheAdapter` | 18 `arodonata_*`-prefixed SQLModel tables on PostgreSQL (`asyncpg`) or SQLite (`aiosqlite`) with SHA-256 auto-migration and cross-process locks |
+| **Database-Backed Cache** | `DatabaseManager`, `SqlCacheAdapter` | 22 `arodonata_*`-prefixed SQLModel tables on PostgreSQL (`asyncpg`) or SQLite (`aiosqlite`) with SHA-256 auto-migration, cross-CMA object/service deduplication, and cross-process locks |
 | **Smart & Incremental Sync** | `refresh_objects`, `stream_refresh_*` | Four cache modes (`cache`, `smart`, `smart-fast`, `force`) with `show-changes` incremental diffs and parallel per-MDS-member execution |
 | **Search & Aggregation** | `search_objects`, `query_objects` | IP/CIDR/range/wildcard/exact search with recursive group membership traversal and SQL-free cross-domain aggregation (`list`, `count`, `describe`) |
 | **Rulebase Introspection** | `get_package_rulebase`, `filter_rulebase` | Normalized 7-table rulebase cache with exact SmartConsole hierarchical numbering (`1`, `2.1`, `3`), reverse UID lookup (`locate_rules`), and local filtering |
@@ -63,7 +63,7 @@ asyncio.run(main())
 - **Downstream Integration Contract**: [Capabilities & Integration Guide (`CAPABILITIES.md`)](CAPABILITIES.md) — mandatory reading for host applications (e.g., FPCR v2).
 - **Architecture Deep Dives**:
   - [Architecture Overview](architecture/index.md) & [Hexagonal Ports & Adapters](architecture/ports-and-adapters.md)
-  - [Database Schema Reference (18 `arodonata_*` Tables)](architecture/database-schema.md)
+  - [Database Schema Reference (22 `arodonata_*` Tables)](architecture/database-schema.md)
   - [Caching, Incremental Sync & Search](architecture/caching-and-sync.md)
   - [Sessions, MDSM & `SessionOverlay`](architecture/sessions-and-mdm.md)
   - [CPCRUD Engine Internals](architecture/cpcrud.md)
@@ -155,7 +155,7 @@ Every interaction in Arodonata v2 goes through [`ArodonataClient`](../architectu
 
 When you enter `async with ArodonataClient() as client:`, Arodonata automatically:
 
-1. Verifies and migrates the 18 `arodonata_*` tables in your SQLite or PostgreSQL database (`DatabaseManager.initialize()`).
+1. Verifies and migrates the 22 `arodonata_*` tables in your SQLite or PostgreSQL database (`DatabaseManager.initialize()`).
 2. Schedules non-blocking cleanup of any orphaned idle Arodonata read sessions (`changes == 0` and `locks == 0`).
 3. Disposes owned connections cleanly on exit (preserving persistent `arodonata_sid_cache` rows across CLI runs when using a file-backed SQLite or PostgreSQL database).
 
@@ -348,7 +348,7 @@ await client.discard_staged_session("mdsm-prod", "Domain4", session_uid=staged.s
 In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, and AI agent platforms), **Arodonata acts as the single authoritative engine for all Check Point interactions**:
 
 - Native `aiohttp` transport, post-handshake SHA-256 certificate verification (`pinned`, `tofu`, `lab-memory`), per-MDS-member rate limiting, and `70s` login throttle recovery (`LoginGate`).
-- Database-backed caching across **18 `arodonata_*`-prefixed SQLModel tables** (PostgreSQL `asyncpg` and SQLite `aiosqlite`) with SHA-256 schema hash auto-migration, naive UTC timestamp uniformity (`tzinfo=None`), and distributed locks (`arodonata_distributed_locks`).
+- Database-backed caching across **22 `arodonata_*`-prefixed SQLModel tables** (PostgreSQL `asyncpg` and SQLite `aiosqlite`) with cross-CMA object/service deduplication (`ADR-013`), SHA-256 schema hash auto-migration, naive UTC timestamp uniformity (`tzinfo=None`), and distributed locks (`arodonata_distributed_locks`).
 - Incremental (`show-changes`) and full synchronization across domains, objects, services, assets (gateways/clusters/VSX), and rulebases with typed streaming progress events (`SyncProgressEvent`).
 - Isolated write sessions (`WriteSession`) with `contextvars`-bound `SessionOverlay` for read-your-own-writes isolation prior to `publish`.
 - Declarative Policy-as-Code (`CPCRUDService`): offline JSON Schema validation, `HybridStateReader`, two-axis conflict policies (`NameConflictPolicy` × `IpConflictPolicy`), dual-stack and IPv6 object/service/NAT (`nat64`/`nat46`) planning, pre-publish staleness verification (`DomainStamp`), staged session handoff (`take-over-session`), compensating rollback generation (`inverse`), and full lifecycle support for IPv4/IPv6 network objects, services (`service-tcp`, `service-udp`, `service-icmp`, `service-icmp6`), `application-site` custom URL/regex objects, groups, and rules.
@@ -387,7 +387,7 @@ In the enterprise automation ecosystem (such as **FPCR v2**, web portals, CLIs, 
 Host applications (such as FastAPI backends using SQLAlchemy/SQLModel) can pass their existing `AsyncEngine` directly to `ArodonataClient(engine=host_engine)`.
 
 - **Non-Destructive Ownership (`owns_engine=False`)**: When an external `AsyncEngine` is passed, `await client.close()` closes Arodonata's HTTP transport and background tasks **without** disposing the host application's `AsyncEngine`.
-- **Strict Table Namespace Isolation (`arodonata_*`)**: All 18 Arodonata tables are prefixed with `arodonata_` (`ARODONATA_TABLE_NAMES`). `DatabaseManager.initialize()` inspects and migrates only `arodonata_*` tables, completely ignoring any host application tables registered in `SQLModel.metadata` (even if the host app has tables named `assets`, `domains`, or `distributed_locks`).
+- **Strict Table Namespace Isolation (`arodonata_*`)**: All 22 Arodonata tables are prefixed with `arodonata_` (`ARODONATA_TABLE_NAMES`). `DatabaseManager.initialize()` inspects and migrates only `arodonata_*` tables, completely ignoring any host application tables registered in `SQLModel.metadata` (even if the host app has tables named `assets`, `domains`, or `distributed_locks`).
 - **Naive UTC Timestamp Uniformity**: All Arodonata models and database columns use naive UTC (`DateTime(timezone=False)`, `tzinfo=None` via `to_naive_utc()` and `utc_now()`), eliminating `asyncpg` offset-naive vs offset-aware `DataError` crashes on PostgreSQL.
 
 ```python
@@ -552,7 +552,7 @@ flowchart TB
    - Business logic depends exclusively on typed Python `Protocol` interfaces (`ApiPort`, `CachePort`, `LockPort`, `AuthProvider`, `GatewayCliPort`).
    - Core modules never import `aiohttp`, `asyncpg`, `aiosqlite`, or HTTP transport primitives directly.
 2. **Database-First Synchronization & Multi-Worker Coordination**:
-   - All cached state lives in **18 `arodonata_*` SQLModel tables** ([Database Schema Reference](database-schema.md)).
+   - All cached state lives in **22 `arodonata_*` SQLModel tables** ([Database Schema Reference](database-schema.md)).
    - Schema initialization is serialized across worker processes (`pg_advisory_xact_lock` on PostgreSQL, `BEGIN IMMEDIATE` on SQLite) and tracked by SHA-256 metadata digest in `arodonata_schema_version`.
    - `arodonata_distributed_locks` coordinates cross-process critical sections with automatic background heartbeat renewal across domain syncs, domain list discovery, `LoginGate` serialization, and distributed `RateLimiter` slots.
 3. **Strict Read vs Write Session Separation**:
@@ -674,13 +674,13 @@ client = ArodonataClient(
 
 ---
 
-## Architecture — Database Schema (18 Tables)
+## Architecture — Database Schema (22 Tables)
 
 *(source: `docs/architecture/database-schema.md`)*
 
-# Database Schema Reference (18 `arodonata_*` Tables)
+# Database Schema Reference (22 `arodonata_*` Tables)
 
-Arodonata v2 persists all cached topology, shared sessions, distributed locks, objects, services, gateway/VSX assets, gateway topology intervals, administrator topology annotations, topology network exclusions, and normalized policy rulebases across **18 SQLModel tables** defined in `src/arodonata/adapters/storage/tables.py` (`ARODONATA_TABLE_NAMES`).
+Arodonata v2 persists all cached topology, shared sessions, distributed locks, objects, services, cross-CMA deduplicated shared catalogs and per-domain references, gateway/VSX assets, gateway topology intervals, administrator topology annotations, topology network exclusions, and normalized policy rulebases across **22 SQLModel tables** defined in `src/arodonata/adapters/storage/tables.py` (`ARODONATA_TABLE_NAMES`).
 
 Both **PostgreSQL (`postgresql+asyncpg://`)** and **SQLite (`sqlite+aiosqlite://`)** are first-class supported backends.
 
@@ -691,14 +691,15 @@ Both **PostgreSQL (`postgresql+asyncpg://`)** and **SQLite (`sqlite+aiosqlite://
 Arodonata v2 is engineered to share a single database and `SQLModel.metadata` registry safely with host applications (such as **FPCR v2**):
 
 1. **Strict `arodonata_` Table Namespace (`ARODONATA_TABLE_NAMES`)**:
-   - Every table owned by Arodonata is prefixed with `arodonata_` (all 18 tables in `ARODONATA_TABLE_NAMES`).
+   - Every table owned by Arodonata is prefixed with `arodonata_` (all 22 tables in `ARODONATA_TABLE_NAMES`).
    - `DatabaseManager.initialize()` inspects and migrates **only** tables in `ARODONATA_TABLE_NAMES`. Any host application tables in the same database or `SQLModel.metadata` (such as a host app's own `assets`, `domains`, or `sid_cache` table) are never touched, altered, or dropped.
 2. **SHA-256 Schema Hash Auto-Migration (`arodonata_schema_version`)**:
-   - `DatabaseManager` computes a deterministic SHA-256 digest (`compute_schema_hash()`) over the table names, column names, SQL types, primary keys, nullability, and indexes of all 18 `arodonata_*` tables.
-   - If the current `schema_hash` is already recorded in `arodonata_schema_version` and all 18 tables exist, startup skips column inspection and completes rapidly.
+   - `DatabaseManager` computes a deterministic SHA-256 digest (`compute_schema_hash()`) over the table names, column names, SQL types, primary keys, nullability, and indexes of all 22 `arodonata_*` tables.
+   - If the current `schema_hash` is already recorded in `arodonata_schema_version` and all 22 tables exist, startup skips column inspection and completes rapidly.
    - When the schema evolves, `_is_table_schema_incompatible()` checks for breaking structural drift: primary key mismatch, orphaned `NOT NULL` columns lacking defaults, legacy timezone-aware `TIMESTAMPTZ` columns, coarse column type family changes, or tightened/newly added `NOT NULL` columns without defaults. Compatible additions use savepoint-protected (`begin_nested()`) `ALTER TABLE` statements; incompatible cache tables are dropped and recreated before recording the new `schema_hash`.
-3. **Cross-Worker Migration Serialization**:
+3. **Cross-Worker Migration Serialization & Non-Rolling Deduplication Upgrade**:
    - Multi-worker Uvicorn/Gunicorn startups are serialized using `SELECT pg_advisory_xact_lock(...)` on PostgreSQL and `BEGIN IMMEDIATE` on SQLite, with a double-check of `arodonata_schema_version` after acquiring the lock.
+   - When upgrading an existing pre-deduplication database (upgrading to `22` tables), `DatabaseManager` runs an idempotent single-transaction two-pass keyset (`LIMIT 5000`) migration to move existing `Global` and `data domain` rows into the shared/ref tables without dropping tables or clearing `arodonata_domain_sync_state`. Stop prior-release writers before starting upgraded workers (non-rolling upgrade across the schema boundary); multi-million-row migrations typically complete in seconds to a few minutes depending on DB IOPS while sibling workers wait on the migration lock.
 4. **Legacy v1 Table Fingerprint Cleanup**:
    - If upgrading an existing database from Arodonata v1, `DatabaseManager` drops legacy unprefixed `domains` or `sid_cache` tables **only** if they contain positive v1 column fingerprints (`mdm_dmn` or `mgmt_dmn_key`), guaranteeing zero risk to unprefixed host tables.
 5. **Naive UTC Timestamp Uniformity (`DateTime(timezone=False)`)**:
@@ -714,7 +715,7 @@ Arodonata v2 is engineered to share a single database and `SQLModel.metadata` re
 
 ---
 
-## 2. Entity-Relationship Diagram (18 Tables)
+## 2. Entity-Relationship Diagram (22 Tables)
 
 ```mermaid
 erDiagram
@@ -948,10 +949,58 @@ erDiagram
         string action
         json protected_scope
     }
+    arodonata_shared_objects {
+        string id PK "mgmt_name:uid"
+        string uid "UNIQUE (mgmt_name, uid)"
+        string name "INDEX (mgmt_name, type, name)"
+        string type "INDEX"
+        string mgmt_name "INDEX"
+        string original_domain "INDEX"
+        string source_authority "INDEX: global_authoritative|cma_inferred"
+        string ipv4_address "INDEX"
+        string subnet4 "INDEX"
+        json members
+        json raw_data
+    }
+    arodonata_object_refs {
+        string id PK "mgmt_name:domain_name:uid"
+        string mgmt_name "INDEX (mgmt_name, domain_name, type)"
+        string domain_name "INDEX"
+        string uid "INDEX (mgmt_name, uid)"
+        string type "INDEX"
+        string original_domain "INDEX"
+        datetime updated_at
+    }
+    arodonata_shared_services {
+        string id PK "mgmt_name:uid"
+        string uid "UNIQUE (mgmt_name, uid)"
+        string name "INDEX (mgmt_name, type, name)"
+        string type "INDEX"
+        string mgmt_name "INDEX"
+        string original_domain "INDEX"
+        string source_authority "INDEX: global_authoritative|cma_inferred"
+        string port "INDEX"
+        string protocol "INDEX"
+        json members
+        json raw_data
+    }
+    arodonata_service_refs {
+        string id PK "mgmt_name:domain_name:uid"
+        string mgmt_name "INDEX (mgmt_name, domain_name, type)"
+        string domain_name "INDEX"
+        string uid "INDEX (mgmt_name, uid)"
+        string type "INDEX"
+        string original_domain "INDEX"
+        datetime updated_at
+    }
 
     arodonata_domains ||--o{ arodonata_domain_sync_state : "tracks sync per scope/item_type"
-    arodonata_domains ||--o{ arodonata_objects : "contains"
-    arodonata_domains ||--o{ arodonata_services : "contains"
+    arodonata_domains ||--o{ arodonata_objects : "contains local"
+    arodonata_domains ||--o{ arodonata_object_refs : "references shared"
+    arodonata_object_refs }o--|| arodonata_shared_objects : "projects canonical payload"
+    arodonata_domains ||--o{ arodonata_services : "contains local"
+    arodonata_domains ||--o{ arodonata_service_refs : "references shared"
+    arodonata_service_refs }o--|| arodonata_shared_services : "projects canonical payload"
     arodonata_domains ||--o{ arodonata_assets : "contains"
     arodonata_domains ||--o{ arodonata_gateway_topology : "contains"
     arodonata_domains ||--o{ arodonata_topology_annotations : "contains"
@@ -978,7 +1027,7 @@ Tracks applied SQLModel metadata SHA-256 hashes so workers skip redundant table 
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
-| `schema_hash` | `str` | `PK` | 64-char SHA-256 hex digest of the 18 `arodonata_*` table schemas |
+| `schema_hash` | `str` | `PK` | 64-char SHA-256 hex digest of the 22 `arodonata_*` table schemas |
 | `applied_at` | `datetime` | `NOT NULL` | Naive UTC timestamp when the schema version was applied |
 
 #### 2. `arodonata_distributed_locks` (`DistributedLockRecord`)
@@ -1214,6 +1263,62 @@ Stores persistent global or gateway-scoped IPv4/IPv6 network exclusions (15 colu
 | `ip_first_int`, `ip_last_int` | `int \| None` (`BigInteger`) | `INDEX` | Nullable unsigned 32-bit IPv4 start/end stored as 64-bit integer (`NULL` for IPv6) |
 | `enabled` | `bool` | `INDEX, NOT NULL` | Whether the exclusion is active (default `True`) |
 | `comment` | `str` | `NOT NULL` | Administrator rationale or seeded default description (`""` default) |
+| `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
+
+---
+
+### 3.5 Cross-CMA Shared Deduplication Tables (`ADR-013`)
+
+#### 19. `arodonata_shared_objects` (`SharedObjectRecord`)
+
+Stores one canonical payload row per `(mgmt_name, uid)` for `global domain` (`"Global"`) and `data domain` (`"Check Point Data"`, `"IPS Data"`) network objects referenced by `"Global"` or one or more CMAs, eliminating cross-CMA `raw_data` and B-tree index duplication (`REQ-CACHE-037`, `REQ-CACHE-038`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Canonical key `"{mgmt_name}:{uid}"` |
+| `uid` | `str` | `UNIQUE (mgmt_name, uid)` | Object UUID |
+| `name`, `type` | `str` | `INDEX (mgmt_name, type, name)` | Object name and Check Point class (`host`, `network`, `group`, ...) |
+| `mgmt_name` | `str` | `INDEX` | Management server identifier |
+| `original_domain` | `str \| None` | `INDEX` | Originating domain name (e.g. `"Global"`, `"Check Point Data"`) |
+| `source_authority` | `str` | `INDEX` | `"global_authoritative"` (synced from `"Global"`) or `"cma_inferred"` (auto-seeded/updated from CMA) |
+| Scalar / JSON payload | various | matching `arodonata_objects` | Address, subnet, members, tags, `nat_settings`, `raw_data`, `updated_at` (`DateTime(timezone=False)`) |
+
+#### 20. `arodonata_object_refs` (`ObjectRefRecord`)
+
+Lightweight per-domain visibility and type linkage joining `(mgmt_name, domain_name, uid)` to `arodonata_shared_objects` (`INV-CACHE-005`: mutually exclusive with `arodonata_objects`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Domain-scoped composite key `"{mgmt_name}:{domain_name}:{uid}"` |
+| `mgmt_name`, `domain_name`, `type` | `str` | `INDEX (mgmt_name, domain_name, type)` | Domain visibility scope and authoritative per-domain object type |
+| `uid` | `str` | `INDEX (mgmt_name, uid)` | Object UUID joining to `arodonata_shared_objects` |
+| `original_domain` | `str \| None` | `INDEX` | Originating domain name projected onto hydrated `CPObject.original_domain` |
+| `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
+
+#### 21. `arodonata_shared_services` (`SharedServiceRecord`)
+
+Stores one canonical payload row per `(mgmt_name, uid)` for `global domain` and `data domain` (`"Check Point Data"`, `"IPS Data"`) services (`ADR-013`, `REQ-CACHE-037`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Canonical key `"{mgmt_name}:{uid}"` |
+| `uid` | `str` | `UNIQUE (mgmt_name, uid)` | Service UUID |
+| `name`, `type` | `str` | `INDEX (mgmt_name, type, name)` | Service name and class (`service-tcp`, `service-udp`, `service-group`, ...) |
+| `mgmt_name` | `str` | `INDEX` | Management server identifier |
+| `original_domain` | `str \| None` | `INDEX` | Originating domain name |
+| `source_authority` | `str` | `INDEX` | `"global_authoritative"` or `"cma_inferred"` |
+| Scalar / JSON payload | various | matching `arodonata_services` | `port`, `protocol`, `icmp_type`, `icmp_code`, `members`, `session_timeout`, `match_for_any`, `tags`, `raw_data`, `updated_at` |
+
+#### 22. `arodonata_service_refs` (`ServiceRefRecord`)
+
+Lightweight per-domain visibility and type linkage joining `(mgmt_name, domain_name, uid)` to `arodonata_shared_services` (`INV-CACHE-005`: mutually exclusive with `arodonata_services`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Domain-scoped composite key `"{mgmt_name}:{domain_name}:{uid}"` |
+| `mgmt_name`, `domain_name`, `type` | `str` | `INDEX (mgmt_name, domain_name, type)` | Domain visibility scope and authoritative per-domain service type |
+| `uid` | `str` | `INDEX (mgmt_name, uid)` | Service UUID joining to `arodonata_shared_services` |
+| `original_domain` | `str \| None` | `INDEX` | Originating domain name projected onto hydrated `CPService.original_domain` |
 | `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
 
 
@@ -3179,7 +3284,7 @@ Real-world Check Point Management API versions (`R80.x`, `R81.x`, `R82.x`, Manag
 
 - **Global Domain Routing**: Sessions to the `"Global"` MDS domain route to the active server returned by `show-global-domain` rather than treating `"Global"` as a regular CMA (`EA-020`, `SCN-SESS-001-3`).
 - **Typed Server-Kind & Domain-Target Classification (`SMC User` Collision Guard)**: `src/arodonata/core/domain_target.py` classifies discovered `DomainInfo` rows (`classify_domain_info`) and domain keys (`classify_domain_key`) once per login/routing boundary into `SystemData`, `GlobalDomain`, `Cma(name)`, or `SmsLocal` (`ServerKind.MDS` vs `ServerKind.SMS`). When cached MDS domains exist with a customer CMA named `"SMC User"` (carrying a server-issued UID), login includes `"domain": "SMC User"`, whereas synthesized `smc:<mgmt>` rows and cold-cache `"SMC User"` omit `"domain"` (`EA-D1`, `REQ-SESS-026`).
-- **Global Read Visibility vs. Write Protection**: On MDSM (observed in production on 24-domain `US-AZE-FWMDS-01`), local CMA sessions expose assigned `Global` objects (`domain.domain-type == "global domain"`) read-only in **both** rulebase `objects-dictionary` **and** bulk object listings (`show-hosts`, `show-networks`, `show-groups`, `show-address-ranges`, etc.), multiplying per-CMA object counts by the `Global` catalog (`~54k` `Global` rows repeated across 23 CMAs, reaching `~105k` rows/domain and `1,667,742` rows total in `arodonata_objects`), while local CMA writes targeting `Global` entities fail with `generic_err_object_read_only` (`EA-021`, `REQ-ITEST-014`). `TopologyService` therefore MUST NEVER load unfiltered whole-domain object lists (`ADR-012`, `REQ-TOPO-004`).
+- **Global Read Visibility vs. Write Protection & Built-In `data domain` Duplication**: On MDSM (observed in production on 24-domain `US-AZE-FWMDS-01` and verified at `details-level="full"` on live R82+ MDSM `192.168.5.140`), local CMA sessions expose assigned `Global` objects (`domain.domain-type == "global domain"`) read-only with **100% identical `uid` and full JSON payloads** in both rulebase `objects-dictionary` and bulk object/service listings (`show-hosts`, `show-networks`, `show-groups`, `show-address-ranges`, etc.), while unassigned CMAs (`never_assigned`) see zero `global domain` rows. In addition, built-in `data domain` catalogs (`"Check Point Data"` and `"IPS Data"`, `domain.domain-type == "data domain"`, e.g. `DMZ_Zone` and `270+` built-in TCP services/service groups) appear with **100% identical `uid` and full JSON payloads** across `"Global"`, assigned CMAs, and even unassigned CMAs. Local CMA writes targeting `Global` entities fail with `generic_err_object_read_only`, and typed singular lookups (`show-group` on a `host`, etc.) fail cleanly with HTTP `404` / `generic_err_object_not_found` while resolving assigned `Global` hosts by name inside CMAs (`EA-021`, `EA-034`, `REQ-ITEST-014`). `arodonata_shared_objects` / `arodonata_shared_services` + `arodonata_*_refs` deduplicate both `global domain` and `data domain` catalogs to `1x` canonical storage (`ADR-013`, `REQ-CACHE-037`), and `TopologyService` continues using targeted chunked closure loading rather than whole-domain dumps (`ADR-012`, `REQ-TOPO-004`).
 - **MDSM Global vs. Local `"Network"` Layer Collisions**: Domains with an assigned Global Policy often expose two access layers both named `"Network"` – one owned by `Global` (`domain.domain-type == "global domain"`) and one owned by the local CMA. Never target `"Network"` ambiguously by bare name on such domains; disambiguate explicitly by layer `uid` or `domain.domain-type` (Arodonata raises `AmbiguousLayerName` when a bare name collides) (`EA-022`).
 - **`show-global-assignments` Safeguards**: (`EA-023`)
   - Newly provisioned or unassigned local domains may return `"never_assigned"` or empty assignment lists instead of a normal assignment record – treat `"never_assigned"` as a valid unassigned baseline rather than a hard error.
@@ -3288,6 +3393,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **cache,storage,contracts,adr,testing** (`REQ-CACHE-033`, `REQ-CACHE-036`, `REQ-CACHE-037`, `REQ-CACHE-038`, `ADR-013`, `EA-021`, `EA-034`, `INV-CACHE-004`, `INV-CACHE-005`): Added four additive SQLModel tables (`arodonata_shared_objects`, `arodonata_object_refs`, `arodonata_shared_services`, `arodonata_service_refs`; `ARODONATA_TABLE_NAMES` `18 → 22`) to deduplicate inherited `global domain` (`"Global"`) and built-in `data domain` (`"Check Point Data"`, `"IPS Data"`) catalogs to `1x` canonical storage across `"Global"` and all CMAs without altering `arodonata_objects` or `arodonata_services` DDL; added `global_authoritative` vs `cma_inferred` authority precedence (split PK-sorted unconditional/conditional upserts with monotonic `updated_at` guard preventing PostgreSQL `ON CONFLICT` cardinality errors on mixed-domain batches, non-polluting `include_global=False` CMA auto-seed, and atomic authority demotion when `"Global"` refs are deleted), transaction-scoped `blake2b` PostgreSQL `pg_advisory_xact_lock` serialization (`objects` before `services`), local-vs-reference mutual exclusion, and `<= 500`-chunked / `(mgmt_name, type)` orphan GC; added two-branch `UNION ALL` + `INNER JOIN` query compilation with PK-indexed `NOT EXISTS` rolling-deploy local guards (`adapt_on_names=True`) preserving transparent `CPObject`/`CPService` projections, `exclude_global`, `get_*_by_uid`, `has_cached_objects`, and `list_distinct_object_domains`; upgraded `InventoryCacheMixin.get_services()` to `1,000`-row chunked `stream_scalars` + per-record `expunge()` + `shielded_best_effort(stream.close())` (`INV-CACHE-004`); added `O(N)` two-pass keyset-paginated (`id > :last_id LIMIT 5000`) zero-loss legacy database migration without `DROP TABLE` or resetting `arodonata_domain_sync_state` (requires non-rolling writer shutdown during the schema-hash upgrade); accepted `ADR-013` and updated `docs/architecture/database-schema.md` (`22` tables) plus `docs/troubleshooting/checkpoint-api-quirks.md`; promoted `EA-021` and `EA-034` to `live-verified` with read-only MDSM probe tests (`tests/integration/b1/test_external_assumptions_probe.py`); and expanded unit, legacy-upgrade, streaming-services, downstream-parity (`FileReplayApiMock`), and mixed local+shared Hypothesis oracle suites (`tests/unit/test_shared_object_deduplication.py`, `tests/unit/test_cache_streaming_hydration.py`, `tests/unit/test_storage.py`, `tests/property/test_cache_query_oracle.py`).
 - **topology,cache,contracts,adr,testing** (`REQ-TOPO-042`, `REQ-TOPO-043`, `REQ-CACHE-036`, `ADR-012`, `EA-021`, `EA-034`): Added `case_insensitive: bool = False` on `ObjectQuery`/`ServiceQuery` with deterministic SQLite `arodonata_lower` UDF registration on both `connect` and external-engine `checkout` (zero DDL/schema changes) and PostgreSQL `lower(...) IN` compilation; switched `InventoryCacheMixin.get_objects()` to `1000`-row streaming partitions with per-record `expunge()`, inline post-filter `offset`/`limit`, and `shielded_best_effort` cursor cleanup (`INV-CACHE-004`); extracted targeted DB+`WriteSession`-overlay BFS loader in `core/services/topology/_object_loader.py` (indexed `case_insensitive=False` lookup for UUID UIDs, `<= 500`-item SQLite chunking, `topology_hydrated_objects_count` telemetry, soft `> 5000` warning) and public `SessionOverlay.is_object_deleted()`; added `INV-TOPO-006` to `openspec/contracts/TopologyService.yaml`, `INV-CACHE-004` to `openspec/contracts/InventoryCacheMixin.yaml`, accepted `ADR-012`, and `EA-034`; and added fail-closed unfiltered-cache spy, `20,500`-host `< 25 MB` `tracemalloc` scale, overlay rename-shadowing, pre-warmed external `StaticPool` UDF, and streaming cancellation test suites (`tests/unit/test_topology_targeted_object_loading.py`, `tests/unit/test_cache_streaming_hydration.py`).
 - **topology,perf,ci,testing** (`REQ-TOPO-041`, `REQ-ITEST-050`): Added dual-stack `MergedIntervalIndex` and static balanced binary `ContainingIntervalIndex` in `core/services/topology/_interval_index.py` (replacing `O(S * R)` reconciliation scans in `reconciler.py` while keeping both modules `<= 700` LOC); added lazy 2-worker `ThreadPoolExecutor` offload in `_shared.py` (`>= 256` aggregate topology entries and `>= 32,768`-char CLI route outputs); added zero-baseline alias-resolving `scripts/check_outbound_boundary.py` wired into `.github/workflows/specs.yml`; and added Hypothesis oracle suite (`tests/property/test_topology_interval_index.py`), deterministic perf/scaling tests (`tests/unit/test_topology_reconcile_perf.py`), and outbound boundary smoke-drill tests (`tests/unit/test_check_outbound_boundary.py`).
 - **cpcrud,sessions,contracts,adr,testing** (`REQ-CPCRUD-033`, `REQ-CPCRUD-034`, `REQ-CPCRUD-035`, `REQ-CPCRUD-036`, `REQ-CPCRUD-037`, `REQ-SESS-028`, `REQ-SESS-029`, `ADR-011`, `EA-032`, `EA-033`): Added closed `StrEnum` types (`WriteSessionState`, `PublishOutcomeKind`, `NameConflictPolicyKind`, `IpConflictPolicyKind`, `OperationVerb`) while keeping flat `NameConflictPolicy`/`IpConflictPolicy` `Literal` aliases intact for `typing.get_args()`; added shared `classify_publish_outcome()`, explicit `WriteSession` transition methods and in-block manual `publish`/self-`discard` checkpoint tracking (`last_checkpoint`, `has_uncommitted_writes`, `is_closed`), and `discard_on_exit: bool = True` keyword-only parameter on `write_session()`/`open_api_write_session()`/`run_write_session_lifecycle()`; extracted `cpcrud/_validation.py` (`<= 700` LOC) and `cpcrud/_executor_lifecycle.py` (`<= 700` LOC) with loop-scoped `StagedRegistryGuard` (`asyncio.Lock` + `in_flight_keys` + close guard); added idempotent `CPCRUDService.close()` and `Executor.close()` wired into `ArodonataClient.close()` preserving remote `keep_session=True` staged sessions; published accepted `ADR-011`, `EA-032`/`EA-033`, upgraded `openspec/contracts/CPCRUDService.yaml` (`INV-CPCRUD-001..005` with `INV-CPCRUD-003` as `property` and `INV-CPCRUD-005` as `canary`) to v2, added `openspec/contracts/WriteSession.yaml` v2 (`INV-WS-001..003`), expanded `tests/property/test_cpcrud_state_machine.py` and `tests/property/test_secret_canary.py`, and added Hypothesis property/stateful suites `tests/property/test_cpcrud_validation_invariants.py`, `tests/property/test_write_session_invariants.py`, and unit suite `tests/unit/test_cpcrud_hardening.py`.

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, Column, DateTime
+from sqlalchemy import JSON, BigInteger, Column, DateTime, Index
 from sqlmodel import Field, SQLModel
 
 from arodonata.core.errors import REDACTED_PLACEHOLDER
@@ -190,6 +190,80 @@ class CPObjectRecord(SQLModel, table=True):
     )
 
 
+class SharedObjectRecord(SQLModel, table=True):
+    """Canonical deduplicated `global domain` and `data domain` object row in `arodonata_shared_objects`."""
+
+    __tablename__ = "arodonata_shared_objects"
+    __table_args__ = (
+        Index("ix_arodonata_shared_objects_mgmt_type_name", "mgmt_name", "type", "name"),
+        Index("ix_arodonata_shared_objects_mgmt_uid", "mgmt_name", "uid", unique=True),
+    )
+
+    id: str = Field(primary_key=True)
+    uid: str = Field(index=True)
+    name: str = Field(index=True)
+    type: str = Field(index=True)
+    mgmt_name: str = Field(index=True)
+    original_domain: str | None = Field(default=None, index=True)
+    source_authority: str = Field(default="cma_inferred", index=True)
+    ipv4_address: str | None = Field(default=None, index=True)
+    ipv6_address: str | None = Field(default=None, index=True)
+    subnet4: str | None = Field(default=None, index=True)
+    mask_length4: int | None = Field(default=None)
+    subnet_mask: str | None = Field(default=None)
+    ipv4_address_first: str | None = Field(default=None)
+    ipv4_address_last: str | None = Field(default=None)
+    subnet6: str | None = Field(default=None, index=True)
+    mask_length6: int | None = Field(default=None)
+    ipv6_address_first: str | None = Field(default=None)
+    ipv6_address_last: str | None = Field(default=None)
+    fqdn: str | None = Field(default=None, index=True)
+    is_sub_domain: bool | None = Field(default=None)
+    members: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False),
+    )
+    comments: str = Field(default="")
+    color: str | None = Field(default=None)
+    tags: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False),
+    )
+    nat_settings: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSON, nullable=False),
+    )
+    raw_data: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSON, nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=utc_now,
+        sa_column=Column(DateTime(timezone=False), nullable=False),
+    )
+
+
+class ObjectRefRecord(SQLModel, table=True):
+    """Per-domain lightweight reference linking `(mgmt_name, domain_name, uid)` to `arodonata_shared_objects`."""
+
+    __tablename__ = "arodonata_object_refs"
+    __table_args__ = (
+        Index("ix_arodonata_object_refs_mgmt_dom_type", "mgmt_name", "domain_name", "type"),
+        Index("ix_arodonata_object_refs_mgmt_uid", "mgmt_name", "uid"),
+    )
+
+    id: str = Field(primary_key=True)
+    mgmt_name: str = Field(index=True)
+    domain_name: str = Field(index=True)
+    uid: str = Field(index=True)
+    type: str = Field(index=True)
+    original_domain: str | None = Field(default=None, index=True)
+    updated_at: datetime = Field(
+        default_factory=utc_now,
+        sa_column=Column(DateTime(timezone=False), nullable=False),
+    )
+
+
 class CPServiceRecord(SQLModel, table=True):
     """Cached service object row in `arodonata_services`."""
 
@@ -223,6 +297,69 @@ class CPServiceRecord(SQLModel, table=True):
         default_factory=dict,
         sa_column=Column(JSON, nullable=False),
     )
+    updated_at: datetime = Field(
+        default_factory=utc_now,
+        sa_column=Column(DateTime(timezone=False), nullable=False),
+    )
+
+
+class SharedServiceRecord(SQLModel, table=True):
+    """Canonical deduplicated `global domain` and `data domain` service row in `arodonata_shared_services`."""
+
+    __tablename__ = "arodonata_shared_services"
+    __table_args__ = (
+        Index("ix_arodonata_shared_services_mgmt_type_name", "mgmt_name", "type", "name"),
+        Index("ix_arodonata_shared_services_mgmt_uid", "mgmt_name", "uid", unique=True),
+    )
+
+    id: str = Field(primary_key=True)
+    uid: str = Field(index=True)
+    name: str = Field(index=True)
+    type: str = Field(index=True)
+    mgmt_name: str = Field(index=True)
+    original_domain: str | None = Field(default=None, index=True)
+    source_authority: str = Field(default="cma_inferred", index=True)
+    port: str | None = Field(default=None, index=True)
+    protocol: str | None = Field(default=None, index=True)
+    icmp_type: int | None = Field(default=None)
+    icmp_code: int | None = Field(default=None)
+    members: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False),
+    )
+    session_timeout: int | None = Field(default=None)
+    match_for_any: bool | None = Field(default=None)
+    comments: str = Field(default="")
+    color: str | None = Field(default=None)
+    tags: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False),
+    )
+    raw_data: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSON, nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=utc_now,
+        sa_column=Column(DateTime(timezone=False), nullable=False),
+    )
+
+
+class ServiceRefRecord(SQLModel, table=True):
+    """Per-domain lightweight reference linking `(mgmt_name, domain_name, uid)` to `arodonata_shared_services`."""
+
+    __tablename__ = "arodonata_service_refs"
+    __table_args__ = (
+        Index("ix_arodonata_service_refs_mgmt_dom_type", "mgmt_name", "domain_name", "type"),
+        Index("ix_arodonata_service_refs_mgmt_uid", "mgmt_name", "uid"),
+    )
+
+    id: str = Field(primary_key=True)
+    mgmt_name: str = Field(index=True)
+    domain_name: str = Field(index=True)
+    uid: str = Field(index=True)
+    type: str = Field(index=True)
+    original_domain: str | None = Field(default=None, index=True)
     updated_at: datetime = Field(
         default_factory=utc_now,
         sa_column=Column(DateTime(timezone=False), nullable=False),
@@ -676,7 +813,11 @@ ARODONATA_TABLE_NAMES: frozenset[str] = frozenset(
         SIDCacheRecord.__tablename__,
         DomainSyncStateRecord.__tablename__,
         CPObjectRecord.__tablename__,
+        SharedObjectRecord.__tablename__,
+        ObjectRefRecord.__tablename__,
         CPServiceRecord.__tablename__,
+        SharedServiceRecord.__tablename__,
+        ServiceRefRecord.__tablename__,
         AssetRecord.__tablename__,
         RulebasePackageLayerRecord.__tablename__,
         RulebaseLayerRecord.__tablename__,

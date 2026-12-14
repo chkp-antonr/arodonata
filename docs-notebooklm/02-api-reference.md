@@ -6804,6 +6804,16 @@ SQLAlchemy/SQLModel cache adapter implementing `CachePort`.
 
 Shared session execution and batched SQLite/PostgreSQL dialect helpers for `SqlCacheAdapter`.
 
+#### Module-Level Functions
+
+##### `def shared_advisory_lock_key(mgmt_name: str, entity_kind: str) -> int`
+
+Derive a deterministic 64-bit signed PostgreSQL advisory lock key for `(mgmt_name, entity_kind)`.
+
+##### `def partition_shared_rows(rows: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]`
+
+Deduplicate shared rows by PK (`global_authoritative > cma_inferred`, max `updated_at`) sorted by `id`.
+
 #### class `SqlCacheBase`
 
 Shared base class holding `DatabaseManager` and batched SQL Core helpers.
@@ -6934,7 +6944,7 @@ Implements `ObjectCachePort`, `ServiceCachePort`, and `AssetCachePort` over SQL 
 ```python
 @traced
 ```
-Query cached network objects from `arodonata_objects`.
+Query cached network objects across local and deduplicated shared tables.
 
 ###### `async def has_cached_objects(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None) -> bool`
 
@@ -6955,7 +6965,7 @@ Return distinct cached `domain_name` values for `mgmt_name` without hydrating ob
 ```python
 @traced
 ```
-Fetch a single cached `CPObject` by `(mgmt_name, domain_name, uid)`.
+Fetch a single cached `CPObject` by `(mgmt_name, domain_name, uid)` across local and shared tables.
 
 ###### `async def replace_domain_objects(self, mgmt_name: str, domain_name: str, objects: Sequence[CPObject], *, types: Sequence[str], sync_states: Sequence[DomainSyncState] | None = None) -> int`
 
@@ -6969,14 +6979,14 @@ Atomically replace objects of `types` for `(mgmt_name, domain_name)` without del
 ```python
 @traced
 ```
-Insert or update `CPObject` rows in `arodonata_objects`.
+Insert or update `CPObject` rows across local and deduplicated shared tables.
 
 ###### `async def delete_objects_by_uids(self, mgmt_name: str, domain_name: str, uids: Sequence[str]) -> int`
 
 ```python
 @traced
 ```
-Delete `CPObject` rows matching `uids` in `(mgmt_name, domain_name)`.
+Delete `CPObject` rows matching `uids` in `(mgmt_name, domain_name)` and GC orphaned shared rows.
 
 ###### `async def apply_object_diff(self, mgmt_name: str, domain_name: str, *, deleted_uids: Sequence[str] = (), objects: Sequence[CPObject] = (), sync_states: Sequence[DomainSyncState] | None = None) -> int`
 
@@ -6990,14 +7000,14 @@ Atomically delete `deleted_uids`, upsert `objects`, and update `sync_states` in 
 ```python
 @traced
 ```
-Query cached service objects from `arodonata_services`.
+Query cached service objects across local and deduplicated shared tables in 1,000-row chunks.
 
 ###### `async def get_service_by_uid(self, mgmt_name: str, domain_name: str, uid: str) -> CPService | None`
 
 ```python
 @traced
 ```
-Fetch a single cached `CPService` by `(mgmt_name, domain_name, uid)`.
+Fetch a single cached `CPService` by `(mgmt_name, domain_name, uid)` across local and shared tables.
 
 ###### `async def replace_domain_services(self, mgmt_name: str, domain_name: str, services: Sequence[CPService], *, types: Sequence[str], sync_states: Sequence[DomainSyncState] | None = None) -> int`
 
@@ -7011,14 +7021,14 @@ Atomically replace services of `types` for `(mgmt_name, domain_name)` without de
 ```python
 @traced
 ```
-Insert or update `CPService` rows in `arodonata_services`.
+Insert or update `CPService` rows across local and deduplicated shared tables.
 
 ###### `async def delete_services_by_uids(self, mgmt_name: str, domain_name: str, uids: Sequence[str]) -> int`
 
 ```python
 @traced
 ```
-Delete `CPService` rows matching `uids` in `(mgmt_name, domain_name)`.
+Delete `CPService` rows matching `uids` in `(mgmt_name, domain_name)` and GC orphaned shared rows.
 
 ###### `async def apply_service_diff(self, mgmt_name: str, domain_name: str, *, deleted_uids: Sequence[str] = (), services: Sequence[CPService] = (), sync_states: Sequence[DomainSyncState] | None = None) -> int`
 
@@ -7063,7 +7073,19 @@ asset refreshes from being clobbered or deleted assets from being resurrected.
 
 Record <-> domain model and row-dict converters for control, inventory, and topology tables.
 
-_No public classes or functions in this module._
+#### Module-Level Functions
+
+##### `def is_shared_object(obj: CPObject) -> bool`
+
+Return `True` if `obj` (`CPObject`) routes to `arodonata_shared_objects` + `arodonata_object_refs`.
+
+##### `def is_shared_service(svc: CPService) -> bool`
+
+Return `True` if `svc` (`CPService`) routes to `arodonata_shared_services` + `arodonata_service_refs`.
+
+##### `def is_shared_row_dict(row: Mapping[str, Any]) -> bool`
+
+Return `True` if a raw DB row mapping matches the shared routing predicate (`D2` / `D5`).
 
 ### `arodonata/adapters/storage/cache/query_compiler.py`
 
@@ -7084,11 +7106,11 @@ Translate a case-insensitive substring or `*`/`?` glob pattern into an escaped S
 
 ##### `def compile_object_query(query: ObjectQuery, *, dialect_name: str = 'sqlite') -> CompiledCacheQuery`
 
-Compile an `ObjectQuery` into a dialect-aware SQLAlchemy `Select` over `CPObjectRecord`.
+Compile an `ObjectQuery` into a dialect-aware `UNION ALL` + `JOIN` query over local and shared objects.
 
 ##### `def compile_service_query(query: ServiceQuery, *, dialect_name: str = 'sqlite') -> CompiledCacheQuery`
 
-Compile a `ServiceQuery` into a dialect-aware SQLAlchemy `Select` over `CPServiceRecord`.
+Compile a `ServiceQuery` into a dialect-aware `UNION ALL` + `JOIN` query over local and shared services.
 
 #### class `CompiledCacheQuery`
 
@@ -7239,6 +7261,14 @@ _No public classes or functions in this module._
 Database lifecycle manager and SHA-256 schema hash auto-migration (`DatabaseManager`).
 
 #### Module-Level Functions
+
+##### `def chunked_sequence(items: Sequence[T], size: int = _SQL_BIND_CHUNK_SIZE) -> Iterator[Sequence[T]]`
+
+Yield contiguous slices of `items` bounded by `size` to stay below SQLite's bind-parameter ceiling.
+
+##### `def build_dialect_upsert_stmt(table: Table, batch: Sequence[dict[str, Any]], *, dialect_name: str, where_factory: Callable[[Any], Any] | None = None) -> Any`
+
+Build a SQLite or PostgreSQL `INSERT ... ON CONFLICT (pk) DO UPDATE` statement with optional `WHERE`.
 
 ##### `def compute_schema_hash(metadata: MetaData | None = None) -> str`
 
@@ -7485,6 +7515,56 @@ nat_settings: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON
 raw_data: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
 updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
 ```
+#### class `SharedObjectRecord(SQLModel)`
+
+Canonical deduplicated `global domain` and `data domain` object row in `arodonata_shared_objects`.
+
+##### Fields / Class Variables
+
+```python
+id: str = Field(primary_key=True)
+uid: str = Field(index=True)
+name: str = Field(index=True)
+type: str = Field(index=True)
+mgmt_name: str = Field(index=True)
+original_domain: str | None = Field(default=None, index=True)
+source_authority: str = Field(default='cma_inferred', index=True)
+ipv4_address: str | None = Field(default=None, index=True)
+ipv6_address: str | None = Field(default=None, index=True)
+subnet4: str | None = Field(default=None, index=True)
+mask_length4: int | None = Field(default=None)
+subnet_mask: str | None = Field(default=None)
+ipv4_address_first: str | None = Field(default=None)
+ipv4_address_last: str | None = Field(default=None)
+subnet6: str | None = Field(default=None, index=True)
+mask_length6: int | None = Field(default=None)
+ipv6_address_first: str | None = Field(default=None)
+ipv6_address_last: str | None = Field(default=None)
+fqdn: str | None = Field(default=None, index=True)
+is_sub_domain: bool | None = Field(default=None)
+members: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+comments: str = Field(default='')
+color: str | None = Field(default=None)
+tags: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+nat_settings: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+raw_data: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
+```
+#### class `ObjectRefRecord(SQLModel)`
+
+Per-domain lightweight reference linking `(mgmt_name, domain_name, uid)` to `arodonata_shared_objects`.
+
+##### Fields / Class Variables
+
+```python
+id: str = Field(primary_key=True)
+mgmt_name: str = Field(index=True)
+domain_name: str = Field(index=True)
+uid: str = Field(index=True)
+type: str = Field(index=True)
+original_domain: str | None = Field(default=None, index=True)
+updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
+```
 #### class `CPServiceRecord(SQLModel)`
 
 Cached service object row in `arodonata_services`.
@@ -7511,6 +7591,48 @@ comments: str = Field(default='')
 color: str | None = Field(default=None)
 tags: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
 raw_data: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
+```
+#### class `SharedServiceRecord(SQLModel)`
+
+Canonical deduplicated `global domain` and `data domain` service row in `arodonata_shared_services`.
+
+##### Fields / Class Variables
+
+```python
+id: str = Field(primary_key=True)
+uid: str = Field(index=True)
+name: str = Field(index=True)
+type: str = Field(index=True)
+mgmt_name: str = Field(index=True)
+original_domain: str | None = Field(default=None, index=True)
+source_authority: str = Field(default='cma_inferred', index=True)
+port: str | None = Field(default=None, index=True)
+protocol: str | None = Field(default=None, index=True)
+icmp_type: int | None = Field(default=None)
+icmp_code: int | None = Field(default=None)
+members: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+session_timeout: int | None = Field(default=None)
+match_for_any: bool | None = Field(default=None)
+comments: str = Field(default='')
+color: str | None = Field(default=None)
+tags: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+raw_data: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
+```
+#### class `ServiceRefRecord(SQLModel)`
+
+Per-domain lightweight reference linking `(mgmt_name, domain_name, uid)` to `arodonata_shared_services`.
+
+##### Fields / Class Variables
+
+```python
+id: str = Field(primary_key=True)
+mgmt_name: str = Field(index=True)
+domain_name: str = Field(index=True)
+uid: str = Field(index=True)
+type: str = Field(index=True)
+original_domain: str | None = Field(default=None, index=True)
 updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
 ```
 #### class `AssetRecord(SQLModel)`

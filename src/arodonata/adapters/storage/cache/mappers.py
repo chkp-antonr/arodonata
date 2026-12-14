@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from arodonata.adapters.storage.tables import (
@@ -11,6 +13,10 @@ from arodonata.adapters.storage.tables import (
     DomainRecord,
     DomainSyncStateRecord,
     GatewayTopologyRecord,
+    ObjectRefRecord,
+    ServiceRefRecord,
+    SharedObjectRecord,
+    SharedServiceRecord,
     SIDCacheRecord,
     TopologyAnnotationRecord,
     TopologyNetworkExclusionRecord,
@@ -134,6 +140,64 @@ def _sync_state_to_row(state: DomainSyncState) -> dict[str, Any]:
     }
 
 
+_SHARED_DOMAIN_TYPES: frozenset[str] = frozenset({"global domain", "data domain"})
+
+
+def _is_shared_entity(
+    domain_name: str,
+    original_domain: str | None,
+    raw_data: Mapping[str, Any] | str | None,
+) -> bool:
+    """Return `True` when an entity belongs to `"Global"` or a cross-domain/built-in catalog."""
+    if domain_name == "Global":
+        return True
+    orig = (original_domain or "").strip() if isinstance(original_domain, str) else ""
+    if orig and orig != domain_name:
+        return True
+    parsed_raw: Mapping[str, Any] | None
+    if isinstance(raw_data, Mapping):
+        parsed_raw = raw_data
+    elif isinstance(raw_data, str) and raw_data:
+        try:
+            loaded = json.loads(raw_data)
+            parsed_raw = loaded if isinstance(loaded, Mapping) else None
+        except Exception:
+            parsed_raw = None
+    else:
+        parsed_raw = None
+    if isinstance(parsed_raw, Mapping):
+        dom_meta = parsed_raw.get("domain")
+        if isinstance(dom_meta, Mapping):
+            dom_type = str(dom_meta.get("domain-type") or "").strip().lower()
+            if dom_type in _SHARED_DOMAIN_TYPES:
+                return True
+    return False
+
+
+def is_shared_object(obj: CPObject) -> bool:
+    """Return `True` if `obj` (`CPObject`) routes to `arodonata_shared_objects` + `arodonata_object_refs`."""
+    return _is_shared_entity(obj.domain_name, obj.original_domain, obj.raw_data)
+
+
+def is_shared_service(svc: CPService) -> bool:
+    """Return `True` if `svc` (`CPService`) routes to `arodonata_shared_services` + `arodonata_service_refs`."""
+    return _is_shared_entity(svc.domain_name, svc.original_domain, svc.raw_data)
+
+
+def is_shared_row_dict(row: Mapping[str, Any]) -> bool:
+    """Return `True` if a raw DB row mapping matches the shared routing predicate (`D2` / `D5`)."""
+    return _is_shared_entity(
+        str(row.get("domain_name") or ""),
+        row.get("original_domain"),
+        row.get("raw_data"),
+    )
+
+
+def _resolve_source_authority(domain_name: str) -> str:
+    """Return `global_authoritative` for `"Global"` rows and `cma_inferred` otherwise."""
+    return "global_authoritative" if domain_name == "Global" else "cma_inferred"
+
+
 def _extract_raw_str_list(raw_val: Any) -> list[str]:
     if not isinstance(raw_val, list):
         return []
@@ -148,8 +212,38 @@ def _extract_raw_str_list(raw_val: Any) -> list[str]:
     return out
 
 
-def _record_to_cp_object(rec: CPObjectRecord) -> CPObject:
-    raw = dict(rec.raw_data or {})
+def _cp_object_from_fields(
+    *,
+    row_id: str,
+    object_id: str,
+    uid: str,
+    name: str,
+    obj_type: str,
+    mgmt_name: str,
+    domain_name: str,
+    original_domain: str | None,
+    ipv4_address: str | None,
+    ipv6_address: str | None,
+    subnet4: str | None,
+    mask_length4: int | None,
+    subnet_mask: str | None,
+    ipv4_address_first: str | None,
+    ipv4_address_last: str | None,
+    subnet6: str | None,
+    mask_length6: int | None,
+    ipv6_address_first: str | None,
+    ipv6_address_last: str | None,
+    fqdn: str | None,
+    is_sub_domain: bool | None,
+    members: Sequence[str] | None,
+    comments: str,
+    color: str | None,
+    tags: Sequence[str] | None,
+    nat_settings: Mapping[str, Any] | None,
+    raw_data: Mapping[str, Any] | None,
+    updated_at: Any,
+) -> CPObject:
+    raw = dict(raw_data or {})
     raw_url_list = raw.get("url-list") if "url-list" in raw else raw.get("url_list")
     url_list = [str(u) for u in raw_url_list if str(u)] if isinstance(raw_url_list, list) else []
     raw_regex = (
@@ -163,11 +257,50 @@ def _record_to_cp_object(rec: CPObjectRecord) -> CPObject:
     additional_categories = _extract_raw_str_list(raw_additional_cats)
     groups = _extract_raw_str_list(raw.get("groups"))
     return CPObject(
-        id=rec.id,
-        object_id=rec.object_id or f"{rec.mgmt_name}:{rec.domain_name}:{rec.name}",
+        id=row_id,
+        object_id=object_id or f"{mgmt_name}:{domain_name}:{name}",
+        uid=uid,
+        name=name,
+        type=obj_type,
+        mgmt_name=mgmt_name,
+        domain_name=domain_name,
+        original_domain=original_domain,
+        ipv4_address=ipv4_address,
+        ipv6_address=ipv6_address,
+        subnet4=subnet4,
+        mask_length4=mask_length4,
+        subnet_mask=subnet_mask,
+        ipv4_address_first=ipv4_address_first,
+        ipv4_address_last=ipv4_address_last,
+        subnet6=subnet6,
+        mask_length6=mask_length6,
+        ipv6_address_first=ipv6_address_first,
+        ipv6_address_last=ipv6_address_last,
+        fqdn=fqdn,
+        is_sub_domain=is_sub_domain,
+        primary_category=raw.get("primary-category") or raw.get("primary_category"),
+        additional_categories=additional_categories,
+        url_list=url_list,
+        urls_defined_as_regular_expression=bool(raw_regex) if raw_regex is not None else None,
+        description=str(raw.get("description") or ""),
+        groups=groups,
+        members=list(members or []),
+        comments=comments,
+        color=color,
+        tags=list(tags or []),
+        nat_settings=dict(nat_settings or {}),
+        raw_data=raw,
+        updated_at=_ensure_utc(updated_at) or utc_now(),
+    )
+
+
+def _record_to_cp_object(rec: CPObjectRecord) -> CPObject:
+    return _cp_object_from_fields(
+        row_id=rec.id,
+        object_id=rec.object_id,
         uid=rec.uid,
         name=rec.name,
-        type=rec.type,
+        obj_type=rec.type,
         mgmt_name=rec.mgmt_name,
         domain_name=rec.domain_name,
         original_domain=rec.original_domain,
@@ -184,19 +317,47 @@ def _record_to_cp_object(rec: CPObjectRecord) -> CPObject:
         ipv6_address_last=rec.ipv6_address_last,
         fqdn=rec.fqdn,
         is_sub_domain=rec.is_sub_domain,
-        primary_category=raw.get("primary-category") or raw.get("primary_category"),
-        additional_categories=additional_categories,
-        url_list=url_list,
-        urls_defined_as_regular_expression=bool(raw_regex) if raw_regex is not None else None,
-        description=str(raw.get("description") or ""),
-        groups=groups,
-        members=list(rec.members or []),
+        members=rec.members,
         comments=rec.comments,
         color=rec.color,
-        tags=list(rec.tags or []),
-        nat_settings=dict(rec.nat_settings or {}),
-        raw_data=raw,
-        updated_at=_ensure_utc(rec.updated_at) or utc_now(),
+        tags=rec.tags,
+        nat_settings=rec.nat_settings,
+        raw_data=rec.raw_data,
+        updated_at=rec.updated_at,
+    )
+
+
+def _shared_and_ref_to_cp_object(ref: ObjectRefRecord, shared: SharedObjectRecord) -> CPObject:
+    """Hydrate a domain-scoped `CPObject` from `(ObjectRefRecord, SharedObjectRecord)`."""
+    return _cp_object_from_fields(
+        row_id=ref.id,
+        object_id=f"{ref.mgmt_name}:{ref.domain_name}:{shared.name}",
+        uid=ref.uid,
+        name=shared.name,
+        obj_type=ref.type,
+        mgmt_name=ref.mgmt_name,
+        domain_name=ref.domain_name,
+        original_domain=ref.original_domain,
+        ipv4_address=shared.ipv4_address,
+        ipv6_address=shared.ipv6_address,
+        subnet4=shared.subnet4,
+        mask_length4=shared.mask_length4,
+        subnet_mask=shared.subnet_mask,
+        ipv4_address_first=shared.ipv4_address_first,
+        ipv4_address_last=shared.ipv4_address_last,
+        subnet6=shared.subnet6,
+        mask_length6=shared.mask_length6,
+        ipv6_address_first=shared.ipv6_address_first,
+        ipv6_address_last=shared.ipv6_address_last,
+        fqdn=shared.fqdn,
+        is_sub_domain=shared.is_sub_domain,
+        members=shared.members,
+        comments=shared.comments,
+        color=shared.color,
+        tags=shared.tags,
+        nat_settings=shared.nat_settings,
+        raw_data=shared.raw_data,
+        updated_at=shared.updated_at or ref.updated_at,
     )
 
 
@@ -268,6 +429,29 @@ def _cp_object_to_row(obj: CPObject) -> dict[str, Any]:
     }
 
 
+def _cp_object_to_shared_row(obj: CPObject, *, source_authority: str | None = None) -> dict[str, Any]:
+    """Build a canonical row dictionary for `arodonata_shared_objects` from `obj`."""
+    row = _cp_object_to_row(obj)
+    row.pop("object_id", None)
+    row.pop("domain_name", None)
+    row["id"] = f"{obj.mgmt_name}:{obj.uid}"
+    row["source_authority"] = source_authority or _resolve_source_authority(obj.domain_name)
+    return row
+
+
+def _cp_object_to_ref_row(obj: CPObject) -> dict[str, Any]:
+    """Build a lightweight per-domain reference row dictionary for `arodonata_object_refs`."""
+    return {
+        "id": obj.id or f"{obj.mgmt_name}:{obj.domain_name}:{obj.uid}",
+        "mgmt_name": obj.mgmt_name,
+        "domain_name": obj.domain_name,
+        "uid": obj.uid,
+        "type": obj.type,
+        "original_domain": obj.original_domain or obj.domain_name,
+        "updated_at": _ensure_utc(obj.updated_at) or utc_now(),
+    }
+
+
 def _record_to_cp_service(rec: CPServiceRecord) -> CPService:
     return CPService(
         id=rec.id,
@@ -291,6 +475,55 @@ def _record_to_cp_service(rec: CPServiceRecord) -> CPService:
         raw_data=dict(rec.raw_data or {}),
         updated_at=_ensure_utc(rec.updated_at) or utc_now(),
     )
+
+
+def _shared_and_ref_to_cp_service(ref: ServiceRefRecord, shared: SharedServiceRecord) -> CPService:
+    """Hydrate a domain-scoped `CPService` from `(ServiceRefRecord, SharedServiceRecord)`."""
+    return CPService(
+        id=ref.id,
+        service_id=f"{ref.mgmt_name}:{ref.domain_name}:{shared.name}",
+        uid=ref.uid,
+        name=shared.name,
+        type=ref.type,
+        mgmt_name=ref.mgmt_name,
+        domain_name=ref.domain_name,
+        original_domain=ref.original_domain,
+        port=shared.port,
+        protocol=shared.protocol,
+        icmp_type=shared.icmp_type,
+        icmp_code=shared.icmp_code,
+        members=list(shared.members or []),
+        session_timeout=shared.session_timeout,
+        match_for_any=shared.match_for_any,
+        comments=shared.comments,
+        color=shared.color,
+        tags=list(shared.tags or []),
+        raw_data=dict(shared.raw_data or {}),
+        updated_at=_ensure_utc(shared.updated_at or ref.updated_at) or utc_now(),
+    )
+
+
+def _cp_service_to_shared_row(svc: CPService, *, source_authority: str | None = None) -> dict[str, Any]:
+    """Build a canonical row dictionary for `arodonata_shared_services` from `svc`."""
+    row = _cp_service_to_row(svc)
+    row.pop("service_id", None)
+    row.pop("domain_name", None)
+    row["id"] = f"{svc.mgmt_name}:{svc.uid}"
+    row["source_authority"] = source_authority or _resolve_source_authority(svc.domain_name)
+    return row
+
+
+def _cp_service_to_ref_row(svc: CPService) -> dict[str, Any]:
+    """Build a lightweight per-domain reference row dictionary for `arodonata_service_refs`."""
+    return {
+        "id": svc.id or f"{svc.mgmt_name}:{svc.domain_name}:{svc.uid}",
+        "mgmt_name": svc.mgmt_name,
+        "domain_name": svc.domain_name,
+        "uid": svc.uid,
+        "type": svc.type,
+        "original_domain": svc.original_domain or svc.domain_name,
+        "updated_at": _ensure_utc(svc.updated_at) or utc_now(),
+    }
 
 
 def _cp_service_to_row(svc: CPService) -> dict[str, Any]:

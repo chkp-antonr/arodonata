@@ -7,15 +7,24 @@ never import SQLAlchemy or depend on SQLite/PostgreSQL JSON dialects.
 from __future__ import annotations
 
 import json
+import typing
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import Select, and_, cast, false, func, literal, not_, or_, select
+from sqlalchemy import Select, Table, and_, cast, exists, false, func, literal, not_, or_, select, union_all
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
-from arodonata.adapters.storage.tables import CPObjectRecord, CPServiceRecord
+from arodonata.adapters.storage.tables import (
+    CPObjectRecord,
+    CPServiceRecord,
+    ObjectRefRecord,
+    ServiceRefRecord,
+    SharedObjectRecord,
+    SharedServiceRecord,
+)
 from arodonata.core.models.query import (
     CacheQueryBase,
     ObjectQuery,
@@ -169,41 +178,64 @@ def _compile_in_tokens(
     return func.arodonata_lower(col).in_(lowered)
 
 
-def _compile_base_query(
-    model_cls: type[CPObjectRecord] | type[CPServiceRecord],
+def _select_shared_branch_columns(
+    local_table: Table,
+    shared_table: Table,
+    ref_table: Table,
+) -> list[Any]:
+    """Project matching column names/types across shared + ref tables to align with `local_table`."""
+    cols: list[Any] = []
+    for col in local_table.columns:
+        cname = col.name
+        if cname == "id":
+            cols.append(ref_table.c.id.label("id"))
+        elif cname in ("object_id", "service_id"):
+            cols.append(literal("").label(cname))
+        elif cname in ("mgmt_name", "domain_name", "uid", "type", "original_domain"):
+            cols.append(ref_table.c[cname].label(cname))
+        else:
+            cols.append(shared_table.c[cname].label(cname))
+    return cols
+
+
+def _is_global_only_scope(query: CacheQueryBase) -> bool:
+    """Return `True` when `query` targets strictly `domain_name == 'Global'` (no local rows possible)."""
+    if query.domain_name == "Global":
+        return True
+    return query.domains is not None and len(query.domains) > 0 and set(query.domains) == {"Global"}
+
+
+def _apply_common_branch_filters(
+    stmt: Select[Any],
     query: CacheQueryBase,
     *,
     dialect_name: str,
-) -> CompiledCacheQuery:
-    """Compile shared `CacheQueryBase` predicates, `RawFilter`s, ordering, and pagination."""
-    stmt: Select[Any] = select(model_cls)
+    mgmt_col: Any,
+    shared_mgmt_col: Any | None,
+    domain_col: Any,
+    type_col: Any,
+    name_col: Any,
+    uid_col: Any,
+    raw_col: Any,
+) -> tuple[Select[Any], bool]:
+    """Push `CacheQueryBase` filters onto a single local or shared branch prior to `UNION ALL`."""
     needs_post_filter = False
-
-    if query.limit == 0:
-        return CompiledCacheQuery(stmt=stmt.where(false()), needs_post_filter=False, short_circuit_empty=True)
-
-    for seq in (query.domains, query.types, query.names, query.uids, query.tags):
-        if seq is not None and len(seq) == 0:
-            return CompiledCacheQuery(stmt=stmt.where(false()), needs_post_filter=False, short_circuit_empty=True)
-
-    for rf in query.raw_filters:
-        if rf.op == "in" and len(rf.value) == 0:
-            return CompiledCacheQuery(stmt=stmt.where(false()), needs_post_filter=False, short_circuit_empty=True)
-
     if query.mgmt_name is not None:
-        stmt = stmt.where(model_cls.mgmt_name == query.mgmt_name)  # type: ignore[arg-type]
+        stmt = stmt.where(mgmt_col == query.mgmt_name)
+        if shared_mgmt_col is not None:
+            stmt = stmt.where(shared_mgmt_col == query.mgmt_name)
     if query.domain_name is not None:
-        stmt = stmt.where(model_cls.domain_name == query.domain_name)  # type: ignore[arg-type]
+        stmt = stmt.where(domain_col == query.domain_name)
     elif query.exclude_global:
-        stmt = stmt.where(model_cls.domain_name != "Global")  # type: ignore[arg-type]
+        stmt = stmt.where(domain_col != "Global")
     if query.domains is not None:
-        stmt = stmt.where(model_cls.domain_name.in_(list(query.domains)))  # type: ignore[attr-defined]
+        stmt = stmt.where(domain_col.in_(list(query.domains)))
     if query.types is not None:
-        stmt = stmt.where(model_cls.type.in_(list(query.types)))  # type: ignore[attr-defined]
+        stmt = stmt.where(type_col.in_(list(query.types)))
     if query.names is not None:
         stmt = stmt.where(
             _compile_in_tokens(
-                model_cls.name,
+                name_col,
                 query.names,
                 case_insensitive=query.case_insensitive,
                 dialect_name=dialect_name,
@@ -212,7 +244,7 @@ def _compile_base_query(
     if query.uids is not None:
         stmt = stmt.where(
             _compile_in_tokens(
-                model_cls.uid,
+                uid_col,
                 query.uids,
                 case_insensitive=query.case_insensitive,
                 dialect_name=dialect_name,
@@ -228,66 +260,186 @@ def _compile_base_query(
             needs_post_filter = True
         else:
             like_pat = name_pattern_to_like(query.name_pattern)
-            stmt = stmt.where(func.lower(model_cls.name).like(like_pat, escape="\\"))
+            stmt = stmt.where(func.lower(name_col).like(like_pat, escape="\\"))
 
     is_pg = dialect_name == "postgresql"
     for rf in query.raw_filters:
-        expr, rf_post = (
-            _compile_pg_raw_filter(model_cls.raw_data, rf)
-            if is_pg
-            else _compile_sqlite_raw_filter(model_cls.raw_data, rf)
-        )
+        expr, rf_post = _compile_pg_raw_filter(raw_col, rf) if is_pg else _compile_sqlite_raw_filter(raw_col, rf)
         if expr is not None:
             stmt = stmt.where(expr)
         if rf_post:
             needs_post_filter = True
 
+    return stmt, needs_post_filter
+
+
+def _should_short_circuit_empty(query: CacheQueryBase) -> bool:
+    if query.limit == 0:
+        return True
+    for seq in (query.domains, query.types, query.names, query.uids, query.tags):
+        if seq is not None and len(seq) == 0:
+            return True
+    return any(rf.op == "in" and len(rf.value) == 0 for rf in query.raw_filters)
+
+
+def _finalize_union_query(
+    local_cls: type[CPObjectRecord] | type[CPServiceRecord],
+    local_stmt: Select[Any] | None,
+    shared_stmt: Select[Any],
+    *,
+    query: CacheQueryBase,
+    needs_post_filter: bool,
+    subquery_name: str,
+) -> CompiledCacheQuery:
+    """Wrap local and/or shared branch into `aliased(local_cls, subq)` with outer `ORDER BY` + pagination."""
+    if local_stmt is None:
+        subq = shared_stmt.subquery(subquery_name)
+    else:
+        subq = union_all(local_stmt, shared_stmt).subquery(subquery_name)
+
+    entity = aliased(local_cls, subq, adapt_on_names=True)
+    stmt: Select[Any] = select(entity)
     order_clauses: list[Any] = []
     for col_name, is_desc in effective_order_by(query.order_by):
-        col_attr = getattr(model_cls, col_name)
+        col_attr = getattr(entity, col_name)
         order_clauses.append(col_attr.desc() if is_desc else col_attr.asc())
     stmt = stmt.order_by(*order_clauses)
+
+    if not needs_post_filter:
+        if query.offset > 0:
+            stmt = stmt.offset(query.offset)
+        if query.limit is not None:
+            stmt = stmt.limit(query.limit)
 
     return CompiledCacheQuery(stmt=stmt, needs_post_filter=needs_post_filter, short_circuit_empty=False)
 
 
-def _finalize_pagination(compiled: CompiledCacheQuery, query: CacheQueryBase) -> CompiledCacheQuery:
-    """Apply SQL `OFFSET`/`LIMIT` only when no Python post-filter is required."""
-    if compiled.short_circuit_empty or compiled.needs_post_filter:
-        return compiled
-    stmt = compiled.stmt
-    if query.offset > 0:
-        stmt = stmt.offset(query.offset)
-    if query.limit is not None:
-        stmt = stmt.limit(query.limit)
-    return CompiledCacheQuery(stmt=stmt, needs_post_filter=False, short_circuit_empty=False)
+def _compile_two_branch_base(
+    *,
+    local_cls: type[CPObjectRecord] | type[CPServiceRecord],
+    shared_cls: type[SharedObjectRecord] | type[SharedServiceRecord],
+    ref_cls: type[ObjectRefRecord] | type[ServiceRefRecord],
+    query: CacheQueryBase,
+    dialect_name: str,
+) -> tuple[Select[Any] | None, Select[Any], bool] | None:
+    """Build filtered local + shared `Select` branches prior to service-specific filters and `UNION ALL`."""
+    if _should_short_circuit_empty(query):
+        return None
+
+    local_table: Table = typing.cast(Any, local_cls).__table__
+    shared_table: Table = typing.cast(Any, shared_cls).__table__
+    ref_table: Table = typing.cast(Any, ref_cls).__table__
+
+    local_stmt: Select[Any] | None = None
+    local_post = False
+    if not _is_global_only_scope(query):
+        raw_local = select(*local_table.columns).where(
+            ~exists(select(literal(1)).where(ref_table.c.id == local_table.c.id))
+        )
+        local_stmt, local_post = _apply_common_branch_filters(
+            raw_local,
+            query,
+            dialect_name=dialect_name,
+            mgmt_col=local_table.c.mgmt_name,
+            shared_mgmt_col=None,
+            domain_col=local_table.c.domain_name,
+            type_col=local_table.c.type,
+            name_col=local_table.c.name,
+            uid_col=local_table.c.uid,
+            raw_col=local_table.c.raw_data,
+        )
+
+    shared_cols = _select_shared_branch_columns(local_table, shared_table, ref_table)
+    raw_shared = select(*shared_cols).select_from(
+        ref_table.join(
+            shared_table,
+            and_(
+                ref_table.c.mgmt_name == shared_table.c.mgmt_name,
+                ref_table.c.uid == shared_table.c.uid,
+            ),
+        )
+    )
+    shared_stmt, shared_post = _apply_common_branch_filters(
+        raw_shared,
+        query,
+        dialect_name=dialect_name,
+        mgmt_col=ref_table.c.mgmt_name,
+        shared_mgmt_col=shared_table.c.mgmt_name,
+        domain_col=ref_table.c.domain_name,
+        type_col=ref_table.c.type,
+        name_col=shared_table.c.name,
+        uid_col=ref_table.c.uid,
+        raw_col=shared_table.c.raw_data,
+    )
+    return local_stmt, shared_stmt, (shared_post or local_post)
 
 
 def compile_object_query(query: ObjectQuery, *, dialect_name: str = "sqlite") -> CompiledCacheQuery:
-    """Compile an `ObjectQuery` into a dialect-aware SQLAlchemy `Select` over `CPObjectRecord`."""
-    compiled = _compile_base_query(CPObjectRecord, query, dialect_name=dialect_name)
-    return _finalize_pagination(compiled, query)
+    """Compile an `ObjectQuery` into a dialect-aware `UNION ALL` + `JOIN` query over local and shared objects."""
+    branches = _compile_two_branch_base(
+        local_cls=CPObjectRecord,
+        shared_cls=SharedObjectRecord,
+        ref_cls=ObjectRefRecord,
+        query=query,
+        dialect_name=dialect_name,
+    )
+    if branches is None:
+        return CompiledCacheQuery(
+            stmt=select(CPObjectRecord).where(false()),
+            needs_post_filter=False,
+            short_circuit_empty=True,
+        )
+    local_stmt, shared_stmt, needs_post_filter = branches
+    return _finalize_union_query(
+        CPObjectRecord,
+        local_stmt,
+        shared_stmt,
+        query=query,
+        needs_post_filter=needs_post_filter,
+        subquery_name="arodonata_objects_union",
+    )
 
 
 def compile_service_query(query: ServiceQuery, *, dialect_name: str = "sqlite") -> CompiledCacheQuery:
-    """Compile a `ServiceQuery` into a dialect-aware SQLAlchemy `Select` over `CPServiceRecord`."""
-    compiled = _compile_base_query(CPServiceRecord, query, dialect_name=dialect_name)
-    if compiled.short_circuit_empty:
-        return compiled
-    stmt = compiled.stmt
-    needs_post_filter = compiled.needs_post_filter
+    """Compile a `ServiceQuery` into a dialect-aware `UNION ALL` + `JOIN` query over local and shared services."""
+    branches = _compile_two_branch_base(
+        local_cls=CPServiceRecord,
+        shared_cls=SharedServiceRecord,
+        ref_cls=ServiceRefRecord,
+        query=query,
+        dialect_name=dialect_name,
+    )
+    if branches is None:
+        return CompiledCacheQuery(
+            stmt=select(CPServiceRecord).where(false()),
+            needs_post_filter=False,
+            short_circuit_empty=True,
+        )
+    local_stmt, shared_stmt, needs_post_filter = branches
+
+    local_table: Table = CPServiceRecord.__table__  # type: ignore[attr-defined]
+    shared_table: Table = SharedServiceRecord.__table__  # type: ignore[attr-defined]
 
     if query.port is not None:
-        stmt = stmt.where(CPServiceRecord.port == query.port)  # type: ignore[arg-type]
+        if local_stmt is not None:
+            local_stmt = local_stmt.where(local_table.c.port == query.port)
+        shared_stmt = shared_stmt.where(shared_table.c.port == query.port)
     if query.protocol is not None:
         if dialect_name != "postgresql" and not query.protocol.isascii():
             needs_post_filter = True
         else:
-            stmt = stmt.where(func.lower(CPServiceRecord.protocol) == query.protocol.lower())
+            proto_lower = query.protocol.lower()
+            if local_stmt is not None:
+                local_stmt = local_stmt.where(func.lower(local_table.c.protocol) == proto_lower)
+            shared_stmt = shared_stmt.where(func.lower(shared_table.c.protocol) == proto_lower)
 
-    return _finalize_pagination(
-        CompiledCacheQuery(stmt=stmt, needs_post_filter=needs_post_filter, short_circuit_empty=False),
-        query,
+    return _finalize_union_query(
+        CPServiceRecord,
+        local_stmt,
+        shared_stmt,
+        query=query,
+        needs_post_filter=needs_post_filter,
+        subquery_name="arodonata_services_union",
     )
 
 

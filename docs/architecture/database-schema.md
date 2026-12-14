@@ -1,6 +1,6 @@
-# Database Schema Reference (18 `arodonata_*` Tables)
+# Database Schema Reference (22 `arodonata_*` Tables)
 
-Arodonata v2 persists all cached topology, shared sessions, distributed locks, objects, services, gateway/VSX assets, gateway topology intervals, administrator topology annotations, topology network exclusions, and normalized policy rulebases across **18 SQLModel tables** defined in `src/arodonata/adapters/storage/tables.py` (`ARODONATA_TABLE_NAMES`).
+Arodonata v2 persists all cached topology, shared sessions, distributed locks, objects, services, cross-CMA deduplicated shared catalogs and per-domain references, gateway/VSX assets, gateway topology intervals, administrator topology annotations, topology network exclusions, and normalized policy rulebases across **22 SQLModel tables** defined in `src/arodonata/adapters/storage/tables.py` (`ARODONATA_TABLE_NAMES`).
 
 Both **PostgreSQL (`postgresql+asyncpg://`)** and **SQLite (`sqlite+aiosqlite://`)** are first-class supported backends.
 
@@ -11,14 +11,15 @@ Both **PostgreSQL (`postgresql+asyncpg://`)** and **SQLite (`sqlite+aiosqlite://
 Arodonata v2 is engineered to share a single database and `SQLModel.metadata` registry safely with host applications (such as **FPCR v2**):
 
 1. **Strict `arodonata_` Table Namespace (`ARODONATA_TABLE_NAMES`)**:
-   - Every table owned by Arodonata is prefixed with `arodonata_` (all 18 tables in `ARODONATA_TABLE_NAMES`).
+   - Every table owned by Arodonata is prefixed with `arodonata_` (all 22 tables in `ARODONATA_TABLE_NAMES`).
    - `DatabaseManager.initialize()` inspects and migrates **only** tables in `ARODONATA_TABLE_NAMES`. Any host application tables in the same database or `SQLModel.metadata` (such as a host app's own `assets`, `domains`, or `sid_cache` table) are never touched, altered, or dropped.
 2. **SHA-256 Schema Hash Auto-Migration (`arodonata_schema_version`)**:
-   - `DatabaseManager` computes a deterministic SHA-256 digest (`compute_schema_hash()`) over the table names, column names, SQL types, primary keys, nullability, and indexes of all 18 `arodonata_*` tables.
-   - If the current `schema_hash` is already recorded in `arodonata_schema_version` and all 18 tables exist, startup skips column inspection and completes rapidly.
+   - `DatabaseManager` computes a deterministic SHA-256 digest (`compute_schema_hash()`) over the table names, column names, SQL types, primary keys, nullability, and indexes of all 22 `arodonata_*` tables.
+   - If the current `schema_hash` is already recorded in `arodonata_schema_version` and all 22 tables exist, startup skips column inspection and completes rapidly.
    - When the schema evolves, `_is_table_schema_incompatible()` checks for breaking structural drift: primary key mismatch, orphaned `NOT NULL` columns lacking defaults, legacy timezone-aware `TIMESTAMPTZ` columns, coarse column type family changes, or tightened/newly added `NOT NULL` columns without defaults. Compatible additions use savepoint-protected (`begin_nested()`) `ALTER TABLE` statements; incompatible cache tables are dropped and recreated before recording the new `schema_hash`.
-3. **Cross-Worker Migration Serialization**:
+3. **Cross-Worker Migration Serialization & Non-Rolling Deduplication Upgrade**:
    - Multi-worker Uvicorn/Gunicorn startups are serialized using `SELECT pg_advisory_xact_lock(...)` on PostgreSQL and `BEGIN IMMEDIATE` on SQLite, with a double-check of `arodonata_schema_version` after acquiring the lock.
+   - When upgrading an existing pre-deduplication database (upgrading to `22` tables), `DatabaseManager` runs an idempotent single-transaction two-pass keyset (`LIMIT 5000`) migration to move existing `Global` and `data domain` rows into the shared/ref tables without dropping tables or clearing `arodonata_domain_sync_state`. Stop prior-release writers before starting upgraded workers (non-rolling upgrade across the schema boundary); multi-million-row migrations typically complete in seconds to a few minutes depending on DB IOPS while sibling workers wait on the migration lock.
 4. **Legacy v1 Table Fingerprint Cleanup**:
    - If upgrading an existing database from Arodonata v1, `DatabaseManager` drops legacy unprefixed `domains` or `sid_cache` tables **only** if they contain positive v1 column fingerprints (`mdm_dmn` or `mgmt_dmn_key`), guaranteeing zero risk to unprefixed host tables.
 5. **Naive UTC Timestamp Uniformity (`DateTime(timezone=False)`)**:
@@ -34,7 +35,7 @@ Arodonata v2 is engineered to share a single database and `SQLModel.metadata` re
 
 ---
 
-## 2. Entity-Relationship Diagram (18 Tables)
+## 2. Entity-Relationship Diagram (22 Tables)
 
 ```mermaid
 erDiagram
@@ -268,10 +269,58 @@ erDiagram
         string action
         json protected_scope
     }
+    arodonata_shared_objects {
+        string id PK "mgmt_name:uid"
+        string uid "UNIQUE (mgmt_name, uid)"
+        string name "INDEX (mgmt_name, type, name)"
+        string type "INDEX"
+        string mgmt_name "INDEX"
+        string original_domain "INDEX"
+        string source_authority "INDEX: global_authoritative|cma_inferred"
+        string ipv4_address "INDEX"
+        string subnet4 "INDEX"
+        json members
+        json raw_data
+    }
+    arodonata_object_refs {
+        string id PK "mgmt_name:domain_name:uid"
+        string mgmt_name "INDEX (mgmt_name, domain_name, type)"
+        string domain_name "INDEX"
+        string uid "INDEX (mgmt_name, uid)"
+        string type "INDEX"
+        string original_domain "INDEX"
+        datetime updated_at
+    }
+    arodonata_shared_services {
+        string id PK "mgmt_name:uid"
+        string uid "UNIQUE (mgmt_name, uid)"
+        string name "INDEX (mgmt_name, type, name)"
+        string type "INDEX"
+        string mgmt_name "INDEX"
+        string original_domain "INDEX"
+        string source_authority "INDEX: global_authoritative|cma_inferred"
+        string port "INDEX"
+        string protocol "INDEX"
+        json members
+        json raw_data
+    }
+    arodonata_service_refs {
+        string id PK "mgmt_name:domain_name:uid"
+        string mgmt_name "INDEX (mgmt_name, domain_name, type)"
+        string domain_name "INDEX"
+        string uid "INDEX (mgmt_name, uid)"
+        string type "INDEX"
+        string original_domain "INDEX"
+        datetime updated_at
+    }
 
     arodonata_domains ||--o{ arodonata_domain_sync_state : "tracks sync per scope/item_type"
-    arodonata_domains ||--o{ arodonata_objects : "contains"
-    arodonata_domains ||--o{ arodonata_services : "contains"
+    arodonata_domains ||--o{ arodonata_objects : "contains local"
+    arodonata_domains ||--o{ arodonata_object_refs : "references shared"
+    arodonata_object_refs }o--|| arodonata_shared_objects : "projects canonical payload"
+    arodonata_domains ||--o{ arodonata_services : "contains local"
+    arodonata_domains ||--o{ arodonata_service_refs : "references shared"
+    arodonata_service_refs }o--|| arodonata_shared_services : "projects canonical payload"
     arodonata_domains ||--o{ arodonata_assets : "contains"
     arodonata_domains ||--o{ arodonata_gateway_topology : "contains"
     arodonata_domains ||--o{ arodonata_topology_annotations : "contains"
@@ -298,7 +347,7 @@ Tracks applied SQLModel metadata SHA-256 hashes so workers skip redundant table 
 
 | Column | Type | Key / Index | Description |
 | --- | --- | --- | --- |
-| `schema_hash` | `str` | `PK` | 64-char SHA-256 hex digest of the 18 `arodonata_*` table schemas |
+| `schema_hash` | `str` | `PK` | 64-char SHA-256 hex digest of the 22 `arodonata_*` table schemas |
 | `applied_at` | `datetime` | `NOT NULL` | Naive UTC timestamp when the schema version was applied |
 
 #### 2. `arodonata_distributed_locks` (`DistributedLockRecord`)
@@ -534,4 +583,60 @@ Stores persistent global or gateway-scoped IPv4/IPv6 network exclusions (15 colu
 | `ip_first_int`, `ip_last_int` | `int \| None` (`BigInteger`) | `INDEX` | Nullable unsigned 32-bit IPv4 start/end stored as 64-bit integer (`NULL` for IPv6) |
 | `enabled` | `bool` | `INDEX, NOT NULL` | Whether the exclusion is active (default `True`) |
 | `comment` | `str` | `NOT NULL` | Administrator rationale or seeded default description (`""` default) |
+| `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
+
+---
+
+### 3.5 Cross-CMA Shared Deduplication Tables (`ADR-013`)
+
+#### 19. `arodonata_shared_objects` (`SharedObjectRecord`)
+
+Stores one canonical payload row per `(mgmt_name, uid)` for `global domain` (`"Global"`) and `data domain` (`"Check Point Data"`, `"IPS Data"`) network objects referenced by `"Global"` or one or more CMAs, eliminating cross-CMA `raw_data` and B-tree index duplication (`REQ-CACHE-037`, `REQ-CACHE-038`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Canonical key `"{mgmt_name}:{uid}"` |
+| `uid` | `str` | `UNIQUE (mgmt_name, uid)` | Object UUID |
+| `name`, `type` | `str` | `INDEX (mgmt_name, type, name)` | Object name and Check Point class (`host`, `network`, `group`, ...) |
+| `mgmt_name` | `str` | `INDEX` | Management server identifier |
+| `original_domain` | `str \| None` | `INDEX` | Originating domain name (e.g. `"Global"`, `"Check Point Data"`) |
+| `source_authority` | `str` | `INDEX` | `"global_authoritative"` (synced from `"Global"`) or `"cma_inferred"` (auto-seeded/updated from CMA) |
+| Scalar / JSON payload | various | matching `arodonata_objects` | Address, subnet, members, tags, `nat_settings`, `raw_data`, `updated_at` (`DateTime(timezone=False)`) |
+
+#### 20. `arodonata_object_refs` (`ObjectRefRecord`)
+
+Lightweight per-domain visibility and type linkage joining `(mgmt_name, domain_name, uid)` to `arodonata_shared_objects` (`INV-CACHE-005`: mutually exclusive with `arodonata_objects`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Domain-scoped composite key `"{mgmt_name}:{domain_name}:{uid}"` |
+| `mgmt_name`, `domain_name`, `type` | `str` | `INDEX (mgmt_name, domain_name, type)` | Domain visibility scope and authoritative per-domain object type |
+| `uid` | `str` | `INDEX (mgmt_name, uid)` | Object UUID joining to `arodonata_shared_objects` |
+| `original_domain` | `str \| None` | `INDEX` | Originating domain name projected onto hydrated `CPObject.original_domain` |
+| `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |
+
+#### 21. `arodonata_shared_services` (`SharedServiceRecord`)
+
+Stores one canonical payload row per `(mgmt_name, uid)` for `global domain` and `data domain` (`"Check Point Data"`, `"IPS Data"`) services (`ADR-013`, `REQ-CACHE-037`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Canonical key `"{mgmt_name}:{uid}"` |
+| `uid` | `str` | `UNIQUE (mgmt_name, uid)` | Service UUID |
+| `name`, `type` | `str` | `INDEX (mgmt_name, type, name)` | Service name and class (`service-tcp`, `service-udp`, `service-group`, ...) |
+| `mgmt_name` | `str` | `INDEX` | Management server identifier |
+| `original_domain` | `str \| None` | `INDEX` | Originating domain name |
+| `source_authority` | `str` | `INDEX` | `"global_authoritative"` or `"cma_inferred"` |
+| Scalar / JSON payload | various | matching `arodonata_services` | `port`, `protocol`, `icmp_type`, `icmp_code`, `members`, `session_timeout`, `match_for_any`, `tags`, `raw_data`, `updated_at` |
+
+#### 22. `arodonata_service_refs` (`ServiceRefRecord`)
+
+Lightweight per-domain visibility and type linkage joining `(mgmt_name, domain_name, uid)` to `arodonata_shared_services` (`INV-CACHE-005`: mutually exclusive with `arodonata_services`).
+
+| Column | Type | Key / Index | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | `PK` | Domain-scoped composite key `"{mgmt_name}:{domain_name}:{uid}"` |
+| `mgmt_name`, `domain_name`, `type` | `str` | `INDEX (mgmt_name, domain_name, type)` | Domain visibility scope and authoritative per-domain service type |
+| `uid` | `str` | `INDEX (mgmt_name, uid)` | Service UUID joining to `arodonata_shared_services` |
+| `original_domain` | `str \| None` | `INDEX` | Originating domain name projected onto hydrated `CPService.original_domain` |
 | `updated_at` | `datetime` | `NOT NULL` | Naive UTC update timestamp |

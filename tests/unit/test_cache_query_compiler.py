@@ -47,19 +47,30 @@ def test_postgresql_compilation_uses_parameterized_jsonb_and_no_interpolation() 
     # No user value string interpolation in SQL text.
     assert sentinel not in sql_text
     assert "DROP TABLE" not in sql_text
+    assert "UNION ALL" in sql_text
+    assert "NOT (EXISTS" in sql_text
+    assert "JOIN arodonata_shared_objects" in sql_text
     assert "CAST(arodonata_objects.raw_data AS JSONB)" in sql_text
+    assert "CAST(arodonata_shared_objects.raw_data AS JSONB)" in sql_text
     assert "jsonb_extract_path(" in sql_text
     assert "jsonb_typeof(" in sql_text
     assert "jsonb_extract_path_text(" in sql_text
     assert "ESCAPE '\\'" in sql_text or "ESCAPE" in sql_text
     assert "LIMIT" in sql_text
     assert "OFFSET" in sql_text
-    assert "ORDER BY arodonata_objects.name DESC, arodonata_objects.uid ASC" in sql_text
+    assert "ORDER BY arodonata_objects_union.name DESC, arodonata_objects_union.uid ASC" in sql_text
 
     # Sentinel value and JSON-encoded scalars live strictly in bind parameters.
     assert any(isinstance(v, str) and sentinel in v for v in params.values())
     assert "true" in params.values()
     assert "1" in params.values()
+
+    # Global-only scope omits the local branch entirely and compiles a single shared+ref branch.
+    q_global = ObjectQuery(mgmt_name="mds1", domain_name="Global", types=["host"], limit=5)
+    global_sql = str(compile_object_query(q_global, dialect_name="postgresql").stmt.compile(dialect=pg_dialect))
+    assert "UNION ALL" not in global_sql
+    assert "FROM arodonata_object_refs" in global_sql
+    assert "arodonata_objects " not in global_sql
 
 
 @pytest.mark.spec("SCN-CACHE-033-4")
@@ -76,8 +87,11 @@ def test_postgresql_service_query_compiles_port_protocol_and_array_post_filter()
     compiled = compile_service_query(q, dialect_name="postgresql")
     assert compiled.needs_post_filter
     sql_text = str(compiled.stmt.compile(dialect=pg_dialect))
+    assert "UNION ALL" in sql_text
     assert "arodonata_services.port =" in sql_text
+    assert "arodonata_shared_services.port =" in sql_text
     assert "lower(arodonata_services.protocol) =" in sql_text
+    assert "lower(arodonata_shared_services.protocol) =" in sql_text
     assert "jsonb_typeof(" in sql_text
     # LIMIT / OFFSET must be omitted when post-filter is active.
     assert "LIMIT" not in sql_text
@@ -148,6 +162,8 @@ def test_case_insensitive_in_compilation_for_postgresql_and_sqlite_udf() -> None
     assert not c_uni_pg.needs_post_filter
     assert not c_uni_sq.needs_post_filter
     assert "lower(arodonata_services.name) IN" in str(c_uni_pg.stmt.compile(dialect=pg_dialect))
+    assert "lower(arodonata_shared_services.name) IN" in str(c_uni_pg.stmt.compile(dialect=pg_dialect))
     sq_uni_sql = str(c_uni_sq.stmt.compile(dialect=sq_dialect))
     assert "arodonata_lower(arodonata_services.name) IN" in sq_uni_sql
-    assert "arodonata_lower(arodonata_services.uid) IN" in sq_uni_sql
+    assert "arodonata_lower(arodonata_shared_services.name) IN" in sq_uni_sql
+    assert "arodonata_lower(arodonata_service_refs.uid) IN" in sq_uni_sql

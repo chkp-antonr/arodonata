@@ -7,13 +7,17 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import unquote
 
-from sqlalchemy import Connection, DateTime, MetaData, Table, event, inspect, select, text
+from arlogi import get_logger
+from sqlalchemy import Connection, DateTime, MetaData, Table, and_, delete, event, inspect, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DatabaseError, IntegrityError
 from sqlalchemy.ext.asyncio import (
@@ -28,8 +32,15 @@ from sqlmodel import SQLModel
 from arodonata.adapters.storage import tables as _tables  # noqa: F401
 from arodonata.adapters.storage.tables import (
     ARODONATA_TABLE_NAMES,
+    CPObjectRecord,
+    CPServiceRecord,
+    ObjectRefRecord,
     SchemaVersionRecord,
+    ServiceRefRecord,
+    SharedObjectRecord,
+    SharedServiceRecord,
     TopologyNetworkExclusionRecord,
+    _ensure_utc,
 )
 from arodonata.core.errors import CacheError
 from arodonata.core.models.common import utc_now
@@ -37,13 +48,80 @@ from arodonata.core.models.topology import build_default_topology_network_exclus
 from arodonata.core.primitives import ip_int_to_hex
 from arodonata.core.telemetry import span_attrs, traced
 
+logger = get_logger(__name__)
+
 DEFAULT_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
 PG_ADVISORY_MIGRATION_LOCK_KEY = 7281940251839201
+_LEGACY_MIGRATION_BATCH_SIZE = 5000
+_SQL_BIND_CHUNK_SIZE = 500
 
 LEGACY_V1_TABLE_FINGERPRINTS: dict[str, frozenset[str]] = {
     "domains": frozenset({"mdm_dmn"}),
     "sid_cache": frozenset({"mgmt_dmn_key"}),
 }
+
+
+def chunked_sequence[T](items: Sequence[T], size: int = _SQL_BIND_CHUNK_SIZE) -> Iterator[Sequence[T]]:
+    """Yield contiguous slices of `items` bounded by `size` to stay below SQLite's bind-parameter ceiling."""
+    step = max(1, int(size))
+    for start in range(0, len(items), step):
+        yield items[start : start + step]
+
+
+def build_dialect_upsert_stmt(
+    table: Table,
+    batch: Sequence[dict[str, Any]],
+    *,
+    dialect_name: str,
+    where_factory: Callable[[Any], Any] | None = None,
+) -> Any:
+    """Build a SQLite or PostgreSQL `INSERT ... ON CONFLICT (pk) DO UPDATE` statement with optional `WHERE`."""
+    insert_fn = pg_insert if dialect_name == "postgresql" else sqlite_insert
+    pk_cols = [c.name for c in table.primary_key.columns]
+    non_pk_cols = [c.name for c in table.columns if c.name not in pk_cols]
+    stmt: Any = insert_fn(table).values(list(batch))
+    update_map = {col_name: getattr(stmt.excluded, col_name) for col_name in non_pk_cols}
+    where_clause = where_factory(stmt.excluded) if where_factory is not None else None
+    return stmt.on_conflict_do_update(
+        index_elements=pk_cols,
+        set_=update_map,
+        where=where_clause,
+    )
+
+
+def _legacy_row_to_shared_and_ref(
+    row: Mapping[str, Any],
+    *,
+    shared_col_names: frozenset[str],
+    source_authority: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Project a legacy `arodonata_objects` or `arodonata_services` row into canonical shared + ref dicts."""
+    mgmt_name = str(row["mgmt_name"])
+    domain_name = str(row["domain_name"])
+    uid = str(row["uid"])
+    updated_at = _ensure_utc(row.get("updated_at")) or utc_now()
+
+    shared_row: dict[str, Any] = {}
+    for col_name in shared_col_names:
+        if col_name == "id":
+            shared_row["id"] = f"{mgmt_name}:{uid}"
+        elif col_name == "source_authority":
+            shared_row["source_authority"] = source_authority
+        elif col_name == "updated_at":
+            shared_row["updated_at"] = updated_at
+        else:
+            shared_row[col_name] = row.get(col_name)
+
+    ref_row = {
+        "id": str(row["id"]),
+        "mgmt_name": mgmt_name,
+        "domain_name": domain_name,
+        "uid": uid,
+        "type": str(row["type"]),
+        "original_domain": row.get("original_domain"),
+        "updated_at": updated_at,
+    }
+    return shared_row, ref_row
 
 
 def _resolve_sqlite_file_path(raw_db_path: str | None) -> Path | None:
@@ -627,6 +705,140 @@ class DatabaseManager:
                     except DatabaseError as exc:
                         if not _is_benign_concurrent_ddl_error(exc):
                             raise
+
+        self._migrate_legacy_shared_caches_sync(sync_conn)
+
+    def _migrate_legacy_shared_caches_sync(self, sync_conn: Connection) -> None:
+        """Migrate legacy duplicated `Global`/`data domain` rows into additive shared/ref tables in-place."""
+        table_map = self._metadata.tables
+        if {
+            CPObjectRecord.__tablename__,
+            SharedObjectRecord.__tablename__,
+            ObjectRefRecord.__tablename__,
+        } <= table_map.keys():
+            self._migrate_legacy_shared_table_sync(
+                sync_conn,
+                local_table=table_map[CPObjectRecord.__tablename__],
+                shared_table=table_map[SharedObjectRecord.__tablename__],
+                ref_table=table_map[ObjectRefRecord.__tablename__],
+            )
+        if {
+            CPServiceRecord.__tablename__,
+            SharedServiceRecord.__tablename__,
+            ServiceRefRecord.__tablename__,
+        } <= table_map.keys():
+            self._migrate_legacy_shared_table_sync(
+                sync_conn,
+                local_table=table_map[CPServiceRecord.__tablename__],
+                shared_table=table_map[SharedServiceRecord.__tablename__],
+                ref_table=table_map[ServiceRefRecord.__tablename__],
+            )
+
+    @staticmethod
+    def _migrate_legacy_shared_table_sync(
+        sync_conn: Connection,
+        *,
+        local_table: Table,
+        shared_table: Table,
+        ref_table: Table,
+    ) -> None:
+        """Execute O(N) two-pass keyset (`id > :last_id LIMIT 5000`) migration without resetting sync state."""
+        if sync_conn.execute(select(local_table.c.id).limit(1)).first() is None:
+            return
+
+        from arodonata.adapters.storage.cache.mappers import is_shared_row_dict
+
+        dialect_name = sync_conn.dialect.name
+        shared_col_names = frozenset(col.name for col in shared_table.columns)
+
+        def _migrate_pass(*, global_pass: bool) -> int:
+            last_id: str | None = None
+            migrated_count = 0
+            source_authority = "global_authoritative" if global_pass else "cma_inferred"
+
+            while True:
+                stmt = select(local_table).where(
+                    local_table.c.domain_name == "Global" if global_pass else local_table.c.domain_name != "Global"
+                )
+                if last_id is not None:
+                    stmt = stmt.where(local_table.c.id > last_id)
+                stmt = stmt.order_by(local_table.c.id.asc()).limit(_LEGACY_MIGRATION_BATCH_SIZE)
+                batch_rows = sync_conn.execute(stmt).mappings().all()
+                if not batch_rows:
+                    break
+                last_id = str(batch_rows[-1]["id"])
+
+                candidates = (
+                    batch_rows
+                    if global_pass
+                    else [row for row in batch_rows if is_shared_row_dict(cast(Mapping[str, Any], row))]
+                )
+                if not candidates:
+                    continue
+
+                shared_winners: dict[str, tuple[tuple[datetime, str], dict[str, Any]]] = {}
+                ref_rows: list[dict[str, Any]] = []
+                migrated_ids: list[str] = []
+
+                for row in candidates:
+                    shared_row, ref_row = _legacy_row_to_shared_and_ref(
+                        cast(Mapping[str, Any], row),
+                        shared_col_names=shared_col_names,
+                        source_authority=source_authority,
+                    )
+                    sort_key = (_ensure_utc(row.get("updated_at")) or datetime.min, str(row["id"]))
+                    shared_pk = str(shared_row["id"])
+                    prev = shared_winners.get(shared_pk)
+                    if prev is None or sort_key >= prev[0]:
+                        shared_winners[shared_pk] = (sort_key, shared_row)
+                    ref_rows.append(ref_row)
+                    migrated_ids.append(str(row["id"]))
+
+                ordered_shared = [
+                    pair[1] for pair in sorted(shared_winners.values(), key=lambda entry: str(entry[1]["id"]))
+                ]
+                ordered_refs = sorted(ref_rows, key=lambda r: str(r["id"]))
+
+                where_factory = (
+                    None
+                    if global_pass
+                    else lambda excluded: and_(
+                        shared_table.c.source_authority != "global_authoritative",
+                        shared_table.c.updated_at <= excluded.updated_at,
+                    )
+                )
+
+                for chunk in chunked_sequence(ordered_shared, _SQL_BIND_CHUNK_SIZE):
+                    sync_conn.execute(
+                        build_dialect_upsert_stmt(
+                            shared_table,
+                            chunk,
+                            dialect_name=dialect_name,
+                            where_factory=where_factory,
+                        )
+                    )
+                for chunk in chunked_sequence(ordered_refs, _SQL_BIND_CHUNK_SIZE):
+                    sync_conn.execute(
+                        build_dialect_upsert_stmt(
+                            ref_table,
+                            chunk,
+                            dialect_name=dialect_name,
+                        )
+                    )
+                for id_chunk in chunked_sequence(migrated_ids, _SQL_BIND_CHUNK_SIZE):
+                    sync_conn.execute(delete(local_table).where(local_table.c.id.in_(list(id_chunk))))
+
+                migrated_count += len(migrated_ids)
+
+            return migrated_count
+
+        global_migrated = _migrate_pass(global_pass=True)
+        cma_migrated = _migrate_pass(global_pass=False)
+        if global_migrated or cma_migrated:
+            logger.info(
+                f"legacy_shared_cache_migrated table={local_table.name} "
+                f"global_rows={global_migrated} cma_shared_rows={cma_migrated}"
+            )
 
     @staticmethod
     def _seed_default_network_exclusions_sync(sync_conn: Connection, table: Table) -> None:
