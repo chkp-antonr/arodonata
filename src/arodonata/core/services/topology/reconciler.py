@@ -596,11 +596,14 @@ async def reconcile_gateway_topology(
             continue
 
         if route_entries:
+            collected_afs = {r.ip_version for r in route_entries}
+            af_static_entries = [e for e in static_entries if e.ip_version in collected_afs]
+            af_static_internal = [e for e in static_internal if e.ip_version in collected_afs]
             norm_ifs_by_name: dict[str, _NormalizedInterface] = {
                 norm.interface_name: norm for norm in _normalize_gateway_interfaces(gw_asset)
             }
             static_by_if: dict[str, list[GatewayTopologyEntry]] = defaultdict(list)
-            for se in static_internal:
+            for se in af_static_internal:
                 static_by_if[se.interface_name].append(se)
 
             route_by_if: dict[str, list[GatewayTopologyEntry]] = defaultdict(list)
@@ -610,7 +613,7 @@ async def reconcile_gateway_topology(
             discrepancies.extend(
                 _reconcile_default_route(
                     gw_asset,
-                    static_entries=static_entries,
+                    static_entries=af_static_entries,
                     route_entries=route_entries,
                     ann_by_if_cidr=ann_by_if_cidr,
                     ann_by_if_wildcard=ann_by_if_wildcard,
@@ -621,7 +624,7 @@ async def reconcile_gateway_topology(
             )
             static_discs, mismatched_routed_if_cidrs = _reconcile_static_against_routes(
                 gw_asset,
-                static_internal=static_internal,
+                static_internal=af_static_internal,
                 route_internal=route_internal,
                 route_by_if=route_by_if,
                 ann_by_if_cidr=ann_by_if_cidr,

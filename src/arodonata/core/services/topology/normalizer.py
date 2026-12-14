@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 from datetime import datetime
 from typing import Any
 
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.topology import AntiSpoofingMode
-from arodonata.core.primitives import mask_to_prefix_len
+from arodonata.core.primitives import mask_to_prefix_len, strip_ipv6_scope
 from arodonata.core.services._asset_linking import VSX_CHILD_TYPES, _extract_interfaces_from_generic
 from arodonata.core.services.topology._shared import _NormalizedInterface
 
@@ -99,9 +100,9 @@ def _merge_topology_dict(
     behind_mode: str,
     specific_ref: str | None,
     specific_uid: str | None,
-    specific_inline_cidr: str | None,
-    extract_inline_cidr: Any,
-) -> tuple[bool, bool, str, str | None, str | None, str | None]:
+    specific_inline_cidrs: tuple[str, ...],
+    extract_inline_cidrs: Any,
+) -> tuple[bool, bool, str, str | None, str | None, tuple[str, ...]]:
     """Merge Check Point `topology` / `topology-settings` dictionary fields with uniform precedence."""
     if bool(topo_dict.get("leads-to-internet") or topo_dict.get("leads_to_internet")):
         is_external = True
@@ -124,7 +125,9 @@ def _merge_topology_dict(
     if isinstance(spec_val, dict):
         specific_uid = specific_uid or (str(spec_val.get("uid") or "") or None)
         specific_ref = specific_ref or (str(spec_val.get("name") or spec_val.get("uid") or "") or None)
-        specific_inline_cidr = specific_inline_cidr or extract_inline_cidr(spec_val)
+        found_cidrs = extract_inline_cidrs(spec_val)
+        if found_cidrs:
+            specific_inline_cidrs = tuple(dict.fromkeys([*specific_inline_cidrs, *found_cidrs]))
     elif isinstance(spec_val, str) and spec_val.strip() and not specific_ref:
         specific_ref = spec_val.strip()
     spec_uid_val = (
@@ -135,7 +138,7 @@ def _merge_topology_dict(
     )
     if isinstance(spec_uid_val, str) and spec_uid_val.strip() and not specific_uid:
         specific_uid = spec_uid_val.strip()
-    return is_external, leads_to_dmz, behind_mode, specific_ref, specific_uid, specific_inline_cidr
+    return is_external, leads_to_dmz, behind_mode, specific_ref, specific_uid, specific_inline_cidrs
 
 
 def _normalize_interface(raw_if: dict[str, Any], *, is_vs_asset: bool = False) -> _NormalizedInterface | None:
@@ -182,34 +185,48 @@ def _normalize_interface(raw_if: dict[str, Any], *, is_vs_asset: bool = False) -
         )
     )
 
-    ipv6_raw = raw_if.get("ipv6-address") or raw_if.get("ipv6_address") or raw_if.get("ipaddr6")
-    ipv6_address: str | None = None
-    if ipv6_raw and str(ipv6_raw).strip():
-        candidate_ip6 = str(ipv6_raw).strip()
-        try:
-            ipv6_address = ipaddress.IPv6Address(candidate_ip6).compressed
-        except ValueError:
-            ipv6_address = None
-
     ipv6_mask_len = mask_to_prefix_len(
         _first_present(
             raw_if.get("ipv6-mask-length"),
             raw_if.get("ipv6_mask_length"),
             raw_if.get("mask-length6"),
             raw_if.get("mask_length6"),
+            raw_if.get("prefix-length6"),
+            raw_if.get("prefix_length6"),
+            raw_if.get("ipv6-prefix-length"),
+            raw_if.get("ipv6_prefix_length"),
         ),
         max_prefix_len=128,
     )
+
+    ipv6_raw = raw_if.get("ipv6-address") or raw_if.get("ipv6_address") or raw_if.get("ipaddr6")
+    ipv6_address: str | None = None
+    if ipv6_raw and str(ipv6_raw).strip():
+        candidate_ip6 = strip_ipv6_scope(str(ipv6_raw))
+        if "/" in candidate_ip6:
+            try:
+                iface6 = ipaddress.IPv6Interface(candidate_ip6)
+                ipv6_address = iface6.ip.compressed
+                if ipv6_mask_len is None:
+                    ipv6_mask_len = iface6.network.prefixlen
+            except ValueError:
+                ipv6_address = None
+        else:
+            try:
+                ipv6_address = ipaddress.IPv6Address(candidate_ip6).compressed
+            except ValueError:
+                ipv6_address = None
 
     is_external = False
     leads_to_dmz = False
     behind_mode = ""
     specific_ref: str | None = None
     specific_uid: str | None = None
-    specific_inline_cidr: str | None = None
+    specific_inline_cidrs: tuple[str, ...] = ()
     has_explicit_topology = False
 
-    def _extract_inline_cidr(spec_dict: dict[str, Any]) -> str | None:
+    def _extract_inline_cidrs(spec_dict: dict[str, Any]) -> tuple[str, ...]:
+        cidrs: list[str] = []
         sub4 = spec_dict.get("subnet4") or spec_dict.get("subnet")
         if sub4 and str(sub4).strip():
             plen = mask_to_prefix_len(
@@ -217,39 +234,50 @@ def _normalize_interface(raw_if: dict[str, Any], *, is_vs_asset: bool = False) -
                     spec_dict.get("mask-length4"),
                     spec_dict.get("mask_length4"),
                     spec_dict.get("mask-length"),
+                    spec_dict.get("mask_length"),
                     spec_dict.get("subnet-mask"),
+                    spec_dict.get("subnet_mask"),
                     spec_dict.get("netmask"),
                 )
             )
             if plen is not None:
-                try:
-                    return str(ipaddress.IPv4Network(f"{str(sub4).strip()}/{plen}", strict=False))
-                except ValueError:
-                    pass
-        ip4 = spec_dict.get("ipv4-address") or spec_dict.get("ipv4_address") or spec_dict.get("ipaddr")
-        if ip4 and str(ip4).strip():
-            try:
-                return f"{ipaddress.IPv4Address(str(ip4).strip())}/32"
-            except ValueError:
-                pass
+                with contextlib.suppress(ValueError):
+                    cidrs.append(str(ipaddress.IPv4Network(f"{str(sub4).strip()}/{plen}", strict=False)))
+        else:
+            ip4 = spec_dict.get("ipv4-address") or spec_dict.get("ipv4_address") or spec_dict.get("ipaddr")
+            if ip4 and str(ip4).strip():
+                with contextlib.suppress(ValueError):
+                    cidrs.append(f"{ipaddress.IPv4Address(str(ip4).strip())}/32")
+
         sub6 = spec_dict.get("subnet6")
         if sub6 and str(sub6).strip():
+            sub6_clean = strip_ipv6_scope(str(sub6))
             plen6 = mask_to_prefix_len(
-                _first_present(spec_dict.get("mask-length6"), spec_dict.get("mask_length6")),
+                _first_present(
+                    spec_dict.get("mask-length6"),
+                    spec_dict.get("mask_length6"),
+                    spec_dict.get("prefix-length6"),
+                    spec_dict.get("prefix_length6"),
+                    spec_dict.get("ipv6-prefix-length"),
+                    spec_dict.get("ipv6_prefix_length"),
+                ),
                 max_prefix_len=128,
             )
             if plen6 is not None:
+                with contextlib.suppress(ValueError):
+                    cidrs.append(str(ipaddress.IPv6Network(f"{sub6_clean}/{plen6}", strict=False)))
+        else:
+            ip6 = spec_dict.get("ipv6-address") or spec_dict.get("ipv6_address")
+            if ip6 and str(ip6).strip():
+                ip6_clean = strip_ipv6_scope(str(ip6))
                 try:
-                    return str(ipaddress.IPv6Network(f"{str(sub6).strip()}/{plen6}", strict=False))
+                    if "/" in ip6_clean:
+                        cidrs.append(str(ipaddress.IPv6Network(ip6_clean, strict=False)))
+                    else:
+                        cidrs.append(f"{ipaddress.IPv6Address(ip6_clean).compressed}/128")
                 except ValueError:
                     pass
-        ip6 = spec_dict.get("ipv6-address") or spec_dict.get("ipv6_address")
-        if ip6 and str(ip6).strip():
-            try:
-                return f"{ipaddress.IPv6Address(str(ip6).strip()).compressed}/128"
-            except ValueError:
-                pass
-        return None
+        return tuple(dict.fromkeys(cidrs))
 
     topo_field = raw_if.get("topology")
     topo_settings = (
@@ -262,15 +290,17 @@ def _normalize_interface(raw_if: dict[str, Any], *, is_vs_asset: bool = False) -
 
     if isinstance(topo_field, dict):
         has_explicit_topology = True
-        is_external, leads_to_dmz, behind_mode, specific_ref, specific_uid, specific_inline_cidr = _merge_topology_dict(
-            topo_field,
-            is_external=is_external,
-            leads_to_dmz=leads_to_dmz,
-            behind_mode=behind_mode,
-            specific_ref=specific_ref,
-            specific_uid=specific_uid,
-            specific_inline_cidr=specific_inline_cidr,
-            extract_inline_cidr=_extract_inline_cidr,
+        is_external, leads_to_dmz, behind_mode, specific_ref, specific_uid, specific_inline_cidrs = (
+            _merge_topology_dict(
+                topo_field,
+                is_external=is_external,
+                leads_to_dmz=leads_to_dmz,
+                behind_mode=behind_mode,
+                specific_ref=specific_ref,
+                specific_uid=specific_uid,
+                specific_inline_cidrs=specific_inline_cidrs,
+                extract_inline_cidrs=_extract_inline_cidrs,
+            )
         )
     elif isinstance(topo_field, str) and topo_field.strip():
         has_explicit_topology = True
@@ -288,15 +318,17 @@ def _normalize_interface(raw_if: dict[str, Any], *, is_vs_asset: bool = False) -
 
     if isinstance(topo_settings, dict):
         has_explicit_topology = True
-        is_external, leads_to_dmz, behind_mode, specific_ref, specific_uid, specific_inline_cidr = _merge_topology_dict(
-            topo_settings,
-            is_external=is_external,
-            leads_to_dmz=leads_to_dmz,
-            behind_mode=behind_mode,
-            specific_ref=specific_ref,
-            specific_uid=specific_uid,
-            specific_inline_cidr=specific_inline_cidr,
-            extract_inline_cidr=_extract_inline_cidr,
+        is_external, leads_to_dmz, behind_mode, specific_ref, specific_uid, specific_inline_cidrs = (
+            _merge_topology_dict(
+                topo_settings,
+                is_external=is_external,
+                leads_to_dmz=leads_to_dmz,
+                behind_mode=behind_mode,
+                specific_ref=specific_ref,
+                specific_uid=specific_uid,
+                specific_inline_cidrs=specific_inline_cidrs,
+                extract_inline_cidrs=_extract_inline_cidrs,
+            )
         )
 
     # For CPMI / VSX Virtual System interfaces that provide ipaddr + netmask without an explicit
@@ -327,11 +359,12 @@ def _normalize_interface(raw_if: dict[str, Any], *, is_vs_asset: bool = False) -
         behind_mode=behind_mode,
         specific_network_ref=specific_ref,
         specific_network_uid=specific_uid,
-        specific_inline_cidr=specific_inline_cidr,
+        specific_inline_cidr=specific_inline_cidrs[0] if specific_inline_cidrs else None,
         has_explicit_topology=has_explicit_topology,
         anti_spoofing_mode=anti_spoof,
         ipv6_address=ipv6_address,
         ipv6_mask_length=ipv6_mask_len,
+        specific_inline_cidrs=specific_inline_cidrs,
     )
 
 
@@ -503,6 +536,10 @@ def _parse_route_destination(
             dest_raw.get("mask-length6"),
             dest_raw.get("mask_length6"),
             dest_raw.get("prefix-length"),
+            dest_raw.get("prefix-length6"),
+            dest_raw.get("prefix_length6"),
+            dest_raw.get("ipv6-prefix-length"),
+            dest_raw.get("ipv6_prefix_length"),
         )
         dest_raw = (
             dest_raw.get("ipaddr")
@@ -516,7 +553,7 @@ def _parse_route_destination(
             or ""
         )
 
-    dest_str = str(dest_raw).strip()
+    dest_str = strip_ipv6_scope(str(dest_raw).strip())
     if not dest_str:
         if route.get("type") == "default" or route.get("default") is True:
             return ipaddress.IPv6Network("::/0") if _is_ipv6_route_hint(route) else ipaddress.IPv4Network("0.0.0.0/0")
@@ -544,6 +581,10 @@ def _parse_route_destination(
         route.get("mask_length"),
         route.get("mask-length6") if is_v6 else route.get("mask-length4"),
         route.get("mask_length6") if is_v6 else route.get("mask_length4"),
+        route.get("prefix-length6") if is_v6 else None,
+        route.get("prefix_length6") if is_v6 else None,
+        route.get("ipv6-prefix-length") if is_v6 else None,
+        route.get("ipv6_prefix_length") if is_v6 else None,
         route.get("prefix-length"),
     )
     if mask_val is None and dest_str == "0.0.0.0":
@@ -615,7 +656,7 @@ def _parse_route_nexthop_and_interface(
     nh_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
     if nh_str:
         try:
-            nh_ip = ipaddress.ip_address(nh_str)
+            nh_ip = ipaddress.ip_address(strip_ipv6_scope(nh_str))
         except ValueError:
             nh_ip = None
 

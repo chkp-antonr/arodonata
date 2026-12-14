@@ -306,13 +306,15 @@ async def _persist_gateway_routes(
     node_errors: list[str],
 ) -> tuple[GatewayRouteCollectionStatus, int]:
     """Normalize routes for one gateway, persist them in cache, and build its status summary."""
-    if_meta: dict[str, tuple[str | None, int | None, bool, str, bool]] = {
+    if_meta: dict[str, tuple[str | None, int | None, bool, str, bool, str | None, int | None]] = {
         norm.interface_name: (
             norm.ipv4_address,
             norm.mask_length,
             norm.leads_to_dmz,
             norm.anti_spoofing_mode,
             norm.is_external,
+            norm.ipv6_address,
+            norm.ipv6_mask_length,
         )
         for norm in _normalize_gateway_interfaces(gw_asset)
     }

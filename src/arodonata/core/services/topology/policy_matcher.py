@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from datetime import datetime
@@ -390,10 +391,25 @@ async def find_affected_gateways(
     include_standby: bool = True,
     include_policy_inferred: bool = True,
     min_internal_prefix_len: int | None = None,
+    min_internal_ipv6_prefix_len: int | None = None,
     cache_mode: CacheMode = "smart",
     cache_ttl: float | None = None,
 ) -> list[AffectedGatewayCandidate]:
     """Locate all policy-enforcing gateways where `sources` and `destinations` resolve to distinct interfaces (`src_interface != dst_interface`), or via explicit installed policy rules when `include_policy_inferred=True`."""
+    if (
+        isinstance(min_confidence, bool)
+        or not isinstance(min_confidence, (int, float))
+        or not math.isfinite(min_confidence)
+        or not (0.0 <= float(min_confidence) <= 1.0)
+    ):
+        raise ValidationError(f"min_confidence must be a finite float between 0.0 and 1.0, got {min_confidence!r}.")
+    if cache_ttl is not None and (
+        isinstance(cache_ttl, bool)
+        or not isinstance(cache_ttl, (int, float))
+        or not math.isfinite(cache_ttl)
+        or float(cache_ttl) < 0.0
+    ):
+        raise ValidationError(f"cache_ttl must be a non-negative finite float/int (or None), got {cache_ttl!r}.")
     if min_internal_prefix_len is not None and (
         isinstance(min_internal_prefix_len, bool)
         or not isinstance(min_internal_prefix_len, int)
@@ -401,6 +417,15 @@ async def find_affected_gateways(
     ):
         raise ValidationError(
             f"min_internal_prefix_len must be an integer between 0 and 32 (or None), got {min_internal_prefix_len!r}."
+        )
+    if min_internal_ipv6_prefix_len is not None and (
+        isinstance(min_internal_ipv6_prefix_len, bool)
+        or not isinstance(min_internal_ipv6_prefix_len, int)
+        or not (0 <= min_internal_ipv6_prefix_len <= 128)
+    ):
+        raise ValidationError(
+            "min_internal_ipv6_prefix_len must be an integer between 0 and 128 (or None), "
+            f"got {min_internal_ipv6_prefix_len!r}."
         )
     src_list = normalize_str_sequence(sources)
     dst_list = normalize_str_sequence(destinations)
@@ -481,6 +506,15 @@ async def find_affected_gateways(
                 if str(entry.topology_zone).lower() != "internal"
                 or entry.ip_version != 4
                 or (entry.ip_last_int - entry.ip_first_int + 1) <= max_internal_span
+            ]
+        if min_internal_ipv6_prefix_len is not None:
+            max_internal_v6_span = 1 << (128 - min_internal_ipv6_prefix_len)
+            topo_entries = [
+                entry
+                for entry in topo_entries
+                if str(entry.topology_zone).lower() != "internal"
+                or entry.ip_version != 6
+                or (entry.ip_last_int - entry.ip_first_int + 1) <= max_internal_v6_span
             ]
 
     endpoint_object_terms = [

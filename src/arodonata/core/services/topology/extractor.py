@@ -21,7 +21,7 @@ from arodonata.core.models.topology import (
     TopologyZone,
 )
 from arodonata.core.ports import ApiPort, RulebaseRefreshPort
-from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT
+from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT, strip_ipv6_scope
 from arodonata.core.services._asset_linking import (
     VSX_CHILD_TYPES,
     _extract_interfaces_from_generic,
@@ -54,6 +54,28 @@ from arodonata.core.services.topology.policy_rules import (
     _load_domain_package_snapshot,
     _resolve_gateway_policy_metadata,
 )
+
+_IPV6_LINK_LOCAL_LO = int(ipaddress.IPv6Network("fe80::/10").network_address)
+_IPV6_LINK_LOCAL_HI = int(ipaddress.IPv6Network("fe80::/10").broadcast_address)
+_IPV6_MULTICAST_LO = int(ipaddress.IPv6Network("ff00::/8").network_address)
+_IPV6_MULTICAST_HI = int(ipaddress.IPv6Network("ff00::/8").broadcast_address)
+
+
+def _is_unroutable_ipv6_span(lo: int, hi: int, prefix_len: int) -> bool:
+    """Return `True` for `fe80::/10`, `ff00::/8`, `::1/128`, or host-unspecified `::/128` (preserving `::/0`)."""
+    if prefix_len == 0 and lo == 0 and hi == MAX_IPV6_INT:
+        return False
+    if lo == 1 and hi == 1:
+        return True
+    if lo == 0 and hi == 0:
+        return True
+    if lo >= _IPV6_LINK_LOCAL_LO and hi <= _IPV6_LINK_LOCAL_HI:
+        return True
+    return lo >= _IPV6_MULTICAST_LO and hi <= _IPV6_MULTICAST_HI
+
+
+def _is_unroutable_ipv6_net(net: ipaddress.IPv6Network) -> bool:
+    return _is_unroutable_ipv6_span(int(net.network_address), int(net.broadcast_address), net.prefixlen)
 
 
 def _does_sync_state_match_head(
@@ -354,6 +376,8 @@ def _extract_vs_static_route_entries(
         routed_if_names.add(target_if_name)
         nh_ref = f"nexthop:{nh_ip}" if nh_ip is not None else "static-route"
         is_default = dest_net.prefixlen == 0 and int(dest_net.network_address) == 0
+        if isinstance(dest_net, ipaddress.IPv6Network) and not is_default and _is_unroutable_ipv6_net(dest_net):
+            continue
         if is_default:
             external_routed_if_names.add(target_if_name)
         ip_ver: Literal[4, 6] = 6 if dest_net.version == 6 else 4
@@ -472,21 +496,25 @@ def _extract_interface_and_vpn_entries(
                 obj_by_uid=obj_by_uid,
                 obj_by_name=obj_by_name,
             )
-            if not expanded and nif.specific_inline_cidr:
-                try:
-                    inline_net = ipaddress.ip_network(nif.specific_inline_cidr, strict=False)
-                    inline_ref = nif.specific_network_ref or nif.specific_network_uid or str(inline_net)
-                    expanded = [
-                        (
-                            str(inline_net),
-                            int(inline_net.network_address),
-                            int(inline_net.broadcast_address),
-                            inline_net.prefixlen,
-                            inline_ref,
+            inline_cidrs = nif.specific_inline_cidrs or (
+                (nif.specific_inline_cidr,) if nif.specific_inline_cidr else ()
+            )
+            if not expanded and inline_cidrs:
+                inline_ref = nif.specific_network_ref or nif.specific_network_uid
+                for inline_raw in inline_cidrs:
+                    try:
+                        inline_net = ipaddress.ip_network(strip_ipv6_scope(inline_raw), strict=False)
+                        expanded.append(
+                            (
+                                str(inline_net),
+                                int(inline_net.network_address),
+                                int(inline_net.broadcast_address),
+                                inline_net.prefixlen,
+                                inline_ref or str(inline_net),
+                            )
                         )
-                    ]
-                except ValueError:
-                    pass
+                    except ValueError:
+                        pass
             if not expanded:
                 spec_target = nif.specific_network_ref or nif.specific_network_uid
                 logger.warning(
@@ -501,6 +529,8 @@ def _extract_interface_and_vpn_entries(
                 )
             for cidr_str, lo_int, hi_int, plen, src_ref in expanded:
                 entry_ver: Literal[4, 6] = 6 if (":" in cidr_str or hi_int > MAX_IPV4_INT) else 4
+                if entry_ver == 6 and _is_unroutable_ipv6_span(lo_int, hi_int, plen):
+                    continue
                 gw_entries.append(
                     _make_topology_entry(
                         mgmt_name=mgmt_name,
@@ -558,31 +588,32 @@ def _extract_interface_and_vpn_entries(
                 )
             if connected_v6_by_if and nif.interface_name in connected_v6_by_if:
                 _, c_net6 = connected_v6_by_if[nif.interface_name]
-                gw_entries.append(
-                    _make_topology_entry(
-                        mgmt_name=mgmt_name,
-                        domain_name=domain_name,
-                        asset=asset,
-                        interface_name=nif.interface_name,
-                        ip_version=6,
-                        interface_ipv4=nif.ipv4_address,
-                        interface_mask_length=nif.mask_length,
-                        interface_ipv6=nif.ipv6_address,
-                        interface_ipv6_mask_length=nif.ipv6_mask_length,
-                        topology_zone="internal",
-                        leads_to_dmz=nif.leads_to_dmz,
-                        anti_spoofing_mode=nif.anti_spoofing_mode,
-                        source_type="interface_connected",
-                        source_ref="connected",
-                        cidr_or_range=str(c_net6),
-                        ip_first_int=int(c_net6.network_address),
-                        ip_last_int=int(c_net6.broadcast_address),
-                        prefix_len=c_net6.prefixlen,
-                        installed_pol=installed_pol,
-                        pkg_names=pkg_names,
-                        now=now,
+                if not _is_unroutable_ipv6_net(c_net6):
+                    gw_entries.append(
+                        _make_topology_entry(
+                            mgmt_name=mgmt_name,
+                            domain_name=domain_name,
+                            asset=asset,
+                            interface_name=nif.interface_name,
+                            ip_version=6,
+                            interface_ipv4=nif.ipv4_address,
+                            interface_mask_length=nif.mask_length,
+                            interface_ipv6=nif.ipv6_address,
+                            interface_ipv6_mask_length=nif.ipv6_mask_length,
+                            topology_zone="internal",
+                            leads_to_dmz=nif.leads_to_dmz,
+                            anti_spoofing_mode=nif.anti_spoofing_mode,
+                            source_type="interface_connected",
+                            source_ref="connected",
+                            cidr_or_range=str(c_net6),
+                            ip_first_int=int(c_net6.network_address),
+                            ip_last_int=int(c_net6.broadcast_address),
+                            prefix_len=c_net6.prefixlen,
+                            installed_pol=installed_pol,
+                            pkg_names=pkg_names,
+                            now=now,
+                        )
                     )
-                )
         elif nif.interface_name not in routed_if_names and nif.interface_name not in external_routed_if_names:
             behind_label = nif.behind_mode or "not defined"
             logger.warning(
@@ -612,6 +643,8 @@ def _extract_interface_and_vpn_entries(
             norm_if_by_name = {n.interface_name: n for n in norm_ifs}
             for cidr_str, lo_int, hi_int, plen, src_ref in vpn_expanded:
                 vpn_ver: Literal[4, 6] = 6 if (":" in cidr_str or hi_int > MAX_IPV4_INT) else 4
+                if vpn_ver == 6 and _is_unroutable_ipv6_span(lo_int, hi_int, plen):
+                    continue
                 covering_internal = [
                     e
                     for e in internal_gw_entries

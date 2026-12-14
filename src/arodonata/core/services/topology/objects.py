@@ -13,7 +13,7 @@ from arodonata.core.errors import ServerIdentityError
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.objects import CPObject
 from arodonata.core.ports import ApiPort, ObjectCachePort
-from arodonata.core.primitives import effective_range_prefix_len, is_uuid, mask_to_prefix_len
+from arodonata.core.primitives import effective_range_prefix_len, is_uuid, mask_to_prefix_len, strip_ipv6_scope
 from arodonata.core.services._asset_linking import _extract_interfaces_from_generic
 from arodonata.core.services.object_service import ObjectService
 from arodonata.core.services.topology._shared import TOPOLOGY_OBJECT_LOOKUP_CONCURRENCY
@@ -345,17 +345,44 @@ def _unpack_topology_raw_object(
                 )
                 has_net = bool(
                     (
-                        item.get("subnet4")
-                        and (item.get("mask-length4") is not None or item.get("subnet-mask") is not None)
+                        (item.get("subnet4") or item.get("subnet"))
+                        and any(
+                            item.get(k) is not None
+                            for k in (
+                                "mask-length4",
+                                "mask_length4",
+                                "subnet-mask",
+                                "subnet_mask",
+                                "mask-length",
+                                "mask_length",
+                                "netmask",
+                            )
+                        )
                     )
                     or (
                         item.get("subnet6")
-                        and (item.get("mask-length6") is not None or item.get("mask_length6") is not None)
+                        and any(
+                            item.get(k) is not None
+                            for k in (
+                                "mask-length6",
+                                "mask_length6",
+                                "prefix-length6",
+                                "prefix_length6",
+                                "ipv6-prefix-length",
+                                "ipv6_prefix_length",
+                            )
+                        )
                     )
                 )
                 has_range = bool(
-                    (item.get("ipv4-address-first") and item.get("ipv4-address-last"))
-                    or (item.get("ipv6-address-first") and item.get("ipv6-address-last"))
+                    (
+                        (item.get("ipv4-address-first") or item.get("ipv4_address_first"))
+                        and (item.get("ipv4-address-last") or item.get("ipv4_address_last"))
+                    )
+                    or (
+                        (item.get("ipv6-address-first") or item.get("ipv6_address_first"))
+                        and (item.get("ipv6-address-last") or item.get("ipv6_address_last"))
+                    )
                 )
                 has_inline_group = m_type in ("group", "group-with-exclusion") and (
                     isinstance(item.get("members"), list)
@@ -882,24 +909,39 @@ def _expand_cp_object(
                 pass
 
         if curr.ipv6_address:
+            raw_ip6 = strip_ipv6_scope(curr.ipv6_address)
             try:
-                ip6_obj = ipaddress.IPv6Address(curr.ipv6_address.strip())
-                ip6_int = int(ip6_obj)
-                _add_interval(f"{ip6_obj.compressed}/128", ip6_int, ip6_int, 128)
+                if "/" in raw_ip6:
+                    net6 = ipaddress.IPv6Network(raw_ip6, strict=False)
+                    _add_interval(str(net6), int(net6.network_address), int(net6.broadcast_address), net6.prefixlen)
+                else:
+                    ip6_obj = ipaddress.IPv6Address(raw_ip6)
+                    ip6_int = int(ip6_obj)
+                    _add_interval(f"{ip6_obj.compressed}/128", ip6_int, ip6_int, 128)
             except ValueError:
                 pass
         elif curr.subnet6:
-            plen6 = mask_to_prefix_len(curr.mask_length6, max_prefix_len=128)
+            plen6 = mask_to_prefix_len(
+                curr.mask_length6
+                if curr.mask_length6 is not None
+                else (
+                    curr.raw_data.get("prefix-length6")
+                    or curr.raw_data.get("prefix_length6")
+                    or curr.raw_data.get("ipv6-prefix-length")
+                    or curr.raw_data.get("ipv6_prefix_length")
+                ),
+                max_prefix_len=128,
+            )
             if plen6 is not None:
                 try:
-                    net6 = ipaddress.IPv6Network(f"{curr.subnet6.strip()}/{plen6}", strict=False)
+                    net6 = ipaddress.IPv6Network(f"{strip_ipv6_scope(curr.subnet6)}/{plen6}", strict=False)
                     _add_interval(str(net6), int(net6.network_address), int(net6.broadcast_address), net6.prefixlen)
                 except ValueError:
                     pass
         elif curr.ipv6_address_first and curr.ipv6_address_last:
             try:
-                ip6_1 = ipaddress.IPv6Address(curr.ipv6_address_first.strip())
-                ip6_2 = ipaddress.IPv6Address(curr.ipv6_address_last.strip())
+                ip6_1 = ipaddress.IPv6Address(strip_ipv6_scope(curr.ipv6_address_first))
+                ip6_2 = ipaddress.IPv6Address(strip_ipv6_scope(curr.ipv6_address_last))
                 lo6 = min(int(ip6_1), int(ip6_2))
                 hi6 = max(int(ip6_1), int(ip6_2))
                 _add_interval(

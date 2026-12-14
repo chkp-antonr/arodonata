@@ -26,7 +26,7 @@ from arodonata.core.models.topology import (
     TopologyAnnotation,
     TopologyNetworkExclusion,
 )
-from arodonata.core.primitives import ip_int_to_hex
+from arodonata.core.primitives import MAX_IPV4_INT, MAX_IPV6_INT, effective_range_prefix_len, ip_int_to_hex
 
 
 def _record_to_domain(rec: DomainRecord) -> DomainInfo:
@@ -401,9 +401,26 @@ def _asset_to_row(asset: Asset) -> dict[str, Any]:
 
 
 def _record_to_topology_entry(rec: GatewayTopologyRecord) -> GatewayTopologyEntry:
-    ip_ver = 6 if int(getattr(rec, "ip_version", 4) or 4) == 6 else 4
     first_int = int(rec.ip_first_hex, 16) if getattr(rec, "ip_first_hex", "") else int(rec.ip_first_int or 0)
     last_int = int(rec.ip_last_hex, 16) if getattr(rec, "ip_last_hex", "") else int(rec.ip_last_int or 0)
+    ip_ver = (
+        6
+        if (
+            int(getattr(rec, "ip_version", 4) or 4) == 6
+            or ":" in (rec.cidr_or_range or "")
+            or first_int > MAX_IPV4_INT
+            or last_int > MAX_IPV4_INT
+        )
+        else 4
+    )
+    plen = int(rec.prefix_len)
+    if (
+        ip_ver == 6
+        and plen == 32
+        and 0 <= first_int <= last_int <= MAX_IPV6_INT
+        and (last_int - first_int + 1) != (1 << 96)
+    ):
+        plen = effective_range_prefix_len(first_int, last_int, bits=128)
     return GatewayTopologyEntry(
         id=rec.id,
         mgmt_name=rec.mgmt_name,
@@ -427,7 +444,7 @@ def _record_to_topology_entry(rec: GatewayTopologyRecord) -> GatewayTopologyEntr
         cidr_or_range=rec.cidr_or_range,
         ip_first_int=first_int,
         ip_last_int=last_int,
-        prefix_len=int(rec.prefix_len),
+        prefix_len=plen,
         updated_at=_ensure_utc(rec.updated_at) or utc_now(),
     )
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Literal
 
 from arodonata.core.config import TopologyConfidenceWeights
 from arodonata.core.models.assets import Asset
@@ -15,6 +16,7 @@ from arodonata.core.models.topology import (
     TopologyZone,
     TrafficFlowMatch,
 )
+from arodonata.core.primitives import parse_ip_interval
 from arodonata.core.services.topology._shared import (
     _ExpandedPolicyRule,
     _InterfaceMatch,
@@ -23,6 +25,15 @@ from arodonata.core.services.topology._shared import (
 )
 from arodonata.core.services.topology.policy_rules import _match_endpoints_against_policy_rules
 from arodonata.core.services.topology.scoring import _locate_intervals_on_gateway
+
+
+def _match_interval_key(match: _InterfaceMatch, fallback_ver: Literal[4, 6]) -> tuple[int, int, int] | str:
+    if match.matched_ip_version is not None and match.matched_lo is not None and match.matched_hi is not None:
+        return (match.matched_ip_version, match.matched_lo, match.matched_hi)
+    parsed = parse_ip_interval(match.matched_cidr)
+    if parsed is not None:
+        return (parsed.ip_version, parsed.lo, parsed.hi)
+    return f"{fallback_ver}:{match.matched_cidr}"
 
 
 def _match_l3_cross_interface_flows(
@@ -98,7 +109,9 @@ def _match_l3_cross_interface_flows(
                         continue
                     if src_match.topology_zone == "external" and dst_match.topology_zone == "external":
                         continue
-                    if same_ecmp_if_set and src_match.matched_cidr == dst_match.matched_cidr:
+                    if same_ecmp_if_set and _match_interval_key(src_match, src_ep.ip_version) == _match_interval_key(
+                        dst_match, dst_ep.ip_version
+                    ):
                         continue
 
                     flow_conf = round(min(src_match.confidence, dst_match.confidence), 4)
@@ -230,6 +243,8 @@ def _infer_one_arm_policy_flows(
     inferred_flows: list[TrafficFlowMatch] = []
     for src_ep in src_intervals:
         for dst_ep in dst_intervals:
+            if dst_ep.ip_version != src_ep.ip_version:
+                continue
             rule_hit = _match_endpoints_against_policy_rules(src_ep, dst_ep, gw_rules)
             if rule_hit is None:
                 continue

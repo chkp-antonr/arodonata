@@ -7,7 +7,7 @@ import ipaddress
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, Self
 
 from arodonata.core.errors import ValidationError
 
@@ -23,13 +23,55 @@ MAX_IPV6_INT: Final[int] = (1 << 128) - 1
 
 
 @dataclass(frozen=True, slots=True)
-class IPInterval:
-    """Address-family-tagged integer IP interval `(lo, hi)` with effective prefix length."""
+class AddressSpan:
+    """Validated address-family-tagged integer IP interval `(lo, hi)` with effective prefix length."""
 
     ip_version: Literal[4, 6]
     lo: int
     hi: int
     prefix_len: int
+
+    def __post_init__(self) -> None:
+        for field_name, val in (
+            ("ip_version", self.ip_version),
+            ("lo", self.lo),
+            ("hi", self.hi),
+            ("prefix_len", self.prefix_len),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValidationError(f"AddressSpan.{field_name} must be an int (not bool), got {val!r}.")
+        if self.ip_version not in (4, 6):
+            raise ValidationError(f"AddressSpan.ip_version must be 4 or 6, got {self.ip_version!r}.")
+        max_ip = MAX_IPV6_INT if self.ip_version == 6 else MAX_IPV4_INT
+        max_bits = 128 if self.ip_version == 6 else 32
+        if self.lo < 0 or self.hi < 0 or self.lo > max_ip or self.hi > max_ip:
+            raise ValidationError(f"AddressSpan bounds [{self.lo}, {self.hi}] out of range for IPv{self.ip_version}.")
+        if self.lo > self.hi:
+            raise ValidationError(f"AddressSpan requires lo <= hi, got [{self.lo}, {self.hi}].")
+        if self.prefix_len < 0 or self.prefix_len > max_bits:
+            raise ValidationError(
+                f"AddressSpan.prefix_len must be in 0..{max_bits} for IPv{self.ip_version}, got {self.prefix_len!r}."
+            )
+
+    def contains(self, other: Self) -> bool:
+        """Return `True` if `other` shares the same `ip_version` and lies completely within `[lo, hi]`."""
+        return self.ip_version == other.ip_version and self.lo <= other.lo and other.hi <= self.hi
+
+    def overlaps(self, other: Self) -> bool:
+        """Return `True` if `other` shares the same `ip_version` and intersects `[lo, hi]`."""
+        return self.ip_version == other.ip_version and not (self.hi < other.lo or self.lo > other.hi)
+
+    def span_len(self) -> int:
+        """Return the inclusive address count `hi - lo + 1` covered by this span."""
+        return self.hi - self.lo + 1
+
+    def is_default_route(self) -> bool:
+        """Return `True` if this span covers the entire IPv4 (`0.0.0.0/0`) or IPv6 (`::/0`) space."""
+        max_ip = MAX_IPV6_INT if self.ip_version == 6 else MAX_IPV4_INT
+        return self.prefix_len == 0 and self.lo == 0 and self.hi == max_ip
+
+
+IPInterval = AddressSpan
 
 
 READONLY_EXACT_COMMANDS: Final[frozenset[str]] = frozenset(
@@ -77,11 +119,61 @@ def validate_command_name(command: str) -> str:
     return raw
 
 
+def strip_ipv6_scope(value: str) -> str:
+    """Strip any `%<zone_id>` scope suffix from an IPv6 literal or CIDR string while preserving `/prefix`."""
+    cleaned = value.strip()
+    if "%" not in cleaned or ":" not in cleaned:
+        return cleaned
+    bracketed = cleaned.startswith("[") and cleaned.endswith("]")
+    inner = cleaned[1:-1].strip() if bracketed else cleaned
+    if "/" in inner:
+        addr_part, prefix_part = inner.split("/", 1)
+        addr_inner = addr_part.strip()
+        if addr_inner.startswith("[") and addr_inner.endswith("]"):
+            addr_inner = addr_inner[1:-1].strip()
+        addr_clean = addr_inner.split("%", 1)[0].strip()
+        prefix_clean = prefix_part.split("%", 1)[0].strip()
+        stripped = f"{addr_clean}/{prefix_clean}"
+    else:
+        stripped = inner.split("%", 1)[0].strip()
+    return f"[{stripped}]" if bracketed else stripped
+
+
+def canonicalize_cidr_or_range(value: str) -> str:
+    """Canonicalize IPv4/IPv6 CIDR, host IP, or `lo-hi` range (stripping `%scope`), preserving `"*"` or unknown text."""
+    cleaned = (value or "").strip()
+    if not cleaned or cleaned == "*":
+        return "*" if cleaned == "*" else ""
+    if "-" in cleaned and "/" not in cleaned:
+        left_raw, right_raw = cleaned.split("-", 1)
+        left_s = strip_ipv6_scope(left_raw)
+        right_s = strip_ipv6_scope(right_raw)
+        try:
+            ip1 = ipaddress.ip_address(left_s)
+            ip2 = ipaddress.ip_address(right_s)
+            if ip1.version == ip2.version:
+                lo = min(int(ip1), int(ip2))
+                hi = max(int(ip1), int(ip2))
+                addr_cls = ipaddress.IPv6Address if ip1.version == 6 else ipaddress.IPv4Address
+                return f"{addr_cls(lo).compressed}-{addr_cls(hi).compressed}"
+        except ValueError:
+            return cleaned
+        return cleaned
+    no_scope = strip_ipv6_scope(cleaned)
+    if no_scope.startswith("[") and no_scope.endswith("]"):
+        no_scope = no_scope[1:-1].strip()
+    try:
+        net = ipaddress.ip_network(no_scope, strict=False)
+        return str(net)
+    except ValueError:
+        return cleaned
+
+
 def canonicalize_ipv6(value: str | None) -> str | None:
-    """Return RFC-5952 compressed lowercase IPv6 literal, or `None` if invalid/empty."""
+    """Return RFC-5952 compressed lowercase IPv6 literal (stripping `%scope`), or `None` if invalid/empty."""
     if not isinstance(value, str):
         return None
-    cleaned = value.strip()
+    cleaned = strip_ipv6_scope(value)
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1].strip()
     if not cleaned:
@@ -323,54 +415,64 @@ def _object_ipv4_interval(obj: CPObject) -> IPInterval | None:
     return None
 
 
-def _object_ipv6_interval(obj: CPObject) -> IPInterval | None:
-    """Extract an IPv6 `IPInterval` from `obj` if valid IPv6 host/network/range attributes are present."""
+def _object_ipv6_interval(obj: CPObject) -> AddressSpan | None:
+    """Extract an IPv6 `AddressSpan` from `obj` if valid IPv6 host/network/range attributes are present."""
     if obj.ipv6_address:
+        raw_ip6 = strip_ipv6_scope(obj.ipv6_address)
         try:
-            val = int(ipaddress.IPv6Address(obj.ipv6_address.strip()))
-            return IPInterval(ip_version=6, lo=val, hi=val, prefix_len=128)
-        except ValueError:
+            if "/" in raw_ip6:
+                net6 = ipaddress.IPv6Network(raw_ip6, strict=False)
+                return AddressSpan(
+                    ip_version=6,
+                    lo=int(net6.network_address),
+                    hi=int(net6.broadcast_address),
+                    prefix_len=net6.prefixlen,
+                )
+            val = int(ipaddress.IPv6Address(raw_ip6))
+            return AddressSpan(ip_version=6, lo=val, hi=val, prefix_len=128)
+        except (ValueError, ValidationError):
             return None
 
     subnet6 = getattr(obj, "subnet6", None)
     if subnet6:
+        sub6_clean = strip_ipv6_scope(str(subnet6))
         mask6 = getattr(obj, "mask_length6", None)
         if mask6 is not None:
             plen6 = mask_to_prefix_len(mask6, max_prefix_len=128)
             if plen6 is None:
                 return None
-            cidr_str = f"{str(subnet6).strip()}/{plen6}"
+            cidr_str = f"{sub6_clean}/{plen6}"
         else:
-            cidr_str = str(subnet6).strip()
+            cidr_str = sub6_clean
         try:
             net6 = ipaddress.IPv6Network(cidr_str, strict=False)
-            return IPInterval(
+            return AddressSpan(
                 ip_version=6,
                 lo=int(net6.network_address),
                 hi=int(net6.broadcast_address),
                 prefix_len=net6.prefixlen,
             )
-        except ValueError:
+        except (ValueError, ValidationError):
             return None
 
     first6 = getattr(obj, "ipv6_address_first", None)
     last6 = getattr(obj, "ipv6_address_last", None)
     if first6 and last6:
         try:
-            first_int = int(ipaddress.IPv6Address(str(first6).strip()))
-            last_int = int(ipaddress.IPv6Address(str(last6).strip()))
+            first_int = int(ipaddress.IPv6Address(strip_ipv6_scope(str(first6))))
+            last_int = int(ipaddress.IPv6Address(strip_ipv6_scope(str(last6))))
             lo = min(first_int, last_int)
             hi = max(first_int, last_int)
-            return IPInterval(ip_version=6, lo=lo, hi=hi, prefix_len=effective_range_prefix_len(lo, hi, bits=128))
-        except ValueError:
+            return AddressSpan(ip_version=6, lo=lo, hi=hi, prefix_len=effective_range_prefix_len(lo, hi, bits=128))
+        except (ValueError, ValidationError):
             return None
 
     return None
 
 
-def object_ip_bounds(obj: CPObject) -> list[IPInterval]:
-    """Return address-family-tagged `IPInterval` bounds for IPv4, IPv6, or dual-stack `CPObject` entries."""
-    intervals: list[IPInterval] = []
+def object_ip_bounds(obj: CPObject) -> list[AddressSpan]:
+    """Return address-family-tagged `AddressSpan` bounds for IPv4, IPv6, or dual-stack `CPObject` entries."""
+    intervals: list[AddressSpan] = []
     v4 = _object_ipv4_interval(obj)
     if v4 is not None:
         intervals.append(v4)
@@ -386,45 +488,47 @@ def object_ipv4_bounds(obj: CPObject) -> tuple[int, int] | None:
     return (iv4.lo, iv4.hi) if iv4 is not None else None
 
 
-def parse_ip_interval(cidr_or_range: str) -> IPInterval | None:
-    """Parse an IPv4 or IPv6 address, CIDR, or `first-last` range into an AF-tagged `IPInterval`."""
-    clean = cidr_or_range.strip()
-    if not clean or clean == "*":
+def parse_ip_interval(cidr_or_range: str) -> AddressSpan | None:
+    """Parse an IPv4 or IPv6 address, CIDR, or `first-last` range (stripping `%scope`) into an `AddressSpan`."""
+    raw = cidr_or_range.strip()
+    if not raw or raw == "*":
         return None
-    if clean.lower() == "default" or clean == "0.0.0.0/0":
-        return IPInterval(ip_version=4, lo=0, hi=MAX_IPV4_INT, prefix_len=0)
-    if clean == "::/0":
-        return IPInterval(ip_version=6, lo=0, hi=MAX_IPV6_INT, prefix_len=0)
-    if "-" in clean and "/" not in clean:
-        parts = clean.split("-", 1)
-        left, right = parts[0].strip(), parts[1].strip()
+    if "-" in raw and "/" not in raw:
+        parts = raw.split("-", 1)
+        left, right = strip_ipv6_scope(parts[0]), strip_ipv6_scope(parts[1])
         try:
             ip1 = ipaddress.ip_address(left)
             ip2 = ipaddress.ip_address(right)
-            if ip1.version != ip2.version:
-                return None
-            lo = min(int(ip1), int(ip2))
-            hi = max(int(ip1), int(ip2))
-            bits = 128 if ip1.version == 6 else 32
-            ver: Literal[4, 6] = 6 if ip1.version == 6 else 4
-            return IPInterval(
-                ip_version=ver,
-                lo=lo,
-                hi=hi,
-                prefix_len=effective_range_prefix_len(lo, hi, bits=bits),
-            )
-        except ValueError:
-            return None
+            if ip1.version == ip2.version:
+                lo = min(int(ip1), int(ip2))
+                hi = max(int(ip1), int(ip2))
+                bits = 128 if ip1.version == 6 else 32
+                ver: Literal[4, 6] = 6 if ip1.version == 6 else 4
+                return AddressSpan(
+                    ip_version=ver,
+                    lo=lo,
+                    hi=hi,
+                    prefix_len=effective_range_prefix_len(lo, hi, bits=bits),
+                )
+        except (ValueError, ValidationError):
+            pass
+    clean = strip_ipv6_scope(raw)
+    if not clean or clean == "*":
+        return None
+    if clean.lower() == "default" or clean == "0.0.0.0/0":
+        return AddressSpan(ip_version=4, lo=0, hi=MAX_IPV4_INT, prefix_len=0)
+    if clean == "::/0":
+        return AddressSpan(ip_version=6, lo=0, hi=MAX_IPV6_INT, prefix_len=0)
     try:
         net = ipaddress.ip_network(clean, strict=False)
-        ver = 6 if net.version == 6 else 4
-        return IPInterval(
-            ip_version=ver,
+        ver_net: Literal[4, 6] = 6 if net.version == 6 else 4
+        return AddressSpan(
+            ip_version=ver_net,
             lo=int(net.network_address),
             hi=int(net.broadcast_address),
             prefix_len=net.prefixlen,
         )
-    except ValueError:
+    except (ValueError, ValidationError):
         return None
 
 
@@ -472,11 +576,13 @@ def escape_markdown_code(val: Any) -> str:
 
 
 __all__ = [
+    "AddressSpan",
     "IPInterval",
     "MAX_IPV4_INT",
     "MAX_IPV6_INT",
     "READONLY_EXACT_COMMANDS",
     "UUID_RE",
+    "canonicalize_cidr_or_range",
     "canonicalize_host",
     "canonicalize_ip_str",
     "canonicalize_ipv6",
@@ -498,5 +604,6 @@ __all__ = [
     "parse_composite_id",
     "parse_ip_interval",
     "prefix_len_to_mask",
+    "strip_ipv6_scope",
     "validate_command_name",
 ]

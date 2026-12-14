@@ -123,6 +123,7 @@ class _NormalizedInterface:
     anti_spoofing_mode: AntiSpoofingMode = "unknown"
     ipv6_address: str | None = None
     ipv6_mask_length: int | None = None
+    specific_inline_cidrs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -153,6 +154,9 @@ class _InterfaceMatch:
     is_standby_path: bool = False
     confidence_factors: tuple[ConfidenceDelta, ...] = ()
     warnings: tuple[str, ...] = ()
+    matched_ip_version: Literal[4, 6] | None = None
+    matched_lo: int | None = None
+    matched_hi: int | None = None
 
 
 @dataclass(frozen=True)
