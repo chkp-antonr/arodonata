@@ -70,6 +70,16 @@ class CPCRUDService:
             on_domain_invalidated=self._on_domain_invalidated,
             now_fn=self._now,
         )
+        self._closed = False
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("CPCRUDService is closed.")
+
+    async def close(self) -> None:
+        """Idempotently close CPCRUDService and clear local staged SID handles without discarding remote sessions."""
+        self._closed = True
+        await self._executor.close()
 
     @property
     def planner(self) -> Planner:
@@ -117,6 +127,7 @@ class CPCRUDService:
         validate_schema: bool = True,
     ) -> Plan:
         """Inspect domain state via an isolated `HybridStateReader` and build a deterministic `Plan`."""
+        self._ensure_open()
         parsed, parse_errs = parse_template_input(template)
         if parse_errs or parsed is None:
             raise ConfigurationError(f"Invalid CPCRUD template: {'; '.join(parse_errs)}")
@@ -151,6 +162,7 @@ class CPCRUDService:
         session_description: str | None = None,
     ) -> ApplyReport:
         """Execute `plan` in an isolated `WriteSession` per domain and return `ApplyReport`."""
+        self._ensure_open()
         await self._run_ensure_initialized()
 
         return await self._executor.apply(
@@ -179,6 +191,7 @@ class CPCRUDService:
         session_description: str | None = None,
     ) -> AsyncIterator[CPCRUDEvent]:
         """Execute `plan` in an isolated `WriteSession` per domain and stream `CPCRUDEvent` items."""
+        self._ensure_open()
         await self._run_ensure_initialized()
 
         async for ev in self._executor.stream_apply(
@@ -213,6 +226,7 @@ class CPCRUDService:
         **options: Unpack[StagedSessionPublishOptions],
     ) -> ApiCallResult:
         """Adopt `session_uid`, publish it, log out, and invalidate the domain cache."""
+        self._ensure_open()
         await self._run_ensure_initialized()
 
         return await self._executor.publish_staged_session(
@@ -231,6 +245,7 @@ class CPCRUDService:
         **options: Unpack[StagedSessionPublishOptions],
     ) -> AsyncIterator[CPCRUDEvent]:
         """Adopt `session_uid`, publish it while streaming `CPCRUDEvent` items, log out, and invalidate the domain cache."""
+        self._ensure_open()
         await self._run_ensure_initialized()
 
         async for ev in self._executor.stream_publish_staged_session(
@@ -255,6 +270,7 @@ class CPCRUDService:
         **options: Unpack[StagedSessionDiscardOptions],
     ) -> ApiCallResult:
         """Adopt `session_uid`, discard uncommitted changes, and log out."""
+        self._ensure_open()
         await self._run_ensure_initialized()
 
         return await self._executor.discard_staged_session(

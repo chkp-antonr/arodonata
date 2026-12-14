@@ -506,6 +506,7 @@ async def test_unified_state_reader_exact_service_name_and_shared_staged_inverse
     assert await reader.get_service_by_name("mds1", "Corp", "service-tcp", "TCP_80") is None
 
     # 2. Shared _run_on_adopted_staged_session shields logout_sid across publish and discard failures
+    #    and clears dead SIDs from _staged_sessions via notify_sid_logged_out
     logged_out: list[str] = []
 
     class _StagedFailApi:
@@ -513,14 +514,15 @@ async def test_unified_state_reader_exact_service_name_and_shared_staged_inverse
             self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kw: Any
         ) -> ApiCallResult:
             if command == "show-session":
-                return ApiCallResult(success=True, status_code=200, data={"uid": "sess-uid-1", "state": "open"})
-            raise RuntimeError(f"boom with orig-sid-1 on {command}")
+                uid = "sess-uid-2" if kw.get("sid") == "orig-sid-2" else "sess-uid-1"
+                return ApiCallResult(success=True, status_code=200, data={"uid": uid, "state": "open"})
+            raise RuntimeError(f"boom with orig-sid-1 and orig-sid-2 on {command}")
 
         async def logout_sid(self, mgmt_name: str, sid: str, server_ip: str | None = None) -> None:
             logged_out.append(sid)
 
     executor = Executor(api=_StagedFailApi())  # type: ignore[arg-type]
-    executor._staged_sessions[("mds1", "Corp", "sess-uid-1")] = StagedSessionInfo(
+    disc_entry = StagedSessionInfo(
         mgmt_name="mds1",
         domain_name="Corp",
         session_uid="sess-uid-1",
@@ -530,24 +532,39 @@ async def test_unified_state_reader_exact_service_name_and_shared_staged_inverse
         baseline_session_uid=None,
         baseline_published_at=None,
     )
+    pub_entry = StagedSessionInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        session_uid="sess-uid-2",
+        sid="orig-sid-2",
+        server_ip="10.0.0.1",
+        session_name="staged-2",
+        baseline_session_uid=None,
+        baseline_published_at=None,
+    )
+    executor._staged_sessions[("mds1", "Corp", "sess-uid-1")] = disc_entry
+    executor._staged_sessions[("mds1", "Corp", "sess-uid-2")] = pub_entry
+
     disc_res = await executor.discard_staged_session("mds1", "Corp", session_uid="sess-uid-1", allow_foreign=True)
     assert disc_res.success is False
     assert disc_res.error_code == "discard_failed"
     assert "orig-sid-1" not in (disc_res.error_message or "")
     assert "orig-sid-1" in logged_out
+    assert not disc_entry.sid
 
     logged_out.clear()
     pub_events = [
         ev
         async for ev in executor.stream_publish_staged_session(
-            "mds1", "Corp", session_uid="sess-uid-1", allow_foreign=True, allow_stale=True
+            "mds1", "Corp", session_uid="sess-uid-2", allow_foreign=True, allow_stale=True
         )
     ]
     assert executor._last_staged_publish_result is not None
     assert executor._last_staged_publish_result.error_code == "publish_failed"
-    assert "orig-sid-1" not in (executor._last_staged_publish_result.error_message or "")
+    assert "orig-sid-2" not in (executor._last_staged_publish_result.error_message or "")
     assert pub_events[-1].phase == "failed"
-    assert "orig-sid-1" in logged_out
+    assert "orig-sid-2" in logged_out
+    assert not pub_entry.sid
 
     # 3. _copy_prior_fields & build_inverse_template preserve prior field rollback
     op: dict[str, Any] = {}

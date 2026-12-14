@@ -314,6 +314,10 @@ def _invert_rule_action(
             op["name"] = str(prior["name"])
 
         pos_val = prior.get("position", "bottom")
+        if isinstance(pos_val, bool):
+            from arodonata.core.errors import ValidationError
+
+            raise ValidationError(f"Inverse rule position must not be bool, got {pos_val!r}.")
         if (isinstance(pos_val, int) and pos_val >= 1) or (isinstance(pos_val, str) and pos_val in ("top", "bottom")):
             op["position"] = pos_val
         else:

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+import arlogi
 
 from arodonata.core.context import (
     AuthContext,
@@ -24,6 +26,11 @@ from arodonata.cpcrud._executor_helpers import (
     _select_staged_eviction_key,
 )
 from arodonata.cpcrud.models import DomainStamp, StagedSessionInfo
+
+if TYPE_CHECKING:
+    from arodonata.cpcrud._executor_lifecycle import StagedRegistryGuard
+
+logger = arlogi.get_logger(__name__)
 
 
 async def _verify_direct_sid(
@@ -103,8 +110,13 @@ async def _verify_direct_sid(
                 return candidate_sid, candidate_ip, verify_res
     except (ServerIdentityError, ValidationError):
         raise
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(
+            "Direct staged SID verification failed",
+            mgmt_name=mgmt_name,
+            session_uid=session_uid,
+            error=redact_sid(str(exc), known_sids=[candidate_sid] if candidate_sid else None),
+        )
     return None
 
 
@@ -336,8 +348,13 @@ async def _takeover_or_switch_session(
             )
         except ServerIdentityError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "Helper session discard after staged takeover failed",
+                mgmt_name=mgmt_name,
+                session_uid=session_uid,
+                error=redact_sid(str(exc), known_sids=known_sids),
+            )
 
     return fresh_sid, fresh_ip, take_res
 
@@ -490,6 +507,7 @@ async def _register_staged_session(
     stamp: DomainStamp | None = None,
     owner_key: str = "",
     cleaned_up_ref: list[bool] | None = None,
+    staged_guard: StagedRegistryGuard | None = None,
 ) -> tuple[str, str]:
     """Query `show-session` (retrying once) and register `StagedSessionInfo`, failing closed if `session_uid` is missing."""
     session_uid: str | None = (
@@ -538,7 +556,7 @@ async def _register_staged_session(
         )
         await _discard_and_logout_staged_info(api, untrackable)
         if cleaned_up_ref is not None:
-            cleaned_up_ref.append(True)
+            cleaned_up_ref[0] = True
         reason = redact_sid(last_err or "session_uid unavailable", known_sids=[ws.sid])
         raise SessionStateError(
             f"Failed to recover session_uid for staged CPCRUD session on {mgmt_name}:{dom_name}: {reason}"
@@ -556,22 +574,33 @@ async def _register_staged_session(
         baseline_published_at=stamp.last_published_at if stamp is not None else None,
         owner_key=owner_key,
     )
-    staged_sessions.append(staged_info)
     st_key = (mgmt_name, dom_key, session_uid)
-    staged_registry.pop(st_key, None)
-    staged_registry[st_key] = staged_info
-    while len(staged_registry) > 256:
-        evict_key = _select_staged_eviction_key(staged_registry, owner_key, exclude_key=st_key)
-        if evict_key is None:
-            staged_registry.pop(st_key, None)
-            if staged_sessions and staged_sessions[-1] is staged_info:
-                staged_sessions.pop()
-            await _discard_and_logout_staged_info(api, staged_info)
-            if cleaned_up_ref is not None:
-                cleaned_up_ref.append(True)
-            raise CacheError(
-                "Executor staged session registry is full (256 distinct single-session callers); "
-                "publish or discard an existing staged session before staging another."
-            )
-        await _discard_and_logout_staged_info(api, staged_registry.pop(evict_key))
+    if staged_guard is not None:
+        await staged_guard.register_and_evict(
+            api,
+            staged_registry,
+            staged_sessions,
+            st_key,
+            staged_info,
+            owner_key,
+            cleaned_up_ref,
+        )
+    else:
+        staged_sessions.append(staged_info)
+        staged_registry.pop(st_key, None)
+        staged_registry[st_key] = staged_info
+        while len(staged_registry) > 256:
+            evict_key = _select_staged_eviction_key(staged_registry, owner_key, exclude_key=st_key)
+            if evict_key is None:
+                staged_registry.pop(st_key, None)
+                if staged_sessions and staged_sessions[-1] is staged_info:
+                    staged_sessions.pop()
+                await _discard_and_logout_staged_info(api, staged_info)
+                if cleaned_up_ref is not None:
+                    cleaned_up_ref[0] = True
+                raise CacheError(
+                    "Executor staged session registry is full (256 distinct single-session callers); "
+                    "publish or discard an existing staged session before staging another."
+                )
+            await _discard_and_logout_staged_info(api, staged_registry.pop(evict_key))
     return session_uid, resolved_name

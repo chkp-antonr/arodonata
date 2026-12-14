@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from arodonata.core.errors import ServerIdentityError, redact_sid
 from arodonata.core.models.objects import CPObject
 from arodonata.cpcrud._planner_diff import _plan_existing_object_diff, _plan_value_conflict_action
-from arodonata.cpcrud._planner_helpers import _extract_add_url_list, _make_error_action
+from arodonata.cpcrud._planner_helpers import _make_error_action
 from arodonata.cpcrud._state_reader_constants import (
     extract_host_ips,
     extract_network_subnets,
     extract_range_bounds,
 )
+from arodonata.cpcrud._validation import extract_add_url_list as _extract_add_url_list
+from arodonata.cpcrud._validation import extract_strict_bool
 from arodonata.cpcrud.models import ConflictPolicy, NamingPrefixes, Outcome, PlannedAction
 from arodonata.cpcrud.state_reader import HybridStateReader
 
@@ -148,10 +152,8 @@ async def _find_object_value_matches(
         )
     if obj_type == "application-site":
         url_vals = _extract_add_url_list(spec)
-        raw_regex = (
-            spec.get("urls-defined-as-regular-expression")
-            if "urls-defined-as-regular-expression" in spec
-            else spec.get("urls_defined_as_regular_expression")
+        raw_regex = extract_strict_bool(
+            spec, "urls-defined-as-regular-expression", "urls_defined_as_regular_expression"
         )
         if url_vals:
             matches = await reader.find_objects_by_value(
@@ -312,3 +314,52 @@ def _resolve_dual_or_single_value_conflict(
     if upgrade_act.outcome != Outcome.ERROR and req_name:
         res_map[req_name] = upgrade_act.resolved_name or upgrade_target.name
     return upgrade_act
+
+
+async def collect_planner_known_sids(api: Any, cache: Any, mgmt_name: str, planner_logger: Any) -> list[str]:
+    """Collect cached and active SIDs for `mgmt_name` so `redact_sid` can scrub non-header tokens."""
+    sids: list[str] = []
+    try:
+        rows = await cache.list_sids(mgmt_name=mgmt_name)
+        for row in rows:
+            if row.sid:
+                sids.append(row.sid)
+    except ServerIdentityError:
+        raise
+    except Exception as exc:
+        planner_logger.warning(
+            "Failed to list cached SIDs for planner redaction", mgmt_name=mgmt_name, error=redact_sid(str(exc))
+        )
+    try:
+        list_known = getattr(api, "list_known_sids", None)
+        if callable(list_known):
+            for s in await list_known(mgmt_name=mgmt_name):
+                if s and s not in sids:
+                    sids.append(s)
+    except ServerIdentityError:
+        raise
+    except Exception as exc:
+        planner_logger.warning(
+            "Failed to query api.list_known_sids for planner redaction",
+            mgmt_name=mgmt_name,
+            error=redact_sid(str(exc), known_sids=sids or None),
+        )
+    try:
+        active = getattr(api, "active_sids", None)
+        if callable(active):
+            raw_active = active(mgmt_name)
+            if inspect.isawaitable(raw_active):
+                raw_active = await raw_active
+            if isinstance(raw_active, (list, tuple, set)):
+                sids.extend(str(s) for s in raw_active if s)
+        elif isinstance(active, (list, tuple, set)):
+            sids.extend(str(s) for s in active if s)
+    except ServerIdentityError:
+        raise
+    except Exception as exc:
+        planner_logger.warning(
+            "Failed to inspect api.active_sids for planner redaction",
+            mgmt_name=mgmt_name,
+            error=redact_sid(str(exc), known_sids=sids or None),
+        )
+    return sids

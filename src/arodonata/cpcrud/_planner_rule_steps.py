@@ -23,6 +23,7 @@ from arodonata.cpcrud._planner_helpers import (
     _normalize_verb,
     _resolve_rulebase_type,
 )
+from arodonata.cpcrud._validation import require_strict_bool
 from arodonata.cpcrud.differ import DiffSafetyError, compute_rule_diff
 from arodonata.cpcrud.models import ConflictPolicy, Outcome, PlannedAction
 from arodonata.cpcrud.position_helper import infer_rule_section_metadata, resolve_rule_position
@@ -45,7 +46,7 @@ def _build_virtual_rule_from_payload(
     """Synthesize a rulebase entry model representing a planned rule creation for intra-plan reads."""
     name = str(payload.get("name") or "")
     comments = str(payload.get("comments") or "")
-    enabled = bool(payload["enabled"]) if "enabled" in payload else True
+    enabled = require_strict_bool(payload["enabled"], field_name="enabled") if "enabled" in payload else True
     if rb_type == "nat":
         return NatRuleEntry(
             mgmt_name=mgmt_name,
@@ -103,9 +104,11 @@ def _build_virtual_rule_from_payload(
         )
     return AccessRuleEntry(
         **common,
-        source_negate=bool(payload.get("source-negate", False)),
-        destination_negate=bool(payload.get("destination-negate", False)),
-        service_negate=bool(payload.get("service-negate", False)),
+        source_negate=require_strict_bool(payload.get("source-negate", False), field_name="source-negate"),
+        destination_negate=require_strict_bool(
+            payload.get("destination-negate", False), field_name="destination-negate"
+        ),
+        service_negate=require_strict_bool(payload.get("service-negate", False), field_name="service-negate"),
         inline_layer_name=str(payload["inline-layer"]) if payload.get("inline-layer") else None,
     )
 
@@ -122,7 +125,11 @@ def _apply_update_to_virtual_rule(
     if "new-name" in update_payload:
         upd["name"] = str(update_payload["new-name"])
         raw_exist["name"] = upd["name"]
-    for field_name, cast_fn in (("comments", str), ("enabled", bool), ("action", str)):
+    for field_name, cast_fn in (
+        ("comments", str),
+        ("enabled", lambda v: require_strict_bool(v, field_name="enabled")),
+        ("action", str),
+    ):
         if field_name in update_payload:
             val: Any = cast_fn(update_payload[field_name])
             upd[field_name] = val
@@ -182,7 +189,7 @@ def _apply_update_to_virtual_rule(
             ("service_negate", "service-negate"),
         ):
             if kk in update_payload:
-                upd[sk] = raw_exist[kk] = bool(update_payload[kk])
+                upd[sk] = raw_exist[kk] = require_strict_bool(update_payload[kk], field_name=kk)
         if "inline-layer" in update_payload:
             upd["inline_layer_name"] = str(update_payload["inline-layer"]) or None
             raw_exist["inline-layer"] = update_payload["inline-layer"]

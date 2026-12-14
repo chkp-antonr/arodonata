@@ -12,8 +12,10 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
 from arodonata import ArodonataClient, ArodonataSettings
 from arodonata.adapters.checkpoint.tls import TrustPolicy
-from arodonata.core.errors import SessionError
-from arodonata.cpcrud.models import Outcome, Plan, PlannedAction
+from arodonata.core.errors import ApiTimeoutError, SessionError, TaskPollError, TaskTimeoutError, TransportError
+from arodonata.core.models.common import ApiCallResult
+from arodonata.cpcrud.executor import Executor
+from arodonata.cpcrud.models import Outcome, Plan, PlannedAction, StagedSessionInfo
 from arodonata.testing import FileReplayApiMock
 from tests.property.strategies import run_async_isolated
 from tests.unit._mock_helpers import FailureInjectingApiPort, mock_login
@@ -354,5 +356,240 @@ def test_write_session_flags_and_single_discard_warning_under_failure(fail_mode:
                     assert ws.discarded is False
                     assert server_ws.state != "discarded"
                     assert [c for c, _ in port.injected_calls if c == "discard"] == ["discard"]
+
+    run_async_isolated(_run)
+
+
+def _make_host_plan(host_name: str = "prop_adr001_h") -> Plan:
+    return Plan(
+        actions=[
+            PlannedAction(
+                action_id="act-1",
+                mgmt_name="mds",
+                domain_name=_TEST_DOMAIN,
+                operation="present",
+                object_type="host",
+                name=host_name,
+                outcome=Outcome.CREATE,
+                command="add-host",
+                payload={"name": host_name, "ipv4-address": "10.221.0.10"},
+                desired_spec={"type": "host", "name": host_name, "ipv4-address": "10.221.0.10"},
+            )
+        ]
+    )
+
+
+@pytest.mark.property
+@pytest.mark.spec("SCN-CPCRUD-035-1")
+@pytest.mark.invariant("INV-CPCRUD-003")
+@given(first_loser=st.sampled_from(["discard", "publish"]))
+def test_staged_session_concurrent_race_and_registration_cleanup_invariants(first_loser: str) -> None:
+    """INV-CPCRUD-003: concurrent staged publish/discard serializes fail-closed and registration failure cleans up once."""
+
+    async def _run() -> None:
+        mock = FileReplayApiMock()
+
+        class _SlowStagedApi:
+            def __init__(self, inner: FileReplayApiMock) -> None:
+                self._inner = inner
+                self.slow = False
+                self.logged_out: list[str] = []
+
+            async def create_dedicated_session(
+                self, mgmt_name: str, domain: str | None = None, **kwargs: Any
+            ) -> tuple[str, str]:
+                return await self._inner.create_dedicated_session(mgmt_name, domain, **kwargs)
+
+            async def logout_sid(self, mgmt_name: str, sid: str, server_ip: str | None = None) -> bool:
+                self.logged_out.append(sid)
+                return await self._inner.logout_sid(mgmt_name, sid, server_ip=server_ip)
+
+            async def api_call(
+                self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kwargs: Any
+            ) -> ApiCallResult:
+                if self.slow and command in ("publish", "discard"):
+                    await asyncio.sleep(0.03)
+                return await self._inner.api_call(mgmt_name, command, payload, **kwargs)
+
+        api = _SlowStagedApi(mock)
+        executor = Executor(api=api)  # type: ignore[arg-type]
+        plan = _make_host_plan("prop_staged_h1")
+        rep = await executor.apply(plan, force=True, no_publish=True, keep_session=True, session_name="staged-race")
+        assert len(rep.staged_sessions) == 1
+        staged = rep.staged_sessions[0]
+        assert staged.session_uid
+        assert staged.sid
+
+        api.slow = True
+        if first_loser == "discard":
+            r1, r2 = await asyncio.gather(
+                executor.publish_staged_session(
+                    "mds", _TEST_DOMAIN, session_uid=staged.session_uid, allow_foreign=True, allow_stale=True
+                ),
+                executor.discard_staged_session(
+                    "mds", _TEST_DOMAIN, session_uid=staged.session_uid, allow_foreign=True
+                ),
+            )
+        else:
+            r1, r2 = await asyncio.gather(
+                executor.discard_staged_session(
+                    "mds", _TEST_DOMAIN, session_uid=staged.session_uid, allow_foreign=True
+                ),
+                executor.publish_staged_session(
+                    "mds", _TEST_DOMAIN, session_uid=staged.session_uid, allow_foreign=True, allow_stale=True
+                ),
+            )
+        assert r1.success is True
+        assert r2.success is False
+        assert r2.error_code == "staged_session_in_flight"
+        assert r2.status_code == 409
+
+        # notify_sid_logged_out clears matching cached SID
+        extra = StagedSessionInfo(
+            mgmt_name="mds",
+            domain_name=_TEST_DOMAIN,
+            session_uid="uid-notify-test",
+            sid="sid-notify-999",
+            server_ip="10.0.0.1",
+            session_name="s-notify",
+        )
+        executor._staged_sessions[("mds", _TEST_DOMAIN, "uid-notify-test")] = extra
+        executor.notify_sid_logged_out("mds", "sid-notify-999")
+        assert extra.sid == ""
+
+        # Registration failure in keep_session=True runs at most 1 discard and 1 logout_sid
+        api2 = _SlowStagedApi(FileReplayApiMock())
+        exec2 = Executor(api=api2)  # type: ignore[arg-type]
+        orig_register = exec2._staged_guard.register_and_evict
+
+        async def _boom_register(*args: Any, **kwargs: Any) -> Any:
+            _ = orig_register
+            raise RuntimeError("synthetic registration failure")
+
+        exec2._staged_guard.register_and_evict = _boom_register  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="synthetic registration failure"):
+            await exec2.apply(_make_host_plan("prop_staged_h2"), force=True, no_publish=True, keep_session=True)
+        discard_calls = [c for c in api2._inner.call_log if c.get("command") == "discard"]
+        assert len(discard_calls) <= 1
+        assert len(api2.logged_out) == 1
+
+    run_async_isolated(_run)
+
+
+@pytest.mark.property
+@pytest.mark.spec("SCN-CPCRUD-035-2", "SCN-CPCRUD-037-2")
+@pytest.mark.invariant("INV-CPCRUD-002")
+@given(
+    mode=st.sampled_from(
+        [
+            "transport_sent",
+            "api_timeout",
+            "task_timeout",
+            "task_poll",
+            "partial_succeeded",
+            "partial_indeterminate",
+            "task_unknown",
+            "invalid_json",
+            "http_502",
+            "http_503",
+            "http_504",
+            "cancelled",
+            "transport_unsent",
+        ]
+    )
+)
+def test_executor_adr001_indeterminate_publish_invariants(mode: str) -> None:
+    """INV-CPCRUD-002: indeterminate publish skips discard, invalidates cache, and blocks domain retry replay."""
+
+    async def _run() -> None:
+        mock = FileReplayApiMock()
+        invalidated: list[tuple[str, str | None]] = []
+        commands_seen: list[str] = []
+
+        class _PublishFaultApi:
+            def __init__(self, inner: FileReplayApiMock) -> None:
+                self._inner = inner
+                self.fault_fired = False
+
+            async def create_dedicated_session(
+                self, mgmt_name: str, domain: str | None = None, **kwargs: Any
+            ) -> tuple[str, str]:
+                return await self._inner.create_dedicated_session(mgmt_name, domain, **kwargs)
+
+            async def logout_sid(self, mgmt_name: str, sid: str, server_ip: str | None = None) -> bool:
+                return await self._inner.logout_sid(mgmt_name, sid, server_ip=server_ip)
+
+            async def api_call(
+                self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kwargs: Any
+            ) -> ApiCallResult:
+                commands_seen.append(command)
+                if command == "publish" and not self.fault_fired:
+                    self.fault_fired = True
+                    if mode == "transport_sent":
+                        raise TransportError("reset mid publish", request_sent=True)
+                    if mode == "transport_unsent":
+                        raise TransportError("connect refused before publish", request_sent=False)
+                    if mode == "api_timeout":
+                        raise ApiTimeoutError("publish timed out")
+                    if mode == "task_timeout":
+                        raise TaskTimeoutError("publish task timed out")
+                    if mode == "task_poll":
+                        raise TaskPollError("publish poll failed")
+                    if mode == "cancelled":
+                        raise asyncio.CancelledError()
+                    if mode == "partial_succeeded":
+                        return ApiCallResult(
+                            success=False,
+                            status_code=200,
+                            error_code="task_partially_succeeded",
+                            error_message="partial",
+                        )
+                    if mode == "partial_indeterminate":
+                        return ApiCallResult(
+                            success=False,
+                            status_code=200,
+                            error_code="task_partial_failure_indeterminate",
+                            error_message="partial indet",
+                        )
+                    if mode == "task_unknown":
+                        return ApiCallResult(
+                            success=False, status_code=200, error_code="task_unknown", error_message="unknown task"
+                        )
+                    if mode == "invalid_json":
+                        return ApiCallResult(
+                            success=False,
+                            status_code=200,
+                            error_code="invalid_json_response",
+                            error_message="bad json",
+                        )
+                    if mode.startswith("http_"):
+                        code = int(mode.split("_")[1])
+                        return ApiCallResult(
+                            success=False, status_code=code, error_code="err_gateway", error_message=f"HTTP {code}"
+                        )
+                return await self._inner.api_call(mgmt_name, command, payload, **kwargs)
+
+        executor = Executor(
+            api=_PublishFaultApi(mock),  # type: ignore[arg-type]
+            on_domain_invalidated=lambda m, d: invalidated.append((m, d)),
+        )
+        plan = _make_host_plan("prop_indet_h")
+        if mode == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await executor.apply(plan, force=True, retry_remaining=2)
+            assert "discard" not in commands_seen
+            assert ("mds", _TEST_DOMAIN) in invalidated
+            assert commands_seen.count("add-host") == 1
+        elif mode == "transport_unsent":
+            report = await executor.apply(plan, force=True, retry_remaining=0)
+            assert report.has_failures is True
+            assert "discard" in commands_seen
+        else:
+            report = await executor.apply(plan, force=True, retry_remaining=2)
+            assert report.has_failures is True
+            assert "discard" not in commands_seen
+            assert ("mds", _TEST_DOMAIN) in invalidated
+            assert report.retry_passes == 0
+            assert commands_seen.count("add-host") == 1
 
     run_async_isolated(_run)

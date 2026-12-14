@@ -1,0 +1,81 @@
+component: WriteSession
+symbol: arodonata.core.context.WriteSession
+intent: Explicit transactional state machine, overlay coherence guard, and cancel-safe lifecycle owner for Check Point write sessions.
+adr: [ADR-001, ADR-003, ADR-011]
+boundaries:
+  forbidden_imports:
+    - arodonata.adapters
+    - arodonata.cpcrud
+    - arodonata.mcp
+    - aiohttp
+    - sqlalchemy
+    - sqlmodel
+concurrency:
+  model: asyncio-task scoped WriteSession bound via contextvar (active_ws) disabling cached-SID read-failover IP hopping while an active write session is bound
+  cancel_cleanup: run_write_session_lifecycle classifies CancelledError during publish as publish_indeterminate without discard while mandating domain invalidation; exit discard/logout runs via run_cancel_resilient_cleanup so nested cancellation completes logout and clear_sid()
+lifecycle:
+  states: [active, published, discarded, publish_indeterminate, closed]
+  forbidden_transitions:
+    - published -> discarded             # committed session cannot transition to discarded
+    - discarded -> published             # discarded session cannot transition to published
+    - publish_indeterminate -> discarded # ADR-001 forbids discard race after indeterminate publish
+    - publish_indeterminate -> published # ambiguous publish cannot be retroactively confirmed without verification
+    - closed -> published                # closed session cannot commit
+    - closed -> discarded                # closed session cannot discard
+invariants:
+  - id: INV-WS-001
+    statement: WriteSession enforces valid WriteSessionState transitions with idempotent repeat assignment of published/discarded, tracks uncommitted mutations strictly before dispatch, handles in-block publish/self-discard checkpoints while ignoring foreign discard payloads, and never clears SID before cleanup starts.
+    check_kind: property
+  - id: INV-WS-002
+    statement: run_write_session_lifecycle prevents EA-003 session lock leaks by auto-discarding dirty publish_on_exit=False sessions (marked via ArodonataClient/AMgmtClient wrappers or explicit mark_dirty()) unless discard_on_exit=False, invalidates domain caches on indeterminate publish (including CancelledError and non-Exception interrupts) without discarding, suppresses failover IP-hopping while WriteSession is active, and guarantees bounded cancel-resilient logout + clear_sid() across nested CancelledError.
+    check_kind: property
+  - id: INV-WS-003
+    statement: SessionOverlay preserves field integrity across partial set-* merges and eliminates stale synthetic overlay:<type>:<old_name> entries across renames identically to a reference state dictionary.
+    check_kind: property
+public_contracts:
+  - method: mark_dirty
+    forbids: [mutating a session already closed or in non-active terminal state]
+    guarantees: [marks has_uncommitted_writes=True and clears any prior in-block checkpoint]
+    enforces: [INV-WS-001]
+    fail_mode: raise
+  - method: mark_published
+    forbids: [transitioning from discarded, publish_indeterminate, or closed]
+    guarantees: [sets state to published idempotently, clears overlay and dirty flag]
+    enforces: [INV-WS-001]
+    fail_mode: raise
+  - method: mark_discarded
+    forbids: [transitioning from published, publish_indeterminate, or closed]
+    guarantees: [sets state to discarded idempotently, clears overlay and dirty flag]
+    enforces: [INV-WS-001]
+    fail_mode: raise
+  - method: mark_publish_indeterminate
+    forbids: [transitioning from discarded or closed]
+    guarantees: [sets state to publish_indeterminate, clears dirty flag, preserves no-discard invariant]
+    enforces: [INV-WS-001, INV-WS-002]
+    fail_mode: raise
+  - method: record_checkpoint_publish
+    forbids: [recording checkpoint outside active state]
+    guarantees: [keeps state active while resetting has_uncommitted_writes, clearing overlay, and recording published checkpoint]
+    enforces: [INV-WS-001]
+    fail_mode: raise
+  - method: record_checkpoint_discard
+    forbids: [recording checkpoint outside active state or on foreign session uid]
+    guarantees: [keeps state active while resetting has_uncommitted_writes, clearing overlay, and recording discarded checkpoint]
+    enforces: [INV-WS-001]
+    fail_mode: raise
+  - method: suppress_exit_auto_actions
+    forbids: [overwriting explicit failure cleanup decisions with a second exit discard]
+    guarantees: [sets exit_auto_actions_suppressed=True so run_write_session_lifecycle skips redundant exit publish/discard]
+    enforces: [INV-WS-002]
+    fail_mode: best_effort
+  - method: clear_sid
+    forbids: [retaining raw SID material after session close]
+    guarantees: [redacts in-memory SID, sets is_closed=True, and transitions active state to closed]
+    enforces: [INV-WS-001, INV-WS-002]
+    fail_mode: best_effort
+  - method: matches_scope
+    forbids: [none]
+    guarantees: [returns True only when active, unclosed, and matching normalized management and domain scope]
+    enforces: [INV-WS-001]
+    fail_mode: best_effort
+assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]

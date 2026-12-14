@@ -21,18 +21,17 @@ from datetime import datetime
 from typing import Unpack
 
 from arodonata.core.context import (
+    SYSTEM_DOMAIN_KEY,
     AuthContext,
     UserContext,
     get_auth_context,
     get_user_context,
     normalize_domain_key,
-    shielded_best_effort,
 )
-from arodonata.core.errors import ServerIdentityError, ValidationError, redact_sid
+from arodonata.core.errors import ValidationError, redact_sid
 from arodonata.core.events import (
     CPCRUDActionEvent,
     CPCRUDCompletedEvent,
-    CPCRUDDomainPublishedEvent,
     CPCRUDEvent,
     CPCRUDStartedEvent,
     StagedSessionEvent,
@@ -50,8 +49,19 @@ from arodonata.cpcrud._executor_helpers import (
     check_current_domain_head,
     resolve_allowlisted_command,
 )
+from arodonata.cpcrud._executor_lifecycle import (
+    StagedRegistryGuard,
+    check_staged_pre_takeover_staleness,
+    finalize_staged_publish_outcome,
+    run_on_adopted_staged_session,
+)
 from arodonata.cpcrud._executor_pass import _HeadCheckFn, execute_single_pass
 from arodonata.cpcrud._executor_staged import adopt_staged_session
+from arodonata.cpcrud._validation import (
+    require_non_blank_identifier,
+    require_positive_finite_timeout,
+    require_strict_int,
+)
 from arodonata.cpcrud.models import (
     ApplyReport,
     Outcome,
@@ -80,6 +90,11 @@ class Executor:
         self._last_report: ApplyReport | None = None
         self._last_staged_publish_result: ApiCallResult | None = None
         self._staged_sessions: OrderedDict[tuple[str, str, str], StagedSessionInfo] = OrderedDict()
+        self._staged_guard = StagedRegistryGuard()
+
+    async def close(self) -> None:
+        """Idempotently close this executor and clear local staged SID references without discarding remote sessions."""
+        await self._staged_guard.close(self._staged_sessions)
 
     @property
     def last_report(self) -> ApplyReport | None:
@@ -114,6 +129,7 @@ class Executor:
         session_name: str | None = None,
         session_description: str | None = None,
         events_out: list[CPCRUDEvent] | None = None,
+        indeterminate_domains_out: set[tuple[str, str]] | None = None,
     ) -> tuple[list[CPCRUDEvent], ApplyReport]:
         """Execute one pass of `plan`, collecting both `CPCRUDEvent` items and the pass `ApplyReport`."""
         return await execute_single_pass(
@@ -132,6 +148,8 @@ class Executor:
             session_name=session_name,
             session_description=session_description,
             events_out=events_out,
+            staged_guard=self._staged_guard,
+            indeterminate_domains_out=indeterminate_domains_out,
         )
 
     async def stream_apply(
@@ -148,9 +166,12 @@ class Executor:
         session_description: str | None = None,
     ) -> AsyncIterator[CPCRUDEvent]:
         """Execute `plan` in a dedicated `WriteSession` per domain and yield `CPCRUDEvent` updates."""
-        if retry_remaining > 0 and no_publish:
+        self._staged_guard.ensure_open()
+        max_retries = require_strict_int(retry_remaining, field_name="retry_remaining", min_value=0)
+        if max_retries > 0 and no_publish:
             raise ValidationError("retry_remaining > 0 cannot be combined with no_publish=True.")
         pass_events: list[CPCRUDEvent] = []
+        indeterminate_domains: set[tuple[str, str]] = set()
         try:
             events, cumulative_report = await self._stream_single_pass(
                 plan,
@@ -162,6 +183,7 @@ class Executor:
                 session_name=session_name,
                 session_description=session_description,
                 events_out=pass_events,
+                indeterminate_domains_out=indeterminate_domains,
             )
         except BaseException:
             for ev in pass_events:
@@ -171,28 +193,43 @@ class Executor:
         for ev in events:
             yield ev
 
-        # Handle retry_remaining > 0 for failed/remaining write actions (when not PLAN_STALE)
-        max_retries = max(0, int(retry_remaining))
+        # Handle retry_remaining > 0 for failed/remaining write actions (excluding PLAN_STALE and ADR-001 indeterminate domains)
         retry_pass = 0
         current_stamps = dict(plan.domain_stamps)
         last_pass_published_sessions = dict(cumulative_report.published_sessions)
 
         while retry_pass < max_retries and not cumulative_report.stale_domains:
+            action_by_id = {a.action_id: a for a in plan.actions}
             failed_ids = {
                 r.action_id
                 for r in cumulative_report.results
-                if not r.success and r.planned_outcome in (Outcome.CREATE, Outcome.UPDATE, Outcome.DELETE)
+                if not r.success
+                and r.planned_outcome in (Outcome.CREATE, Outcome.UPDATE, Outcome.DELETE)
+                and (
+                    (
+                        action_by_id[r.action_id].mgmt_name,
+                        normalize_domain_key(action_by_id[r.action_id].domain_name or None),
+                    )
+                    not in indeterminate_domains
+                    if r.action_id in action_by_id
+                    else True
+                )
             }
             if not failed_ids:
                 break
 
             # Advance domain_stamps ONLY for domains that THIS executor itself published in the previous pass
             for dom_label, own_pub_uid in last_pass_published_sessions.items():
-                if dom_label in current_stamps:
-                    m_part, _, d_part = dom_label.partition(":")
+                m_part, _, d_part = dom_label.partition(":")
+                stamp_key = (
+                    dom_label
+                    if dom_label in current_stamps
+                    else (f"{m_part}:" if d_part == SYSTEM_DOMAIN_KEY and f"{m_part}:" in current_stamps else None)
+                )
+                if stamp_key is not None:
                     r_ok, r_uid, r_pub_at, _ = await self._check_current_domain_head(m_part, d_part)
                     if r_ok and r_uid == own_pub_uid:
-                        current_stamps[dom_label] = current_stamps[dom_label].model_copy(
+                        current_stamps[stamp_key] = current_stamps[stamp_key].model_copy(
                             update={
                                 "last_session_uid": r_uid,
                                 "last_published_at": r_pub_at,
@@ -220,6 +257,7 @@ class Executor:
                 user=user,
                 session_name=session_name,
                 session_description=session_description,
+                indeterminate_domains_out=indeterminate_domains,
             )
             for ev in r_events:
                 if not isinstance(ev, (CPCRUDStartedEvent, CPCRUDCompletedEvent)):
@@ -287,8 +325,7 @@ class Executor:
                 run_report = ev.report
         if run_report is not None:
             return run_report
-        assert self._last_report is not None
-        return self._last_report
+        raise RuntimeError("Executor.stream_apply completed without emitting CPCRUDCompletedEvent.")
 
     async def _adopt_staged_session(
         self,
@@ -343,109 +380,32 @@ class Executor:
         result_box: list[ApiCallResult] | None = None,
     ) -> AsyncIterator[CPCRUDEvent]:
         """Internal generator executing staged publish and capturing per-call `ApiCallResult` into `result_box`."""
-        dom_label = f"{mgmt_name}:{domain}" if domain else mgmt_name
+        self._staged_guard.ensure_open()
+        mgmt_name = require_non_blank_identifier(mgmt_name, field_name="mgmt_name")
+        session_uid = require_non_blank_identifier(session_uid, field_name="session_uid")
+        if timeout is not None:
+            timeout = require_positive_finite_timeout(timeout, field_name="timeout")
         dom_key = normalize_domain_key(domain)
+        dom_label = f"{mgmt_name}:{dom_key}"
+        st_key = (mgmt_name, dom_key, session_uid)
         yield CPCRUDStartedEvent(
             mgmt_name=mgmt_name,
             domain=domain or None,
             message=f"Publishing staged session {session_uid} on {dom_label}...",
             details={"session_uid": session_uid},
         )
-
-        caller_owner_key = _resolve_executor_owner_key(auth or get_auth_context(), user or get_user_context())
-        raw_staged_entry = self._staged_sessions.get((mgmt_name, dom_key, session_uid))
-        staged_entry = (
-            None
-            if raw_staged_entry is not None and raw_staged_entry.owner_key != caller_owner_key
-            else raw_staged_entry
-        )
-        has_explicit_baseline = (
-            baseline_readable is not None or baseline_session_uid is not None or baseline_published_at is not None
-        )
-        if has_explicit_baseline:
-            eff_baseline: tuple[bool, str | None, datetime | None] | None = (
-                bool(baseline_readable)
-                if baseline_readable is not None
-                else bool(baseline_session_uid or baseline_published_at),
-                baseline_session_uid,
-                baseline_published_at,
-            )
-        elif staged_entry is not None:
-            eff_baseline = (
-                staged_entry.baseline_readable,
-                staged_entry.baseline_session_uid,
-                staged_entry.baseline_published_at,
-            )
-        else:
-            eff_baseline = None
-
-        async def _check_pre_takeover_staleness() -> ApiCallResult | None:
-            if allow_stale:
-                return None
-            if eff_baseline is None:
-                return ApiCallResult(
-                    success=False,
-                    status_code=409,
-                    error_message=(
-                        f"Refusing to publish staged session {session_uid}: "
-                        "no verified pre-apply domain head baseline is available "
-                        "(pass allow_stale=True or an explicit baseline stamp)."
-                    ),
-                    error_code="stale_plan",
-                )
-            from arodonata.cpcrud.models import DomainStamp
-
-            b_readable, b_session_uid, b_published_at = eff_baseline
-            head_check = self._check_domain_head or self._check_current_domain_head
-            head_readable, curr_uid, curr_pub, head_err = await head_check(mgmt_name, domain or "")
-            baseline_stamp = DomainStamp(
-                mgmt_name=mgmt_name,
-                domain_name=dom_key,
-                readable=b_readable,
-                last_session_uid=b_session_uid,
-                last_published_at=b_published_at,
-                captured_at=self._now(),
-            )
-            if _is_domain_head_stale(baseline_stamp, curr_uid, curr_pub, head_readable):
-                check_known_sids = [s for s in (sid, staged_entry.sid if staged_entry else None) if s]
-                safe_head_err = redact_sid(head_err, known_sids=check_known_sids) if head_err else None
-                if not b_readable:
-                    stale_reason = safe_head_err or "pre-apply domain head baseline was unreadable"
-                else:
-                    stale_reason = safe_head_err or f"published head drifted to {curr_uid or curr_pub}"
-                return ApiCallResult(
-                    success=False,
-                    status_code=409,
-                    error_message=f"Refusing to publish stale staged session {session_uid}: {stale_reason}",
-                    error_code="stale_plan",
-                )
-            return None
-
-        active_sid, active_ip, take_res = await self._adopt_staged_session(
-            mgmt_name,
-            domain,
-            session_uid=session_uid,
-            sid=sid,
-            server_ip=server_ip,
-            auth=auth,
-            user=user,
-            force_disconnect=force_disconnect,
-            expected_session_name=expected_session_name,
-            allow_foreign=allow_foreign,
-            pre_takeover_check=_check_pre_takeover_staleness,
-        )
-        if not take_res.success or active_sid is None:
-            err_msg = take_res.error_message or take_res.error_code or "take-over-session failed"
-            self._last_staged_publish_result = take_res
+        conflict_res = await self._staged_guard.try_begin_in_flight(st_key)
+        if conflict_res is not None:
+            err_msg = conflict_res.error_message or "staged session already in flight"
             if result_box is not None:
-                result_box.append(take_res)
+                result_box.append(conflict_res)
             yield CPCRUDActionEvent(
                 phase="failed",
                 mgmt_name=mgmt_name,
                 domain=domain or None,
                 outcome=Outcome.ERROR.value,
                 error=err_msg,
-                message=f"Failed to adopt staged session {session_uid} on {dom_label}: {err_msg}",
+                message=err_msg,
             )
             yield CPCRUDCompletedEvent(
                 phase="failed",
@@ -455,84 +415,114 @@ class Executor:
                 failed_count=1,
                 skipped_count=0,
                 error=err_msg,
-                message=f"Failed to publish staged session {session_uid} on {dom_label}: {err_msg}",
+                message=err_msg,
             )
             return
 
-        known_sids = [s for s in (sid, active_sid) if s]
+        pub_succeeded = False
+        try:
+            caller_owner_key = _resolve_executor_owner_key(auth or get_auth_context(), user or get_user_context())
+            raw_staged_entry = self._staged_sessions.get(st_key)
+            staged_entry = (
+                None
+                if raw_staged_entry is not None and raw_staged_entry.owner_key != caller_owner_key
+                else raw_staged_entry
+            )
 
-        async def _do_publish() -> ApiCallResult:
-            return await self._api.api_call(
+            async def _check_pre_takeover_staleness() -> ApiCallResult | None:
+                return await check_staged_pre_takeover_staleness(
+                    mgmt_name=mgmt_name,
+                    dom_key=dom_key,
+                    session_uid=session_uid,
+                    allow_stale=allow_stale,
+                    sid=sid,
+                    staged_entry=staged_entry,
+                    baseline_readable=baseline_readable,
+                    baseline_session_uid=baseline_session_uid,
+                    baseline_published_at=baseline_published_at,
+                    head_check=self._check_domain_head or self._check_current_domain_head,
+                    now_fn=self._now,
+                )
+
+            active_sid, active_ip, take_res = await self._adopt_staged_session(
                 mgmt_name,
-                "publish",
-                {},
-                domain=domain or None,
-                sid=active_sid,
-                server_ip=active_ip,
-                wait_for_task=True,
-                timeout=timeout,
-            )
-
-        pub_res = await self._run_on_adopted_staged_session(
-            mgmt_name,
-            sid=sid,
-            server_ip=server_ip,
-            active_sid=active_sid,
-            active_ip=active_ip,
-            known_sids=known_sids,
-            error_code="publish_failed",
-            action=_do_publish,
-        )
-
-        if pub_res.success:
-            self._staged_sessions.pop((mgmt_name, dom_key, session_uid), None)
-            self._invalidate_domain(mgmt_name, domain)
-            self._last_staged_publish_result = pub_res
-            if result_box is not None:
-                result_box.append(pub_res)
-            yield CPCRUDDomainPublishedEvent(
-                mgmt_name=mgmt_name,
-                domain=domain or None,
+                domain,
                 session_uid=session_uid,
-                message=f"Published staged session {session_uid} on {dom_label}.",
+                sid=sid,
+                server_ip=server_ip,
+                auth=auth,
+                user=user,
+                force_disconnect=force_disconnect,
+                expected_session_name=expected_session_name,
+                allow_foreign=allow_foreign,
+                pre_takeover_check=_check_pre_takeover_staleness,
             )
-            yield CPCRUDCompletedEvent(
-                phase="completed",
-                mgmt_name=mgmt_name,
-                domain=domain or None,
-                succeeded_count=1,
-                failed_count=0,
-                skipped_count=0,
-                message=f"Published staged session {session_uid} on {dom_label}.",
-                details={"published_domains": [dom_label], "session_uid": session_uid},
-            )
-        else:
-            safe_err = redact_sid(
-                pub_res.error_message or pub_res.error_code or "publish failed",
+            if not take_res.success or active_sid is None:
+                err_msg = take_res.error_message or take_res.error_code or "take-over-session failed"
+                self._last_staged_publish_result = take_res
+                if result_box is not None:
+                    result_box.append(take_res)
+                yield CPCRUDActionEvent(
+                    phase="failed",
+                    mgmt_name=mgmt_name,
+                    domain=domain or None,
+                    outcome=Outcome.ERROR.value,
+                    error=err_msg,
+                    message=f"Failed to adopt staged session {session_uid} on {dom_label}: {err_msg}",
+                )
+                yield CPCRUDCompletedEvent(
+                    phase="failed",
+                    mgmt_name=mgmt_name,
+                    domain=domain or None,
+                    succeeded_count=0,
+                    failed_count=1,
+                    skipped_count=0,
+                    error=err_msg,
+                    message=f"Failed to publish staged session {session_uid} on {dom_label}: {err_msg}",
+                )
+                return
+
+            known_sids = [s for s in (sid, active_sid) if s]
+
+            async def _do_publish() -> ApiCallResult:
+                return await self._api.api_call(
+                    mgmt_name,
+                    "publish",
+                    {},
+                    domain=domain or None,
+                    sid=active_sid,
+                    server_ip=active_ip,
+                    wait_for_task=True,
+                    timeout=timeout,
+                )
+
+            pub_res = await self._run_on_adopted_staged_session(
+                mgmt_name,
+                sid=sid,
+                server_ip=server_ip,
+                active_sid=active_sid,
+                active_ip=active_ip,
                 known_sids=known_sids,
+                error_code="publish_failed",
+                action=_do_publish,
             )
-            pub_res = pub_res.model_copy(update={"error_message": safe_err})
-            self._last_staged_publish_result = pub_res
+
+            pub_succeeded, final_pub_res, pub_events = finalize_staged_publish_outcome(
+                pub_res=pub_res,
+                mgmt_name=mgmt_name,
+                domain=domain,
+                dom_label=dom_label,
+                session_uid=session_uid,
+                known_sids=known_sids,
+                invalidate_domain=self._invalidate_domain,
+            )
+            self._last_staged_publish_result = final_pub_res
             if result_box is not None:
-                result_box.append(pub_res)
-            yield CPCRUDActionEvent(
-                phase="failed",
-                mgmt_name=mgmt_name,
-                domain=domain or None,
-                outcome=Outcome.ERROR.value,
-                error=safe_err,
-                message=f"Publish failed for staged session {session_uid} on {dom_label}: {safe_err}",
-            )
-            yield CPCRUDCompletedEvent(
-                phase="failed",
-                mgmt_name=mgmt_name,
-                domain=domain or None,
-                succeeded_count=0,
-                failed_count=1,
-                skipped_count=0,
-                error=safe_err,
-                message=f"Publish failed for staged session {session_uid} on {dom_label}: {safe_err}",
-            )
+                result_box.append(final_pub_res)
+            for pub_ev in pub_events:
+                yield pub_ev
+        finally:
+            await self._staged_guard.finish_in_flight(st_key, pop_entry=pub_succeeded, registry=self._staged_sessions)
 
     async def stream_publish_staged_session(
         self,
@@ -573,8 +563,7 @@ class Executor:
             pass
         if result_box:
             return result_box[-1]
-        assert self._last_staged_publish_result is not None
-        return self._last_staged_publish_result
+        raise RuntimeError("Executor.publish_staged_session completed without producing a result.")
 
     def notify_sid_logged_out(self, mgmt_name: str, sid: str) -> None:
         """Clear `_sid` on any tracked staged session whose `sid` was explicitly logged out."""
@@ -597,30 +586,18 @@ class Executor:
         action: Callable[[], Awaitable[ApiCallResult]],
     ) -> ApiCallResult:
         """Execute an action on an adopted staged session and always shield logout cleanup."""
-        try:
-            return await action()
-        except ServerIdentityError:
-            raise
-        except Exception as exc:
-            safe_err = redact_sid(str(exc), known_sids=known_sids)
-            return ApiCallResult(
-                success=False,
-                status_code=500,
-                error_message=safe_err,
-                error_code=error_code,
-            )
-        finally:
-            await shielded_best_effort(
-                self._api.logout_sid(mgmt_name, active_sid, server_ip=active_ip),
-                label="cpcrud_staged.logout_active_sid",
-                known_sids=[active_sid] if active_sid else known_sids,
-            )
-            if sid and sid != active_sid:
-                await shielded_best_effort(
-                    self._api.logout_sid(mgmt_name, sid, server_ip=server_ip),
-                    label="cpcrud_staged.logout_caller_sid",
-                    known_sids=[sid] if sid else known_sids,
-                )
+        return await run_on_adopted_staged_session(
+            api=self._api,
+            notify_logged_out=self.notify_sid_logged_out,
+            mgmt_name=mgmt_name,
+            sid=sid,
+            server_ip=server_ip,
+            active_sid=active_sid,
+            active_ip=active_ip,
+            known_sids=known_sids,
+            error_code=error_code,
+            action=action,
+        )
 
     @traced
     async def discard_staged_session(
@@ -632,49 +609,62 @@ class Executor:
         **options: Unpack[StagedSessionDiscardOptions],
     ) -> ApiCallResult:
         """Adopt `session_uid`, discard all uncommitted changes in the session, and log out."""
+        self._staged_guard.ensure_open()
+        mgmt_name = require_non_blank_identifier(mgmt_name, field_name="mgmt_name")
+        session_uid = require_non_blank_identifier(session_uid, field_name="session_uid")
         span_attrs(mgmt_name=mgmt_name, domain=domain, session_uid=session_uid)
         dom_key = normalize_domain_key(domain)
-        sid = options.get("sid")
-        server_ip = options.get("server_ip")
-        active_sid, active_ip, take_res = await self._adopt_staged_session(
-            mgmt_name,
-            domain,
-            session_uid=session_uid,
-            **options,
-        )
-        if not take_res.success or active_sid is None:
-            return take_res
+        st_key = (mgmt_name, dom_key, session_uid)
+        conflict_res = await self._staged_guard.try_begin_in_flight(st_key)
+        if conflict_res is not None:
+            return conflict_res
 
-        known_sids = [s for s in (sid, active_sid) if s]
-
-        async def _do_discard() -> ApiCallResult:
-            disc_res = await self._api.api_call(
+        disc_succeeded = False
+        try:
+            sid = options.get("sid")
+            server_ip = options.get("server_ip")
+            active_sid, active_ip, take_res = await self._adopt_staged_session(
                 mgmt_name,
-                "discard",
-                {},
-                domain=domain or None,
-                sid=active_sid,
-                server_ip=active_ip,
+                domain,
+                session_uid=session_uid,
+                **options,
             )
-            if not disc_res.success:
-                safe_err = redact_sid(
-                    disc_res.error_message or disc_res.error_code or "discard failed",
-                    known_sids=known_sids,
-                )
-                return disc_res.model_copy(update={"error_message": safe_err})
-            self._staged_sessions.pop((mgmt_name, dom_key, session_uid), None)
-            return disc_res
+            if not take_res.success or active_sid is None:
+                return take_res
 
-        return await self._run_on_adopted_staged_session(
-            mgmt_name,
-            sid=sid,
-            server_ip=server_ip,
-            active_sid=active_sid,
-            active_ip=active_ip,
-            known_sids=known_sids,
-            error_code="discard_failed",
-            action=_do_discard,
-        )
+            known_sids = [s for s in (sid, active_sid) if s]
+
+            async def _do_discard() -> ApiCallResult:
+                disc_res = await self._api.api_call(
+                    mgmt_name,
+                    "discard",
+                    {},
+                    domain=domain or None,
+                    sid=active_sid,
+                    server_ip=active_ip,
+                )
+                if not disc_res.success:
+                    safe_err = redact_sid(
+                        disc_res.error_message or disc_res.error_code or "discard failed",
+                        known_sids=known_sids,
+                    )
+                    return disc_res.model_copy(update={"error_message": safe_err})
+                return disc_res
+
+            res = await self._run_on_adopted_staged_session(
+                mgmt_name,
+                sid=sid,
+                server_ip=server_ip,
+                active_sid=active_sid,
+                active_ip=active_ip,
+                known_sids=known_sids,
+                error_code="discard_failed",
+                action=_do_discard,
+            )
+            disc_succeeded = bool(res.success)
+            return res
+        finally:
+            await self._staged_guard.finish_in_flight(st_key, pop_entry=disc_succeeded, registry=self._staged_sessions)
 
 
 __all__ = [

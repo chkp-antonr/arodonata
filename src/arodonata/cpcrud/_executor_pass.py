@@ -23,16 +23,13 @@ from arodonata.core.context import (
 from arodonata.core.errors import ServerIdentityError, redact_sid
 from arodonata.core.events import (
     CPCRUDActionEvent,
-    CPCRUDDomainPublishedEvent,
     CPCRUDEvent,
     CPCRUDStartedEvent,
     StagedSessionEvent,
 )
-from arodonata.core.models.common import ApiCallResult
 from arodonata.core.ports import ApiPort
 from arodonata.cpcrud._executor_helpers import (
     _build_discard_failure_details,
-    _extract_published_session_uid,
     _is_domain_head_stale,
     _make_action_result_and_event,
     _record_batch_uniform_outcome,
@@ -42,6 +39,12 @@ from arodonata.cpcrud._executor_helpers import (
 )
 from arodonata.cpcrud._executor_helpers import (
     _resolve_executor_owner_key as _resolve_executor_owner_key,
+)
+from arodonata.cpcrud._executor_lifecycle import (
+    StagedRegistryGuard,
+    cleanup_executor_write_session,
+    collect_known_sids_best_effort,
+    execute_and_classify_publish,
 )
 from arodonata.cpcrud._executor_staged import _register_staged_session as _register_staged_session
 from arodonata.cpcrud._planner_helpers import (
@@ -114,6 +117,7 @@ async def _finalize_domain_session(
     stale_domains: list[str],
     warnings: list[str] | None = None,
     discard_attempted_ref: list[bool] | None = None,
+    indeterminate_domains: set[tuple[str, str]] | None = None,
 ) -> None:
     """Finalize a domain `WriteSession` via staging, discard, pre-publish staleness check, or publish."""
     if no_publish and keep_session:
@@ -183,83 +187,24 @@ async def _finalize_domain_session(
             )
             return
 
-    try:
-        pub_res = await api.api_call(
-            mgmt_name,
-            "publish",
-            {},
-            domain=dom_name or None,
-            sid=ws.sid,
-            server_ip=ws.server_ip,
-            wait_for_task=True,
-        )
-    except ServerIdentityError:
-        raise
-    except Exception as exc:
-        safe_pub_exc = redact_sid(str(exc), known_sids=[ws.sid])
-        pub_res = ApiCallResult(
-            success=False,
-            status_code=500,
-            error_code="publish_failed",
-            error_message=safe_pub_exc,
-        )
-    ws.overlay.clear()
-    if pub_res.success:
-        ws.published = True
-        published_domains.append(dom_label)
-        pub_data = pub_res.data if isinstance(pub_res.data, dict) else {}
-        pub_uid = _extract_published_session_uid(pub_data) or session_uid or None
-        if pub_uid is None:
-            head_ok, head_uid, _, _ = await check_domain_head(mgmt_name, dom_name)
-            if head_ok and head_uid:
-                pub_uid = head_uid
-        if pub_uid:
-            published_sessions[dom_label] = pub_uid
-        invalidate_domain(mgmt_name, dom_name or None)
-        events.append(
-            CPCRUDDomainPublishedEvent(
-                mgmt_name=mgmt_name,
-                domain=dom_name or None,
-                session_uid=pub_uid,
-                message=f"Published changes on {dom_label}.",
-            )
-        )
-        return
-
-    pub_err = redact_sid(
-        pub_res.error_message or pub_res.error_code or "publish failed",
-        known_sids=[ws.sid],
-    )
-    await _shielded_discard(
-        api,
-        mgmt_name,
-        dom_name,
-        ws,
+    await execute_and_classify_publish(
+        api=api,
+        check_domain_head=check_domain_head,
+        invalidate_domain=invalidate_domain,
+        shielded_discard_fn=_shielded_discard,
+        mgmt_name=mgmt_name,
+        dom_name=dom_name,
+        dom_label=dom_label,
+        ws=ws,
+        dom_actions=dom_actions,
+        session_uid=session_uid,
+        results_by_id=results_by_id,
         events=events,
+        published_domains=published_domains,
+        published_sessions=published_sessions,
         warnings=warnings,
         discard_attempted_ref=discard_attempted_ref,
-    )
-    for act in dom_actions:
-        prev_r = results_by_id.get(act.action_id)
-        if prev_r is not None and prev_r.outcome in (Outcome.CREATE, Outcome.UPDATE, Outcome.DELETE):
-            results_by_id[act.action_id] = prev_r.model_copy(
-                update={
-                    "outcome": Outcome.ERROR,
-                    "status": "error",
-                    "success": False,
-                    "error": f"Publish failed: {pub_err}",
-                    "message": f"Publish failed: {pub_err}",
-                }
-            )
-    events.append(
-        CPCRUDActionEvent(
-            phase="failed",
-            mgmt_name=mgmt_name,
-            domain=dom_name or None,
-            outcome=Outcome.ERROR.value,
-            error=f"Publish failed: {pub_err}",
-            message=f"Publish failed on {dom_label}: {pub_err}",
-        )
+        indeterminate_domains=indeterminate_domains,
     )
 
 
@@ -412,9 +357,12 @@ async def _execute_domain_batch(
     staged_sessions: list[StagedSessionInfo],
     stale_domains: list[str],
     warnings: list[str] | None = None,
+    staged_guard: StagedRegistryGuard | None = None,
+    indeterminate_domains: set[tuple[str, str]] | None = None,
 ) -> None:
     """Execute planned actions for a single `(mgmt_name, dom_name)` batch."""
-    dom_label = f"{mgmt_name}:{dom_name}"
+    dom_key = normalize_domain_key(dom_name or None)
+    dom_label = f"{mgmt_name}:{dom_key}" if not dom_name else f"{mgmt_name}:{dom_name}"
 
     if (
         not force
@@ -425,9 +373,11 @@ async def _execute_domain_batch(
         if _is_domain_head_stale(stamp, curr_uid, curr_pub_at, readable):
             stale_domains.append(dom_label)
             expected_uid = stamp.last_session_uid if stamp else None
+            known_sids = await collect_known_sids_best_effort(api, mgmt_name)
+            safe_head_err = redact_sid(head_err, known_sids=known_sids) if head_err else None
             stale_msg = (
                 f"Plan is stale for {dom_label}: expected session head {expected_uid!r}, "
-                f"got {curr_uid!r} ({head_err or 'domain published after planning'})."
+                f"got {curr_uid!r} ({safe_head_err or 'domain published after planning'})."
             )
             _record_batch_uniform_outcome(
                 dom_actions,
@@ -454,7 +404,8 @@ async def _execute_domain_batch(
     except ServerIdentityError:
         raise
     except Exception as exc:
-        safe_err = redact_sid(str(exc))
+        known_sids = await collect_known_sids_best_effort(api, mgmt_name)
+        safe_err = redact_sid(str(exc), known_sids=known_sids)
         sess_err_msg = f"Failed to open dedicated write session on {dom_label}: {safe_err}"
         _record_batch_uniform_outcome(
             dom_actions,
@@ -502,6 +453,7 @@ async def _execute_domain_batch(
                 stamp=stamp,
                 owner_key=_resolve_executor_owner_key(resolved_auth, resolved_user),
                 cleaned_up_ref=staged_cleanup_done_ref,
+                staged_guard=staged_guard,
             )
             registration_ok = True
         with write_session_context(ws):
@@ -542,6 +494,7 @@ async def _execute_domain_batch(
                 stale_domains=stale_domains,
                 warnings=warnings,
                 discard_attempted_ref=discard_attempted_ref,
+                indeterminate_domains=indeterminate_domains,
             )
             if no_publish and keep_session:
                 staged_event_emitted = True
@@ -560,23 +513,20 @@ async def _execute_domain_batch(
             )
         raise
     finally:
-        if not staged_cleanup_done_ref[0] and (not registration_ok or not (no_publish and keep_session)):
-            ws.overlay.clear()
-            if not ws.published and not ws.discarded and not discard_attempted_ref[0]:
-                await _shielded_discard(
-                    api,
-                    mgmt_name,
-                    dom_name,
-                    ws,
-                    events=events,
-                    warnings=warnings,
-                    discard_attempted_ref=discard_attempted_ref,
-                )
-            await shielded_best_effort(
-                api.logout_sid(mgmt_name, ws.sid, server_ip=ws.server_ip),
-                label="cpcrud_pass.logout_sid",
-                known_sids=[ws.sid] if ws.sid else None,
-            )
+        await cleanup_executor_write_session(
+            api=api,
+            mgmt_name=mgmt_name,
+            dom_name=dom_name,
+            ws=ws,
+            registration_ok=registration_ok,
+            no_publish=no_publish,
+            keep_session=keep_session,
+            staged_cleanup_done=staged_cleanup_done_ref[0],
+            discard_attempted_ref=discard_attempted_ref,
+            events=events,
+            warnings=warnings,
+            shielded_discard_fn=_shielded_discard,
+        )
 
 
 async def execute_single_pass(
@@ -596,6 +546,8 @@ async def execute_single_pass(
     session_name: str | None = None,
     session_description: str | None = None,
     events_out: list[CPCRUDEvent] | None = None,
+    staged_guard: StagedRegistryGuard | None = None,
+    indeterminate_domains_out: set[tuple[str, str]] | None = None,
 ) -> tuple[list[CPCRUDEvent], ApplyReport]:
     """Execute one pass of `plan`, collecting both `CPCRUDEvent` items and the pass `ApplyReport`."""
 
@@ -675,6 +627,8 @@ async def execute_single_pass(
             staged_sessions=staged_sessions,
             stale_domains=stale_domains,
             warnings=report_warnings,
+            staged_guard=staged_guard,
+            indeterminate_domains=indeterminate_domains_out,
         )
 
     ordered_results = [results_by_id[a.action_id] for a in plan.actions if a.action_id in results_by_id]

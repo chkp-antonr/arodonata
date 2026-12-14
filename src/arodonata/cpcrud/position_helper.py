@@ -18,6 +18,7 @@ from arodonata.core.models.rulebase import (
     RulebaseSectionEntry,
     ThreatRuleEntry,
 )
+from arodonata.cpcrud._validation import validate_rule_position
 from arodonata.cpcrud.rule_identity import (
     RuleEntryUnion,
     normalize_any_sentinel,
@@ -90,42 +91,33 @@ def resolve_rule_position(
     - When `requested_position` is `{"bottom": "<section_name_or_uid>"}` and the last rule in that
       section is a cleanup rule, returns `{"above": "<cleanup_rule_uid_or_name>"}`.
     """
-    pos = "bottom" if requested_position is None else requested_position
+    pos = validate_rule_position(requested_position)
 
     if isinstance(pos, int):
         return pos
 
     if isinstance(pos, str):
-        clean = pos.strip().lower()
-        if clean == "bottom":
+        if pos == "bottom":
             if rules and is_cleanup_rule(rules[-1], obj_dict=obj_dict):
                 return _above_cleanup_position(rules[-1])
             return "bottom"
-        if clean == "top":
-            return "top"
-        if clean.isdigit():
-            return int(clean)
-        return pos
+        return "top"
 
-    if isinstance(pos, dict):
-        if "bottom" in pos:
-            sec_target = str(pos["bottom"]).strip()
-            # Find rules belonging to this section
-            sec_rules: list[RuleEntryUnion] = [
-                r for r in rules if r.section_name == sec_target or r.section_uid == sec_target
-            ]
-            if not sec_rules and sections:
-                for sec in sections:
-                    if sec.name == sec_target or sec.uid == sec_target:
-                        uid_set = set(sec.rule_uids)
-                        sec_rules = [r for r in rules if r.uid in uid_set]
-                        break
-            if sec_rules and is_cleanup_rule(sec_rules[-1], obj_dict=obj_dict):
-                return _above_cleanup_position(sec_rules[-1])
-            return {"bottom": sec_target}
-        return {str(k): str(v) for k, v in pos.items()}
-
-    return "bottom"
+    if "bottom" in pos:
+        sec_target = pos["bottom"]
+        sec_rules: list[RuleEntryUnion] = [
+            r for r in rules if r.section_name == sec_target or r.section_uid == sec_target
+        ]
+        if not sec_rules and sections:
+            for sec in sections:
+                if sec.name == sec_target or sec.uid == sec_target:
+                    uid_set = set(sec.rule_uids)
+                    sec_rules = [r for r in rules if r.uid in uid_set]
+                    break
+        if sec_rules and is_cleanup_rule(sec_rules[-1], obj_dict=obj_dict):
+            return _above_cleanup_position(sec_rules[-1])
+        return {"bottom": sec_target}
+    return pos
 
 
 def infer_rule_section_metadata(

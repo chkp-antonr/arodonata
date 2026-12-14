@@ -1088,6 +1088,7 @@ async def test_reports_discover_target_sessions_redacts_sids_in_warnings_and_raw
         await db.close()
 
 
+@pytest.mark.spec("SCN-CPCRUD-037-1")
 def test_wave5_compat_imports_logger_traced_parity_and_loc_limits() -> None:
     """Verify backward-compatible shims, logger names, 10 @traced span names, and <=700 LOC module bounds."""
     assert cpcrud_pkg.Planner is planner_mod.Planner is Planner
@@ -1151,8 +1152,10 @@ def test_wave5_compat_imports_logger_traced_parity_and_loc_limits() -> None:
         "cpcrud/_planner_rule_steps.py",
         "cpcrud/planner.py",
         "cpcrud/_executor_helpers.py",
+        "cpcrud/_executor_lifecycle.py",
         "cpcrud/_executor_pass.py",
         "cpcrud/_executor_staged.py",
+        "cpcrud/_validation.py",
         "cpcrud/executor.py",
         "rulebase/collector.py",
         "rulebase/refresh.py",

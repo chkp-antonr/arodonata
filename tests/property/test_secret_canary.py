@@ -22,7 +22,7 @@ from arodonata.core.config import ArodonataSettings, ServerEndpointConfig
 from arodonata.core.context import AuthContext, WriteSession
 from arodonata.core.events import CPCRUDCompletedEvent, StagedSessionEvent
 from arodonata.core.models.domains import SIDCacheEntry
-from arodonata.cpcrud.models import StagedSessionInfo
+from arodonata.cpcrud.models import ApplyReport, DomainStamp, Outcome, PlannedAction, StagedSessionInfo
 from arodonata.mcp.config import ArodonataMCPSettings
 from arodonata.reports.models import OwnedSession, SessionScope
 from arodonata.testing import ReplayCallContext
@@ -133,6 +133,42 @@ SECRET_CARRIERS: dict[type[Any], Callable[[str], object]] = {
         sid=c,
         server_ip="10.0.0.1",
     ),
+    StagedSessionInfo: lambda c: StagedSessionInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        session_uid="sess-uid-1",
+        sid=c,
+        server_ip="10.0.0.1",
+    ),
+    ApplyReport: lambda c: ApplyReport(
+        staged_sessions=[
+            StagedSessionInfo(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                session_uid="sess-uid-1",
+                sid=c,
+                server_ip="10.0.0.1",
+            )
+        ],
+        warnings=[f"warning with sid={c}"],
+    ),
+    PlannedAction: lambda c: PlannedAction(
+        action_id="act-1",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        operation="present",
+        object_type="host",
+        name="h1",
+        outcome=Outcome.ERROR,
+        message=f"failed sid={c}",
+        error=f"error sid={c}",
+    ),
+    DomainStamp: lambda c: DomainStamp(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        readable=False,
+        error=f"head lookup failed sid={c}",
+    ),
     OwnedSession: lambda c: OwnedSession(
         mgmt_name="mds1",
         domain="Corp",
@@ -170,7 +206,10 @@ SECRET_EXEMPTIONS: dict[tuple[type[Any], str], str] = {
     (ArodonataSettings, "api_key_vars"): "Maps management names to environment variable names, not secret values.",
     (ArodonataSettings, "persist_sid_cache"): "Boolean feature flag controlling SID cache persistence, not a SID.",
     (ArodonataMCPSettings, "token_vars"): "Lists environment variable names holding bearer tokens, not token values.",
-    (CPCRUDCompletedEvent, "report"): "Excluded from repr/dump for payload size; ApplyReport carries no credentials.",
+    (
+        CPCRUDCompletedEvent,
+        "report",
+    ): "Excluded from repr/dump for payload size; ApplyReport embeds StagedSessionInfo (PrivateAttr _sid) and redacts warnings via redact_sid.",
     (StagedSessionInfo, "owner_key"): "Internal principal scoping label excluded from dumps, not a secret credential.",
 }
 
@@ -275,3 +314,45 @@ def test_secret_model_discovery_catches_unregistered_models() -> None:
     }
     missing_field = _find_unregistered({*discovered, _DummyRegisteredMissingField}, carriers=partial_carriers)
     assert any("_DummyRegisteredMissingField.api_key" in item for item in missing_field)
+
+
+@pytest.mark.spec("SCN-CPCRUD-036-2")
+@pytest.mark.invariant("INV-CPCRUD-005")
+def test_cpcrud_secret_canary_models_never_leak_sid(caplog: pytest.LogCaptureFixture) -> None:
+    """SCN-CPCRUD-036-2 / INV-CPCRUD-005: CPCRUD carriers redact SIDs across repr, str, dump, and logs."""
+    staged = StagedSessionInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        session_uid="sess-uid-canary",
+        sid=CANARY_SECRET,
+        server_ip="10.0.0.1",
+    )
+    report = ApplyReport(staged_sessions=[staged], warnings=[f"discard failed for sid={CANARY_SECRET}"])
+    action = PlannedAction(
+        action_id="act-canary",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        operation="present",
+        object_type="host",
+        name="h-canary",
+        outcome=Outcome.ERROR,
+        message=f"error with sid={CANARY_SECRET}",
+        error=f"trace with sid={CANARY_SECRET}",
+    )
+    stamp = DomainStamp(mgmt_name="mds1", domain_name="Corp", readable=False, error=f"sid={CANARY_SECRET}")
+    ws = _build_write_session(CANARY_SECRET)
+
+    py_logger = logging.getLogger("arodonata.property.test_secret_canary.cpcrud")
+    with caplog.at_level(logging.INFO):
+        for carrier in (staged, report, action, stamp, ws):
+            assert CANARY_SECRET not in repr(carrier)
+            assert CANARY_SECRET not in str(carrier)
+            if isinstance(carrier, BaseModel):
+                assert CANARY_SECRET not in carrier.model_dump_json()
+            py_logger.info("carrier=%s", carrier)
+
+    assert CANARY_SECRET not in caplog.text
+    assert all(CANARY_SECRET not in w for w in report.warnings)
+    assert CANARY_SECRET not in (action.message or "")
+    assert CANARY_SECRET not in (action.error or "")
+    assert CANARY_SECRET not in (stamp.error or "")

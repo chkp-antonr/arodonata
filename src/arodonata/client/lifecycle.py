@@ -10,15 +10,21 @@ from arodonata.adapters.checkpoint.pager import DEFAULT_PAGE_LIMIT, PageStopPred
 from arodonata.client._base import ClientBase
 from arodonata.core.context import (
     AuthContext,
+    PublishOutcomeKind,
     UserContext,
     WriteSession,
+    WriteSessionState,
+    classify_publish_outcome,
     get_write_session,
+    is_self_discard_payload,
+    is_write_session_mutating_command,
     normalize_domain_key,
     open_api_write_session,
     update_overlay_from_command,
 )
 from arodonata.core.context import auth_context as _ctx_auth_context
 from arodonata.core.context import user_context as _ctx_user_context
+from arodonata.core.errors import TransportError
 from arodonata.core.events import CPCRUDEvent
 from arodonata.core.models.common import ApiCallResult, ApiQueryResult
 from arodonata.core.primitives import validate_command_name
@@ -53,7 +59,7 @@ class ClientLifecycleMixin(ClientBase):
         is_ephemeral_db = self._owns_engine and self._db.is_in_memory
         should_logout = is_ephemeral_db if logout is None else bool(logout)
 
-        # 2. Cancel warm-up tasks, close gateway exec pools & AMgmtClient / ApiPort, and dispose owned engine
+        # 2. Cancel warm-up tasks, close gateway exec & CPCRUD services, AMgmtClient / ApiPort, and dispose owned engine
         try:
             await self._warmup.cancel_all()
         finally:
@@ -61,9 +67,12 @@ class ClientLifecycleMixin(ClientBase):
                 await self._gateway_exec_service.close()
             finally:
                 try:
-                    await self._api.close(logout=should_logout)
+                    await self._cpcrud.close()
                 finally:
-                    await self._db.close()
+                    try:
+                        await self._api.close(logout=should_logout)
+                    finally:
+                        await self._db.close()
 
     # ------------------------------------------------------------------
     # Raw API Transport Delegation (`ApiPort`)
@@ -96,6 +105,11 @@ class ClientLifecycleMixin(ClientBase):
             eff_sid = active_ws.sid
             eff_ip = eff_ip or active_ws.server_ip
 
+        target_ws = active_ws if (active_ws is not None and (sid is None or sid == active_ws.sid)) else None
+        tracked_mut = self._amgmt is None and target_ws is not None and is_write_session_mutating_command(clean_cmd)
+        if tracked_mut and target_ws is not None:
+            target_ws.begin_mutation()
+
         call_kwargs: dict[str, Any] = {
             "domain": domain,
             "sid": eff_sid,
@@ -105,22 +119,52 @@ class ClientLifecycleMixin(ClientBase):
         }
         if task_timeout is not None:
             call_kwargs["task_timeout"] = task_timeout
-        res = await self._api.api_call(
-            mgmt_name,
-            clean_cmd,
-            payload,
-            **call_kwargs,
-        )
-
-        # If using a custom ApiPort implementation (not AMgmtClient), or an injected AMgmtClient
-        # without our callback wired, ensure overlay updates and single-shot invalidation run.
-        if self._amgmt is None:
-            if active_ws is not None and (sid is None or sid == active_ws.sid):
-                update_overlay_from_command(active_ws.overlay, clean_cmd, payload, res)
-            if clean_cmd == "publish" and res.success:
+        try:
+            res = await self._api.api_call(
+                mgmt_name,
+                clean_cmd,
+                payload,
+                **call_kwargs,
+            )
+        except BaseException as exc:
+            if tracked_mut and target_ws is not None:
+                presend_only = isinstance(exc, TransportError) and not exc.request_sent
+                target_ws.finish_mutation(presend_failed=presend_only)
+            if (
+                (self._amgmt is None or not self._amgmt_invalidation_wired)
+                and clean_cmd == "publish"
+                and classify_publish_outcome(exc)
+                in (PublishOutcomeKind.INDETERMINATE, PublishOutcomeKind.PARTIAL_FAILURE)
+            ):
                 eff_domain = domain or (active_ws.domain_name if active_ws is not None else None)
                 self.invalidate_domain(mgmt_name, eff_domain)
-        elif not self._amgmt_invalidation_wired and clean_cmd == "publish" and res.success:
+            raise
+
+        if tracked_mut and target_ws is not None:
+            target_ws.finish_mutation(presend_failed=False)
+
+        # If using a custom ApiPort implementation (not AMgmtClient), or an injected AMgmtClient
+        # without our callback wired, ensure overlay updates, checkpoint sync, and invalidation run.
+        if self._amgmt is None:
+            if target_ws is not None:
+                update_overlay_from_command(target_ws.overlay, clean_cmd, payload, res)
+                if clean_cmd == "publish" and res.success:
+                    target_ws.record_checkpoint_publish()
+                elif clean_cmd == "discard" and res.success and is_self_discard_payload(target_ws, payload):
+                    target_ws.record_checkpoint_discard()
+            if clean_cmd == "publish" and classify_publish_outcome(res) in (
+                PublishOutcomeKind.PUBLISHED,
+                PublishOutcomeKind.INDETERMINATE,
+                PublishOutcomeKind.PARTIAL_FAILURE,
+            ):
+                eff_domain = domain or (active_ws.domain_name if active_ws is not None else None)
+                self.invalidate_domain(mgmt_name, eff_domain)
+        elif (
+            not self._amgmt_invalidation_wired
+            and clean_cmd == "publish"
+            and classify_publish_outcome(res)
+            in (PublishOutcomeKind.PUBLISHED, PublishOutcomeKind.INDETERMINATE, PublishOutcomeKind.PARTIAL_FAILURE)
+        ):
             eff_domain = domain or (active_ws.domain_name if active_ws is not None else None)
             self.invalidate_domain(mgmt_name, eff_domain)
 
@@ -243,6 +287,7 @@ class ClientLifecycleMixin(ClientBase):
         session_name: str | None = None,
         session_description: str | None = None,
         publish_on_exit: bool = True,
+        discard_on_exit: bool = True,
     ) -> AsyncIterator[WriteSession]:
         """Open a context-bound isolated `WriteSession` with `SessionOverlay` read-your-own-writes isolation."""
         await self._ensure_initialized()
@@ -256,9 +301,13 @@ class ClientLifecycleMixin(ClientBase):
                 session_name=session_name,
                 session_description=session_description,
                 publish_on_exit=publish_on_exit,
+                discard_on_exit=discard_on_exit,
             ) as ws:
                 yield ws
-            if not self._amgmt_invalidation_wired and ws.published:
+            if not self._amgmt_invalidation_wired and ws.state in (
+                WriteSessionState.PUBLISHED,
+                WriteSessionState.PUBLISH_INDETERMINATE,
+            ):
                 self.invalidate_domain(mgmt_name, domain)
             return
 
@@ -272,6 +321,7 @@ class ClientLifecycleMixin(ClientBase):
             session_name=session_name,
             session_description=session_description,
             publish_on_exit=publish_on_exit,
+            discard_on_exit=discard_on_exit,
             on_domain_invalidated=self.invalidate_domain,
         ) as ws:
             yield ws

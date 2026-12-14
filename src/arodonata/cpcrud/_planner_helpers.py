@@ -20,6 +20,16 @@ from arodonata.cpcrud._state_reader_constants import (
     extract_network_subnets,
     extract_range_bounds,
 )
+from arodonata.cpcrud._validation import (
+    apply_service_bounds_fields,
+    check_no_contradictory_delta,
+    extract_strict_bool,
+    require_strict_bool,
+    validate_member_items,
+)
+from arodonata.cpcrud._validation import (
+    extract_add_url_list as _extract_add_url_list,
+)
 from arodonata.cpcrud.differ import (
     DiffSafetyError,
     _resolve_existing_member_names,
@@ -429,18 +439,6 @@ def _build_prior_rule_state(
     return state
 
 
-def _extract_add_url_list(spec: Mapping[str, Any]) -> list[str]:
-    """Extract initial `url-list` entries from a list or `{add, remove}` mapping."""
-    raw_urls = spec.get("url-list") if "url-list" in spec else spec.get("url_list")
-    if isinstance(raw_urls, list):
-        return list(dict.fromkeys(str(u).strip() for u in raw_urls if str(u).strip()))
-    if isinstance(raw_urls, Mapping):
-        raw_add = raw_urls.get("add")
-        if isinstance(raw_add, list):
-            return list(dict.fromkeys(str(u).strip() for u in raw_add if str(u).strip()))
-    return []
-
-
 def _append_common_create_metadata(
     payload: dict[str, Any],
     spec: Mapping[str, Any],
@@ -456,11 +454,11 @@ def _append_common_create_metadata(
         payload["tags"] = [str(t) for t in spec["tags"]]
     if "groups" in spec and isinstance(spec["groups"], list):
         payload["groups"] = [resolve_member_reference(str(g), name_resolutions) for g in spec["groups"]]
-    ig_warn = spec.get("ignore_warnings") if "ignore_warnings" in spec else spec.get("ignore-warnings")
-    if isinstance(ig_warn, bool):
+    ig_warn = extract_strict_bool(spec, "ignore-warnings", "ignore_warnings")
+    if ig_warn is not None:
         payload["ignore-warnings"] = ig_warn
-    set_exist = spec.get("set_if_exists") if "set_if_exists" in spec else spec.get("set-if-exists")
-    if isinstance(set_exist, bool):
+    set_exist = extract_strict_bool(spec, "set-if-exists", "set_if_exists")
+    if set_exist is not None:
         payload["set-if-exists"] = set_exist
 
 
@@ -499,8 +497,8 @@ def _build_add_object_payload(
         if last6 is not None:
             payload["ipv6-address-last"] = last6
     elif obj_type == "dns-domain":
-        is_sub = spec.get("is_sub_domain") if "is_sub_domain" in spec else spec.get("is-sub-domain")
-        payload["is-sub-domain"] = bool(is_sub) if is_sub is not None else False
+        is_sub = extract_strict_bool(spec, "is-sub-domain", "is_sub_domain")
+        payload["is-sub-domain"] = is_sub if is_sub is not None else False
     elif obj_type == "application-site":
         url_list = _extract_add_url_list(spec)
         raw_cat = spec.get("primary-category") or spec.get("primary_category")
@@ -509,14 +507,11 @@ def _build_add_object_payload(
         )
         if url_list:
             payload["url-list"] = url_list
-        if "urls-defined-as-regular-expression" in spec or "urls_defined_as_regular_expression" in spec:
-            raw_regex = (
-                spec.get("urls-defined-as-regular-expression")
-                if "urls-defined-as-regular-expression" in spec
-                else spec.get("urls_defined_as_regular_expression")
-            )
-            if raw_regex is not None:
-                payload["urls-defined-as-regular-expression"] = bool(raw_regex)
+        raw_regex = extract_strict_bool(
+            spec, "urls-defined-as-regular-expression", "urls_defined_as_regular_expression"
+        )
+        if raw_regex is not None:
+            payload["urls-defined-as-regular-expression"] = raw_regex
         if "description" in spec and spec["description"] is not None:
             payload["description"] = str(spec["description"])
         raw_sig = spec.get("application-signature") or spec.get("application_signature")
@@ -550,17 +545,9 @@ def _build_add_service_payload(
     )
     if proto is not None:
         payload["ip-protocol" if svc_type == "service-other" else "protocol"] = proto
-    icmp_t = spec.get("icmp_type") if "icmp_type" in spec else spec.get("icmp-type")
-    if isinstance(icmp_t, int):
-        payload["icmp-type"] = icmp_t
-    icmp_c = spec.get("icmp_code") if "icmp_code" in spec else spec.get("icmp-code")
-    if isinstance(icmp_c, int):
-        payload["icmp-code"] = icmp_c
-    s_to = spec.get("session_timeout") if "session_timeout" in spec else spec.get("session-timeout")
-    if isinstance(s_to, int):
-        payload["session-timeout"] = s_to
-    mfa = spec.get("match_for_any") if "match_for_any" in spec else spec.get("match-for-any")
-    if isinstance(mfa, bool):
+    apply_service_bounds_fields(payload, spec)
+    mfa = extract_strict_bool(spec, "match-for-any", "match_for_any")
+    if mfa is not None:
         payload["match-for-any"] = mfa
     _append_common_create_metadata(payload, spec, name_resolutions=name_resolutions)
     return payload
@@ -575,10 +562,20 @@ def _build_add_group_payload(
     payload: dict[str, Any] = {"name": name}
     raw_members = spec.get("members")
     if isinstance(raw_members, list):
-        payload["members"] = [resolve_member_reference(str(m), name_resolutions) for m in raw_members]
+        payload["members"] = [
+            resolve_member_reference(m, name_resolutions) for m in validate_member_items("members", raw_members)
+        ]
     elif isinstance(raw_members, dict):
-        adds = raw_members.get("add") or []
-        payload["members"] = [resolve_member_reference(str(m), name_resolutions) for m in adds]
+        adds = [
+            resolve_member_reference(m, name_resolutions)
+            for m in validate_member_items("members.add", raw_members.get("add"))
+        ]
+        rems = [
+            resolve_member_reference(m, name_resolutions)
+            for m in validate_member_items("members.remove", raw_members.get("remove"))
+        ]
+        check_no_contradictory_delta("members", adds, rems)
+        payload["members"] = adds
     _append_common_create_metadata(payload, spec, name_resolutions=name_resolutions)
     return payload
 
@@ -598,7 +595,7 @@ def _build_add_rule_payload(
     if spec.get("name"):
         payload["name"] = str(spec["name"]).strip()
     if "enabled" in spec and spec["enabled"] is not None:
-        payload["enabled"] = bool(spec["enabled"])
+        payload["enabled"] = require_strict_bool(spec["enabled"], field_name="enabled")
     if "comments" in spec and spec["comments"] is not None:
         payload["comments"] = str(spec["comments"])
 
@@ -639,10 +636,8 @@ def _build_add_rule_payload(
             ("destination_negate", "destination-negate"),
             ("service_negate", "service-negate"),
         ):
-            if snake_k in spec or kebab_k in spec:
-                neg_v = spec.get(snake_k) if snake_k in spec else spec.get(kebab_k)
-                if neg_v is not None:
-                    payload[kebab_k] = bool(neg_v)
+            if (neg_v := extract_strict_bool(spec, kebab_k, snake_k)) is not None:
+                payload[kebab_k] = neg_v
         if rb_type == "access":
             inline_val = spec.get("inline_layer") if "inline_layer" in spec else spec.get("inline-layer")
             if isinstance(inline_val, str) and inline_val.strip():

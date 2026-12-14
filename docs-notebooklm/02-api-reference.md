@@ -8,7 +8,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 79 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 35 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 9 module(s)
-- **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 24 module(s)
+- **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 26 module(s)
 - **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 15 module(s)
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
@@ -301,6 +301,18 @@ Contextvars propagation for authentication, operator metadata, and WriteSession 
 
 Normalize `domain=None` or whitespace-only domain strings to `'System Data'`.
 
+##### `def is_write_session_mutating_command(command: str) -> bool`
+
+Return `True` if `command` creates uncommitted session writes inside a `WriteSession`.
+
+##### `def classify_publish_outcome(exc_or_result: BaseException | ApiCallResult) -> PublishOutcomeKind`
+
+Classify a `publish` exception or `ApiCallResult` per `ADR-001` and `EA-032`.
+
+##### `def is_self_discard_payload(ws: WriteSession, payload: Mapping[str, Any] | None) -> bool`
+
+Return `True` only when `discard` targets `ws` itself (never foreign or unverifiable `uid`).
+
 ##### `def get_auth_context() -> AuthContext | None`
 
 Return the active `AuthContext` bound in the current execution context, if any.
@@ -325,7 +337,7 @@ Bind a `UserContext` to the current `contextvars` scope.
 
 ##### `def get_write_session(mgmt_name: str | None = None, domain_name: str | None = None) -> WriteSession | None`
 
-Return the active `WriteSession` if one is bound and matches `(mgmt_name, domain_name)`.
+Return the active `WriteSession` if one is bound, open, active, and matches `(mgmt_name, domain_name)`.
 
 ##### `def write_session_context(session: WriteSession) -> Iterator[WriteSession]`
 
@@ -338,14 +350,18 @@ Bind a `WriteSession` to the current `contextvars` scope.
 
 Await a cleanup coroutine under `asyncio.shield`, logging non-identity failures visibly.
 
-##### `async def run_write_session_lifecycle(ws: WriteSession, *, api_call_fn: Callable[..., Awaitable[ApiCallResult]], logout_fn: Callable[..., Awaitable[Any]], domain: str | None = None, publish_on_exit: bool = True, on_domain_invalidated: Callable[[str, str | None], None] | None = None) -> AsyncIterator[WriteSession]`
+##### `async def run_cancel_resilient_cleanup(*steps: tuple[str, Callable[[], Awaitable[Any]]], known_sids: Sequence[str] | None = None) -> None`
+
+Execute cleanup steps sequentially under shield so `CancelledError` never skips later steps or detaches tasks.
+
+##### `async def run_write_session_lifecycle(ws: WriteSession, *, api_call_fn: Callable[..., Awaitable[ApiCallResult]], logout_fn: Callable[..., Awaitable[Any]], domain: str | None = None, publish_on_exit: bool = True, discard_on_exit: bool = True, on_domain_invalidated: Callable[[str, str | None], None] | None = None) -> AsyncIterator[WriteSession]`
 
 ```python
 @asynccontextmanager
 ```
-Bind `ws` to `contextvars`, auto-discard on error, auto-publish on clean exit, and always log out.
+Bind `ws` to `contextvars`, auto-discard/publish per exit mode, and always run cancel-resilient logout.
 
-##### `async def open_api_write_session(api: ApiPort, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, publish_on_exit: bool = True, on_domain_invalidated: Callable[[str, str | None], None] | None = None) -> AsyncIterator[WriteSession]`
+##### `async def open_api_write_session(api: ApiPort, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, publish_on_exit: bool = True, discard_on_exit: bool = True, on_domain_invalidated: Callable[[str, str | None], None] | None = None) -> AsyncIterator[WriteSession]`
 
 ```python
 @asynccontextmanager
@@ -486,6 +502,14 @@ Apply uncommitted updates/deletions to a single `CPService` without appending un
 
 Discard all uncommitted overlay state (called on publish or discard).
 
+#### class `WriteSessionState(StrEnum)`
+
+Algebraic lifecycle state of a `WriteSession`.
+
+#### class `PublishOutcomeKind(StrEnum)`
+
+Algebraic classification of a `publish` attempt outcome (`ADR-001`, `EA-032`).
+
 #### class `WriteSession`
 
 Isolated write session handle bound to `contextvars` with an in-memory `SessionOverlay`.
@@ -495,6 +519,113 @@ Isolated write session handle bound to `contextvars` with an in-memory `SessionO
 ###### `def __init__(self, *, mgmt_name: str, domain_name: str, sid: str, server_ip: str, session_uid: str | None = None, session_name: str | None = None, auth: AuthContext | None = None, user: UserContext | None = None, overlay: SessionOverlay | None = None) -> None`
 
 _No docstring._
+
+###### `def state(self) -> WriteSessionState`
+
+```python
+@property
+```
+Return the current algebraic `WriteSessionState`.
+
+###### `def is_closed(self) -> bool`
+
+```python
+@property
+```
+Return `True` once the session SID has been cleared/logged out.
+
+###### `def has_uncommitted_writes(self) -> bool`
+
+```python
+@property
+```
+Return `True` if mutating writes occurred since the last publish/discard checkpoint.
+
+###### `def last_checkpoint(self) -> Literal['published', 'discarded'] | None`
+
+```python
+@property
+```
+Return the most recent in-block manual checkpoint outcome, if any.
+
+###### `def published(self) -> bool`
+
+```python
+@property
+```
+Return `True` when this `WriteSession` ended in `WriteSessionState.PUBLISHED`.
+
+###### `def published(self, value: bool) -> None`
+
+```python
+@published.setter
+```
+_No docstring._
+
+###### `def discarded(self) -> bool`
+
+```python
+@property
+```
+Return `True` when this `WriteSession` ended in `WriteSessionState.DISCARDED`.
+
+###### `def discarded(self, value: bool) -> None`
+
+```python
+@discarded.setter
+```
+_No docstring._
+
+###### `def begin_mutation(self) -> None`
+
+Track the start of a concurrent-safe mutating API dispatch on this `WriteSession`.
+
+###### `def finish_mutation(self, *, presend_failed: bool = False) -> None`
+
+Finalize an in-flight mutation, rolling back dirty only if no mutation confirmed or remains in flight.
+
+###### `def mark_dirty(self) -> None`
+
+Record uncommitted mutations on an active, open `WriteSession`.
+
+###### `def restore_clean_after_presend_failure(self) -> None`
+
+Revert `has_uncommitted_writes` only when no confirmed or concurrent mutation exists.
+
+###### `def record_checkpoint_publish(self) -> None`
+
+Record an in-block manual `publish` while keeping `WriteSession` active for subsequent work.
+
+###### `def record_checkpoint_discard(self) -> None`
+
+Record an in-block manual self-`discard` while keeping `WriteSession` active for subsequent work.
+
+###### `def mark_published(self) -> None`
+
+Transition `ACTIVE -> PUBLISHED` (idempotent when already `PUBLISHED`).
+
+###### `def mark_discarded(self) -> None`
+
+Transition `ACTIVE -> DISCARDED` (idempotent when already `DISCARDED`).
+
+###### `def mark_publish_indeterminate(self) -> None`
+
+Transition `ACTIVE -> PUBLISH_INDETERMINATE` (idempotent when already `PUBLISH_INDETERMINATE`).
+
+###### `def exit_auto_actions_suppressed(self) -> bool`
+
+```python
+@property
+```
+Return `True` if manual failure handling already took over exit discard/publish.
+
+###### `def suppress_exit_auto_actions(self) -> None`
+
+Prevent lifecycle exit from auto-publishing or re-discarding after manual failure cleanup.
+
+###### `def clear_sid(self) -> None`
+
+Clear raw SID and mark closed (`active -> closed` while preserving terminal commit outcomes).
 
 ###### `def sid(self) -> str`
 
@@ -5288,7 +5419,7 @@ Execute a continuity-verified paginated Check Point object listing query.
 ```
 Open an isolated write session outside `sid_cache`, returning `(sid, server_ip)`.
 
-###### `async def write_session(self, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, publish_on_exit: bool = True) -> AsyncIterator[WriteSession]`
+###### `async def write_session(self, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, publish_on_exit: bool = True, discard_on_exit: bool = True) -> AsyncIterator[WriteSession]`
 
 ```python
 @asynccontextmanager
@@ -8241,13 +8372,81 @@ Derive the canonical Web API write command for `action` from the strict `(object
 
 Read `show-last-published-session` and return `(readable, uid, published_at, error)`.
 
+### `arodonata/cpcrud/_executor_lifecycle.py`
+
+Concurrency, lifecycle, close(), and ADR-001 helpers for CPCRUD `Executor` (`arodonata.cpcrud._executor_lifecycle`).
+
+#### Module-Level Functions
+
+##### `async def cleanup_executor_write_session(*, api: ApiPort, mgmt_name: str, dom_name: str, ws: WriteSession, registration_ok: bool, no_publish: bool, keep_session: bool, staged_cleanup_done: bool, discard_attempted_ref: list[bool], events: list[CPCRUDEvent], warnings: list[str] | None, shielded_discard_fn: Callable[..., Awaitable[bool]]) -> None`
+
+Cancel-resilient batch cleanup running optional discard + mandatory logout_sid and clearing SID.
+
+##### `def record_indeterminate_publish(*, ws: WriteSession, invalidate_domain: Callable[[str, str | None], None], mgmt_name: str, dom_name: str, dom_label: str, dom_actions: list[PlannedAction], results_by_id: dict[str, ActionResult], events: list[CPCRUDEvent], indeterminate_domains: set[tuple[str, str]] | None, detail: str) -> None`
+
+Apply `ADR-001` indeterminate `publish` state transitions, cache invalidation, and action errors.
+
+##### `async def collect_known_sids_best_effort(api: ApiPort, mgmt_name: str) -> list[str] | None`
+
+Best-effort collection of known SIDs from `api.list_known_sids` for error scrubbing.
+
+##### `def handle_executor_cleanup_error(exc: BaseException, *, label: str, known_sids: list[str] | None = None) -> str`
+
+Propagate `ServerIdentityError` and return a SID-redacted summary for other cleanup exceptions.
+
+##### `async def execute_and_classify_publish(*, api: ApiPort, check_domain_head: Callable[[str, str], Awaitable[tuple[bool, str | None, Any, str | None]]], invalidate_domain: Callable[[str, str | None], None], shielded_discard_fn: Callable[..., Awaitable[bool]], mgmt_name: str, dom_name: str, dom_label: str, ws: WriteSession, dom_actions: list[PlannedAction], session_uid: str | None, results_by_id: dict[str, ActionResult], events: list[CPCRUDEvent], published_domains: list[str], published_sessions: dict[str, str], warnings: list[str] | None, discard_attempted_ref: list[bool] | None, indeterminate_domains: set[tuple[str, str]] | None) -> None`
+
+Execute `publish` for a domain batch and handle success, ADR-001 indeterminacy, or discard.
+
+##### `async def check_staged_pre_takeover_staleness(*, mgmt_name: str, dom_key: str, session_uid: str, allow_stale: bool, sid: str | None, staged_entry: StagedSessionInfo | None, baseline_readable: bool | None, baseline_session_uid: str | None, baseline_published_at: datetime | None, head_check: Callable[[str, str], Awaitable[tuple[bool, str | None, datetime | None, str | None]]], now_fn: Callable[[], datetime]) -> ApiCallResult | None`
+
+Verify staged session domain head against the pre-apply baseline prior to takeover.
+
+##### `async def run_on_adopted_staged_session(*, api: ApiPort, notify_logged_out: Callable[[str, str], None], mgmt_name: str, sid: str | None, server_ip: str | None, active_sid: str, active_ip: str | None, known_sids: list[str], error_code: str, action: Callable[[], Awaitable[ApiCallResult]]) -> ApiCallResult`
+
+Execute an action on an adopted staged session and shield logout cleanup.
+
+##### `def finalize_staged_publish_outcome(*, pub_res: ApiCallResult, mgmt_name: str, domain: str | None, dom_label: str, session_uid: str, known_sids: list[str], invalidate_domain: Callable[[str, str | None], None]) -> tuple[bool, ApiCallResult, list[CPCRUDEvent]]`
+
+Build outcome result and events for staged `publish` while invalidating domain on success or indeterminacy.
+
+#### class `StagedRegistryGuard`
+
+Loop-scoped `asyncio.Lock` + `in_flight_keys` + close guard for `Executor._staged_sessions`.
+
+##### Methods
+
+###### `def __init__(self) -> None`
+
+_No docstring._
+
+###### `def ensure_open(self) -> None`
+
+Raise `RuntimeError` if this `Executor` / `CPCRUDService` has been closed.
+
+###### `async def try_begin_in_flight(self, key: tuple[str, str, str]) -> ApiCallResult | None`
+
+Acquire exclusive in-flight ownership of staged key `(mgmt, dom_key, session_uid)`.
+
+###### `async def finish_in_flight(self, key: tuple[str, str, str], *, pop_entry: bool, registry: OrderedDict[tuple[str, str, str], StagedSessionInfo]) -> None`
+
+Release `key` from `in_flight_keys` and optionally pop from `registry` (always if closed).
+
+###### `async def register_and_evict(self, api: ApiPort, registry: OrderedDict[tuple[str, str, str], StagedSessionInfo], staged_sessions: list[StagedSessionInfo], st_key: tuple[str, str, str], staged_info: StagedSessionInfo, owner_key: str, cleaned_up_ref: list[bool] | None) -> None`
+
+Register `staged_info` under lock and evict capacity overflow skipping `in_flight_keys`.
+
+###### `async def close(self, registry: OrderedDict[tuple[str, str, str], StagedSessionInfo]) -> None`
+
+Idempotently mark closed under lock and clear local SID handles without discarding remote sessions.
+
 ### `arodonata/cpcrud/_executor_pass.py`
 
 Single-pass execution helpers for `Executor` (`arodonata.cpcrud._executor_pass`).
 
 #### Module-Level Functions
 
-##### `async def execute_single_pass(*, api: ApiPort, now_fn: Callable[[], datetime], on_domain_invalidated: Callable[[str, str | None], None] | None, staged_registry: OrderedDict[tuple[str, str, str], StagedSessionInfo], plan: Plan, check_domain_head: _HeadCheckFn | None = None, invalidate_domain: _InvalidateFn | None = None, force: bool = False, no_publish: bool = False, keep_session: bool = False, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, events_out: list[CPCRUDEvent] | None = None) -> tuple[list[CPCRUDEvent], ApplyReport]`
+##### `async def execute_single_pass(*, api: ApiPort, now_fn: Callable[[], datetime], on_domain_invalidated: Callable[[str, str | None], None] | None, staged_registry: OrderedDict[tuple[str, str, str], StagedSessionInfo], plan: Plan, check_domain_head: _HeadCheckFn | None = None, invalidate_domain: _InvalidateFn | None = None, force: bool = False, no_publish: bool = False, keep_session: bool = False, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, events_out: list[CPCRUDEvent] | None = None, staged_guard: StagedRegistryGuard | None = None, indeterminate_domains_out: set[tuple[str, str]] | None = None) -> tuple[list[CPCRUDEvent], ApplyReport]`
 
 Execute one pass of `plan`, collecting both `CPCRUDEvent` items and the pass `ApplyReport`.
 
@@ -8295,7 +8494,11 @@ _No public classes or functions in this module._
 
 IP/subnet/URL value-matching and dual-stack conflict resolution for entity planning.
 
-_No public classes or functions in this module._
+#### Module-Level Functions
+
+##### `async def collect_planner_known_sids(api: Any, cache: Any, mgmt_name: str, planner_logger: Any) -> list[str]`
+
+Collect cached and active SIDs for `mgmt_name` so `redact_sid` can scrub non-header tokens.
 
 ### `arodonata/cpcrud/_planner_rule_steps.py`
 
@@ -8366,6 +8569,60 @@ Service lookup mixin for `HybridStateReader` (`arodonata.cpcrud._state_reader_se
 
 _No public classes or functions in this module._
 
+### `arodonata/cpcrud/_validation.py`
+
+Strict fail-closed input validation helpers for CPCRUD (`arodonata.cpcrud._validation`).
+
+#### Module-Level Functions
+
+##### `def require_strict_int(value: Any, *, field_name: str, min_value: int | None = None, max_value: int | None = None) -> int`
+
+Validate that `value` is an exact `int` (never `bool` or `float`) within optional bounds.
+
+##### `def require_strict_bool(value: Any, *, field_name: str) -> bool`
+
+Validate that `value` is strictly a `bool` (never coercing `'false'` or integers).
+
+##### `def extract_strict_bool(mapping: Mapping[str, Any], kebab_key: str, snake_key: str | None = None) -> bool | None`
+
+Read an optional boolean field by kebab/snake key and fail closed if non-`None` and non-`bool`.
+
+##### `def extract_strict_int(mapping: Mapping[str, Any], kebab_key: str, snake_key: str | None = None, *, min_value: int | None = None, max_value: int | None = None) -> int | None`
+
+Read an optional integer field by kebab/snake key and fail closed on `bool`/out-of-range.
+
+##### `def require_positive_finite_timeout(value: Any, *, field_name: str = 'timeout') -> float`
+
+Validate that `value` is a finite positive number (never `bool`, `<= 0`, `nan`, or `inf`).
+
+##### `def require_non_blank_identifier(value: Any, *, field_name: str) -> str`
+
+Validate that `value` is a non-empty, non-whitespace string free of NUL bytes.
+
+##### `def validate_rule_position(requested_position: Any) -> str | int | dict[str, str]`
+
+Validate and normalize a CPCRUD rule `position` value fail-closed.
+
+##### `def validate_member_items(field_key: str, raw_items: Any) -> list[str]`
+
+Reject non-string, empty, or whitespace-only member references.
+
+##### `def check_no_contradictory_delta(field_key: str, adds: Sequence[str], removes: Sequence[str]) -> None`
+
+Reject incremental `{add, remove}` mappings that both add and remove the same item.
+
+##### `def extract_add_url_list(spec: Mapping[str, Any]) -> list[str]`
+
+Extract initial `url-list` entries from a list or `{add, remove}` mapping.
+
+##### `def apply_service_bounds_fields(payload: dict[str, Any], spec: Mapping[str, Any]) -> None`
+
+Populate strict ICMP (`0..255`) and `session-timeout` (`>= 0`) fields onto `payload`.
+
+#### class `DiffSafetyError(ValidationError)`
+
+Raised when an incremental diff violates Check Point safety invariants.
+
 ### `arodonata/cpcrud/differ.py`
 
 Field-level difference computation (`src/arodonata/cpcrud/differ.py`).
@@ -8399,10 +8656,6 @@ Reject empty or blank/whitespace-only elements that Check Point or sentinels wou
 
 Compute field diffs and `set-*-rule` update payload between `desired` spec and `existing` rule.
 
-#### class `DiffSafetyError(ValidationError)`
-
-Raised when an incremental diff violates Check Point safety invariants.
-
 ### `arodonata/cpcrud/executor.py`
 
 Dedicated-session CPCRUD executor (`src/arodonata/cpcrud/executor.py`).
@@ -8428,6 +8681,10 @@ Executes `Plan` actions in an isolated `WriteSession` per `(mgmt_name, domain_na
 ###### `def __init__(self, *, api: ApiPort, on_domain_invalidated: Callable[[str, str | None], None] | None = None, now_fn: Callable[[], datetime] = utc_now, check_domain_head: _HeadCheckFn | None = None) -> None`
 
 _No docstring._
+
+###### `async def close(self) -> None`
+
+Idempotently close this executor and clear local staged SID references without discarding remote sessions.
 
 ###### `def last_report(self) -> ApplyReport | None`
 
@@ -8535,6 +8792,18 @@ Generate a schema-valid compensating template from `plan` (and optional `report`
 ### `arodonata/cpcrud/models.py`
 
 Domain models for the declarative CPCRUD policy-as-code engine (`src/arodonata/cpcrud/models.py`).
+
+#### class `NameConflictPolicyKind(StrEnum)`
+
+Closed algebraic enum of CPCRUD name conflict policies.
+
+#### class `IpConflictPolicyKind(StrEnum)`
+
+Closed algebraic enum of CPCRUD IP/value conflict policies.
+
+#### class `OperationVerb(StrEnum)`
+
+Closed algebraic enum of CPCRUD declarative operation verbs.
 
 #### class `Outcome(StrEnum)`
 
@@ -8992,6 +9261,10 @@ Declarative Check Point Policy-as-Code CRUD engine (`client.cpcrud`).
 ###### `def __init__(self, *, settings: ArodonataSettings, api: ApiPort, cache: _PlannerCachePort, on_domain_invalidated: Callable[[str, str | None], None] | None = None, ensure_initialized: Callable[[], Any] | None = None, now_fn: Callable[[], datetime] = utc_now) -> None`
 
 _No docstring._
+
+###### `async def close(self) -> None`
+
+Idempotently close CPCRUDService and clear local staged SID handles without discarding remote sessions.
 
 ###### `def planner(self) -> Planner`
 
@@ -10884,7 +11157,7 @@ Bind runtime administrator credentials (`AuthContext`) in `contextvars`.
 ```
 Bind operator attribution metadata (`UserContext`) in `contextvars`.
 
-###### `async def write_session(self, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, publish_on_exit: bool = True) -> AsyncIterator[WriteSession]`
+###### `async def write_session(self, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, publish_on_exit: bool = True, discard_on_exit: bool = True) -> AsyncIterator[WriteSession]`
 
 ```python
 @asynccontextmanager
