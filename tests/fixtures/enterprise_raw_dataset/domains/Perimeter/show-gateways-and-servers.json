@@ -510,7 +510,12 @@
       "parent-uid": "uid-dc-vsx-chassis-02",
       "vsx-gateway": {
         "uid": "uid-dc-vsx-chassis-02",
-        "name": "dc-vsx-chassis-02"
+        "name": "dc-vsx-chassis-02",
+        "domain": {
+          "uid": "uid-dom-dc_spine",
+          "name": "DC_Spine",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.184.47.1",
       "policy": {
@@ -547,7 +552,12 @@
       "parent-uid": "uid-dc-vsx-chassis-02",
       "vsx-gateway": {
         "uid": "uid-dc-vsx-chassis-02",
-        "name": "dc-vsx-chassis-02"
+        "name": "dc-vsx-chassis-02",
+        "domain": {
+          "uid": "uid-dom-dc_spine",
+          "name": "DC_Spine",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.184.48.1",
       "policy": {
@@ -584,7 +594,12 @@
       "parent-uid": "uid-perim-vsx-chassis-01",
       "vsx-gateway": {
         "uid": "uid-perim-vsx-chassis-01",
-        "name": "perim-vsx-chassis-01"
+        "name": "perim-vsx-chassis-01",
+        "domain": {
+          "uid": "uid-dom-perimeter",
+          "name": "Perimeter",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.184.58.1",
       "policy": {
@@ -621,7 +636,12 @@
       "parent-uid": "uid-perim-vsx-chassis-01",
       "vsx-gateway": {
         "uid": "uid-perim-vsx-chassis-01",
-        "name": "perim-vsx-chassis-01"
+        "name": "perim-vsx-chassis-01",
+        "domain": {
+          "uid": "uid-dom-perimeter",
+          "name": "Perimeter",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.184.59.1",
       "policy": {

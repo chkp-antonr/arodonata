@@ -728,13 +728,13 @@ Live route parsing SHALL map Gaia Linux `proto 7` without misclassifying logical
 **Intent**: Ensure CLI route collection reaches cross-domain VSX systems and VSNext Virtual Gateways cleanly while ignoring L2-only Virtual Switches.\
 **Non-goals**: Reclassifying `Asset` models in cache storage (`REQ-CACHE-029`).
 
-`TopologyService` route target resolution and collection SHALL resolve cross-domain Legacy VSX Virtual Systems to their parent VSX chassis members across domains, support VSNext Virtual Gateways whose SSH port 22 refuses connections via configured or discovered SMO chassis execution and `cprid` `run-script` fallback with clear diagnostics, and exclude `virtual_switch` assets from topology indexing and route collection.
+`TopologyService` route target resolution SHALL map cross-domain VSX Virtual Systems onto physical chassis members carrying `node_domain_name` (while keeping `domain_name` as the VS domain), hydrate uncached cross-domain parent domains (`mode="smart"` without whole-MDS scans), route CPRID execution via `node_domain_name` while persisting routes under `domain_name`, handle VSNext SMO/CPRID fallback, and exclude `virtual_switch` assets.
 
 #### Scenario: SCN-TOPO-033-1 — Cross-Domain Legacy VSX CLI Target Resolution
 
 - **GIVEN** a Legacy VSX Virtual System managed in one domain (such as `Dom-App`) whose parent VSX chassis and members reside in another domain (such as `Dom-Core`)
 - **WHEN** `resolve_gateway_cli_targets()` or `TopologyService.collect_gateway_routes()` targets the cross-domain Virtual System
-- **THEN** CLI targets SHALL resolve to the physical VSX cluster members across domains rather than falling back to the unroutable Virtual System object
+- **THEN** CLI targets SHALL resolve to the physical VSX cluster members across domains with `domain_name="Dom-App"` and `node_domain_name="Dom-Core"` rather than falling back to the unroutable Virtual System object
 
 #### Scenario: SCN-TOPO-033-2 — VSNext Virtual Gateway SSH Refusal Handling and Fallback
 
@@ -748,6 +748,13 @@ Live route parsing SHALL map Gaia Linux `proto 7` without misclassifying logical
 - **GIVEN** a Legacy VSX or VSNext `virtual_switch` asset (such as `vsw207`) in a domain inventory
 - **WHEN** `TopologyService.refresh_gateway_topology()` or `collect_gateway_routes()` runs for that domain
 - **THEN** the `virtual_switch` asset SHALL be excluded from policy-gateway topology extraction and live route collection targets
+
+#### Scenario: SCN-TOPO-033-4 — Cross-domain VSX CPRID executes in physical node domain while persisting routes under VS domain
+
+- **GIVEN** a cross-domain Virtual System in `Dom-App` hosted on a physical VSX chassis in `Dom-Core` whose domain is initially uncached when `collect_gateway_routes(domains=["Dom-App"])` runs
+- **WHEN** route collection executes via CPRID in `repository`, `inline`, or `auto` mode
+- **THEN** parent-domain hydration SHALL refresh `Dom-Core` (`mode="smart"`) without triggering a whole-MDS scan, and CPRID sessions, `AutoScriptModeResolver`, and `run-script` calls SHALL target `Dom-Core`
+- **AND** collected routes, policy metadata, `GatewayRouteCollectionStatus.domain_name`, and `DomainSyncState` SHALL persist under `Dom-App`
 
 ### Requirement: Split SSH/CPRID Concurrency and SSH VSX/SMO Bundle Coalescing for Route Collection
 
@@ -777,14 +784,14 @@ Live route parsing SHALL map Gaia Linux `proto 7` without misclassifying logical
 **Intent**: Prevent cross-domain CPRID fallback leakage under VSX/SMO SSH coalescing, prevent empty route outputs from wiping cached live routes, and preserve IPv6 next-hop static routes.\
 **Non-goals**: Changing cross-domain SSH read-only coalescing optimization when SSH succeeds (`REQ-TOPO-034`).
 
-`TopologyService` SHALL isolate domain-scoped CPRID fallback execution per `(mgmt_name, domain_name, node_key)` whenever cross-domain SSH coalescing falls back to CPRID, fail closed without replacing cached routes when repository `run-script` returns `{}` or VSX CLI output is empty/marker-less, and normalize `ipv6-nexthop`/`ipv6_nexthop` static routes and inline IPv6 objects.
+`TopologyService` SHALL isolate CPRID fallback execution by `(mgmt_name, normalize_domain_key(node_domain_name), node_key)` whenever cross-domain SSH coalescing falls back to CPRID, fail closed without replacing cached routes when repository `run-script` returns `{}` or VSX CLI output is empty/marker-less, and normalize `ipv6-nexthop`/`ipv6_nexthop` static routes and inline IPv6 objects.
 
 #### Scenario: SCN-TOPO-035-1 — Cross-domain SSH failure falls back to domain-scoped CPRID per follower domain
 
-- **GIVEN** Domain A and Domain B Virtual Gateways on the same VSX/SMO chassis coalesced for primary SSH route collection, where SSH fails with a non-identity error
-- **WHEN** route collection falls back to CPRID
-- **THEN** Domain A's CPRID execution result or failure SHALL NOT be fanned out to Domain B followers
-- **AND** Domain B followers SHALL execute CPRID strictly within Domain B's own `(mgmt_name, domain_name, node_key)` coalescing scope
+- **GIVEN** Domain A and Domain B targets coalesced on the same SSH host with distinct CPRID execution domains (`DomA` vs `DomB`), AND cross-domain VSs sharing one physical VSX parent in `Dom-Core`
+- **WHEN** SSH fails with a non-identity error and route collection falls back to CPRID
+- **THEN** targets with distinct execution domains (`DomA` vs `DomB`) SHALL remain strictly isolated on CPRID fallback without cross-domain fan-out
+- **AND** cross-domain VSs sharing the same physical VSX parent in `Dom-Core` SHALL coalesce on the single `(mgmt_name, "dom-core", node_key)` CPRID flight while persisting routes under each VS's own `domain_name`
 
 #### Scenario: SCN-TOPO-035-2 — Empty repository run-script payload and empty/marker-less VSX output fail closed without wiping routes
 

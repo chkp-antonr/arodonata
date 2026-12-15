@@ -1399,3 +1399,261 @@ def test_cache_029_cross_domain_vs_slot_obj_correlation() -> None:
     assert "vs-app-1-uid" in modified["chassis-1"].virtual_system_uids
     assert "slot-app-1" not in modified["chassis-1"].virtual_system_uids
     assert slot_stub.is_policy_target is False
+
+
+@pytest.mark.spec("SCN-CACHE-029-2", "SCN-CACHE-029-4")
+@pytest.mark.asyncio
+async def test_cpmi_l2_virtual_switch_matrix_merge_and_cache_read_healing() -> None:
+    """SCN-CACHE-029-4: Classify CPMI L2 switches, guard Bridge Firewall VS / minimal stubs, and heal on merge/read."""
+    from arodonata.core.services._asset_linking import VSXRelationshipManager
+
+    class _DummyApi:
+        async def api_call(self, *_a: Any, **_kw: Any) -> ApiCallResult:
+            return ApiCallResult(success=True, data={})
+
+        async def api_query(self, *_a: Any, **_kw: Any) -> ApiQueryResult:
+            return ApiQueryResult(success=True, objects=[])
+
+    # 1. Exhaustive classification matrix
+    matrix: list[tuple[dict[str, Any], AssetRole, bool]] = [
+        (
+            {
+                "uid": "u-vsw-cpmi",
+                "name": "vsw207",
+                "type": "CpmiVsClusterNetobj",
+                "isBridge": True,
+                "firewall": "NOT_MINUS_INSTALLED",
+                "ipaddr": "",
+            },
+            "virtual_switch",
+            False,
+        ),
+        (
+            {
+                "uid": "u-vsw-bridge-only",
+                "name": "vsw208",
+                "type": "CpmiVsNetobj",
+                "isBridge": True,
+                "ipaddr": "",
+            },
+            "virtual_switch",
+            False,
+        ),
+        (
+            {
+                "uid": "u-vsw-str-bridge",
+                "name": "vsw209",
+                "type": "virtual-system",
+                "is_bridge": "true",
+                "firewall": "",
+            },
+            "virtual_switch",
+            False,
+        ),
+        (
+            {
+                "uid": "u-vsw-not-inst",
+                "name": "vsw210",
+                "type": "CpmiVsClusterNetobj",
+                "firewall": "NOT_INSTALLED",
+                "ipaddr": "",
+            },
+            "virtual_switch",
+            False,
+        ),
+        # Guards: Bridge-mode L2 Firewall VS and active blades / IPs / unrecognized firewall MUST stay virtual_system
+        (
+            {
+                "uid": "u-l2fw-1",
+                "name": "vs-bridge-fw-1",
+                "type": "CpmiVsClusterNetobj",
+                "isBridge": True,
+                "firewall": "INSTALLED",
+                "ipaddr": "",
+            },
+            "virtual_system",
+            True,
+        ),
+        (
+            {
+                "uid": "u-l2fw-2",
+                "name": "vs-bridge-fw-2",
+                "type": "CpmiVsClusterNetobj",
+                "isBridge": True,
+                "firewall": True,
+                "ipaddr": "",
+            },
+            "virtual_system",
+            True,
+        ),
+        (
+            {
+                "uid": "u-l2fw-3",
+                "name": "vs-bridge-fw-unknown",
+                "type": "CpmiVsClusterNetobj",
+                "isBridge": True,
+                "firewall": "ENABLED",
+                "ipaddr": "",
+            },
+            "virtual_system",
+            True,
+        ),
+        (
+            {
+                "uid": "u-l2fw-4",
+                "name": "vs-bridge-blades",
+                "type": "CpmiVsClusterNetobj",
+                "isBridge": True,
+                "firewall": "NOT_MINUS_INSTALLED",
+                "ipaddr": "",
+                "network-security-blades": {"firewall": True},
+            },
+            "virtual_system",
+            True,
+        ),
+        (
+            {
+                "uid": "u-l3vs-ipaddr",
+                "name": "vs-ipaddr",
+                "type": "CpmiVsClusterNetobj",
+                "isBridge": True,
+                "firewall": "NOT_MINUS_INSTALLED",
+                "ipaddr": "10.10.10.1",
+            },
+            "virtual_system",
+            True,
+        ),
+        (
+            {
+                "uid": "u-l3vs-ipaddr6",
+                "name": "vs-ipaddr6",
+                "type": "CpmiVsNetobj",
+                "isBridge": True,
+                "firewall": "NOT_MINUS_INSTALLED",
+                "ipaddr6": "2001:db8::10",
+            },
+            "virtual_system",
+            True,
+        ),
+        (
+            {
+                "uid": "u-l3vs-stub",
+                "name": "vs-minimal-stub",
+                "type": "CpmiVsClusterNetobj",
+            },
+            "virtual_system",
+            True,
+        ),
+    ]
+    for raw_payload, expected_role, expected_policy in matrix:
+        asset = Asset.from_cp_dict("mds1", "Dom-Core", raw_payload)
+        assert asset.asset_role == expected_role, f"Role mismatch for {raw_payload}"
+        assert asset.is_policy_target is expected_policy, f"Policy target mismatch for {raw_payload}"
+        assert asset.is_execution_target is False
+
+    # 2. Generic-object merge reclassification in VSXRelationshipManager._merge_generic_vsx_objects
+    stub_vsw = Asset.from_cp_dict(
+        "mds1",
+        "Dom-Core",
+        {"uid": "u-vsw-merge", "name": "vsw207", "type": "CpmiVsClusterNetobj"},
+    )
+    assert stub_vsw.asset_role == "virtual_system"
+    assert stub_vsw.is_policy_target is True
+    by_uid = {stub_vsw.uid: stub_vsw}
+    by_name = {stub_vsw.name: stub_vsw}
+    mgr = VSXRelationshipManager(_DummyApi())  # type: ignore[arg-type]
+    mgr._merge_generic_vsx_objects(
+        "mds1",
+        "Dom-Core",
+        [
+            {
+                "uid": "u-vsw-merge",
+                "name": "vsw207",
+                "type": "CpmiVsClusterNetobj",
+                "isBridge": True,
+                "firewall": "NOT_MINUS_INSTALLED",
+                "ipaddr": "",
+            }
+        ],
+        by_uid,
+        by_name,
+    )
+    merged_vsw = by_uid["u-vsw-merge"]
+    assert merged_vsw.asset_role == "virtual_switch"
+    assert merged_vsw.is_policy_target is False
+    assert merged_vsw.is_execution_target is False
+
+    # 3. Cache-read self-healing for pre-upgrade persisted vsw207 row without altering minimal L3 VS stub
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        legacy_vsw_row = Asset(
+            id="mds1:Dom-Core:u-legacy-vsw",
+            asset_id="mds1:Dom-Core:vsw207",
+            uid="u-legacy-vsw",
+            name="vsw207",
+            type="CpmiVsClusterNetobj",
+            mgmt_name="mds1",
+            domain_name="Dom-Core",
+            asset_role="virtual_system",
+            is_policy_target=True,
+            is_execution_target=False,
+            raw_data={"isBridge": True, "firewall": "NOT_MINUS_INSTALLED", "ipaddr": ""},
+        )
+        minimal_vs_row = Asset(
+            id="mds1:Dom-Core:u-minimal-vs",
+            asset_id="mds1:Dom-Core:vs-minimal",
+            uid="u-minimal-vs",
+            name="vs-minimal",
+            type="CpmiVsClusterNetobj",
+            mgmt_name="mds1",
+            domain_name="Dom-Core",
+            asset_role="virtual_system",
+            is_policy_target=True,
+            is_execution_target=False,
+            raw_data={},
+        )
+        await cache.replace_domain_assets("mds1", "Dom-Core", [legacy_vsw_row, minimal_vs_row])
+        loaded = {a.uid: a for a in await cache.get_assets(mgmt_name="mds1", domain_name="Dom-Core")}
+        assert loaded["u-legacy-vsw"].asset_role == "virtual_switch"
+        assert loaded["u-legacy-vsw"].is_policy_target is False
+        assert loaded["u-minimal-vs"].asset_role == "virtual_system"
+        assert loaded["u-minimal-vs"].is_policy_target is True
+    finally:
+        await db.close()
+
+
+@pytest.mark.property
+@pytest.mark.spec("SCN-CACHE-029-4")
+def test_prop_unrecognized_firewall_value_fails_closed_to_virtual_system() -> None:
+    """SCN-CACHE-029-4: Any non-empty firewall string outside NOT_INSTALLED aliases fails closed to virtual_system."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    not_installed_aliases = {"NOT_MINUS_INSTALLED", "NOT_INSTALLED", "NOT-INSTALLED"}
+
+    @settings(max_examples=30)
+    @given(
+        fw_token=st.text(min_size=1, max_size=32).filter(
+            lambda s: bool(s.strip()) and s.strip().upper() not in not_installed_aliases
+        ),
+        is_bridge=st.booleans(),
+    )
+    def _check(fw_token: str, is_bridge: bool) -> None:
+        asset = Asset.from_cp_dict(
+            "mds1",
+            "Dom-Core",
+            {
+                "uid": "u-vs-prop",
+                "name": "vs-prop",
+                "type": "CpmiVsClusterNetobj",
+                "isBridge": is_bridge,
+                "firewall": fw_token,
+                "ipaddr": "",
+            },
+        )
+        assert asset.asset_role == "virtual_system"
+        assert asset.is_policy_target is True
+
+    _check()

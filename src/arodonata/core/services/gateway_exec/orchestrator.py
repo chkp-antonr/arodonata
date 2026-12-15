@@ -31,6 +31,7 @@ from arodonata.core.services.asset_service import AssetRefreshService
 from arodonata.core.services.gateway_exec._coalescer import (
     CoalescedFlightPayload,
     VsxNodeCoalescer,
+    exec_domain_key,
     is_vs_target,
     target_node_key,
 )
@@ -48,6 +49,7 @@ from arodonata.core.services.gateway_exec._hydration import (
     validate_optional_repo_script_name,
     validate_positive_int,
     validate_positive_timeout,
+    warn_unresolved_vs_targets,
 )
 from arodonata.core.services.gateway_exec._transports import (
     CliPortGatewayTransport,
@@ -60,6 +62,7 @@ from arodonata.core.services.gateway_exec.compiler import (
     compile_gateway_command_bundle,
 )
 from arodonata.core.services.gateway_exec.parser import parse_bundle_stdout, scrub_node_result
+from arodonata.core.services.gateway_exec.resolver import extract_cprid_execution_domains
 from arodonata.core.services.script_service import ScriptRepositoryService
 from arodonata.core.services.topology.route_scripts import AutoScriptModeResolver
 from arodonata.core.telemetry import span_attrs, traced
@@ -355,7 +358,7 @@ class GatewayExecutionService:
                     cli_res, full_sgms = await _execute_node(target, skip_transports=skip_set)
                     return CoalescedFlightPayload(
                         value=(cli_res, full_sgms),
-                        leader_domain_key=normalize_domain_key(target.domain_name),
+                        leader_domain_key=exec_domain_key(target),
                         used_cprid=(cli_res.executor == "cprid"),
                     )
 
@@ -393,7 +396,7 @@ class GatewayExecutionService:
                     cli_res, full_sgms = await _execute_node(target)
                     return CoalescedFlightPayload(
                         value=(cli_res, full_sgms),
-                        leader_domain_key=normalize_domain_key(target.domain_name),
+                        leader_domain_key=exec_domain_key(target),
                         used_cprid=(cli_res.executor == "cprid"),
                     )
 
@@ -635,6 +638,35 @@ class GatewayExecutionService:
             failed_targets=len(scrubbed_nodes) - succeeded,
             nodes=scrubbed_nodes,
         )
+
+    @traced
+    async def resolve_cprid_execution_domains(
+        self,
+        *,
+        mgmt_name: str | None = None,
+        domain: str | None = None,
+        domains: Sequence[str] | str | None = None,
+        gateways: Sequence[str] | str | None = None,
+        include_global: bool = False,
+    ) -> dict[str, list[str]]:
+        """Resolve sorted unique physical CPRID execution domains per `mgmt_name` without repo writes."""
+        self._ensure_open()
+        span_attrs(mgmt_name=mgmt_name, domain=domain, include_global=include_global)
+        targets = await resolve_orchestrator_targets(
+            settings=self._settings,
+            cache=self._cache,
+            asset_service=self._asset_service,
+            mgmt_name=mgmt_name,
+            domain=domain,
+            domains=domains,
+            gateways=gateways,
+            raw_targets=None,
+            include_global=include_global,
+            include_non_sic=False,
+            fail_on_parent_hydration_error=True,
+        )
+        warn_unresolved_vs_targets(targets)
+        return extract_cprid_execution_domains(targets)
 
 
 __all__ = [

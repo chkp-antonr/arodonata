@@ -106,18 +106,29 @@ def _is_l2_virtual_switch(
     vs_hint = f"{raw.get('class-name') or ''} {raw.get('vs-type') or ''} {raw.get('vs_type') or ''}".lower()
     if "switch" in vs_hint:
         return True
+    ip_candidates: list[Any] = [
+        raw.get("ipv4-address"),
+        raw.get("ipv4_address"),
+        raw.get("ipaddr"),
+        raw.get("ipv6-address"),
+        raw.get("ipv6_address"),
+        raw.get("ipaddr6"),
+    ]
     if isinstance(asset, Asset):
-        ipv4 = asset.ipv4_address or raw.get("ipv4-address") or raw.get("ipv4_address")
-        ipv6 = asset.ipv6_address or raw.get("ipv6-address") or raw.get("ipv6_address")
-    else:
-        ipv4 = raw.get("ipv4-address") or raw.get("ipv4_address")
-        ipv6 = raw.get("ipv6-address") or raw.get("ipv6_address")
-    has_ip = bool((isinstance(ipv4, str) and ipv4.strip()) or (isinstance(ipv6, str) and ipv6.strip()))
-    if has_ip:
+        ip_candidates.extend((asset.ipv4_address, asset.ipv6_address))
+    if any(isinstance(val, str) and val.strip() for val in ip_candidates):
         return False
-    has_net_blades = any(bool(v) for v in net_blades.values())
-    if has_net_blades:
+    if any(bool(v) for v in net_blades.values()):
         return False
+    fw_val = raw.get("firewall")
+    if fw_val is True:
+        return False
+    if isinstance(fw_val, str) and fw_val.strip():
+        return fw_val.strip().upper() in {"NOT_MINUS_INSTALLED", "NOT_INSTALLED", "NOT-INSTALLED"}
+    for bridge_key in ("isBridge", "is_bridge", "is-bridge"):
+        bridge_val = raw.get(bridge_key)
+        if bridge_val is True or (isinstance(bridge_val, str) and bridge_val.strip().lower() == "true"):
+            return True
     return (
         "network-security-blades" in raw
         or "network_security_blades" in raw

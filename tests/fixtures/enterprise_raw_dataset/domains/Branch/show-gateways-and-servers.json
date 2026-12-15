@@ -7281,7 +7281,12 @@
       "parent-uid": "uid-reg-vsx-hub-01",
       "vsx-gateway": {
         "uid": "uid-reg-vsx-hub-01",
-        "name": "reg-vsx-hub-01"
+        "name": "reg-vsx-hub-01",
+        "domain": {
+          "uid": "uid-dom-regional",
+          "name": "Regional",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.181.51.1",
       "policy": {
@@ -7318,7 +7323,12 @@
       "parent-uid": "uid-reg-vsx-hub-01",
       "vsx-gateway": {
         "uid": "uid-reg-vsx-hub-01",
-        "name": "reg-vsx-hub-01"
+        "name": "reg-vsx-hub-01",
+        "domain": {
+          "uid": "uid-dom-regional",
+          "name": "Regional",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.181.52.1",
       "policy": {
@@ -7355,7 +7365,12 @@
       "parent-uid": "uid-reg-vsx-hub-01",
       "vsx-gateway": {
         "uid": "uid-reg-vsx-hub-01",
-        "name": "reg-vsx-hub-01"
+        "name": "reg-vsx-hub-01",
+        "domain": {
+          "uid": "uid-dom-regional",
+          "name": "Regional",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.181.53.1",
       "policy": {
@@ -7392,7 +7407,12 @@
       "parent-uid": "uid-br-vsx-campus-01",
       "vsx-gateway": {
         "uid": "uid-br-vsx-campus-01",
-        "name": "br-vsx-campus-01"
+        "name": "br-vsx-campus-01",
+        "domain": {
+          "uid": "uid-dom-branch",
+          "name": "Branch",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.181.55.1",
       "policy": {
@@ -7429,7 +7449,12 @@
       "parent-uid": "uid-br-vsx-campus-01",
       "vsx-gateway": {
         "uid": "uid-br-vsx-campus-01",
-        "name": "br-vsx-campus-01"
+        "name": "br-vsx-campus-01",
+        "domain": {
+          "uid": "uid-dom-branch",
+          "name": "Branch",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.181.56.1",
       "policy": {

@@ -2757,7 +2757,7 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 **Intent**: Align asset role/platform classification, nested MDS version parsing, and cross-domain VSX slot linking with observed R81.20–R82.20 Check Point API payloads.\
 **Non-goals**: Live gateway SSH/CPRID route collection target selection (`REQ-TOPO-033`).
 
-`Asset` normalization and classification SHALL map `hardware="ElasticXL"` to `platform_family="elasticxl"`, classify Domain Log Servers (`logging-and-status=True`, `network-policy-management=False`, even if `secondary=True`) as `asset_role="log_server"`, mark L2-only VSX Virtual Switches as `asset_role="virtual_switch"` (`is_policy_target=False`), unwrap nested `CPVersion` dicts, and correlate standalone `vs_slot_obj` assets across domains in `VSXRelationshipManager`.
+`Asset` classification SHALL map `hardware="ElasticXL"` to `elasticxl`, Domain Log Servers (`logging-and-status=True`, `network-policy-management=False`) to `log_server`, unwrap `CPVersion` dicts, correlate `vs_slot_obj` across domains, and classify empty-IP `CpmiVsClusterNetobj`/`CpmiVsNetobj` payloads (`ipv4/ipv6-address`, `ipaddr/6`) with `isBridge=True` or `firewall="NOT_MINUS_INSTALLED"` and no active blades as `virtual_switch` (keeping Bridge VS and stubs as `virtual_system`).
 
 #### Scenario: SCN-CACHE-029-1 — ElasticXL Platform, Domain Log Server Role, and CPVersion Dict Extraction
 
@@ -2778,6 +2778,13 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 - **WHEN** `VSXRelationshipManager.reconcile_cross_domain()` reconciles cached assets across domains for that management server
 - **THEN** the cross-domain Virtual System SHALL receive the parent VSX chassis's `parent_uid`, `parent_name`, `parent_id`, and `parent_asset_id`
 - **AND** the `vs_slot_obj` stub SHALL remain excluded from `is_policy_target=True`
+
+#### Scenario: SCN-CACHE-029-4 — CPMI show-generic-objects L2 Virtual Switch classification guards Bridge-mode L2 Firewall VS and minimal stubs
+
+- **GIVEN** CPMI `show-generic-objects` payloads for (1) an L2 Virtual Switch (`isBridge=True`, `firewall="NOT_MINUS_INSTALLED"`, `ipaddr=""`, absent `network-security-blades`), (2) a Bridge-mode L2 Firewall VS (`isBridge=True` with `firewall="INSTALLED"`, `firewall=True`, unrecognized `firewall`, active `network-security-blades`, or non-empty `ipaddr`), and (3) a minimal L3 VS stub lacking IP, `isBridge`, `firewall`, and `network-security-blades`, plus pre-existing cached VS rows
+- **WHEN** `Asset` classification, `VSXRelationshipManager` generic-object merging, or cache read hydration runs
+- **THEN** the CPMI L2 Virtual Switch SHALL classify (and reclassify upon generic-object merge or cache read) as `asset_role="virtual_switch"`, `is_policy_target=False`, and `is_execution_target=False`
+- **AND** both the Bridge-mode L2 Firewall VS (including unrecognized `firewall` values) and the minimal L3 VS stub SHALL classify as `asset_role="virtual_system"` (`is_policy_target=True`)
 
 ### Requirement: Discovery Failure Visibility, SQL-Pushed Inventory Filters, SQLite Listener Cleanup, and Lossless CPObject Mapping
 
@@ -5467,7 +5474,7 @@ Gateway command execution SHALL return a hierarchical `GatewayExecutionOutcome` 
 **Intent**: Resolve Check Point policy, cluster, VSX, VSNext SMO, and non-SIC management/MHO hosts uniformly while preventing wasted connections or invalid CPRID calls.\
 **Non-goals**: Discovering unmanaged third-party network devices outside Check Point inventory or explicit targets.
 
-Unified target resolution SHALL map gateways, cluster members, cross-domain VSX parents, VSNext SMO chassis, and non-SIC hosts (excluding `virtual_switch`) into execution targets, coalesce multiple VS/VGW targets on one VSX/SMO chassis into a single execution across both SSH and CPRID repository transports, and disable CPRID fallback on non-SIC targets with `non_sic_requires_ssh` diagnostics.
+Unified target resolution SHALL map gateways, cluster members, cross-domain VSX parents (setting `node_domain_name` to the physical node domain, keeping VS `domain_name`, hydrating uncached parent domains without whole-MDS scans), VSNext SMOs, and non-SIC hosts (excluding `virtual_switch`) into targets, route CPRID sessions/auto-mode/coalescing via `node_domain_name`, coalesce VS/VGW on SSH and CPRID repository, and block non-SIC CPRID fallback (`non_sic_requires_ssh`).
 
 #### Scenario: SCN-GWEXEC-004-1 — VSX and VSNext targets coalesce into one execution per SMO chassis over both SSH and CPRID
 
@@ -5480,6 +5487,12 @@ Unified target resolution SHALL map gateways, cluster members, cross-domain VSX 
 - **GIVEN** a target set containing a `management_server`, `mds`, `log_server`, `maestro_orchestrator` (`mho`), an explicit raw SSH host, and a `virtual_switch` (`VSID 500`)
 - **WHEN** targets are resolved and executed without SSH connectivity
 - **THEN** `virtual_switch` SHALL be excluded, non-SIC targets SHALL NOT invoke `run-script` over CPRID, and failed non-SIC targets SHALL report `error_code="non_sic_requires_ssh"`
+
+#### Scenario: SCN-GWEXEC-004-3 — Cross-domain VSX targets preserve node_domain_name for CPRID routing and hydrate uncached parent domains
+
+- **GIVEN** a Virtual System in `Dom-App` referencing a cross-domain VSX chassis in an initially uncached `Dom-Core` domain when `collect_gateway_commands(domains=["Dom-App"])` executes
+- **WHEN** targets are hydrated and CPRID executes in `repository`, `inline`, or `auto` mode
+- **THEN** `Dom-Core` SHALL be hydrated (`mode="smart"`) without scanning unrelated MDS domains, `GatewayCliTarget` and `NodeExecutionResult` SHALL retain `domain_name="Dom-App"` and `node_domain_name="Dom-Core"`, and CPRID `run-script`, sessions, `AutoScriptModeResolver`, and coalescing SHALL target `Dom-Core`
 
 ### Requirement: Pluggable Transport Chain, Split Concurrency, and One-Time Script Execution
 
@@ -5756,6 +5769,33 @@ The gateway-execution, script-repository, and SSH adapter packages SHALL remain 
 - **GIVEN** `GatewayExecutionService.yaml`, `ScriptRepositoryService.yaml`, `AsyncSshGatewayCliAdapter.yaml`, `docs/adr/ADR-010-gateway-exec-hardening-and-ssh-contracts.md`, and property suites in `tests/property/`
 - **WHEN** `scripts/check_contracts.py`, `scripts/check_external_assumptions.py`, `scripts/check_spec_traceability.py`, and `pytest` execute
 - **THEN** all `INV-GWEXEC-*`, `INV-SCRIPT-*`, and `INV-SSH-*` invariants SHALL be verified by property/unit tests and all contract, ADR, assumption, and traceability gates SHALL pass
+
+### Requirement: Public CPRID Execution-Domain Resolution for Repository Script Provisioning
+
+**ID**: REQ-GWEXEC-015\
+**Intent**: Expose a single authoritative SDK seam so downstream consumers (`FPCR_v2`, `MMP_v2`) provision repository scripts in the exact physical CMA domains without duplicating VSX parent resolution.\
+**Non-goals**: Writing or mutating repository scripts during read-only domain discovery (`REQ-GWEXEC-006`).
+
+`extract_cprid_execution_domains()` SHALL extract sorted unique non-empty CPRID execution domains per `mgmt_name` from `GatewayCliTarget` sequences while excluding non-SIC targets. `ArodonataClient`, `GatewayExecutionService`, and `TopologyService` SHALL expose `resolve_cprid_execution_domains(*, mgmt_name=None, domain=None, domains=None, gateways=None, include_global=False)` reusing unified target hydration and resolution without whole-MDS scans (`EA-024`).
+
+#### Scenario: SCN-GWEXEC-015-1 — extract_cprid_execution_domains returns sorted unique physical domains excluding non-SIC targets
+
+- **GIVEN** `GatewayCliTarget` items spanning cross-domain VSX members (`domain_name="Dom-App"`, `node_domain_name="Dom-Core"`), standalone gateways, and non-SIC hosts (`management_server`, `raw_ssh`)
+- **WHEN** `extract_cprid_execution_domains(targets)` is called
+- **THEN** it SHALL return `{mgmt_name: sorted_unique_domains}` using `node_domain_name or domain_name`, deduplicated case-insensitively with non-SIC targets excluded
+
+#### Scenario: SCN-GWEXEC-015-2 — resolve_cprid_execution_domains hydrates cross-domain VSX parents without whole-MDS scan and excludes virtual switches
+
+- **GIVEN** a cached cross-domain VS in `Dom-App` with an uncached physical VSX parent in `Dom-Core`, a `virtual_switch`, and a Domain Log Server in `Dom-App`
+- **WHEN** `ArodonataClient.resolve_cprid_execution_domains(mgmt_name="mds1", domains=["Dom-App"])` executes
+- **THEN** it SHALL hydrate `Dom-Core` (`mode="smart"`) without scanning unrelated domains and return `{"mds1": ["Dom-Core"]}` excluding both `virtual_switch` and non-SIC hosts without calling `add-repository-script` or `publish`
+
+#### Scenario: SCN-GWEXEC-015-3 — Unresolved VS parents and failed parent hydration fail closed without emitting VS domain
+
+- **GIVEN** a cross-domain VS whose parent domain fails to hydrate (`failed_domains` non-empty) OR an unlinked VS with no resolved physical VSX parent (`node_domain_unresolved=True`)
+- **WHEN** `resolve_cprid_execution_domains()` or `extract_cprid_execution_domains()` executes
+- **THEN** parent-domain hydration failure SHALL raise `CacheError` (propagating `CancelledError` / `ServerIdentityError` unmodified)
+- **AND** targets with `node_domain_unresolved=True` SHALL be excluded rather than emitting the logical VS domain as a CPRID execution domain
 
 
 ---
@@ -6492,13 +6532,13 @@ Live route parsing SHALL map Gaia Linux `proto 7` without misclassifying logical
 **Intent**: Ensure CLI route collection reaches cross-domain VSX systems and VSNext Virtual Gateways cleanly while ignoring L2-only Virtual Switches.\
 **Non-goals**: Reclassifying `Asset` models in cache storage (`REQ-CACHE-029`).
 
-`TopologyService` route target resolution and collection SHALL resolve cross-domain Legacy VSX Virtual Systems to their parent VSX chassis members across domains, support VSNext Virtual Gateways whose SSH port 22 refuses connections via configured or discovered SMO chassis execution and `cprid` `run-script` fallback with clear diagnostics, and exclude `virtual_switch` assets from topology indexing and route collection.
+`TopologyService` route target resolution SHALL map cross-domain VSX Virtual Systems onto physical chassis members carrying `node_domain_name` (while keeping `domain_name` as the VS domain), hydrate uncached cross-domain parent domains (`mode="smart"` without whole-MDS scans), route CPRID execution via `node_domain_name` while persisting routes under `domain_name`, handle VSNext SMO/CPRID fallback, and exclude `virtual_switch` assets.
 
 #### Scenario: SCN-TOPO-033-1 — Cross-Domain Legacy VSX CLI Target Resolution
 
 - **GIVEN** a Legacy VSX Virtual System managed in one domain (such as `Dom-App`) whose parent VSX chassis and members reside in another domain (such as `Dom-Core`)
 - **WHEN** `resolve_gateway_cli_targets()` or `TopologyService.collect_gateway_routes()` targets the cross-domain Virtual System
-- **THEN** CLI targets SHALL resolve to the physical VSX cluster members across domains rather than falling back to the unroutable Virtual System object
+- **THEN** CLI targets SHALL resolve to the physical VSX cluster members across domains with `domain_name="Dom-App"` and `node_domain_name="Dom-Core"` rather than falling back to the unroutable Virtual System object
 
 #### Scenario: SCN-TOPO-033-2 — VSNext Virtual Gateway SSH Refusal Handling and Fallback
 
@@ -6512,6 +6552,13 @@ Live route parsing SHALL map Gaia Linux `proto 7` without misclassifying logical
 - **GIVEN** a Legacy VSX or VSNext `virtual_switch` asset (such as `vsw207`) in a domain inventory
 - **WHEN** `TopologyService.refresh_gateway_topology()` or `collect_gateway_routes()` runs for that domain
 - **THEN** the `virtual_switch` asset SHALL be excluded from policy-gateway topology extraction and live route collection targets
+
+#### Scenario: SCN-TOPO-033-4 — Cross-domain VSX CPRID executes in physical node domain while persisting routes under VS domain
+
+- **GIVEN** a cross-domain Virtual System in `Dom-App` hosted on a physical VSX chassis in `Dom-Core` whose domain is initially uncached when `collect_gateway_routes(domains=["Dom-App"])` runs
+- **WHEN** route collection executes via CPRID in `repository`, `inline`, or `auto` mode
+- **THEN** parent-domain hydration SHALL refresh `Dom-Core` (`mode="smart"`) without triggering a whole-MDS scan, and CPRID sessions, `AutoScriptModeResolver`, and `run-script` calls SHALL target `Dom-Core`
+- **AND** collected routes, policy metadata, `GatewayRouteCollectionStatus.domain_name`, and `DomainSyncState` SHALL persist under `Dom-App`
 
 ### Requirement: Split SSH/CPRID Concurrency and SSH VSX/SMO Bundle Coalescing for Route Collection
 
@@ -6541,14 +6588,14 @@ Live route parsing SHALL map Gaia Linux `proto 7` without misclassifying logical
 **Intent**: Prevent cross-domain CPRID fallback leakage under VSX/SMO SSH coalescing, prevent empty route outputs from wiping cached live routes, and preserve IPv6 next-hop static routes.\
 **Non-goals**: Changing cross-domain SSH read-only coalescing optimization when SSH succeeds (`REQ-TOPO-034`).
 
-`TopologyService` SHALL isolate domain-scoped CPRID fallback execution per `(mgmt_name, domain_name, node_key)` whenever cross-domain SSH coalescing falls back to CPRID, fail closed without replacing cached routes when repository `run-script` returns `{}` or VSX CLI output is empty/marker-less, and normalize `ipv6-nexthop`/`ipv6_nexthop` static routes and inline IPv6 objects.
+`TopologyService` SHALL isolate CPRID fallback execution by `(mgmt_name, normalize_domain_key(node_domain_name), node_key)` whenever cross-domain SSH coalescing falls back to CPRID, fail closed without replacing cached routes when repository `run-script` returns `{}` or VSX CLI output is empty/marker-less, and normalize `ipv6-nexthop`/`ipv6_nexthop` static routes and inline IPv6 objects.
 
 #### Scenario: SCN-TOPO-035-1 — Cross-domain SSH failure falls back to domain-scoped CPRID per follower domain
 
-- **GIVEN** Domain A and Domain B Virtual Gateways on the same VSX/SMO chassis coalesced for primary SSH route collection, where SSH fails with a non-identity error
-- **WHEN** route collection falls back to CPRID
-- **THEN** Domain A's CPRID execution result or failure SHALL NOT be fanned out to Domain B followers
-- **AND** Domain B followers SHALL execute CPRID strictly within Domain B's own `(mgmt_name, domain_name, node_key)` coalescing scope
+- **GIVEN** Domain A and Domain B targets coalesced on the same SSH host with distinct CPRID execution domains (`DomA` vs `DomB`), AND cross-domain VSs sharing one physical VSX parent in `Dom-Core`
+- **WHEN** SSH fails with a non-identity error and route collection falls back to CPRID
+- **THEN** targets with distinct execution domains (`DomA` vs `DomB`) SHALL remain strictly isolated on CPRID fallback without cross-domain fan-out
+- **AND** cross-domain VSs sharing the same physical VSX parent in `Dom-Core` SHALL coalesce on the single `(mgmt_name, "dom-core", node_key)` CPRID flight while persisting routes under each VS's own `domain_name`
 
 #### Scenario: SCN-TOPO-035-2 — Empty repository run-script payload and empty/marker-less VSX output fail closed without wiping routes
 
@@ -8030,6 +8077,26 @@ Every library model that carries a secret, identified by secret field markers or
 - **GIVEN** synthetic source trees injecting `import socket`, aliased `asyncio` calls, `from http import client`, `import urllib; urllib.request.urlopen(...)`, `loop.create_connection(...)`, `importlib.import_module("socket")`, or `TYPE_CHECKING` outbound imports inside `src/arodonata/core/`
 - **WHEN** `scripts/check_outbound_boundary.py` scans those synthetic trees
 - **THEN** the gate SHALL exit non-zero with exact file, line, and primitive diagnostics while allowing `urllib.parse` and `importlib.resources`
+
+### Requirement: Replay Mock Cross-Domain run-script Ownership Enforcement and CPMI Virtual Switch Fixture
+
+**ID**: REQ-ITEST-051\
+**Intent**: Prevent offline replay tests from masking cross-domain `run-script` domain-ownership bugs or CPMI `show-generic-objects` Virtual Switch misclassifications.\
+**Non-goals**: Rejecting synthetic unit-test target names that do not exist in any domain's gateway/server inventory.
+
+`FileReplayApiMock` `run-script` handling SHALL reject target UIDs or names owned by another domain's gateway/server inventory and absent from the request domain with HTTP 404 `generic_err_object_not_found`, while leaving synthetic ad-hoc targets unaffected. The enterprise raw replay dataset SHALL include the realistic CPMI `show-generic-objects` `vsw207` shape (`isBridge=True`, `firewall="NOT_MINUS_INSTALLED"`, `ipaddr=""`, absent `network-security-blades`).
+
+#### Scenario: SCN-ITEST-051-1 — FileReplayApiMock rejects cross-domain run-script targets with HTTP 404 while allowing ad-hoc synthetic targets
+
+- **GIVEN** a `FileReplayApiMock` holding a physical VSX chassis/member in `DC_Spine` and Virtual Systems in `DB_Seg` alongside an ad-hoc synthetic target name absent from all domains
+- **WHEN** `run-script` executes against the `DC_Spine` physical target in `DB_Seg` vs `DC_Spine`, or against an unknown synthetic target name
+- **THEN** targeting `DC_Spine`'s physical node from `DB_Seg` SHALL fail with HTTP `404` `generic_err_object_not_found` (`Requested object [<ref>] not found`), while targeting it from `DC_Spine` succeeds and unknown synthetic targets remain unaffected
+
+#### Scenario: SCN-ITEST-051-2 — Enterprise raw dataset models CPMI L2 Virtual Switch shape and cross-domain VSX replay passes across repository, inline, and auto modes
+
+- **GIVEN** the generated `tests/fixtures/enterprise_raw_dataset/` containing `dc-pod-vsw207` in CPMI `show-generic-objects` shape and cross-domain `DB_Seg` Virtual Systems hosted on `DC_Spine` `dc-vsx-chassis-01`
+- **WHEN** `AssetRefreshService`, `TopologyService.collect_gateway_routes()`, and `GatewayExecutionService.collect_gateway_commands()` run across `repository`, `inline`, and `auto` CPRID modes
+- **THEN** `dc-pod-vsw207` SHALL classify as `virtual_switch` (`is_policy_target=False`) and cross-domain `DB_Seg` VSs SHALL succeed over `DC_Spine` CPRID while persisting routes under `DB_Seg`
 
 
 ---
@@ -10665,6 +10732,43 @@ Adopt Variant C – four dedicated additive tables in `SQLModel.metadata` and `A
 
 ---
 
+### `ADR-014-cross-domain-vsx-execution-domain-and-l2-switch-boundary.md`
+
+# ADR-014: Cross-Domain VSX CPRID Execution Domain Boundary and L2 Switch Classification
+
+**Status:** Accepted · **Date:** 2026-12-15 · **Related:** REQ-TOPO-033, REQ-TOPO-035, REQ-GWEXEC-004, REQ-GWEXEC-015, REQ-CACHE-029, REQ-ITEST-051, EA-016, EA-024, EA-029, EA-030, EA-035, EA-036
+
+## Context
+
+Live MDSM testing on `rocky_fpcr` revealed two cross-domain VSX failures: (1) MDSM `run-script` rejects physical VSX chassis/member UIDs when invoked against the Virtual System's domain (`Dom-App`) instead of the physical member's owning CMA domain (`Dom-Core`), returning HTTP `404 generic_err_object_not_found`, and (2) `show-generic-objects` payloads for L2 Virtual Switches (`vsw207`) expose `isBridge=True`, `firewall="NOT_MINUS_INSTALLED"`, empty `ipaddr`, and omit `network-security-blades`, causing them to be misclassified as policy-enforcing `virtual_system` assets. Downstream applications (`FPCR_v2`, `MMP_v2`) also need a single authoritative SDK seam to discover which physical CMA domains require repository script provisioning without duplicating VSX parent-resolution logic.
+
+## Decision
+
+Separate Virtual System logical identity (`domain_name`) from physical CPRID execution ownership (`node_domain_name`) across models, execution, coalescing, and downstream discovery, while tightening CPMI L2 Virtual Switch detection with explicit Bridge-Firewall guards:
+
+- **Execution Domain Field (`node_domain_name`)**: Add `node_domain_name: str = ""` to `GatewayCliTarget` and `NodeExecutionResult` (auto-defaulted to `self.domain_name` in `model_post_init`). `resolve_gateway_cli_targets()` preserves `node.domain_name` (e.g., `Dom-Core`) on `node_domain_name` while keeping `domain_name` set to `gateway_asset.domain_name` (`Dom-App`).
+- **CPRID Execution & Persistence Split**: `CpridExecutor` (`run_inline`, `run_repository`), `cprid_session_getter` (keyed via `normalize_domain_key`), `AutoScriptModeResolver` callers, and `VsxNodeCoalescer` CPRID flight keying (`(mgmt_name, normalize_domain_key(node_domain_name), node_key)`) route strictly via `exec_domain = target.node_domain_name or target.domain_name`. Route persistence (`replace_domain_topology`), policy metadata resolution, `DomainSyncState`, `GatewayRouteCollectionStatus.domain_name`, and `NodeExecutionResult.domain_name` remain strictly keyed by the VS's `domain_name`.
+- **Targeted Cross-Domain Parent Hydration**: When `domains=[...]` is passed and a matched VS references an uncached cross-domain parent (`parent_id` / `parent_asset_id` or `raw_data` domain ref), hydrate only those missing parent domains (`mode="smart"`) without triggering a whole-MDS scan (`EA-024`). Parent domain names are validated against cached MDS domain inventory (`DomainCachePort`, capped at `32` per call), and parent hydration/CPRID execution in `Dom-Core` is an intentional, MDSM-required scope expansion (`EA-035`) that fails closed with `CacheError` on hydration failure.
+- **Public Script-Domain Seam**: Expose `extract_cprid_execution_domains(targets)` and `resolve_cprid_execution_domains(...)` on `ArodonataClient`, `GatewayExecutionService`, and `TopologyService`, reusing the exact target hydration/resolution pipeline and excluding non-SIC, `virtual_switch`, and `node_domain_unresolved=True` VS targets.
+- **CPMI L2 Virtual Switch Classification & Replay Barriers**: Update `_is_l2_virtual_switch()` to check `ipaddr`/`ipaddr6` alongside `ipv4-address`/`ipv6-address`, require empty IP and zero active `network-security-blades`, fail closed to `virtual_system` on `firewall="INSTALLED"`, `True`, or any unrecognized non-empty `firewall` value (`_fetch_vsx_generic_objects()` always uses `details-level="full"`), classify `isBridge=True` (when `firewall` is absent/empty) or `firewall="NOT_MINUS_INSTALLED"` as `virtual_switch`, and re-run `classify_asset()` on both generic-object merge and cache read (`_record_to_asset()`). Harden `FileReplayApiMock` (`_replay_run_script.py`) to return HTTP `404` on cross-domain `run-script` targets and update `enterprise_raw_dataset` with the CPMI `vsw207` shape.
+
+## Rejected Alternatives
+
+- **Overwriting `GatewayCliTarget.domain_name` with the parent chassis domain**: Corrupts `replace_domain_topology()`, `_resolve_gateway_policy_metadata()`, `DomainSyncState`, and `GatewayRouteCollectionStatus` by attributing `Dom-App` VS routes and sync status to `Dom-Core`.
+- **Scanning all MDS domains (`domains=None`) whenever a subset `domains=["Dom-App"]` contains a VS**: Violates `EA-024` and triggers MDS login rate-limit storms (`EA-001`) on large multi-domain servers.
+- **Classifying every `isBridge=True` Virtual System as `virtual_switch` without checking `firewall="INSTALLED"`**: Misclassifies Bridge-mode L2 Firewall Virtual Systems as non-policy switches and silently drops them from firewall topology and policy analysis.
+- **Having `FPCR_v2` / `MMP_v2` manually inspect `Asset.parent_id` to find script domains**: Violates "Delegate, Never Duplicate", duplicates VSX/VSNext SMO resolution, and risks diverging on `virtual_switch` and `non_sic` exclusions.
+
+## Consequences
+
+- Cross-domain VSX CPRID execution (`repository`, `inline`, `auto`) succeeds against the physical node's owning CMA domain while keeping all VS topology/route state cleanly isolated in the VS's own CMA domain.
+- Pre-upgrade cached `vsw207` rows heal immediately on cache read via `classify_asset()` in `_record_to_asset()`, while a one-time forced asset refresh updates persisted SQL `asset_role` columns for SQL-level `roles=` indexing.
+- Downstream consumers call `client.resolve_cprid_execution_domains(...)` once before provisioning repository scripts, eliminating duplicated VSX lookup code.
+- Enforced by `GatewayExecutionService.yaml`, `TopologyService.yaml`, `EA-035`, `EA-036`, `FileReplayApiMock` cross-domain HTTP 404 ownership checks, and `@pytest.mark.spec` / `@pytest.mark.invariant` tests.
+
+
+---
+
 ## Part 6: Class Contracts (`openspec/contracts/`)
 
 
@@ -10992,7 +11096,7 @@ assumptions: [EA-009, EA-010, EA-025, EA-S5]
 component: GatewayExecutionService
 symbol: arodonata.core.services.gateway_exec.orchestrator.GatewayExecutionService
 intent: Orchestrate read-only and ad-hoc command execution across Check Point gateways via SSH and CPRID ports with deterministic static framing, fail-closed parsing, split concurrency ceilings, and SID scrubbing.
-adr: [ADR-005, ADR-010]
+adr: [ADR-005, ADR-010, ADR-014]
 boundaries:
   forbidden_imports:
     - arodonata.adapters           # transport and CLI only via GatewayCliPort / GatewayTransportPort
@@ -11003,7 +11107,7 @@ boundaries:
     - sqlalchemy
     - sqlmodel
 concurrency:
-  model: per-instance loop-scoped single-flight VsxNodeCoalescer (cross-domain SSH vs domain-scoped CPRID fallback) with shared SSH and per-management CPRID ceiling semaphores and optional per-call outer-first narrowing semaphores plus per-node asyncio.Lock serialization
+  model: per-instance loop-scoped single-flight VsxNodeCoalescer (cross-domain SSH vs execution-domain-scoped CPRID fallback via node_domain_name) with shared SSH and per-management CPRID ceiling semaphores and optional per-call outer-first narrowing semaphores plus per-node asyncio.Lock serialization
   cancel_cleanup: close() marks service closed before shielded cleanup of all transports/CLI handles and re-raises first CancelledError; failed or cancelled coalescer leader futures reclaim their slot without unretrieved-exception warnings
 lifecycle:
   states: [unconfigured, ready, closed]
@@ -11051,7 +11155,12 @@ public_contracts:
     guarantees: [transitions state to closed immediately and closes every registered transport and gateway_cli before re-raising first CancelledError]
     enforces: [INV-GWEXEC-005]
     fail_mode: best_effort
-assumptions: [EA-016, EA-P1, EA-028, EA-029, EA-030, EA-031]
+  - method: resolve_cprid_execution_domains
+    forbids: [add-repository-script, publish, whole-MDS scan, executing after close()]
+    guarantees: [validated parent-domain hydration, non-SIC and unresolved-VS exclusion, sorted unique execution domains]
+    enforces: [INV-GWEXEC-005]
+    fail_mode: raise
+assumptions: [EA-016, EA-024, EA-P1, EA-028, EA-029, EA-030, EA-031, EA-035, EA-036]
 ```
 
 ---
@@ -11307,7 +11416,7 @@ assumptions: [EA-011, EA-T2]
 component: TopologyService
 symbol: arodonata.core.services.topology.service.TopologyService
 intent: Dual-stack IPv4/IPv6 gateway topology extraction, OS/clish route collection, static-vs-live reconciliation, persistent annotations/exclusions, and LPM/policy candidate matching facade.
-adr: [ADR-005, ADR-009, ADR-012]
+adr: [ADR-005, ADR-009, ADR-012, ADR-014]
 boundaries:
   forbidden_imports:
     - arodonata.adapters           # Persistence and CLI execution strictly via CachePort and GatewayCliPort
@@ -11391,7 +11500,12 @@ public_contracts:
     guarantees: [fail-closed ValidationError on unfiltered delete calls]
     enforces: [INV-TOPO-005]
     fail_mode: raise
-assumptions: [EA-016, EA-P1, EA-026, EA-027, EA-021, EA-034]
+  - method: resolve_cprid_execution_domains
+    forbids: [add-repository-script, publish, whole-MDS scan]
+    guarantees: [validated parent-domain hydration, non-SIC and unresolved-VS exclusion, sorted unique execution domains]
+    enforces: [INV-TOPO-005, INV-TOPO-006]
+    fail_mode: raise
+assumptions: [EA-016, EA-024, EA-P1, EA-026, EA-027, EA-021, EA-029, EA-034, EA-035, EA-036]
 ```
 
 ---
@@ -11930,4 +12044,22 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
     note: "Verified on live R82+ MDSM 192.168.5.140 (Domain4): show-group on existing host returned HTTP 404 generic_err_object_not_found, and CMA show-host on assigned Global host 't-glb-host-1' returned HTTP 200 with matching Global UID 39db41ba-f937-4968-9800-a1476f601738."
   quirks_doc: "4. MDSM Global Domain & Failover Semantics"
   refs: [REQ-TOPO-004, REQ-TOPO-043]
+
+- id: EA-035
+  statement: On Check Point MDSM, run-script targets physical gateway or VSX member UIDs/names in the physical node's owning CMA domain; invoking run-script in a tenant Virtual System domain that does not own the physical node returns HTTP 404 generic_err_object_not_found.
+  status: unverified
+  evidence:
+    none: true
+    note: "Observed live on rocky_fpcr MDSM when targeting physical VSX members from tenant CMA domains; guarded offline by FileReplayApiMock HTTP 404 cross-domain ownership barrier (SCN-ITEST-051-1) and read-only B1 probe tests/integration/b1/test_external_assumptions_probe.py::test_ea_035_run_script_foreign_domain_404 (skipped on non-VSX labs or when allow_ro_cprid=False)."
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [REQ-TOPO-033, REQ-GWEXEC-004, REQ-GWEXEC-015, REQ-ITEST-051]
+
+- id: EA-036
+  statement: Check Point CPMI show-generic-objects payloads for L2 Virtual Switches (such as vsw207) expose isBridge=True, firewall='NOT_MINUS_INSTALLED', and empty ipaddr='' while omitting network-security-blades, whereas Bridge-mode L2 Firewall Virtual Systems carry firewall='INSTALLED'.
+  status: unverified
+  evidence:
+    none: true
+    note: "Observed live on rocky_fpcr CPMI show-generic-objects vsw207 payload; guarded offline by enterprise_raw_dataset vsw207 fixture (SCN-ITEST-051-2), classification matrix/property tests (SCN-CACHE-029-4), and B1 probe tests/integration/b1/test_external_assumptions_probe.py::test_ea_036_vsw_generic_object_shape (skipped on non-VSX labs)."
+  quirks_doc: "1. Asset, ClusterXL, VSX & Platform Boundaries"
+  refs: [REQ-CACHE-029, REQ-ITEST-051]
 ```

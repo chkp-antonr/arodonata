@@ -39,6 +39,7 @@ from arodonata.core.services.gateway_exec.parser import (
 from arodonata.core.services.gateway_exec.resolver import (
     NON_SIC_ROLES,
     classify_execution_role,
+    extract_cprid_execution_domains,
     is_non_sic_target,
     resolve_execution_targets,
     resolve_gateway_cli_targets,
@@ -71,6 +72,7 @@ __all__ = [
     "dedupe_sgm_results",
     "delete_command_bundle_script",
     "ensure_command_bundle_script",
+    "extract_cprid_execution_domains",
     "is_non_sic_target",
     "parse_bundle_stdout",
     "resolve_execution_targets",

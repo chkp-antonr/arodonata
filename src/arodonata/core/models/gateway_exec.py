@@ -482,6 +482,7 @@ class NodeExecutionResult(BaseModel):
 
     mgmt_name: str
     domain_name: str
+    node_domain_name: str = ""
     gateway_id: str = ""
     gateway_asset_id: str = ""
     gateway_uid: str = ""
@@ -503,6 +504,8 @@ class NodeExecutionResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
     def model_post_init(self, __context: Any) -> None:
+        if not self.node_domain_name.strip():
+            self.node_domain_name = self.domain_name
         if not self.gateway_id and self.mgmt_name and self.domain_name and self.gateway_uid:
             self.gateway_id = format_composite_id(self.mgmt_name, self.domain_name, self.gateway_uid)
         if not self.gateway_asset_id and self.mgmt_name and self.domain_name and self.gateway_name:

@@ -5,7 +5,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 ## Package Map
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
-- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 81 module(s)
+- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 82 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 35 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 9 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 26 module(s)
@@ -1678,6 +1678,7 @@ Execution outcome for a single resolved gateway/member/SMO/raw node.
 ```python
 mgmt_name: str
 domain_name: str
+node_domain_name: str = ''
 gateway_id: str = ''
 gateway_asset_id: str = ''
 gateway_uid: str = ''
@@ -2615,6 +2616,8 @@ Target node specification for executing CLI commands via SSH DI or Check Point `
 ```python
 mgmt_name: str
 domain_name: str
+node_domain_name: str = ''
+node_domain_unresolved: bool = False
 gateway_id: str = ''
 gateway_asset_id: str = ''
 gateway_uid: str
@@ -3724,6 +3727,14 @@ Shared VSX/SMO node coalescer isolating cross-domain SSH flights from domain-sco
 
 Compute the physical chassis/node coalescing identifier for `target`.
 
+##### `def target_execution_domain(target: GatewayCliTarget) -> str`
+
+Return the physical CPRID execution domain (`node_domain_name`) with `domain_name` fallback.
+
+##### `def exec_domain_key(target: GatewayCliTarget) -> str`
+
+Return the normalized CPRID execution-domain key for `target`.
+
 ##### `def is_vs_target(target: GatewayCliTarget) -> bool`
 
 Return `True` when `target` addresses a non-zero Virtual System / VSNext VGW.
@@ -3766,11 +3777,11 @@ _No docstring._
 
 ###### `async def run_ssh_flight(self, target: GatewayCliTarget, *, leader_fn: Callable[[], Awaitable[CoalescedFlightPayload[T]]], follower_fn: Callable[[CoalescedFlightPayload[T]], Awaitable[T]], cprid_fallback_fn: Callable[[], Awaitable[T]], on_leader_error: Callable[[BaseException], T], reclaim_on_failed_future: bool = True) -> T`
 
-Coalesce an SSH-primary VSX flight across domains, isolating CPRID fallback per domain.
+Coalesce an SSH-primary VSX flight across domains, isolating CPRID fallback per execution domain.
 
 ###### `async def run_domain_cprid_flight(self, target: GatewayCliTarget, *, leader_fn: Callable[[], Awaitable[CoalescedFlightPayload[T]]], follower_fn: Callable[[CoalescedFlightPayload[T]], Awaitable[T]], on_leader_error: Callable[[BaseException], T], reclaim_on_failed_future: bool = True) -> T`
 
-Coalesce a domain-scoped CPRID flight keyed strictly by `(mgmt_name, domain_key, node_key)`.
+Coalesce an execution-domain-scoped CPRID flight keyed by `(mgmt_name, exec_domain_key, node_key)`.
 
 ### `arodonata/core/services/gateway_exec/_cprid_executor.py`
 
@@ -3888,7 +3899,7 @@ Collect SSH credentials, active write SIDs, cache SIDs, and adapter secrets for 
 
 Scrub secrets from `exc.args` and `.message` in-place while preserving exception type and metadata.
 
-##### `async def resolve_orchestrator_targets(*, settings: ArodonataSettings, cache: ExecCachePort, asset_service: AssetRefreshService, mgmt_name: str | None, domain: str | None, domains: Sequence[str] | str | None, gateways: Sequence[str] | str | None, raw_targets: Sequence[RawSshTarget | Mapping[str, Any] | str] | None, include_global: bool, include_non_sic: bool) -> list[GatewayCliTarget]`
+##### `async def resolve_orchestrator_targets(*, settings: ArodonataSettings, cache: AssetCachePort, asset_service: AssetRefreshService, mgmt_name: str | None, domain: str | None, domains: Sequence[str] | str | None, gateways: Sequence[str] | str | None, raw_targets: Sequence[RawSshTarget | Mapping[str, Any] | str] | None, include_global: bool, include_non_sic: bool, fail_on_parent_hydration_error: bool = False) -> list[GatewayCliTarget]`
 
 Hydrate assets as needed and resolve ordered deduplicated `GatewayCliTarget` records.
 
@@ -3903,6 +3914,24 @@ Assemble `NodeExecutionResult` for an ad-hoc `run_gateway_script` invocation.
 #### class `ExecCachePort(AssetCachePort, SidCachePort, Protocol)`
 
 Combined cache capabilities needed for target resolution and SID redaction.
+
+### `arodonata/core/services/gateway_exec/_parent_hydration.py`
+
+Shared cross-domain VSX parent-domain hydration and unresolved-VS warning helpers.
+
+#### Module-Level Functions
+
+##### `def matches_gateway_filter(asset: Asset, tokens: set[str]) -> bool`
+
+Return `True` if `tokens` is empty or matches any canonical identifier of `asset`.
+
+##### `async def hydrate_domains_and_vsx_parents(*, settings: ArodonataSettings, cache: AssetCachePort, asset_service: AssetRefreshService, mgmt_name: str | None, domain_set: set[str] | None, gw_tokens: set[str], include_global: bool, fail_on_parent_hydration_error: bool = False, require_servers_for_full_refresh: bool = True) -> list[Asset]`
+
+Hydrate requested domains and any uncached cross-domain VSX parent domains without whole-MDS scans.
+
+##### `def warn_unresolved_vs_targets(targets: Sequence[GatewayCliTarget]) -> None`
+
+Log a warning for any VS target whose physical parent domain could not be resolved.
 
 ### `arodonata/core/services/gateway_exec/_transports.py`
 
@@ -4074,6 +4103,13 @@ Compile `bundle` into a zero-arg script and execute concurrently across resolved
 ```
 Execute an ad-hoc one-time bash script across targets without writing to Check Point Script Repository.
 
+###### `async def resolve_cprid_execution_domains(self, *, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, include_global: bool = False) -> dict[str, list[str]]`
+
+```python
+@traced
+```
+Resolve sorted unique physical CPRID execution domains per `mgmt_name` without repo writes.
+
 ### `arodonata/core/services/gateway_exec/parser.py`
 
 Output demultiplexer, VS/command marker parser, SGM deduplicator, and secret scrubber.
@@ -4131,6 +4167,10 @@ Resolve a gateway, cluster, VSX/VSNext VS, or non-SIC management/MHO asset into 
 ##### `def resolve_execution_targets(assets: Sequence[Asset], all_assets: Sequence[Asset], *, raw_targets: Sequence[RawSshTarget | Mapping[str, Any] | str] | None = None, smo_mapping: Mapping[str, str] | None = None, include_non_sic: bool = False) -> list[GatewayCliTarget]`
 
 Resolve Check Point inventory assets and explicit raw SSH hosts into deduplicated `GatewayCliTarget` items.
+
+##### `def extract_cprid_execution_domains(targets: Sequence[GatewayCliTarget]) -> dict[str, list[str]]`
+
+Return sorted unique physical CPRID execution domains per `mgmt_name`, excluding non-SIC and unresolved VS targets.
 
 ### `arodonata/core/services/object_service.py`
 
@@ -5188,6 +5228,13 @@ Inspect gateway and interface definitions and return `TopologyDiagnostic` items.
 @traced
 ```
 Collect live IPv4 routing tables (`ip -4 route show` and `clish -c "show route"`) from gateways via SSH DI or `cprid` `run-script`.
+
+###### `async def resolve_cprid_execution_domains(self, *, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, include_global: bool = False) -> dict[str, list[str]]`
+
+```python
+@traced
+```
+Resolve sorted unique physical CPRID execution domains per `mgmt_name` via shared target hydration.
 
 ###### `async def get_topology_annotations(self, mgmt_name: str | None = None, domain: str | None = None, *, gateway: str | None = None, interface_name: str | None = None) -> list[TopologyAnnotation]`
 
@@ -11078,6 +11125,13 @@ Compile `bundle` and execute concurrently across resolved gateways, SMOs, non-SI
 @traced
 ```
 Execute an ad-hoc bash script (optionally VS-wrapped) without writing to Script Repository.
+
+###### `async def resolve_cprid_execution_domains(self, *, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, include_global: bool = False) -> dict[str, list[str]]`
+
+```python
+@traced
+```
+Resolve sorted unique physical CPRID execution domains per management server for script provisioning.
 
 ###### `async def check_command_bundle_script(self, mgmt_name: str, bundle: GatewayCommandBundle, *, domain: str | None = None, script_name: str | None = None, gexec_timeout: int | None = None) -> RepositoryScriptStatus`
 

@@ -142,6 +142,26 @@ class ClientGatewayExecMixin(ClientBase):
         )
 
     @traced
+    async def resolve_cprid_execution_domains(
+        self,
+        *,
+        mgmt_name: str | None = None,
+        domain: str | None = None,
+        domains: Sequence[str] | str | None = None,
+        gateways: Sequence[str] | str | None = None,
+        include_global: bool = False,
+    ) -> dict[str, list[str]]:
+        """Resolve sorted unique physical CPRID execution domains per management server for script provisioning."""
+        await self._ensure_initialized()
+        return await self._gateway_exec_service.resolve_cprid_execution_domains(
+            mgmt_name=mgmt_name,
+            domain=domain,
+            domains=domains,
+            gateways=gateways,
+            include_global=include_global,
+        )
+
+    @traced
     async def check_command_bundle_script(
         self,
         mgmt_name: str,

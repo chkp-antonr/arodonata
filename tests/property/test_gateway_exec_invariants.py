@@ -316,3 +316,89 @@ def test_prop_inv_script_001_002_003_validation_empty_tasks_and_args_redaction(
         targets=[ScriptTargetExecutionResult(target="gw1", target_name="gw1", status="succeeded", success=True)],
     )
     assert token not in out2.args
+
+
+@pytest.mark.property
+@pytest.mark.spec("SCN-TOPO-035-1")
+@pytest.mark.invariant("INV-GWEXEC-002")
+@settings(max_examples=20)
+@given(
+    same_parent=st.booleans(),
+    case_variant=st.sampled_from(["Dom-Core", " Dom-Core", "Dom-Core "]),
+)
+@pytest.mark.asyncio
+async def test_prop_inv_gwexec_002_exec_domain_coalescer_isolation_and_parent_sharing(
+    same_parent: bool,
+    case_variant: str,
+) -> None:
+    """INV-GWEXEC-002: Targets coalesce on CPRID iff `(mgmt_name, exec_domain_key, node_key)` matches."""
+    from arodonata.core.services.gateway_exec._coalescer import exec_domain_key
+
+    node_domain_b = case_variant if same_parent else "Dom-Other"
+    t1 = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="Dom-App-A",
+        node_domain_name="Dom-Core",
+        gateway_uid="u-vs-1",
+        gateway_name="VS1",
+        gateway_type="CpmiVsClusterNetobj",
+        node_uid="chassis-1",
+        node_name="chassis-1",
+        vsid=1,
+        vs_name="VS1",
+    )
+    t2 = t1.model_copy(
+        update={
+            "domain_name": "Dom-App-B",
+            "node_domain_name": node_domain_b,
+            "gateway_uid": "u-vs-2",
+            "gateway_name": "VS2",
+            "vsid": 2,
+            "vs_name": "VS2",
+        }
+    )
+
+    coal: VsxNodeCoalescer[str] = VsxNodeCoalescer([t1, t2], cross_domain_ssh=True)
+    if same_parent:
+        assert coal.domain_target_count(t1) == 2
+        assert coal.domain_target_count(t2) == 2
+    else:
+        assert coal.domain_target_count(t1) == 1
+        assert coal.domain_target_count(t2) == 1
+
+    fallback_called = False
+
+    async def _ssh_leader() -> CoalescedFlightPayload[str]:
+        return CoalescedFlightPayload(value="leader-cprid", leader_domain_key=exec_domain_key(t1), used_cprid=True)
+
+    async def _follower(payload: CoalescedFlightPayload[str]) -> str:
+        return f"shared:{payload.value}"
+
+    async def _fallback() -> str:
+        nonlocal fallback_called
+        fallback_called = True
+        return "isolated-fallback"
+
+    res1, res2 = await asyncio.gather(
+        coal.run_ssh_flight(
+            t1,
+            leader_fn=_ssh_leader,
+            follower_fn=_follower,
+            cprid_fallback_fn=_fallback,
+            on_leader_error=lambda e: str(e),
+        ),
+        coal.run_ssh_flight(
+            t2,
+            leader_fn=_ssh_leader,
+            follower_fn=_follower,
+            cprid_fallback_fn=_fallback,
+            on_leader_error=lambda e: str(e),
+        ),
+    )
+    assert res1 == "leader-cprid"
+    if same_parent:
+        assert fallback_called is False
+        assert res2 == "shared:leader-cprid"
+    else:
+        assert fallback_called is True
+        assert res2 == "isolated-fallback"

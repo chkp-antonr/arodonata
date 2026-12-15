@@ -1,7 +1,7 @@
 component: TopologyService
 symbol: arodonata.core.services.topology.service.TopologyService
 intent: Dual-stack IPv4/IPv6 gateway topology extraction, OS/clish route collection, static-vs-live reconciliation, persistent annotations/exclusions, and LPM/policy candidate matching facade.
-adr: [ADR-005, ADR-009, ADR-012]
+adr: [ADR-005, ADR-009, ADR-012, ADR-014]
 boundaries:
   forbidden_imports:
     - arodonata.adapters           # Persistence and CLI execution strictly via CachePort and GatewayCliPort
@@ -85,4 +85,9 @@ public_contracts:
     guarantees: [fail-closed ValidationError on unfiltered delete calls]
     enforces: [INV-TOPO-005]
     fail_mode: raise
-assumptions: [EA-016, EA-P1, EA-026, EA-027, EA-021, EA-034]
+  - method: resolve_cprid_execution_domains
+    forbids: [add-repository-script, publish, whole-MDS scan]
+    guarantees: [validated parent-domain hydration, non-SIC and unresolved-VS exclusion, sorted unique execution domains]
+    enforces: [INV-TOPO-005, INV-TOPO-006]
+    fail_mode: raise
+assumptions: [EA-016, EA-024, EA-P1, EA-026, EA-027, EA-021, EA-029, EA-034, EA-035, EA-036]

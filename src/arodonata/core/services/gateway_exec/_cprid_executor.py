@@ -23,6 +23,7 @@ from arodonata.core.errors import (
 from arodonata.core.models.scripts import RepositoryScriptExecutionOutcome, decode_base64_task_message
 from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
 from arodonata.core.ports import ApiPort
+from arodonata.core.services.gateway_exec._coalescer import target_execution_domain
 from arodonata.core.services.script_service import ScriptRepositoryService
 from arodonata.core.services.sync.probe import collect_active_write_sids
 
@@ -232,6 +233,7 @@ class CpridExecutor:
         known_sids: Sequence[str] | None = None,
     ) -> tuple[GatewayCliResult, list[str]]:
         """Execute an inline `run-script` command with dedicated-session fallback and bare-SID scrubbing."""
+        exec_domain = target_execution_domain(target)
         payload = {
             "script-name": script_label,
             "script": script,
@@ -244,20 +246,20 @@ class CpridExecutor:
                     target.mgmt_name,
                     "run-script",
                     payload,
-                    domain=target.domain_name,
+                    domain=exec_domain,
                     wait_for_task=True,
                     timeout=timeout,
                 )
             except SessionStateError:
                 if session_getter is not None:
-                    ded_sid, ded_ip = await session_getter(target.mgmt_name, target.domain_name)
+                    ded_sid, ded_ip = await session_getter(target.mgmt_name, exec_domain)
                     if ded_sid and ded_sid not in used_sids:
                         used_sids.append(ded_sid)
                     res = await self._api.api_call(
                         target.mgmt_name,
                         "run-script",
                         payload,
-                        domain=target.domain_name,
+                        domain=exec_domain,
                         sid=ded_sid,
                         server_ip=ded_ip,
                         wait_for_task=True,
@@ -266,7 +268,7 @@ class CpridExecutor:
                 else:
                     ded_sid, ded_ip = await self._api.create_dedicated_session(
                         target.mgmt_name,
-                        domain=target.domain_name,
+                        domain=exec_domain,
                         session_name=self._session_name,
                     )
                     if ded_sid and ded_sid not in used_sids:
@@ -276,7 +278,7 @@ class CpridExecutor:
                             target.mgmt_name,
                             "run-script",
                             payload,
-                            domain=target.domain_name,
+                            domain=exec_domain,
                             sid=ded_sid,
                             server_ip=ded_ip,
                             wait_for_task=True,
@@ -354,12 +356,13 @@ class CpridExecutor:
         known_sids: Sequence[str] | None = None,
     ) -> tuple[RepositoryScriptExecutionOutcome | None, GatewayCliResult | None, list[str]]:
         """Execute a repository `run-script`, returning `(outcome, error_result, used_sids)`."""
+        exec_domain = target_execution_domain(target)
         used_sids = merge_known_sids(target.mgmt_name, known_sids) or []
         wrapped_getter: Callable[[str, str | None], Awaitable[tuple[str, str]]] | None = None
         if session_getter is not None:
 
             async def _wrapped(m_name: str, d_name: str | None) -> tuple[str, str]:
-                sid_val, ip_val = await session_getter(m_name, d_name or target.domain_name)
+                sid_val, ip_val = await session_getter(m_name, d_name or exec_domain)
                 if sid_val and sid_val not in used_sids:
                     used_sids.append(sid_val)
                 return sid_val, ip_val
@@ -371,7 +374,7 @@ class CpridExecutor:
                 target.mgmt_name,
                 script_name,
                 [target.node_uid or target.node_name],
-                domain=target.domain_name,
+                domain=exec_domain,
                 args=args,
                 timeout=timeout,
                 session_getter=wrapped_getter,

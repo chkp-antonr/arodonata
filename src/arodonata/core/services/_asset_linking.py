@@ -448,6 +448,8 @@ class VSXRelationshipManager:
                         merged_raw[key] = g_obj[key]
                 updated = existing.model_copy(update={"raw_data": merged_raw})
                 updated, _ = _merge_vs_slot_data(updated, g_obj)
+                if updated.type in VSX_CHILD_TYPES or updated.asset_role in ("virtual_system", "virtual_switch"):
+                    updated = classify_asset(updated)
                 by_uid[updated.uid] = updated
                 by_name[updated.name] = updated
             elif g_name:

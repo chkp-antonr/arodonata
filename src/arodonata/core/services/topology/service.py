@@ -458,6 +458,39 @@ class TopologyService:
         )
 
     @traced
+    async def resolve_cprid_execution_domains(
+        self,
+        *,
+        mgmt_name: str | None = None,
+        domain: str | None = None,
+        domains: Sequence[str] | str | None = None,
+        gateways: Sequence[str] | str | None = None,
+        include_global: bool = False,
+    ) -> dict[str, list[str]]:
+        """Resolve sorted unique physical CPRID execution domains per `mgmt_name` via shared target hydration."""
+        from arodonata.core.services.gateway_exec._hydration import (
+            resolve_orchestrator_targets,
+            warn_unresolved_vs_targets,
+        )
+        from arodonata.core.services.gateway_exec.resolver import extract_cprid_execution_domains
+
+        targets = await resolve_orchestrator_targets(
+            settings=self._settings,
+            cache=self._cache,
+            asset_service=self._asset_service,
+            mgmt_name=mgmt_name,
+            domain=domain,
+            domains=domains,
+            gateways=gateways,
+            raw_targets=None,
+            include_global=include_global,
+            include_non_sic=False,
+            fail_on_parent_hydration_error=True,
+        )
+        warn_unresolved_vs_targets(targets)
+        return extract_cprid_execution_domains(targets)
+
+    @traced
     async def get_topology_annotations(
         self,
         mgmt_name: str | None = None,

@@ -12,6 +12,7 @@ from arodonata.core.models.gateway_exec import GatewayCommandBundle
 from arodonata.core.models.scripts import CpridScriptMode
 from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
 from arodonata.core.ports import ApiPort, GatewayCliCallable, GatewayCliPort, GatewayTransportPort
+from arodonata.core.services.gateway_exec._coalescer import target_execution_domain
 from arodonata.core.services.gateway_exec._cprid_executor import CpridExecutor, scrub_known_sids
 from arodonata.core.services.gateway_exec._hydration import has_valid_bundle_payload
 from arodonata.core.services.gateway_exec.parser import parse_bundle_stdout
@@ -205,15 +206,16 @@ class CpridGatewayTransport:
             return await self._run_repository(target, script_name=eff_repo_name, timeout=timeout)
 
         if self._cprid_script_mode == "auto":
-            resolved = self._auto_mode_resolver.get_resolved(target.mgmt_name, target.domain_name)
+            exec_domain = target_execution_domain(target)
+            resolved = self._auto_mode_resolver.get_resolved(target.mgmt_name, exec_domain)
             if resolved == "inline":
                 return await self._run_inline(target, script, timeout=timeout, script_label=eff_repo_name)
             if resolved == "repository":
                 return await self._run_repository(target, script_name=eff_repo_name, timeout=timeout)
 
-            is_prober = await self._auto_mode_resolver.acquire_probe_turn(target.mgmt_name, target.domain_name)
+            is_prober = await self._auto_mode_resolver.acquire_probe_turn(target.mgmt_name, exec_domain)
             if not is_prober:
-                resolved = self._auto_mode_resolver.get_resolved(target.mgmt_name, target.domain_name)
+                resolved = self._auto_mode_resolver.get_resolved(target.mgmt_name, exec_domain)
                 if resolved == "inline":
                     return await self._run_inline(target, script, timeout=timeout, script_label=eff_repo_name)
                 return await self._run_repository(target, script_name=eff_repo_name, timeout=timeout)
@@ -227,7 +229,7 @@ class CpridGatewayTransport:
                 )
                 self._auto_mode_resolver.resolve_probe(
                     target.mgmt_name,
-                    target.domain_name,
+                    exec_domain,
                     "inline" if should_fallback else "repository",
                 )
                 if should_fallback:
@@ -239,7 +241,7 @@ class CpridGatewayTransport:
             finally:
                 self._auto_mode_resolver.abort_probe_if_unresolved(
                     target.mgmt_name,
-                    target.domain_name,
+                    exec_domain,
                     exc=probe_exc,
                 )
 

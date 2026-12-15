@@ -244,7 +244,15 @@ def populate_heterogeneous_mix(ctx: DatasetBuildContext) -> None:
             "type": "CpmiVsNetobj",
             "vsid": vs_spec.vsid,
             "parent-uid": meta["uid"],
-            "vsx-gateway": {"uid": meta["uid"], "name": vs_spec.host_name},
+            "vsx-gateway": {
+                "uid": meta["uid"],
+                "name": vs_spec.host_name,
+                "domain": {
+                    "uid": f"uid-dom-{meta['domain'].lower()}",
+                    "name": meta["domain"],
+                    "domain-type": "domain",
+                },
+            },
             "ipv4-address": int_ip,
             "policy": {"access-policy-installed": True, "access-policy-name": DOMAIN_PKG_NAMES[vs_spec.domain]},
             "interfaces": vs_ifs,
@@ -362,18 +370,19 @@ def populate_heterogeneous_mix(ctx: DatasetBuildContext) -> None:
         clish_ipv6_routes=["C 2001:db8:243::/64 is directly connected, eth1"],
     )
 
-    # L2-only Virtual Switch (VSID 500) excluded from policy targets and VSX CLI iteration
-    ctx.add_gw(
-        "DC_Pod",
-        {
-            "uid": "uid-dc-pod-vsw207",
-            "name": "dc-pod-vsw207",
-            "type": "CpmiVsNetobj",
-            "vsid": 500,
-            "parent-uid": vsx_host_meta["dc-pod-vsx-local-01"]["uid"],
-            "network-security-blades": {},
-        },
-    )
+    # L2-only Virtual Switch (VSID 500) in CPMI show-generic-objects shape (excluded from policy targets and VSX CLI iteration)
+    vsw207_obj: dict[str, Any] = {
+        "uid": "uid-dc-pod-vsw207",
+        "name": "dc-pod-vsw207",
+        "type": "CpmiVsClusterNetobj",
+        "vsid": 500,
+        "parent-uid": vsx_host_meta["dc-pod-vsx-local-01"]["uid"],
+        "isBridge": True,
+        "firewall": "NOT_MINUS_INSTALLED",
+        "ipaddr": "",
+    }
+    ctx.add_gw("DC_Pod", vsw207_obj)
+    ctx.add_generic("DC_Pod", "com.checkpoint.objects.classes.dummy.CpmiVsClusterNetobj", vsw207_obj)
     ctx.append_vsx_stat("dc-pod-vsx-local-01", 500, "dc-pod-vsw207", vs_type="Virtual Switch")
 
     # Domain Log Server (*_dls) with secondary=True and network-policy-management=False

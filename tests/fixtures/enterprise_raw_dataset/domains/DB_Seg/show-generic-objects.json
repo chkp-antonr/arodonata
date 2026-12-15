@@ -8,7 +8,12 @@
       "parent-uid": "uid-dc-vsx-chassis-01",
       "vsx-gateway": {
         "uid": "uid-dc-vsx-chassis-01",
-        "name": "dc-vsx-chassis-01"
+        "name": "dc-vsx-chassis-01",
+        "domain": {
+          "uid": "uid-dom-dc_spine",
+          "name": "DC_Spine",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.188.41.1",
       "policy": {
@@ -52,7 +57,12 @@
       "parent-uid": "uid-dc-vsx-chassis-01",
       "vsx-gateway": {
         "uid": "uid-dc-vsx-chassis-01",
-        "name": "dc-vsx-chassis-01"
+        "name": "dc-vsx-chassis-01",
+        "domain": {
+          "uid": "uid-dom-dc_spine",
+          "name": "DC_Spine",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.188.42.1",
       "policy": {
@@ -96,7 +106,12 @@
       "parent-uid": "uid-dc-pod-vsx-local-01",
       "vsx-gateway": {
         "uid": "uid-dc-pod-vsx-local-01",
-        "name": "dc-pod-vsx-local-01"
+        "name": "dc-pod-vsx-local-01",
+        "domain": {
+          "uid": "uid-dom-dc_pod",
+          "name": "DC_Pod",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.188.65.1",
       "policy": {

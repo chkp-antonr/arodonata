@@ -28,9 +28,12 @@ from arodonata.core.services.asset_service import AssetRefreshService
 from arodonata.core.services.gateway_exec._coalescer import (
     CoalescedFlightPayload,
     VsxNodeCoalescer,
+    exec_domain_key,
+    target_execution_domain,
     target_node_key,
 )
 from arodonata.core.services.gateway_exec._cprid_executor import logout_cprid_sessions
+from arodonata.core.services.gateway_exec._parent_hydration import hydrate_domains_and_vsx_parents
 from arodonata.core.services.script_service import ScriptRepositoryService
 from arodonata.core.services.sync.probe import collect_known_sids
 from arodonata.core.services.topology._shared import (
@@ -167,9 +170,11 @@ async def _execute_coalesced_target(
     async def _run_domain_cprid_or_direct(
         *, cli_override: GatewayCliPort | GatewayCliCallable | None
     ) -> GatewayCliResult:
+        exec_domain = target_execution_domain(target)
+        exec_dom_key = exec_domain_key(target)
         preclaimed = False
         if eff_script_mode == "auto" and cli_override is None:
-            preclaimed = await auto_mode_resolver.acquire_probe_turn(target.mgmt_name, target.domain_name)
+            preclaimed = await auto_mode_resolver.acquire_probe_turn(target.mgmt_name, exec_domain)
 
         should_cprid_coalesce = (
             cli_override is None
@@ -178,10 +183,7 @@ async def _execute_coalesced_target(
                 eff_script_mode == "repository"
                 or (
                     eff_script_mode == "auto"
-                    and (
-                        preclaimed
-                        or auto_mode_resolver.get_resolved(target.mgmt_name, target.domain_name) == "repository"
-                    )
+                    and (preclaimed or auto_mode_resolver.get_resolved(target.mgmt_name, exec_domain) == "repository")
                 )
             )
         )
@@ -195,7 +197,7 @@ async def _execute_coalesced_target(
                     leader_result.append(res)
                     return CoalescedFlightPayload(
                         value=_bundle_payload_for_followers(res, res.bundle_stdout),
-                        leader_domain_key=normalize_domain_key(target.domain_name),
+                        leader_domain_key=exec_dom_key,
                         used_cprid=True,
                     )
 
@@ -235,7 +237,7 @@ async def _execute_coalesced_target(
             if preclaimed:
                 auto_mode_resolver.abort_probe_if_unresolved(
                     target.mgmt_name,
-                    target.domain_name,
+                    exec_domain,
                     exc=probe_exc,
                 )
 
@@ -246,6 +248,7 @@ async def _execute_coalesced_target(
             res = await _run_single_node(cli_override=eff_cli, use_bundle_script=True, preclaimed=False)
             raw_bundle = res.bundle_stdout or res.stdout
             used_cprid = res.executor == "cprid"
+            leader_dom_key = exec_domain_key(target)
             if VSX_BUNDLE_START_MARKER in raw_bundle:
                 sliced_res = extract_vs_slice_from_bundle(
                     raw_bundle,
@@ -257,12 +260,12 @@ async def _execute_coalesced_target(
                 ssh_leader_result.append(sliced_res)
                 return CoalescedFlightPayload(
                     value=_bundle_payload_for_followers(res, raw_bundle),
-                    leader_domain_key=normalize_domain_key(target.domain_name),
+                    leader_domain_key=leader_dom_key,
                     used_cprid=used_cprid,
                 )
             return CoalescedFlightPayload(
                 value=res.model_copy(update={"bundle_stdout": None}),
-                leader_domain_key=normalize_domain_key(target.domain_name),
+                leader_domain_key=leader_dom_key,
                 used_cprid=used_cprid,
             )
 
@@ -581,34 +584,18 @@ async def _collect_gateway_routes_impl(
     max_routes = int(settings.max_routes_per_gateway)
 
     # Load all assets across the management server so VSX parents in other domains and cluster members are visible.
-    # Hydrate any uncached requested domains (or uncached servers) before filtering gateways.
-    all_mgmt_assets = await cache.get_assets(mgmt_name=mgmt_name)
-    if domain_set is not None:
-        cached_doms_by_mgmt: dict[str, set[str]] = defaultdict(set)
-        for asset in all_mgmt_assets:
-            cached_doms_by_mgmt[asset.mgmt_name].add(asset.domain_name)
-        target_mgmts = [mgmt_name] if mgmt_name is not None else list(settings.servers.keys())
-        missing_domains = sorted(
-            {d for m_name in target_mgmts for d in domain_set if d not in cached_doms_by_mgmt.get(m_name, set())}
-        )
-        if missing_domains:
-            await asset_service.refresh_assets(
-                mgmt_name=mgmt_name,
-                domains=missing_domains,
-                include_global=include_global or ("Global" in missing_domains),
-                mode="smart",
-            )
-            all_mgmt_assets = await cache.get_assets(mgmt_name=mgmt_name)
-    elif not all_mgmt_assets or (
-        mgmt_name is None and set(settings.servers.keys()) - {a.mgmt_name for a in all_mgmt_assets}
-    ):
-        await asset_service.refresh_assets(
-            mgmt_name=mgmt_name,
-            domains=None,
-            include_global=include_global,
-            mode="smart",
-        )
-        all_mgmt_assets = await cache.get_assets(mgmt_name=mgmt_name)
+    # Hydrate any uncached requested domains, uncached cross-domain VSX parents, or uncached servers.
+    all_mgmt_assets = await hydrate_domains_and_vsx_parents(
+        settings=settings,
+        cache=cache,
+        asset_service=asset_service,
+        mgmt_name=mgmt_name,
+        domain_set=domain_set,
+        gw_tokens=gw_tokens,
+        include_global=include_global,
+        fail_on_parent_hydration_error=False,
+        require_servers_for_full_refresh=False,
+    )
 
     target_gateways = [
         a
@@ -647,7 +634,7 @@ async def _collect_gateway_routes_impl(
     cprid_session_locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def _get_cprid_session(m_name: str, d_name: str) -> tuple[str, str]:
-        key = (m_name, d_name)
+        key = (m_name, normalize_domain_key(d_name))
         async with cprid_session_locks[key]:
             if key not in cprid_sessions:
                 cprid_sessions[key] = await api.create_dedicated_session(

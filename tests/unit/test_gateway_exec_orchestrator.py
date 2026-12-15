@@ -1385,3 +1385,282 @@ async def test_adhoc_raw_vs_wrapped_error_non_retry_and_adapter_taskgroup_scrubb
         await svc.close()
         await api.close()
         await db.close()
+
+
+@pytest.mark.spec("SCN-GWEXEC-015-1")
+def test_extract_cprid_execution_domains_dedups_and_excludes_non_sic_and_unresolved() -> None:
+    """SCN-GWEXEC-015-1: extract_cprid_execution_domains sorts unique execution domains and excludes non-SIC/unresolved VS."""
+    import arodonata
+    from arodonata.core import services as core_services
+    from arodonata.core.services import gateway_exec as gw_exec_pkg
+    from arodonata.core.services.gateway_exec.resolver import extract_cprid_execution_domains
+
+    assert arodonata.extract_cprid_execution_domains is core_services.extract_cprid_execution_domains
+    assert arodonata.extract_cprid_execution_domains is gw_exec_pkg.extract_cprid_execution_domains
+    assert arodonata.extract_cprid_execution_domains is extract_cprid_execution_domains
+
+    targets = [
+        GatewayCliTarget(
+            mgmt_name="mds1",
+            domain_name="Dom-App",
+            node_domain_name="Dom-Core",
+            gateway_uid="u-vs1",
+            gateway_name="vs1",
+            gateway_type="CpmiVsClusterNetobj",
+            node_uid="u-m1",
+            node_name="m1",
+            vsid=1,
+            vs_name="vs1",
+        ),
+        GatewayCliTarget(
+            mgmt_name="mds1",
+            domain_name="Dom-Web",
+            node_domain_name="dom-core",
+            gateway_uid="u-vs2",
+            gateway_name="vs2",
+            gateway_type="CpmiVsClusterNetobj",
+            node_uid="u-m1",
+            node_name="m1",
+            vsid=2,
+            vs_name="vs2",
+        ),
+        GatewayCliTarget(
+            mgmt_name="mds1",
+            domain_name="Dom-App",
+            node_domain_name="Dom-App",
+            gateway_uid="u-gw1",
+            gateway_name="gw1",
+            gateway_type="simple-gateway",
+            node_uid="u-gw1",
+            node_name="gw1",
+        ),
+        GatewayCliTarget(
+            mgmt_name="mds1",
+            domain_name="Dom-Orphan",
+            node_domain_name="Dom-Orphan",
+            node_domain_unresolved=True,
+            gateway_uid="u-vs-orphan",
+            gateway_name="vs-orphan",
+            gateway_type="CpmiVsClusterNetobj",
+            node_uid="u-vs-orphan",
+            node_name="vs-orphan",
+            vsid=9,
+            vs_name="vs-orphan",
+        ),
+        GatewayCliTarget(
+            mgmt_name="mds1",
+            domain_name="Dom-Mgmt",
+            node_domain_name="Dom-Mgmt",
+            gateway_uid="u-log",
+            gateway_name="log-srv",
+            gateway_type="checkpoint-host",
+            node_uid="u-log",
+            node_name="log-srv",
+            is_sic_managed=False,
+            target_role="log_server",
+        ),
+        GatewayCliTarget(
+            mgmt_name="__raw__",
+            domain_name="__raw__",
+            node_domain_name="__raw__",
+            gateway_uid="10.0.0.9",
+            gateway_name="raw",
+            gateway_type="raw_ssh",
+            node_uid="10.0.0.9",
+            node_name="10.0.0.9",
+            is_sic_managed=False,
+            target_role="raw_ssh",
+        ),
+    ]
+
+    result = extract_cprid_execution_domains(targets)
+    assert result == {"mds1": ["Dom-App", "Dom-Core"]}
+
+
+@pytest.mark.spec("SCN-GWEXEC-015-2", "SCN-GWEXEC-015-3")
+@pytest.mark.asyncio
+async def test_resolve_cprid_execution_domains_facade_hydration_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-GWEXEC-015-2 / SCN-GWEXEC-015-3: Facades hydrate parents without whole-MDS scan and fail closed."""
+    from unittest.mock import AsyncMock
+
+    from arodonata import ArodonataClient
+    from arodonata.core.errors import CacheError, ServerIdentityError
+    from arodonata.core.models.assets import Asset
+    from arodonata.core.models.domains import DomainInfo, RefreshOutcome
+    from arodonata.core.services import gateway_exec as gw_exec_pkg
+    from arodonata.core.services.asset_service import AssetRefreshService
+    from arodonata.core.services.domain_service import DomainService
+    from arodonata.core.services.object_service import ObjectService
+    from arodonata.core.services.sync_coordinator import DomainSyncCoordinator
+    from arodonata.core.services.topology_service import TopologyService
+
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        write_commands: list[str] = []
+
+        class _ReadOnlyDomainApi:
+            async def api_call(self, _m: str, command: str, *_a: Any, **_kw: Any) -> ApiCallResult:
+                if command in ("add-repository-script", "set-repository-script", "delete-repository-script", "publish"):
+                    write_commands.append(command)
+                return ApiCallResult(success=True, data={})
+
+            async def api_query(self, *_a: Any, **_kw: Any) -> ApiQueryResult:
+                return ApiQueryResult(success=True, objects=[])
+
+            async def create_dedicated_session(self, *_a: Any, **_kw: Any) -> tuple[str, str]:
+                return "sid-ro-1", "10.0.0.1"
+
+            async def logout_sid(self, *_a: Any, **_kw: Any) -> bool:
+                return True
+
+            async def close(self, *, logout: bool | None = None) -> None:
+                _ = logout
+
+        api = _ReadOnlyDomainApi()
+        settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+        dom_svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+        coord = DomainSyncCoordinator(
+            settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=dom_svc
+        )
+        asset_svc = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+        obj_svc = ObjectService(settings=settings, api=api, cache=cache, coordinator=coord)
+        gw_exec_svc = GatewayExecutionService(settings=settings, api=api, cache=cache, asset_service=asset_svc)
+        topo_svc = TopologyService(
+            settings=settings,
+            api=api,
+            cache=cache,
+            coordinator=coord,
+            asset_service=asset_svc,
+            object_service=obj_svc,
+        )
+
+        chassis = Asset.from_cp_dict(
+            "mds1",
+            "Dom-Core",
+            {
+                "uid": "u-ch",
+                "name": "ch1",
+                "type": "CpmiVsxClusterNetobj",
+                "ipv4-address": "10.99.0.1",
+                "cluster-member-names": [{"uid": "u-m1", "name": "m1"}],
+            },
+        )
+        member = Asset.from_cp_dict(
+            "mds1",
+            "Dom-Core",
+            {"uid": "u-m1", "name": "m1", "type": "CpmiVsxClusterMember", "ipv4-address": "10.99.0.2"},
+        )
+        vs_app = Asset.from_cp_dict(
+            "mds1",
+            "Dom-App",
+            {"uid": "u-vs", "name": "vs-app", "type": "CpmiVsClusterNetobj", "ipv4-address": "10.1.0.1"},
+        ).model_copy(update={"parent_id": chassis.id, "raw_data": {"vsid": 1}})
+        vsw_app = Asset.from_cp_dict(
+            "mds1",
+            "Dom-App",
+            {
+                "uid": "u-vsw",
+                "name": "vsw207",
+                "type": "CpmiVsClusterNetobj",
+                "isBridge": True,
+                "firewall": "NOT_MINUS_INSTALLED",
+                "ipaddr": "",
+            },
+        )
+        log_srv = Asset.from_cp_dict(
+            "mds1",
+            "Dom-App",
+            {
+                "uid": "u-log",
+                "name": "dom-log",
+                "type": "checkpoint-host",
+                "ipv4-address": "10.1.0.50",
+                "management-blades": {"logging-and-status": True, "network-policy-management": False},
+            },
+        )
+        await cache.upsert_domains(
+            [
+                DomainInfo(mgmt_name="mds1", uid="d-app", name="Dom-App"),
+                DomainInfo(mgmt_name="mds1", uid="d-core", name="Dom-Core"),
+            ]
+        )
+        await cache.replace_domain_assets("mds1", "Dom-App", [vs_app, vsw_app, log_srv])
+
+        refresh_calls: list[dict[str, Any]] = []
+
+        async def _hydrate_parent(**kwargs: Any) -> RefreshOutcome:
+            refresh_calls.append(dict(kwargs))
+            assert kwargs.get("domains") == ["Dom-Core"]
+            assert kwargs.get("mode") == "smart"
+            await cache.replace_domain_assets("mds1", "Dom-Core", [chassis, member])
+            return RefreshOutcome(scope="assets", refreshed_domains=["Dom-Core"])
+
+        asset_svc.refresh_assets = AsyncMock(side_effect=_hydrate_parent)  # type: ignore[method-assign]
+
+        # 1. GatewayExecutionService & TopologyService agree on {"mds1": ["Dom-Core"]}
+        res_exec = await gw_exec_svc.resolve_cprid_execution_domains(mgmt_name="mds1", domains=["Dom-App"])
+        assert res_exec == {"mds1": ["Dom-Core"]}
+        assert len(refresh_calls) == 1
+        assert await topo_svc.resolve_cprid_execution_domains(mgmt_name="mds1", domains=["Dom-App"]) == {
+            "mds1": ["Dom-Core"]
+        }
+        assert write_commands == []
+
+        # 2. ArodonataClient facade delegates identically
+        client = ArodonataClient(settings=settings, db_manager=db, cache=cache, lock_port=lock_port, api=api)
+        assert await client.resolve_cprid_execution_domains(mgmt_name="mds1", domains=["Dom-App"]) == {
+            "mds1": ["Dom-Core"]
+        }
+
+        # 3. Closed GatewayExecutionService fails closed
+        await gw_exec_svc.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            await gw_exec_svc.resolve_cprid_execution_domains(mgmt_name="mds1", domains=["Dom-App"])
+
+        # 4. Unresolved VS parent logs WARNING and is excluded (returns {}) instead of emitting Dom-Orphan
+        warnings_logged: list[str] = []
+        from arodonata.core.services.gateway_exec import _parent_hydration as parent_hyd_mod
+
+        monkeypatch.setattr(
+            parent_hyd_mod.logger,
+            "warning",
+            lambda msg, *args: warnings_logged.append(msg % args if args else str(msg)),
+        )
+        vs_orphan = Asset.from_cp_dict(
+            "mds1",
+            "Dom-Orphan",
+            {"uid": "u-vs-orphan", "name": "vs-orphan", "type": "CpmiVsClusterNetobj", "ipv4-address": "10.4.0.1"},
+        ).model_copy(update={"raw_data": {"vsid": 7}})
+        await cache.replace_domain_assets("mds1", "Dom-Orphan", [vs_orphan])
+        assert await topo_svc.resolve_cprid_execution_domains(mgmt_name="mds1", domains=["Dom-Orphan"]) == {}
+        assert any("unresolved physical VSX parent" in w for w in warnings_logged)
+
+        # 5. Parent hydration failure -> CacheError, while ServerIdentityError/CancelledError propagate
+        vs_fail = Asset.from_cp_dict(
+            "mds1",
+            "Dom-Fail",
+            {"uid": "u-vs-fail", "name": "vs-fail", "type": "CpmiVsClusterNetobj", "ipv4-address": "10.5.0.1"},
+        ).model_copy(update={"parent_id": "mds1:Dom-Missing-Core:u-ch-miss", "raw_data": {"vsid": 8}})
+        await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d-miss", name="Dom-Missing-Core")])
+        await cache.replace_domain_assets("mds1", "Dom-Fail", [vs_fail])
+        asset_svc.refresh_assets = AsyncMock(  # type: ignore[method-assign]
+            return_value=RefreshOutcome(scope="assets", failed_domains={"mds1:Dom-Missing-Core": "unreachable"})
+        )
+        with pytest.raises(CacheError):
+            await topo_svc.resolve_cprid_execution_domains(mgmt_name="mds1", domains=["Dom-Fail"])
+
+        asset_svc.refresh_assets = AsyncMock(side_effect=ServerIdentityError("cert mismatch"))  # type: ignore[method-assign]
+        with pytest.raises(ServerIdentityError):
+            await topo_svc.resolve_cprid_execution_domains(mgmt_name="mds1", domains=["Dom-Fail"])
+
+        asset_svc.refresh_assets = AsyncMock(side_effect=asyncio.CancelledError())  # type: ignore[method-assign]
+        with pytest.raises(asyncio.CancelledError):
+            await topo_svc.resolve_cprid_execution_domains(mgmt_name="mds1", domains=["Dom-Fail"])
+        _ = gw_exec_pkg
+    finally:
+        await db.close()

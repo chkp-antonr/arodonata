@@ -190,7 +190,7 @@
         {
           "uid": "uid-dc-pod-vsw207",
           "name": "dc-pod-vsw207",
-          "type": "CpmiVsNetobj"
+          "type": "CpmiVsClusterNetobj"
         }
       ],
       "access-layers": [
@@ -394,7 +394,7 @@
         {
           "uid": "uid-dc-pod-vsw207",
           "name": "dc-pod-vsw207",
-          "type": "CpmiVsNetobj"
+          "type": "CpmiVsClusterNetobj"
         }
       ],
       "access-layers": [

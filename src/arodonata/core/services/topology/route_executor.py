@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 
+from arodonata.core.context import normalize_domain_key
 from arodonata.core.errors import (
     ServerIdentityError,
 )
 from arodonata.core.models.scripts import CpridScriptMode
 from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
 from arodonata.core.ports import ApiPort, GatewayCliCallable, GatewayCliPort
+from arodonata.core.services.gateway_exec._coalescer import target_execution_domain
 from arodonata.core.services.gateway_exec._cprid_executor import (
     CpridExecutor,
     finalize_cli_result,
@@ -552,8 +554,10 @@ async def execute_gateway_cli(
         return await _run_repo()
 
     if cprid_script_mode == "auto":
+        exec_domain = target_execution_domain(target)
+        exec_dom_key = normalize_domain_key(exec_domain)
         if auto_mode_resolver is not None:
-            resolved = auto_mode_resolver.get_resolved(target.mgmt_name, target.domain_name)
+            resolved = auto_mode_resolver.get_resolved(target.mgmt_name, exec_domain)
             if resolved == "inline":
                 return await _run_inline()
             if resolved == "repository":
@@ -561,10 +565,10 @@ async def execute_gateway_cli(
 
             is_prober = preclaimed_auto_probe or await auto_mode_resolver.acquire_probe_turn(
                 target.mgmt_name,
-                target.domain_name,
+                exec_domain,
             )
             if not is_prober:
-                resolved = auto_mode_resolver.get_resolved(target.mgmt_name, target.domain_name)
+                resolved = auto_mode_resolver.get_resolved(target.mgmt_name, exec_domain)
                 if resolved == "inline":
                     return await _run_inline()
                 return await _run_repo()
@@ -578,12 +582,12 @@ async def execute_gateway_cli(
                 )
                 auto_mode_resolver.resolve_probe(
                     target.mgmt_name,
-                    target.domain_name,
+                    exec_domain,
                     "inline" if should_fallback else "repository",
                 )
                 if should_fallback:
                     if domain_fallback_inline is not None:
-                        domain_fallback_inline[(target.mgmt_name, target.domain_name)] = True
+                        domain_fallback_inline[(target.mgmt_name, exec_dom_key)] = True
                     return await _run_inline()
                 return repo_res
             except BaseException as exc:
@@ -592,11 +596,11 @@ async def execute_gateway_cli(
             finally:
                 auto_mode_resolver.abort_probe_if_unresolved(
                     target.mgmt_name,
-                    target.domain_name,
+                    exec_domain,
                     exc=probe_exc,
                 )
 
-        dom_key = (target.mgmt_name, target.domain_name)
+        dom_key = (target.mgmt_name, exec_dom_key)
         if domain_fallback_inline is not None and domain_fallback_inline.get(dom_key):
             return await _run_inline()
         repo_res = await _run_repo()

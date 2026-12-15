@@ -266,3 +266,156 @@ async def test_client_gateway_exec_facades_and_file_replay_cli_mock() -> None:
         )
         assert route_report.total_gateways >= 1
         assert route_report.succeeded_gateways >= 1
+
+
+@pytest.mark.spec("SCN-ITEST-051-1")
+@pytest.mark.asyncio
+async def test_replay_mock_run_script_enforces_cross_domain_target_ownership() -> None:
+    """SCN-ITEST-051-1: FileReplayApiMock rejects foreign-domain physical targets with HTTP 404 while allowing synthetic targets."""
+    api_mock = FileReplayApiMock()
+    foreign_res = await api_mock.api_call(
+        "mds",
+        "run-script",
+        {
+            "script-name": "probe-cross-domain",
+            "script": "echo ok",
+            "targets": ["uid-dc-vsx-chassis-01"],
+        },
+        domain="DB_Seg",
+        wait_for_task=True,
+    )
+    assert foreign_res.success is False
+    assert foreign_res.status_code == 404
+    assert foreign_res.error_code == "generic_err_object_not_found"
+    assert "Requested object [uid-dc-vsx-chassis-01] not found" in (foreign_res.error_message or "")
+
+    owning_res = await api_mock.api_call(
+        "mds",
+        "run-script",
+        {
+            "script-name": "probe-owning-domain",
+            "script": "echo ok",
+            "targets": ["uid-dc-vsx-chassis-01"],
+        },
+        domain="DC_Spine",
+        wait_for_task=True,
+    )
+    assert owning_res.success is True
+
+    synthetic_res = await api_mock.api_call(
+        "mds",
+        "run-script",
+        {
+            "script-name": "probe-synthetic",
+            "script": "echo ok",
+            "targets": ["synthetic-adhoc-gw-999"],
+        },
+        domain="DB_Seg",
+        wait_for_task=True,
+    )
+    assert synthetic_res.success is True
+
+
+@pytest.mark.spec("SCN-ITEST-051-2", "SCN-TOPO-033-4")
+@pytest.mark.asyncio
+async def test_enterprise_dataset_cpmi_vsw207_and_cross_domain_vsx_replay_all_modes() -> None:
+    """SCN-ITEST-051-2 / SCN-TOPO-033-4: Replay dataset vsw207 shape and cross-domain VSX CPRID across repository, inline, and auto modes."""
+    cli_mock = FileReplayCliMock()
+    cli_mock.set_sgm_command_output(
+        "dc-vsx-chassis-01",
+        sgm_id="local",
+        command_key="uname",
+        stdout="Linux\n",
+        vsid=51,
+        vs_name="db-seg-vs-vault-01",
+    )
+    api_mock = FileReplayApiMock(cli_mock=cli_mock)
+    settings = ArodonataSettings(
+        mgmt_name="mds",
+        mgmt_ip="127.0.0.1",
+        api_key="test-key",
+        tls_trust="lab-memory",
+    )
+
+    bundle = GatewayCommandBundle(
+        name="arodonata-vsx-smoke-bundle",
+        description="Read-only VSX smoke bundle",
+        commands={"uname": GatewayCommand(command="uname -s", vs_scope="all")},
+    )
+
+    async with ArodonataClient(settings=settings, api=api_mock) as client:
+        # 1. Verify dc-pod-vsw207 in enterprise_raw_dataset uses CPMI shape and classifies as virtual_switch
+        await client.refresh_assets(mgmt_name="mds", domains=["DC_Pod"], mode="force")
+        dc_pod_assets = await client.get_gateways(mgmt_name="mds", domain="DC_Pod", cache_mode="cache")
+        vsw207 = next(a for a in dc_pod_assets if a.name == "dc-pod-vsw207")
+        assert vsw207.asset_role == "virtual_switch"
+        assert vsw207.is_policy_target is False
+        assert vsw207.is_execution_target is False
+        assert vsw207.raw_data.get("isBridge") is True
+        assert vsw207.raw_data.get("firewall") == "NOT_MINUS_INSTALLED"
+        assert "network-security-blades" not in vsw207.raw_data
+
+        # 2. Discover CPRID execution domains for DB_Seg VS (only DB_Seg + DC_Spine hydrated, zero repo writes)
+        api_mock.call_log.clear()
+        exec_domains = await client.resolve_cprid_execution_domains(
+            mgmt_name="mds",
+            domains=["DB_Seg"],
+            gateways=["db-seg-vs-vault-01"],
+        )
+        assert exec_domains == {"mds": ["DC_Spine"]}
+        refreshed_domains = {
+            entry["domain"] for entry in api_mock.call_log if entry["command"] == "show-gateways-and-servers"
+        }
+        assert refreshed_domains <= {"DB_Seg", "DC_Spine"}
+
+        # 3. Provision repository scripts ONLY in DC_Spine (not in DB_Seg)
+        await client.ensure_route_collection_script("mds", domain="DC_Spine")
+        await client.ensure_command_bundle_script("mds", bundle, domain="DC_Spine")
+
+        # 4. Exercise route collection and bundle collection across repository, inline, and auto modes
+        for mode in ("repository", "inline", "auto"):
+            api_mock.call_log.clear()
+            route_out = await client.collect_gateway_routes(
+                mgmt_name="mds",
+                domains=["DB_Seg"],
+                gateways=["db-seg-vs-vault-01"],
+                cprid_script_mode=mode,
+                fallback_to_cprid=True,
+            )
+            assert route_out.succeeded_gateways == 1, f"mode={mode} route failed: {route_out.gateways}"
+            assert route_out.gateways[0].domain_name == "DB_Seg"
+            assert route_out.gateways[0].routes_collected > 0
+            persisted_db_seg = await client._cache.get_gateway_topology(
+                mgmt_name="mds",
+                domain_name="DB_Seg",
+                gateway_uids=["uid-db-seg-vs-vault-01"],
+            )
+            assert persisted_db_seg
+            persisted_dc_spine = await client._cache.get_gateway_topology(
+                mgmt_name="mds",
+                domain_name="DC_Spine",
+                gateway_uids=["uid-db-seg-vs-vault-01"],
+            )
+            assert persisted_dc_spine == []
+
+            bundle_out = await client.collect_gateway_commands(
+                bundle,
+                mgmt_name="mds",
+                domains=["DB_Seg"],
+                gateways=["db-seg-vs-vault-01"],
+                cprid_script_mode=mode,
+                fallback=True,
+            )
+            assert bundle_out.succeeded_targets == 1, f"mode={mode} bundle failed: {bundle_out.nodes}"
+            node = bundle_out.nodes[0]
+            assert node.domain_name == "DB_Seg"
+            assert node.node_domain_name == "DC_Spine"
+            assert node.sgms["local"].vs_results["51"].commands["uname"].stdout.strip() == "Linux"
+
+            run_script_domains = {
+                entry["domain"]
+                for entry in api_mock.call_log
+                if entry["command"] == "run-script"
+                and "uid-dc-vsx-chassis-01" in (entry["payload"].get("targets") or [])
+            }
+            assert run_script_domains == {"DC_Spine"}

@@ -106,6 +106,7 @@ _EXPECTED_CLIENT_TRACED_METHODS: frozenset[str] = frozenset(
         "run_repository_script",
         "collect_gateway_commands",
         "run_gateway_script",
+        "resolve_cprid_execution_domains",
         "check_command_bundle_script",
         "ensure_command_bundle_script",
         "delete_command_bundle_script",
@@ -555,7 +556,7 @@ def test_wave3_reexports_shared_loggers_traced_parity_and_dead_code_removal() ->
     assert client_pkg.logger is client_base.logger is client_warmup.logger
     assert sessions_mod.logger is session_cleaner_mod.logger is target_resolver_mod.logger
 
-    # @traced parity across ArodonataClient package modules (all 61 methods)
+    # @traced parity across ArodonataClient package modules (all 62 methods)
     discovered_traced: set[str] = set()
     for py_file in sorted((_SRC_ROOT / "client").glob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))

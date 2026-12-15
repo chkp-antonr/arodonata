@@ -38,6 +38,7 @@ Validated in CI by `uv run python scripts/check_contracts.py`.
 | [ADR-011](ADR-011-cpcrud-write-session-hardening-and-contracts.md) | CPCRUD and WriteSession Hardening, Algebraic Lifecycle, and v2 Contracts | Accepted |
 | [ADR-012](ADR-012-topology-targeted-bfs-object-loading.md) | Targeted BFS Object Loading in `TopologyService` and Streaming Cache Hydration | Accepted |
 | [ADR-013](ADR-013-shared-object-and-service-deduplication.md) | Cross-CMA Shared Object and Service Deduplication Storage | Accepted |
+| [ADR-014](ADR-014-cross-domain-vsx-execution-domain-and-l2-switch-boundary.md) | Cross-Domain VSX CPRID Execution Domain Boundary and L2 Switch Classification | Accepted |
 
 ## Template (35–50 lines)
 

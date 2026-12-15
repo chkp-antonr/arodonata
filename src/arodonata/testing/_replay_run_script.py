@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from arodonata.core.models.common import ApiCallResult
@@ -15,6 +16,36 @@ from ._replay_repo_scripts import extract_repo_script_body
 
 if TYPE_CHECKING:
     from .replay_mock import FileReplayApiMock
+
+
+def _extract_domain_gateway_target_refs(domain_data: Mapping[str, Any]) -> set[str]:
+    """Collect gateway, server, cluster-member UIDs and names owned by one domain."""
+    refs: set[str] = set()
+    gw_listing = domain_data.get("show-gateways-and-servers")
+    objects = gw_listing.get("objects") if isinstance(gw_listing, Mapping) else None
+    if not isinstance(objects, list):
+        return refs
+    for item in objects:
+        if not isinstance(item, Mapping):
+            continue
+        for key in ("uid", "name"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                refs.add(val.strip())
+        for m_key in ("cluster-member-names", "cluster-members"):
+            raw_members = item.get(m_key)
+            members = raw_members.get("objects") if isinstance(raw_members, Mapping) else raw_members
+            if not isinstance(members, list):
+                continue
+            for member in members:
+                if isinstance(member, Mapping):
+                    for key in ("uid", "name"):
+                        m_val = member.get(key)
+                        if isinstance(m_val, str) and m_val.strip():
+                            refs.add(m_val.strip())
+                elif isinstance(member, str) and member.strip():
+                    refs.add(member.strip())
+    return refs
 
 
 def handle_run_script(
@@ -110,6 +141,19 @@ def handle_run_script(
         targets = [raw_targets] if raw_targets.strip() else ["unknown-target"]
     else:
         targets = [str(t) for t in raw_targets if str(t).strip()] or ["unknown-target"]
+
+    domain_refs = _extract_domain_gateway_target_refs(mock._domain_data.get(dom_name, {}))
+    foreign_refs: set[str] = set()
+    for other_dom, other_data in mock._domain_data.items():
+        if other_dom != dom_name and isinstance(other_data, Mapping):
+            foreign_refs.update(_extract_domain_gateway_target_refs(other_data))
+    for target_ref in targets:
+        if target_ref not in domain_refs and target_ref in foreign_refs:
+            return cp_error(
+                "generic_err_object_not_found",
+                f"Requested object [{target_ref}] not found",
+                status_code=404,
+            )
 
     built_tasks: list[dict[str, Any]] = []
     async_task_refs: list[dict[str, Any]] = []

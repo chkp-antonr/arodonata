@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from typing import Any, Protocol
@@ -22,6 +21,12 @@ from arodonata.core.ports import AssetCachePort, SidCachePort
 from arodonata.core.primitives import normalize_str_sequence
 from arodonata.core.services.asset_service import AssetRefreshService
 from arodonata.core.services.gateway_exec._coalescer import is_vs_target
+from arodonata.core.services.gateway_exec._parent_hydration import (
+    hydrate_domains_and_vsx_parents,
+)
+from arodonata.core.services.gateway_exec._parent_hydration import (
+    warn_unresolved_vs_targets as warn_unresolved_vs_targets,
+)
 from arodonata.core.services.gateway_exec.parser import (
     dedupe_sgm_results,
     extract_gexec_error_rc,
@@ -173,7 +178,7 @@ def scrub_exception_preserving_type[E: BaseException](exc: E, known_secrets: Seq
 async def resolve_orchestrator_targets(
     *,
     settings: ArodonataSettings,
-    cache: ExecCachePort,
+    cache: AssetCachePort,
     asset_service: AssetRefreshService,
     mgmt_name: str | None,
     domain: str | None,
@@ -182,6 +187,7 @@ async def resolve_orchestrator_targets(
     raw_targets: Sequence[RawSshTarget | Mapping[str, Any] | str] | None,
     include_global: bool,
     include_non_sic: bool,
+    fail_on_parent_hydration_error: bool = False,
 ) -> list[GatewayCliTarget]:
     """Hydrate assets as needed and resolve ordered deduplicated `GatewayCliTarget` records."""
     domain_set: set[str] | None = None
@@ -200,34 +206,17 @@ async def resolve_orchestrator_targets(
             include_non_sic=include_non_sic,
         )
 
-    all_mgmt_assets = await cache.get_assets(mgmt_name=mgmt_name)
-    if domain_set is not None:
-        cached_doms_by_mgmt: dict[str, set[str]] = defaultdict(set)
-        for asset in all_mgmt_assets:
-            cached_doms_by_mgmt[asset.mgmt_name].add(asset.domain_name)
-        target_mgmts = [mgmt_name] if mgmt_name is not None else list(settings.servers.keys())
-        missing_domains = sorted(
-            {d for m_name in target_mgmts for d in domain_set if d not in cached_doms_by_mgmt.get(m_name, set())}
-        )
-        if missing_domains:
-            await asset_service.refresh_assets(
-                mgmt_name=mgmt_name,
-                domains=missing_domains,
-                include_global=include_global or ("Global" in missing_domains),
-                mode="smart",
-            )
-            all_mgmt_assets = await cache.get_assets(mgmt_name=mgmt_name)
-    elif not all_mgmt_assets or (
-        mgmt_name is None and set(settings.servers.keys()) - {a.mgmt_name for a in all_mgmt_assets}
-    ):
-        if settings.servers:
-            await asset_service.refresh_assets(
-                mgmt_name=mgmt_name,
-                domains=None,
-                include_global=include_global,
-                mode="smart",
-            )
-            all_mgmt_assets = await cache.get_assets(mgmt_name=mgmt_name)
+    all_mgmt_assets = await hydrate_domains_and_vsx_parents(
+        settings=settings,
+        cache=cache,
+        asset_service=asset_service,
+        mgmt_name=mgmt_name,
+        domain_set=domain_set,
+        gw_tokens=gw_tokens,
+        include_global=include_global,
+        fail_on_parent_hydration_error=fail_on_parent_hydration_error,
+        require_servers_for_full_refresh=True,
+    )
 
     matched_assets: list[Asset] = []
     for a in all_mgmt_assets:
@@ -301,6 +290,7 @@ def build_bundle_node_result(
     return NodeExecutionResult(
         mgmt_name=target.mgmt_name,
         domain_name=target.domain_name,
+        node_domain_name=target.node_domain_name,
         gateway_id=target.gateway_id,
         gateway_asset_id=target.gateway_asset_id,
         gateway_uid=target.gateway_uid,
@@ -345,6 +335,7 @@ def build_adhoc_node_result(
     return NodeExecutionResult(
         mgmt_name=target.mgmt_name,
         domain_name=target.domain_name,
+        node_domain_name=target.node_domain_name,
         gateway_id=target.gateway_id,
         gateway_asset_id=target.gateway_asset_id,
         gateway_uid=target.gateway_uid,
