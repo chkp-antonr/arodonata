@@ -132,7 +132,7 @@ await client.publish_staged_session(mgmt, "Domain4", session_uid=staged_uid)
 
 - **Native SSRF / Peer-IP Pinning (`PeerAddressPolicy`, `PeerAddressBlockedError`)**: Pass `peer_address_policy=PeerAddressPolicy(peer_ip_validator=..., pinned_ips={...}, require_pinned_hostnames=True)` to `TrustPolicy` or `ArodonataClient`. Enforcement runs pre-connect (`_resolve_host`), on pooled reuse, and post-connect (`peername`) while preserving hostname SNI (`server_hostname`), per-SNI `VerifiedConnectionPool` isolation, `3xx` rejection, and fail-closed `PeerAddressBlockedError(ServerIdentityError)` blocking of poisoned dynamic CMA/failover IPs with zero retries.
 - **Top-Level Downstream Re-Exports**: Import `ARODONATA_TABLE_NAMES`, `TaskWaiter`, `extract_task_ids`, `TrustPolicy`, `TrustStore`, `PeerAddressPolicy`, `PeerIpValidator`, and `PeerAddressBlockedError` directly from `arodonata` instead of `arodonata.adapters.*`.
-- **Static Supernet Filtering**: Pass `min_internal_prefix_len=16` to `client.find_affected_gateways(...)` alongside `source_types=STATIC_TOPOLOGY_SOURCES, include_annotations=False, include_policy_inferred=False` to exclude broad internal IPv4 CIDRs and ranges while keeping external `0.0.0.0/0` intact.
+- **Static Supernet Filtering & Hybrid Routing-Defined Prediction**: Pass `min_internal_prefix_len=16` to `client.find_affected_gateways(...)` alongside `source_types=STATIC_TOPOLOGY_SOURCES, include_annotations=False, include_policy_inferred=False` to exclude broad internal IPv4 CIDRs and ranges while keeping external `0.0.0.0/0` intact; add `include_routing_defined_live_routes=True` to selectively include cached live routes strictly on non-external routing-defined interfaces without false static penalties or live-tier shadowing. Use `TopologyReconciliationReport.actionable_discrepancies` and `active_discrepancies_count` to filter non-actionable (`resolved_by_routing` / suppressed `info`) items without altering serialized schemas.
 - **Consumer Testing Kit & Port Conformance (`arodonata.testing`)**: Use `make_replay_client(profile=...)` / `async with replay_client(profile=...) as client:` with `mock.register_command_override(...)` and `mock.seed_domain_object(...)` instead of hand-rolled `ArodonataClientLike` fakes, and validate custom `GatewayTransportPort` / `SshHostKeyVerifier` adapters via `assert_gateway_transport_port_conformance(...)` and `assert_ssh_host_key_verifier_conformance(...)`.
 
 ### 3.6 Unified Gateway Command Execution & Async SSH
@@ -3655,7 +3655,7 @@ Defines the primary composition root and unified developer facade (`ArodonataCli
 **Intent**: Provide a clean, traced client method for finding affected Check Point gateways and policy packages for traffic flows.\
 **Non-goals**: Underlying LPM, confidence-delta, and policy-inference matching algorithms (`REQ-TOPO-011`..`REQ-TOPO-014`).
 
-`ArodonataClient` SHALL expose traced async `find_affected_gateways(sources, destinations, ..., min_confidence=..., include_standby=..., include_policy_inferred=..., source_types=..., include_annotations=...)` delegating to `topology_service` and returning ranked `AffectedGatewayCandidate` Pydantic models.
+`ArodonataClient` SHALL expose traced async `find_affected_gateways(sources, destinations, ..., min_confidence=..., include_standby=..., include_policy_inferred=..., source_types=..., include_annotations=..., include_routing_defined_live_routes=False)` delegating to `topology_service` and returning ranked `AffectedGatewayCandidate` Pydantic models.
 
 #### Scenario: SCN-CLIENT-009-1 — Consumer resolves affected gateways and policy packages via ArodonataClient
 
@@ -3668,6 +3668,12 @@ Defines the primary composition root and unified developer facade (`ArodonataCli
 
 - **WHEN** `await client.find_affected_gateways(sources, destinations, mgmt_name="mds1", source_types=STATIC_TOPOLOGY_SOURCES, include_annotations=False)` is called
 - **THEN** `ArodonataClient` SHALL return the static-only `AffectedGatewayCandidate` list without triggering full-domain NAT/HTTPS/Threat rulebase syncs or full-domain `show-hosts` downloads
+
+#### Scenario: SCN-CLIENT-009-3 — Client facade forwards include_routing_defined_live_routes to TopologyService with fail-closed validation
+
+- **WHEN** `await client.find_affected_gateways(sources, destinations, mgmt_name="mds1", source_types=STATIC_TOPOLOGY_SOURCES, include_routing_defined_live_routes=True)` (or a non-`bool` value) is called
+- **THEN** `ArodonataClient` SHALL forward `include_routing_defined_live_routes` to `topology_service.find_affected_gateways()` and return hybrid static + routing-defined live candidates
+- **AND** passing a non-`bool` value SHALL raise `ValidationError` fail-closed
 
 ### Requirement: Script Repository Read, Check, Ensure, and Delete Facade
 
@@ -6807,6 +6813,50 @@ When resolving a topology object reference by name via the Management API, `Topo
 - **THEN** `show-objects` SHALL run with `details-level="standard"`, stop early as soon as an exact name match is found, and never exceed `5` pages
 - **AND** the matched object's UID SHALL then be fetched once via `show-object(uid=..., details-level="full")`
 - **AND** hitting the `5`-page cap without a match (`paging_limit_exceeded`) SHALL emit a structured warning without negative caching, while `ServerIdentityError`, auth, session, and transport errors SHALL propagate
+
+### Requirement: Reconciler Routing-Defined vs Undefined Interface Split and Actionable Report Helpers
+
+**ID**: REQ-TOPO-044\
+**Intent**: Split routing-defined vs undefined reconciliation and expose non-breaking actionable report helpers.\
+**Non-goals**: Changing Pydantic serialization schemas or removing `resolved_by_routing` from `discrepancies`.
+
+Only non-external routing-defined interfaces SHALL emit `resolved_by_routing` (`info`); undefined, empty, missing, or external interfaces MUST emit `missing_in_topology`. `is_actionable`, `actionable_discrepancies`, and `active_discrepancies_count` SHALL be plain `@property` accessors.
+
+#### Scenario: SCN-TOPO-044-1 — Routing-defined interfaces emit resolved_by_routing while undefined, empty, missing, and external interfaces emit missing_in_topology
+
+- **GIVEN** a policy-enforcing gateway with cached live routes across interfaces configured as `network defined by routing`, `defined by routes`, `not defined`, empty `behind_mode`, missing in SmartConsole, and `is_external=True` with stale `behind_mode`
+- **WHEN** `reconcile_gateway_topology()` executes
+- **THEN** only the non-external `network defined by routing` and `defined by routes` interfaces SHALL emit `resolved_by_routing` (`severity="info"`, `is_actionable=False`)
+- **AND** `not defined`, empty, missing, and `is_external=True` interfaces SHALL emit `missing_in_topology` (`severity="warning"`, `is_actionable=True`, or `severity="info"` / `is_actionable=False` when suppressed by annotation or `trust_static_topology=False`)
+
+#### Scenario: SCN-TOPO-044-2 — Actionable discrepancy helpers filter non-actionable items without altering Pydantic serialization
+
+- **GIVEN** a `TopologyReconciliationReport` containing `resolved_by_routing`, suppressed `info` discrepancies, and unsuppressed `warning` discrepancies
+- **WHEN** callers inspect `report.actionable_discrepancies`, `report.active_discrepancies_count`, `model_dump()`, and `model_json_schema()`
+- **THEN** `report.discrepancies` SHALL retain `resolved_by_routing`, `report.actionable_discrepancies` SHALL contain only unsuppressed non-`info` non-`resolved_by_routing` items, and `report.active_discrepancies_count` SHALL equal `len(report.actionable_discrepancies)`
+- **AND** `model_dump()` and `model_json_schema()` keys on `TopologyDiscrepancy` and `TopologyReconciliationReport` SHALL remain unchanged
+
+### Requirement: Hybrid Static and Routing-Defined Live Route Prediction in find_affected_gateways
+
+**ID**: REQ-TOPO-045\
+**Intent**: Opt into cached live routes strictly on non-external routing-defined interfaces during static-filtered prediction.\
+**Non-goals**: Synthesizing static entries in `extractor.py` or triggering live MDSM/SSH/CPRID calls.
+
+`find_affected_gateways()` SHALL accept keyword-only `include_routing_defined_live_routes: bool = False` (fail-closed `ValidationError` on non-`bool`), scoping cached `LIVE_ROUTE_SOURCES` to non-external routing-defined interfaces by 4-tuple with hybrid LPM, scoring, external fallback, and tie-break guards.
+
+#### Scenario: SCN-TOPO-045-1 — Selective cached live route inclusion strictly on non-external routing-defined interfaces scoped by 4-tuple
+
+- **GIVEN** cached static topology and live routes (`connected_route`, `ospf_route`, `bgp_route`, `gaia_static_route`, IPv4 and IPv6) across routing-defined, `not defined`, empty, `specific`, `interface ip and net mask`, `is_external=True`, and cross-gateway/cross-domain same-named interfaces
+- **WHEN** `find_affected_gateways(..., source_types=STATIC_TOPOLOGY_SOURCES, include_routing_defined_live_routes=...)` runs with `False` vs `True`
+- **THEN** `False` SHALL preserve static-only behavior while `True` SHALL include cached `LIVE_ROUTE_SOURCES` strictly for non-external routing-defined interfaces matching `(mgmt_name, domain_name, gateway_uid, interface_name)`
+- **AND** live routes on `not defined`, empty, `specific`, `connected`, `is_external=True`, and other gateways/domains SHALL remain excluded
+
+#### Scenario: SCN-TOPO-045-2 — Hybrid mode honors exclusions, prefix caps, scoring/LPM guards, static-first external fallback, deterministic tie-breaking, zero API/CLI calls, and fail-closed bool validation
+
+- **GIVEN** a gateway combining static-mode interfaces, routing-defined live routes, exclusions, prefix caps, annotations, cluster drift, and external interfaces
+- **WHEN** `find_affected_gateways(..., source_types=STATIC_TOPOLOGY_SOURCES, include_routing_defined_live_routes=True)` executes (or is passed a non-`bool`)
+- **THEN** retained live routes SHALL honor exclusions (`192.0.2.0/24` and gateway exclusions), `min_internal_prefix_len`, `min_internal_ipv6_prefix_len`, `min_confidence`, `include_annotations`, and `include_standby`, with zero extra MDSM API or CLI calls
+- **AND** sibling static interfaces SHALL incur zero false `conflict_missing_in_live_routes` penalties, narrower static `/24` SHALL beat broader live BGP `/16`, static `external_interface` SHALL beat live `0.0.0.0/0` (falling back to live `0.0.0.0/0` when absent), `connected_route` SHALL deterministically beat `ospf_route` on identical CIDRs, and non-`bool` inputs SHALL raise `ValidationError`
 
 
 ---
@@ -10769,6 +10819,40 @@ Separate Virtual System logical identity (`domain_name`) from physical CPRID exe
 
 ---
 
+### `ADR-015-routing-defined-topology-semantics-and-hybrid-prediction.md`
+
+# ADR-015: Routing-Defined Topology Semantics and Hybrid Static+Live Prediction
+
+**Status:** Accepted · **Date:** 2026-12-15 · **Related:** REQ-TOPO-044, REQ-TOPO-045, REQ-CLIENT-009, INV-TOPO-007
+
+## Context
+
+In `TopologyService`, `_reconcile_routes_against_static()` previously grouped `not defined`, empty `behind_mode`, missing SmartConsole interfaces, and external interfaces together with routing-defined interfaces (`network defined by routing` / `defined by routes`), emitting informational `resolved_by_routing` instead of actionable `missing_in_topology` warnings. Meanwhile, downstream callers running static-filtered gateway prediction (`find_affected_gateways(..., source_types=STATIC_TOPOLOGY_SOURCES)`) needed opt-in access to cached live routes exclusively on non-external routing-defined interfaces without polluting `STATIC_TOPOLOGY_SOURCES` or distorting static scoring and LPM precedence.
+
+## Decision
+
+Unify routing-defined interface detection in pure `_shared.py` helpers, tighten reconciliation classification while preserving Variant A backward compatibility, and introduce opt-in hybrid static+live prediction on `find_affected_gateways()`:
+
+- **Shared Routing-Defined Helpers**: Define `_is_routing_defined_behind_mode(behind_mode)` and `_is_routing_defined_interface(nif)` in `core/services/topology/_shared.py` (keeping `reconciler.py <= 700 LOC`) and adopt `_is_routing_defined_behind_mode` in `diagnostics.py` so `"network defined by routing"`, `"defined by routes"`, and exact `"route"`/`"routes"` are handled identically while `"not defined"`, empty strings, missing interfaces, and `is_external=True` interfaces return `False`.
+- **Reconciler Split & Non-Breaking Actionable Helpers (Variant A)**: In `_reconcile_routes_against_static()`, emit `resolved_by_routing` (`severity="info"`) strictly when `_is_routing_defined_interface(nif)` is `True`; emit `missing_in_topology` (`"info"` when suppressed, else `"warning"`) otherwise. Retain `resolved_by_routing` inside `TopologyReconciliationReport.discrepancies` and expose plain Python `@property` accessors (`TopologyDiscrepancy.is_actionable`, `TopologyReconciliationReport.actionable_discrepancies`, `active_discrepancies_count`) without changing Pydantic `model_dump()` or JSON schemas.
+- **Hybrid Prediction (`include_routing_defined_live_routes: bool = False`)**: Add keyword-only `include_routing_defined_live_routes: bool = False` (fail-closed `ValidationError` on non-`bool`) to `find_affected_gateways()` across `policy_matcher.py`, `TopologyService`, and `ArodonataClient`. When `True` with explicit `source_types`, expand the cache query to `allowed_source_types | LIVE_ROUTE_SOURCES`, derive `routing_defined_if_keys` strictly from cached policy-enforcing assets keyed by `(mgmt_name, domain_name, gateway_uid, interface_name)` (zero extra MDSM/SSH/CPRID calls), and filter before exclusions and IPv4/IPv6 prefix-length caps.
+- **Hybrid Scoring, LPM, External Fallback & Tie-Breaking**: When `is_hybrid_routing_live` is `True` (`include_routing_defined_live_routes=True` and `allowed_source_types` contains no `LIVE_ROUTE_SOURCES`), pass `has_live_routes=False` and `prefer_live_tier=False` to L3 flow matching so sibling static interfaces incur zero false `conflict_missing_in_live_routes` penalties, narrower static prefixes beat broader routing-defined summaries via pure LPM, and static `external_interface` beats routing-defined live default routes (falling back to live default routes when no static external interface exists). Add deterministic live-source tie-breaking (`connected_route` < `gaia_static_route`/`clish_route`/`vs_static_route` < `bgp_route`/`ospf_route`) in `_score_interface_group()`.
+
+## Rejected Alternatives
+
+- **Synthesizing fake static entries from live routes inside `extractor.py`**: Blurs `STATIC_TOPOLOGY_SOURCES` vs `LIVE_ROUTE_SOURCES`, corrupts static-vs-live reconciliation, and hides whether a prefix came from SmartConsole or live OS/Clish routing tables.
+- **Variant B breaking removal of `resolved_by_routing` from `TopologyReconciliationReport.discrepancies`**: Breaks existing downstream consumers and tests that inspect `resolved_by_routing` inside `report.discrepancies`; plain `@property` actionable helpers deliver clean filtering without breaking schemas or callers.
+- **Leaving global `has_live_routes=True` and live-tier LPM/external precedence active in hybrid mode**: Penalizes healthy static-mode sibling interfaces with false `conflict_missing_in_live_routes` warnings (`-0.20`), allows broad live BGP `/16` summaries on routing-defined interfaces to shadow narrower static `/24` subnets, and lets routing-defined default routes override explicit SmartConsole `external_interface` definitions.
+
+## Consequences
+
+- Gateways with `not defined`, empty, missing, or `is_external=True` interfaces and live routes now surface actionable `missing_in_topology` warnings unless suppressed via `TopologyAnnotation`.
+- Downstream consumers (`FPCR_v2`, `MMP_v2`) can opt into `include_routing_defined_live_routes=True` alongside `source_types=STATIC_TOPOLOGY_SOURCES` with zero extra network calls and clean hybrid LPM/scoring behavior.
+- Enforced by `TopologyService.yaml` (`INV-TOPO-007`), `REQ-TOPO-044`, `REQ-TOPO-045`, `REQ-CLIENT-009`, and unit tests in `tests/unit/test_topology_routing_defined_semantics.py`.
+
+
+---
+
 ## Part 6: Class Contracts (`openspec/contracts/`)
 
 
@@ -11416,7 +11500,7 @@ assumptions: [EA-011, EA-T2]
 component: TopologyService
 symbol: arodonata.core.services.topology.service.TopologyService
 intent: Dual-stack IPv4/IPv6 gateway topology extraction, OS/clish route collection, static-vs-live reconciliation, persistent annotations/exclusions, and LPM/policy candidate matching facade.
-adr: [ADR-005, ADR-009, ADR-012, ADR-014]
+adr: [ADR-005, ADR-009, ADR-012, ADR-014, ADR-015]
 boundaries:
   forbidden_imports:
     - arodonata.adapters           # Persistence and CLI execution strictly via CachePort and GatewayCliPort
@@ -11449,6 +11533,9 @@ invariants:
   - id: INV-TOPO-006
     statement: Topology extraction, refresh, diagnostics, cold-topology fallback, and rulebase index loading execute zero unfiltered whole-domain cache.get_objects() calls (O(referenced closure) chunked <=500 BFS, 0 DB object reads on mode="force", fail-closed ValidationError when force_object_refresh=True with allow_live_detail=False and objects=None), keeping peak tracemalloc allocation < 25 MB on 20,000+ host caches.
     check_kind: unit
+  - id: INV-TOPO-007
+    statement: Routing-defined classification (_is_routing_defined_behind_mode / _is_routing_defined_interface) restricts resolved_by_routing and hybrid find_affected_gateways(..., include_routing_defined_live_routes=True) live-route inclusion strictly to non-external routing-defined interfaces scoped by (mgmt_name, domain_name, gateway_uid, interface_name) with zero extra API/CLI calls, fail-closed bool validation, zero false static missing-live-route penalties, pure-LPM single-tier comparison, static-first external fallback, deterministic live-source tie-breaking, and unchanged Pydantic model_dump() schemas.
+    check_kind: unit
 public_contracts:
   - method: refresh_topology
     forbids: [mutating shared SQL tables during cache mode, leaking WriteSession overlays into shared topology, ignoring collect_routes failed_gateways]
@@ -11466,14 +11553,14 @@ public_contracts:
     enforces: [INV-TOPO-004, INV-TOPO-005]
     fail_mode: raise
   - method: find_affected_gateways
-    forbids: [cross-AF matches, src_interface == dst_interface flows, external-to-external flows, CIDR-vs-range self-matches, silent bool coercion on filter bounds]
-    guarantees: [strict AF isolation, exact LPM/ECMP and symmetric multi-external resolution, fail-closed ValidationError on bool or out-of-range bounds]
-    enforces: [INV-TOPO-001, INV-TOPO-002, INV-TOPO-005, INV-TOPO-006]
+    forbids: [cross-AF matches, src_interface == dst_interface flows, external-to-external flows, CIDR-vs-range self-matches, silent bool coercion on filter bounds or include_routing_defined_live_routes]
+    guarantees: [strict AF isolation, exact LPM/ECMP and symmetric multi-external resolution, fail-closed ValidationError on bool or out-of-range bounds, cache-only 4-tuple routing-defined live route hybrid prediction without false static penalties]
+    enforces: [INV-TOPO-001, INV-TOPO-002, INV-TOPO-005, INV-TOPO-006, INV-TOPO-007]
     fail_mode: raise
   - method: reconcile_gateway_topology
-    forbids: [flagging static IPv6 entries stale_in_topology when only IPv4 live routes were collected]
-    guarantees: [per-address-family static-vs-live reconciliation with canonical IPv6 annotation matching]
-    enforces: [INV-TOPO-001, INV-TOPO-003, INV-TOPO-006]
+    forbids: [flagging static IPv6 entries stale_in_topology when only IPv4 live routes were collected, classifying not-defined/empty/missing/external interfaces as resolved_by_routing]
+    guarantees: [per-address-family static-vs-live reconciliation with canonical IPv6 annotation matching, strict routing-defined vs missing_in_topology split with non-breaking actionable report properties]
+    enforces: [INV-TOPO-001, INV-TOPO-003, INV-TOPO-006, INV-TOPO-007]
     fail_mode: raise
   - method: export_topology_prefixes
     forbids: [returning stale non-canonical IPv6 annotations or excluded intervals when include_excluded=False]

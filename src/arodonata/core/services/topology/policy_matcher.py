@@ -28,6 +28,7 @@ from arodonata.core.services.topology._exclusions import (
     load_enabled_network_exclusions,
 )
 from arodonata.core.services.topology._shared import (
+    _is_routing_defined_interface,
     _NormalizedInterface,
     _RefreshTopologyFn,
     _ResolvedEndpointInterval,
@@ -74,6 +75,23 @@ from arodonata.core.services.topology.scoring import (
     _resolve_endpoint_intervals,
 )
 from arodonata.core.telemetry import span_attrs
+
+
+def _is_entry_allowed_by_source_policy(
+    entry: GatewayTopologyEntry,
+    *,
+    allowed_source_types: set[str] | None,
+    include_routing_defined_live_routes: bool,
+    routing_defined_if_keys: set[tuple[str, str, str, str]],
+) -> bool:
+    """Return `True` when `entry` is permitted by `allowed_source_types` or routing-defined live route opt-in."""
+    if allowed_source_types is None or entry.source_type in allowed_source_types:
+        return True
+    return (
+        include_routing_defined_live_routes
+        and entry.source_type in LIVE_ROUTE_SOURCES
+        and (entry.mgmt_name, entry.domain_name, entry.gateway_uid, entry.interface_name) in routing_defined_if_keys
+    )
 
 
 async def _load_fallback_topology_entries(
@@ -181,6 +199,9 @@ async def _evaluate_gateway_candidate(
     src_list: list[str],
     dst_list: list[str],
     allowed_source_types: set[str] | None,
+    include_routing_defined_live_routes: bool,
+    routing_defined_if_keys: set[tuple[str, str, str, str]],
+    is_hybrid_routing_live: bool,
     weights: TopologyConfidenceWeights,
     min_confidence: float,
     include_standby: bool,
@@ -207,8 +228,18 @@ async def _evaluate_gateway_candidate(
         gw_wide_ann is not None and gw_wide_ann.disposition == "ignore"
     )
     if allowed_source_types is not None:
-        gw_entries = [e for e in gw_entries if e.source_type in allowed_source_types]
+        gw_entries = [
+            e
+            for e in gw_entries
+            if _is_entry_allowed_by_source_policy(
+                e,
+                allowed_source_types=allowed_source_types,
+                include_routing_defined_live_routes=include_routing_defined_live_routes,
+                routing_defined_if_keys=routing_defined_if_keys,
+            )
+        ]
         has_live_routes = any(e.source_type in LIVE_ROUTE_SOURCES for e in gw_entries)
+    effective_has_live_routes = False if is_hybrid_routing_live else has_live_routes
     if not gw_entries and not (allow_policy_inferred and gw_asset is not None):
         return None
 
@@ -269,7 +300,7 @@ async def _evaluate_gateway_candidate(
             dst_intervals=dst_intervals,
             gw_entries=gw_entries,
             external_if_names=external_if_names,
-            has_live_routes=has_live_routes,
+            has_live_routes=effective_has_live_routes,
             ann_by_if_cidr=ann_by_if_cidr,
             ann_by_if_wildcard=ann_by_if_wildcard,
             weights=weights,
@@ -279,6 +310,7 @@ async def _evaluate_gateway_candidate(
             internal_static=internal_static,
             include_standby=include_standby,
             seen_flow_keys=seen_flow_keys,
+            prefer_live_tier=not is_hybrid_routing_live,
         )
         if gw_entries
         else []
@@ -387,6 +419,7 @@ async def find_affected_gateways(
     include_policy_inferred: bool = True,
     min_internal_prefix_len: int | None = None,
     min_internal_ipv6_prefix_len: int | None = None,
+    include_routing_defined_live_routes: bool = False,
     cache_mode: CacheMode = "smart",
     cache_ttl: float | None = None,
 ) -> list[AffectedGatewayCandidate]:
@@ -422,6 +455,10 @@ async def find_affected_gateways(
             "min_internal_ipv6_prefix_len must be an integer between 0 and 128 (or None), "
             f"got {min_internal_ipv6_prefix_len!r}."
         )
+    if not isinstance(include_routing_defined_live_routes, bool):
+        raise ValidationError(
+            f"include_routing_defined_live_routes must be a bool, got {include_routing_defined_live_routes!r}."
+        )
     src_list = normalize_str_sequence(sources)
     dst_list = normalize_str_sequence(destinations)
     if not src_list:
@@ -442,6 +479,7 @@ async def find_affected_gateways(
         min_confidence=min_confidence,
         include_standby=include_standby,
         include_policy_inferred=include_policy_inferred,
+        include_routing_defined_live_routes=include_routing_defined_live_routes,
         cache_mode=cache_mode,
     )
 
@@ -454,10 +492,23 @@ async def find_affected_gateways(
             cache_ttl=cache_ttl,
         )
 
+    fetch_source_types: list[str] | None = None
+    if allowed_source_types is not None:
+        fetch_source_types = (
+            sorted(allowed_source_types | LIVE_ROUTE_SOURCES)
+            if include_routing_defined_live_routes
+            else sorted(allowed_source_types)
+        )
+    is_hybrid_routing_live = (
+        include_routing_defined_live_routes
+        and allowed_source_types is not None
+        and not (allowed_source_types & LIVE_ROUTE_SOURCES)
+    )
+
     topo_entries = await cache.get_gateway_topology(
         mgmt_name=mgmt_name,
         domain_name=domain,
-        source_types=list(allowed_source_types) if allowed_source_types is not None else None,
+        source_types=fetch_source_types,
     )
     annotations: list[TopologyAnnotation] = (
         await cache.get_topology_annotations(
@@ -468,6 +519,25 @@ async def find_affected_gateways(
         else []
     )
     all_assets = await cache.get_assets(mgmt_name=mgmt_name, domain_name=domain)
+    routing_defined_if_keys: set[tuple[str, str, str, str]] = set()
+    if include_routing_defined_live_routes and allowed_source_types is not None:
+        for asset in all_assets:
+            if not is_policy_enforcing_gateway(asset):
+                continue
+            for nif in _normalize_gateway_interfaces(asset):
+                if _is_routing_defined_interface(nif):
+                    routing_defined_if_keys.add((asset.mgmt_name, asset.domain_name, asset.uid, nif.interface_name))
+        if topo_entries:
+            topo_entries = [
+                entry
+                for entry in topo_entries
+                if _is_entry_allowed_by_source_policy(
+                    entry,
+                    allowed_source_types=allowed_source_types,
+                    include_routing_defined_live_routes=include_routing_defined_live_routes,
+                    routing_defined_if_keys=routing_defined_if_keys,
+                )
+            ]
     global_obj_cache: dict[str, list[CPObject]] = {}
     global_obj_lock = asyncio.Lock()
 
@@ -562,6 +632,9 @@ async def find_affected_gateways(
             src_list=src_list,
             dst_list=dst_list,
             allowed_source_types=allowed_source_types,
+            include_routing_defined_live_routes=include_routing_defined_live_routes,
+            routing_defined_if_keys=routing_defined_if_keys,
+            is_hybrid_routing_live=is_hybrid_routing_live,
             weights=weights,
             min_confidence=min_confidence,
             include_standby=include_standby,

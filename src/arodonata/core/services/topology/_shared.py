@@ -207,6 +207,23 @@ class _NormalizedInterface:
     specific_inline_cidrs: tuple[str, ...] = ()
 
 
+def _is_routing_defined_behind_mode(behind_mode: str | None) -> bool:
+    """Return `True` iff SmartConsole `behind_mode` explicitly specifies routing-defined topology."""
+    mode = (behind_mode or "").strip().lower()
+    if not mode or "not defined" in mode:
+        return False
+    return "routing" in mode or "defined by routes" in mode or mode in ("routes", "route")
+
+
+def _is_routing_defined_interface(nif: _NormalizedInterface | None) -> bool:
+    """Return `True` iff `nif` is a non-external interface with routing-defined `behind_mode`."""
+    return (
+        nif is not None
+        and not bool(getattr(nif, "is_external", False))
+        and _is_routing_defined_behind_mode(nif.behind_mode)
+    )
+
+
 @dataclass(frozen=True)
 class _ResolvedEndpointInterval:
     """Resolved query IPv4 or IPv6 interval derived from a caller-supplied source or destination string."""

@@ -462,6 +462,21 @@ def _append_conflict_and_drift_deltas(
         warnings.append(f"Cluster member route drift detected on {if_name!r} ({best_entry.cidr_or_range}).")
 
 
+_SOURCE_TYPE_PRECEDENCE: dict[str, int] = {
+    "manual": 0,
+    "connected_route": 1,
+    "gaia_static_route": 2,
+    "clish_route": 3,
+    "vs_static_route": 4,
+    "bgp_route": 5,
+    "ospf_route": 6,
+    "interface_connected": 7,
+    "interface_specific": 8,
+    "vpn_domain": 9,
+    "external_interface": 10,
+}
+
+
 def _score_interface_group(
     *,
     if_name: str,
@@ -486,7 +501,10 @@ def _score_interface_group(
             0 if e.source_type in (*LIVE_ROUTE_SOURCES, "manual") else 1,
             (e.ip_last_int - e.ip_first_int),
             -e.prefix_len,
+            _SOURCE_TYPE_PRECEDENCE.get(e.source_type, 99),
             e.cidr_or_range,
+            e.source_type,
+            e.source_ref,
         ),
     )
     src_types = {e.source_type for e in matching_entries}
@@ -639,6 +657,7 @@ def _locate_intervals_on_gateway(
     internal_live_entries: Sequence[GatewayTopologyEntry] | None = None,
     internal_static_entries: Sequence[GatewayTopologyEntry] | None = None,
     ann_by_if_wildcard: dict[str, TopologyAnnotation] | None = None,
+    prefer_live_tier: bool = True,
 ) -> list[_InterfaceMatch]:
     """Resolve `endpoint` to matching gateway interfaces with Evidence Delta Confidence Scoring (isolated by `ip_version`)."""
     q_lo = endpoint.ip_first_int
@@ -694,7 +713,7 @@ def _locate_intervals_on_gateway(
             # Longest-Prefix Match (best_span, -best_plen) takes precedence over confidence (-conf)
             # within the same source tier so a wider summary never overrides a more specific route.
             sort_key = (
-                0 if has_live_or_manual else 1,
+                0 if (not prefer_live_tier or has_live_or_manual) else 1,
                 1 if if_name in external_if_names else 0,
                 best_span,
                 -best_plen,
@@ -783,7 +802,11 @@ def _locate_intervals_on_gateway(
                 if e.source_type in LIVE_ROUTE_SOURCES and e.prefix_len == 0 and e.ip_first_int == 0
             ]
             static_ext = [e for e in external_entries if e.source_type in STATIC_TOPOLOGY_SOURCES]
-            chosen_tier = default_live_ext or static_ext or external_entries
+            chosen_tier = (
+                (default_live_ext or static_ext or external_entries)
+                if prefer_live_tier
+                else (static_ext or default_live_ext or external_entries)
+            )
             live_ext_ifs = {e.interface_name for e in default_live_ext}
             static_ext_ifs = {e.interface_name for e in static_ext}
             matched_if_names = {m.interface_name for m in matches}

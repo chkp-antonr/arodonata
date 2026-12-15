@@ -2762,6 +2762,13 @@ message: str
 
 _No docstring._
 
+###### `def is_actionable(self) -> bool`
+
+```python
+@property
+```
+Return `True` when this discrepancy represents an unsuppressed, non-informational drift item.
+
 #### class `TopologyReconciliationReport(BaseModel)`
 
 Combined static topology diagnostics and static-vs-live route reconciliation report.
@@ -2775,6 +2782,22 @@ gateway_count: int = 0
 diagnostics: list[TopologyDiagnostic] = Field(default_factory=list)
 discrepancies: list[TopologyDiscrepancy] = Field(default_factory=list)
 ```
+##### Methods
+
+###### `def actionable_discrepancies(self) -> list[TopologyDiscrepancy]`
+
+```python
+@property
+```
+Return only actionable (unsuppressed, non-informational) discrepancies.
+
+###### `def active_discrepancies_count(self) -> int`
+
+```python
+@property
+```
+Return the count of actionable (unsuppressed, non-informational) discrepancies.
+
 #### class `TopologyAnnotation(BaseModel)`
 
 Persistent administrator override, standby route marker, or IPAM metadata annotation.
@@ -4949,7 +4972,7 @@ Affected gateway LPM flow matching, policy rule evidence scoring, and one-arm ga
 
 #### Module-Level Functions
 
-##### `async def find_affected_gateways(*, api: ApiPort, cache: _TopologyServiceCachePort, rulebase_refresh: RulebaseRefreshPort | None, weights: TopologyConfidenceWeights, now_fn: Callable[[], datetime], refresh_topology_fn: _RefreshTopologyFn, sources: Sequence[str] | str, destinations: Sequence[str] | str, mgmt_name: str | None = None, domain: str | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, min_internal_prefix_len: int | None = None, min_internal_ipv6_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
+##### `async def find_affected_gateways(*, api: ApiPort, cache: _TopologyServiceCachePort, rulebase_refresh: RulebaseRefreshPort | None, weights: TopologyConfidenceWeights, now_fn: Callable[[], datetime], refresh_topology_fn: _RefreshTopologyFn, sources: Sequence[str] | str, destinations: Sequence[str] | str, mgmt_name: str | None = None, domain: str | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, min_internal_prefix_len: int | None = None, min_internal_ipv6_prefix_len: int | None = None, include_routing_defined_live_routes: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
 
 Locate all policy-enforcing gateways where `sources` and `destinations` resolve to distinct interfaces (`src_interface != dst_interface`), or via explicit installed policy rules when `include_policy_inferred=True`.
 
@@ -5292,7 +5315,7 @@ Compare SmartConsole static topology against live gateway routing tables (and op
 ```
 Export deduplicated gateway/interface prefixes with confidence scores and IPAM annotations.
 
-###### `async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, min_internal_prefix_len: int | None = None, min_internal_ipv6_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
+###### `async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, min_internal_prefix_len: int | None = None, min_internal_ipv6_prefix_len: int | None = None, include_routing_defined_live_routes: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
 
 ```python
 @traced
@@ -11654,7 +11677,7 @@ Stream `SyncProgressEvent` items while synchronizing gateway interface topology.
 ```
 Return cached `GatewayTopologyEntry` rows for policy-enforcing gateways.
 
-###### `async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_internal_prefix_len: int | None = None, min_internal_ipv6_prefix_len: int | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
+###### `async def find_affected_gateways(self, sources: Sequence[str] | str, destinations: Sequence[str] | str, *, mgmt_name: str | None = None, domain: str | None = None, min_confidence: float = 0.0, include_standby: bool = True, include_policy_inferred: bool = True, source_types: Sequence[TopologySourceType | str] | None = None, include_annotations: bool = True, min_internal_prefix_len: int | None = None, min_internal_ipv6_prefix_len: int | None = None, include_routing_defined_live_routes: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> list[AffectedGatewayCandidate]`
 
 ```python
 @traced
