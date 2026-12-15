@@ -1,6 +1,6 @@
 # Arodonata v2 — Concepts, Architecture & User Guide
 
-This document is the consolidated narrative guide to **Arodonata v2 (`2.9.1`)**: hexagonal architecture, the 22 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
+This document is the consolidated narrative guide to **Arodonata v2 (`2.9.2`)**: hexagonal architecture, the 22 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
 
 
 ---
@@ -339,7 +339,7 @@ await client.discard_staged_session("mdsm-prod", "Domain4", session_uid=staged.s
 
 # Arodonata v2: Capabilities & Downstream Integration Guide
 
-**Version:** 2.9.1 · **Status:** Canonical Architecture Specification · **Date:** December 2026
+**Version:** 2.9.2 · **Status:** Canonical Architecture Specification · **Date:** December 2026
 
 ## 1. Executive Summary & Architectural Role
 
@@ -3378,7 +3378,7 @@ Operational rules and field-proven edge cases for building Check Point automatio
 
 ---
 
-## Project Changelog (v2.9.1)
+## Project Changelog (v2.9.2)
 
 *(source: `docs/CHANGELOG.md`)*
 
@@ -3389,7 +3389,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## v2.9.2 (2026-12-14)
+
+### Feat
+
+- **storage**: deduplicate Global and data-domain objects and services (Wave 4B) (#163)
+- **topology,cache**: load targeted BFS objects and stream cache hydration (#162)
+- **topology,sessions,ci**: optimize topology reconciliation, harden LoginGate, add outbound boundary gate, and close doc-drift (#161)
+- **cpcrud,sessions**: harden CPCRUD, WriteSession, and contracts v2 (Wave 2E) (#160)
+- **gateway-exec**: harden gateway exec, ssh adapter, scripts, and v2 contracts (#159)
+- **topology**: harden IPv6/interval algebra, v2 contracts, and property oracles (#158)
+- **reports,contracts**: harden change reports, add ChangeReportService contract, and extend contract schema v2 (#155)
+- **rulebase**: add algebraic types, fail-closed paging/cache policy, contracts, and property oracles (#154)
+- **transport**: add algebraic failure/status types, socket hardening, contracts, and fault-injection suites (#153)
+- **seams,testing**: add PeerAddressPolicy, downstream re-exports, topology filter, and testing kit (#152)
+- **cache**: isolate cache queries via ObjectQuery, ServiceQuery, and RawFilter (ADR-004) (#151)
+- **testing,sessions,openspec**: implement and archive Wave A contract gate, property suite, server profiles, and domain target typing (#149)
 
 ### Added
 
