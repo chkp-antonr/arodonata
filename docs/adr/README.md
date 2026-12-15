@@ -40,6 +40,7 @@ Validated in CI by `uv run python scripts/check_contracts.py`.
 | [ADR-013](ADR-013-shared-object-and-service-deduplication.md) | Cross-CMA Shared Object and Service Deduplication Storage | Accepted |
 | [ADR-014](ADR-014-cross-domain-vsx-execution-domain-and-l2-switch-boundary.md) | Cross-Domain VSX CPRID Execution Domain Boundary and L2 Switch Classification | Accepted |
 | [ADR-015](ADR-015-routing-defined-topology-semantics-and-hybrid-prediction.md) | Routing-Defined Topology Semantics and Hybrid Static+Live Prediction | Accepted |
+| [ADR-016](ADR-016-zero-listener-external-sqlite-connection-init.md) | Zero-Listener Lazy Per-Connection Initialization on External SQLite Engines | Accepted |
 
 ## Template (35–50 lines)
 

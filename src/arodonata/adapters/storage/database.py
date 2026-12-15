@@ -402,33 +402,19 @@ def _register_sqlite_arodonata_lower(dbapi_connection: Any, connection_record: A
         connection_record.info["_arodonata_lower_registered"] = True
 
 
-def _attach_sqlite_busy_timeout(engine: AsyncEngine, busy_timeout_ms: int) -> Callable[[Any, Any], None] | None:
-    """Configure SQLite connections to enforce `PRAGMA busy_timeout` and register `arodonata_lower`."""
-    if engine.dialect.name != "sqlite":
-        return None
+def _attach_sqlite_busy_timeout(engine: AsyncEngine, busy_timeout_ms: int) -> None:
+    """Configure owned SQLite connections to enforce `PRAGMA busy_timeout` and register `arodonata_lower`."""
+    target_ms = max(0, int(busy_timeout_ms))
 
     def _on_connect(dbapi_connection: Any, connection_record: Any) -> None:
         _register_sqlite_arodonata_lower(dbapi_connection, connection_record)
         cursor = dbapi_connection.cursor()
         try:
-            cursor.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+            cursor.execute(f"PRAGMA busy_timeout = {target_ms}")
         finally:
             cursor.close()
 
     event.listen(engine.sync_engine, "connect", _on_connect)
-    return _on_connect
-
-
-def _attach_sqlite_lower_checkout_listener(engine: AsyncEngine) -> Callable[[Any, Any, Any], None] | None:
-    """Ensure already-open pooled SQLite DBAPI connections also register `arodonata_lower`."""
-    if engine.dialect.name != "sqlite":
-        return None
-
-    def _on_checkout(dbapi_connection: Any, connection_record: Any, _connection_proxy: Any) -> None:
-        _register_sqlite_arodonata_lower(dbapi_connection, connection_record)
-
-    event.listen(engine.sync_engine, "checkout", _on_checkout)
-    return _on_checkout
 
 
 class DatabaseManager:
@@ -449,8 +435,6 @@ class DatabaseManager:
         self._init_lock = asyncio.Lock()
         self._session_lock = asyncio.Lock()
 
-        self._sqlite_connect_listener: Callable[[Any, Any], None] | None = None
-        self._sqlite_checkout_listener: Callable[[Any, Any, Any], None] | None = None
         if engine is None:
             self._engine = self._create_engine(DEFAULT_MEMORY_SQLITE_URL, busy_timeout_ms=busy_timeout_ms)
             self._owns_engine = True
@@ -460,8 +444,6 @@ class DatabaseManager:
         else:
             self._engine = engine
             self._owns_engine = False
-            self._sqlite_connect_listener = _attach_sqlite_busy_timeout(self._engine, busy_timeout_ms)
-            self._sqlite_checkout_listener = _attach_sqlite_lower_checkout_listener(self._engine)
 
         self._serialize_sessions = self._engine.dialect.name == "sqlite"
 
@@ -540,6 +522,8 @@ class DatabaseManager:
             if dialect_name == "sqlite" and not self.is_in_memory:
                 _prepare_and_harden_sqlite_path(self._engine.url.database)
             async with self._engine.connect() as conn:
+                if dialect_name == "sqlite" and not self._owns_engine:
+                    await conn.run_sync(self._ensure_sqlite_connection_ready_sync)
                 if dialect_name == "sqlite":
                     await conn.exec_driver_sql("BEGIN IMMEDIATE")
                     in_explicit_tx = True
@@ -875,26 +859,53 @@ class DatabaseManager:
             if not _is_benign_concurrent_ddl_error(exc) and not isinstance(exc, IntegrityError):
                 raise
 
+    def _ensure_sqlite_connection_ready_sync(self, sync_conn: Connection) -> None:
+        """Lazily register `arodonata_lower` and enforce non-downgrading `PRAGMA busy_timeout` on external SQLite connections."""
+        fairy = sync_conn.connection
+        conn_record = getattr(fairy, "_connection_record", None)
+        dbapi_conn = getattr(fairy, "dbapi_connection", fairy)
+
+        _register_sqlite_arodonata_lower(dbapi_conn, conn_record)
+
+        target_ms = max(0, int(self._busy_timeout_ms))
+        cached_ms = conn_record.info.get("_arodonata_busy_timeout_ms") if conn_record is not None else None
+        if cached_ms is not None and int(cached_ms) >= target_ms:
+            return
+
+        cursor = dbapi_conn.cursor()
+        try:
+            cursor.execute("PRAGMA busy_timeout")
+            row = cursor.fetchone()
+            current_ms = int(row[0]) if row and row[0] is not None else 0
+            if current_ms < target_ms:
+                cursor.execute(f"PRAGMA busy_timeout = {target_ms}")
+                effective_ms = target_ms
+            else:
+                effective_ms = current_ms
+        finally:
+            cursor.close()
+
+        if conn_record is not None:
+            conn_record.info["_arodonata_busy_timeout_ms"] = effective_ms
+
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:
         """Provide a transactional `AsyncSession` scope."""
         if self._serialize_sessions:
-            async with self._session_lock, self._session_factory() as session:
-                yield session
+            if not self._owns_engine:
+                async with self._session_lock, self._engine.connect() as conn:
+                    await conn.run_sync(self._ensure_sqlite_connection_ready_sync)
+                    async with self._session_factory(bind=conn) as session:
+                        yield session
+            else:
+                async with self._session_lock, self._session_factory() as session:
+                    yield session
         else:
             async with self._session_factory() as session:
                 yield session
 
     @traced
     async def close(self) -> None:
-        """Detach any external SQLite listeners and dispose owned `AsyncEngine`."""
-        if self._sqlite_connect_listener is not None:
-            if event.contains(self._engine.sync_engine, "connect", self._sqlite_connect_listener):
-                event.remove(self._engine.sync_engine, "connect", self._sqlite_connect_listener)
-            self._sqlite_connect_listener = None
-        if self._sqlite_checkout_listener is not None:
-            if event.contains(self._engine.sync_engine, "checkout", self._sqlite_checkout_listener):
-                event.remove(self._engine.sync_engine, "checkout", self._sqlite_checkout_listener)
-            self._sqlite_checkout_listener = None
+        """Dispose owned `AsyncEngine` (no-op for caller-supplied external engines)."""
         if self._owns_engine:
             await self._engine.dispose()

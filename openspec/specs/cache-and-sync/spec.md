@@ -710,10 +710,10 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 ### Requirement: Discovery Failure Visibility, SQL-Pushed Inventory Filters, SQLite Listener Cleanup, and Lossless CPObject Mapping
 
 **ID**: REQ-CACHE-030\
-**Intent**: Prevent partial/cached domain rows from hiding `show-domains` failures, ensure `limit` applies after SQL filtering and `WriteSession` overlay merges, avoid leaking SQLAlchemy `connect` listeners on external engines, and preserve `CPObject` application-site/metadata fields on direct cache writes.\
+**Intent**: Prevent partial/cached domain rows from hiding `show-domains` failures, ensure `limit` applies after SQL filtering and `WriteSession` overlay merges, avoid mutating SQLAlchemy listeners on external SQLite engines, and preserve `CPObject` application-site/metadata fields on direct cache writes.\
 **Non-goals**: Altering `DomainSyncCoordinator` smart TTL calculations (`REQ-CACHE-004`).
 
-`collect_discovery_failures()` SHALL surface failed System Data discovery unless all requested domains resolved cleanly; inventory getters SHALL push filters into SQL and apply `limit` after overlay merges; `DatabaseManager.close()` SHALL detach its SQLite `connect` listener; and `_cp_object_to_row()` SHALL preserve `CPObject` fields in `raw_data`.
+`collect_discovery_failures()` SHALL surface failed System Data discovery unless all requested domains resolved cleanly; inventory getters SHALL push filters into SQL and apply `limit` after overlay merges; `DatabaseManager` SHALL NEVER attach or remove SQLAlchemy `connect` or `checkout` listeners on external SQLite engines; and `_cp_object_to_row()` SHALL preserve `CPObject` fields in `raw_data`.
 
 #### Scenario: SCN-CACHE-030-1 — collect_discovery_failures reports failed show-domains even with preserved cached domains
 
@@ -729,9 +729,9 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 
 #### Scenario: SCN-CACHE-030-3 — DatabaseManager detaches SQLite connect listener on close and CPObject round-trips losslessly
 
-- **GIVEN** an external SQLite `AsyncEngine` shared across multiple `DatabaseManager` lifecycles, or a `CPObject` constructed directly with `primary_category`/`url_list`/`description`/`groups` without `raw_data`
-- **WHEN** `DatabaseManager.close()` executes or `_cp_object_to_row()` / `_row_to_cp_object()` round-trips the object
-- **THEN** `DatabaseManager.close()` SHALL remove its registered SQLite `connect` listener cleanly without disturbing sibling listeners
+- **GIVEN** an external SQLite `AsyncEngine` shared across multiple `DatabaseManager` lifecycles with a sibling `connect` listener, or a `CPObject` constructed directly with `primary_category`/`url_list`/`description`/`groups` without `raw_data`
+- **WHEN** `DatabaseManager` initializes, executes queries, and closes, or `_cp_object_to_row()` / `_row_to_cp_object()` round-trips the object
+- **THEN** `DatabaseManager` SHALL attach and remove zero `connect`/`checkout` listeners on `external_engine.sync_engine` before, during, and after its lifecycle without disturbing sibling listeners
 - **AND** `_cp_object_to_row()` SHALL populate canonical Check Point `raw_data` keys so all application-site and metadata fields survive cache round-trips
 
 ### Requirement: Lossless and Idempotent Store/Load for All Cached Model Types
@@ -838,10 +838,10 @@ For `DomainInfo`, `CPObject`, `CPService`, `Asset`, `GatewayTopologyEntry`, topo
 ### Requirement: Shared-DB Coexistence with External SQLite WAL Engines and Listener Cleanup
 
 **ID**: REQ-CACHE-035\
-**Intent**: Guarantee that host applications sharing a SQLite WAL `AsyncEngine` with `ArodonataClient(engine=...)` can safely evolve foreign `app_*` tables alongside `ARODONATA_TABLE_NAMES` without schema interference or SQLAlchemy `connect` listener leaks across client lifecycles.\
+**Intent**: Guarantee that host applications sharing a SQLite WAL `AsyncEngine` with `ArodonataClient(engine=...)` can safely evolve foreign `app_*` tables alongside `ARODONATA_TABLE_NAMES` without schema interference or SQLAlchemy listener mutation across client lifecycles.\
 **Non-goals**: Managing or migrating host application tables outside `ARODONATA_TABLE_NAMES` (`REQ-CACHE-001`).
 
-When operating on a caller-supplied external SQLite WAL `AsyncEngine` with foreign `app_*` tables, `DatabaseManager.initialize()` SHALL manage strictly the tables in `ARODONATA_TABLE_NAMES`, leave foreign `app_*` tables and WAL mode untouched, and detach every SQLAlchemy `connect` listener it registered upon `close()` without disposing the caller's engine.
+When operating on a caller-supplied external SQLite WAL `AsyncEngine` with foreign `app_*` tables, `DatabaseManager.initialize()` SHALL manage strictly the tables in `ARODONATA_TABLE_NAMES`, leave foreign `app_*` tables and WAL mode untouched, perform zero SQLAlchemy `connect`/`checkout` listener attachment or removal across the client lifecycle, and leave the caller's engine open upon `close()`.
 
 #### Scenario: SCN-CACHE-035-1 — External SQLite WAL engine preserves foreign app_* tables and matches ARODONATA_TABLE_NAMES exactly
 
@@ -852,9 +852,9 @@ When operating on a caller-supplied external SQLite WAL `AsyncEngine` with forei
 
 #### Scenario: SCN-CACHE-035-2 — Closing ArodonataClient on an external SQLite engine leaves zero leaked SQLAlchemy connect listeners
 
-- **GIVEN** a caller-owned SQLite `AsyncEngine` with a recorded baseline count of SQLAlchemy `connect` event listeners on `external_engine.sync_engine`
-- **WHEN** one or more `ArodonataClient(engine=external_engine)` instances are created, initialized, and closed sequentially
-- **THEN** after every `await client.close()`, the SQLAlchemy `connect` listener count on `external_engine.sync_engine` SHALL return to the exact baseline count
+- **GIVEN** a caller-owned SQLite `AsyncEngine` with recorded baseline counts of SQLAlchemy `connect` and `checkout` event listeners on `external_engine.sync_engine`
+- **WHEN** one or more `ArodonataClient(engine=external_engine)` instances are created, initialized, queried, and closed
+- **THEN** before, during, and after every client lifecycle, both `connect` and `checkout` listener counts on `external_engine.sync_engine` SHALL remain strictly equal to the baseline counts
 - **AND** `external_engine` SHALL remain open and usable for subsequent host-application queries
 
 ### Requirement: Case-Insensitive Exact Query Filtering and Streaming Chunked Object Hydration
@@ -868,8 +868,8 @@ When operating on a caller-supplied external SQLite WAL `AsyncEngine` with forei
 #### Scenario: SCN-CACHE-036-1 — Case-insensitive ObjectQuery and ServiceQuery match mixed-case names and UIDs across SQLite execution and PostgreSQL SQL compilation
 
 - **GIVEN** cached objects and services with mixed-case ASCII and Unicode `name` and `uid` values and callers passing `case_insensitive=True` or invalid non-`bool` values
-- **WHEN** `ObjectQuery` / `ServiceQuery` validates, compiles for PostgreSQL, and executes on SQLite
-- **THEN** SQLite SHALL keep SQL `IN` filtering via `lower(...) IN (...)` (ASCII) and `arodonata_lower(...) IN (...)` (non-ASCII, including already-open external `StaticPool` engines) without hydrating unrelated rows in Python, and PostgreSQL SHALL emit parameterized `lower(...) IN (...)` clauses
+- **WHEN** `ObjectQuery` / `ServiceQuery` validates, compiles for PostgreSQL, and executes on SQLite (including pre-warmed external `StaticPool` and `NullPool` engines)
+- **THEN** SQLite SHALL keep SQL `IN` filtering via `lower(...) IN (...)` (ASCII) and lazily registered per-connection `arodonata_lower(...) IN (...)` (non-ASCII, with zero engine-level listener attachment) without hydrating unrelated rows in Python, and PostgreSQL SHALL emit parameterized `lower(...) IN (...)` clauses
 - **AND** non-`bool` `case_insensitive` inputs SHALL fail closed with `ValidationError`
 
 #### Scenario: SCN-CACHE-036-2 — Streaming chunked get_objects keeps ORM identity-map bounded and preserves post-filter offset and limit semantics
@@ -943,3 +943,31 @@ Authoritative `"Global"` syncs SHALL take precedence over CMA-inferred shared ro
 - **WHEN** `DatabaseManager.initialize()` runs on the legacy database
 - **THEN** all legacy shared rows matching the shared routing predicate SHALL be migrated in two-pass keyset-paginated `5000`-row batches (`id > :last_id`) into the shared and reference tables (preserving `"Global"` rows as `global_authoritative` ahead of deterministic `(updated_at, id)` `cma_inferred` CMA rows) and removed from the base tables
 - **AND** existing `arodonata_domain_sync_state` entries SHALL remain intact and subsequent cache queries SHALL return identical hydrated objects and services without re-syncing
+
+### Requirement: Zero-Listener External SQLite Lazy Connection Initialization
+
+**ID**: REQ-CACHE-039\
+**Intent**: Eliminate `RuntimeError: deque mutated during iteration` races on shared external SQLite engines while preserving `arodonata_lower`, non-downgrading `PRAGMA busy_timeout`, and clean transaction semantics.\
+**Non-goals**: Changing owned SQLite engine setup (`_owns_engine=True`), PostgreSQL session behavior, or table DDL (`REQ-CACHE-001`).
+
+When bound to a caller-supplied external SQLite `AsyncEngine`, `DatabaseManager` SHALL NEVER attach or remove SQLAlchemy engine or pool event listeners and SHALL lazily initialize `arodonata_lower` and non-downgrading `PRAGMA busy_timeout` per connection inside `run_sync` prior to migration `BEGIN IMMEDIATE` and session yield while preserving clean transaction state (`in_transaction() == False`).
+
+#### Scenario: SCN-CACHE-039-1 — External SQLite engines perform zero listener mutation and enforce non-downgrading busy_timeout
+
+- **GIVEN** an external SQLite `AsyncEngine` (`StaticPool`, `NullPool`, or file-backed `QueuePool`) optionally pre-configured with a higher host `PRAGMA busy_timeout` (e.g. `60000` ms)
+- **WHEN** `DatabaseManager` instances with default (`30000` ms) or higher (`45000` ms) `busy_timeout_ms` initialize, query, and close
+- **THEN** zero `connect` or `checkout` listeners SHALL be attached or removed on the external engine (enforced both at runtime and via static AST checks restricting `event.listen`/`event.remove` to owned engine creation)
+- **AND** `arodonata_lower` SHALL work on every checked-out connection (including `NullPool`, reconnected/invalidated connections, and defensive `conn_record is None` fairies), higher host `busy_timeout` SHALL never be downgraded, and a later `DatabaseManager` with a higher `busy_timeout_ms` SHALL raise a lower timeout cleanly
+
+#### Scenario: SCN-CACHE-039-2 — External SQLite session initialization preserves clean transaction state across session.begin() and rulebase snapshot reads
+
+- **GIVEN** an external SQLite `AsyncEngine` (`StaticPool` or `NullPool`) bound to `DatabaseManager`
+- **WHEN** `DatabaseManager.initialize()` runs migration lock acquisition or callers enter `async with db.session() as session:` and execute `async with session.begin():` or rulebase snapshot reads
+- **THEN** lazy per-connection initialization SHALL run strictly before `BEGIN IMMEDIATE` in `initialize()` and without triggering SQLAlchemy transaction autobegin (`conn.in_transaction() == False` and `session.in_transaction() == False` on `session()` entry)
+- **AND** `async with session.begin():`, `session.commit()`, and rulebase snapshot reads SHALL succeed cleanly without autobegin conflicts
+
+#### Scenario: SCN-CACHE-039-3 — Concurrent external SQLite client lifecycle churn and host queries complete without listener deque mutation races
+
+- **GIVEN** a shared external SQLite `AsyncEngine` (file-backed WAL `QueuePool` and pre-warmed `StaticPool`) with a host `connect` listener executing `PRAGMA journal_mode = WAL`
+- **WHEN** multiple `DatabaseManager(engine=shared_engine)` and `ArodonataClient(engine=shared_engine)` instances concurrently create, initialize, execute non-ASCII `arodonata_lower` queries and `session.begin()` transactions, and close alongside parallel host `shared_engine.connect()` queries
+- **THEN** all concurrent tasks SHALL complete with zero `RuntimeError: deque mutated during iteration` errors, zero listener count delta at every lifecycle stage, and preserved higher host `busy_timeout`
