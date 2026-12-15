@@ -7412,7 +7412,7 @@ Provide a transactional `AsyncSession` scope.
 ```python
 @traced
 ```
-Detach any external SQLite listeners and dispose owned `AsyncEngine`.
+Dispose owned `AsyncEngine` (no-op for caller-supplied external engines).
 
 ### `arodonata/adapters/storage/lock_adapter.py`
 

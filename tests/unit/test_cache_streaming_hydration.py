@@ -211,7 +211,7 @@ async def test_streaming_chunked_get_objects_bounds_identity_map_and_preserves_p
 @pytest.mark.spec("SCN-CACHE-036-1", "SCN-CACHE-035-2")
 @pytest.mark.asyncio
 async def test_external_prewarmed_static_pool_sqlite_engine_registers_arodonata_lower_and_cleans_listeners() -> None:
-    """Already-open pooled SQLite connections register `arodonata_lower` via checkout and detach cleanly on close."""
+    """Already-open pooled SQLite connections lazily register `arodonata_lower` with zero engine listener mutations."""
     external_engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
     # Pre-warm StaticPool so its single DBAPI connection is already open BEFORE DatabaseManager sees the engine.
     async with external_engine.connect() as conn:
@@ -221,11 +221,13 @@ async def test_external_prewarmed_static_pool_sqlite_engine_registers_arodonata_
     baseline_checkout = len(external_engine.sync_engine.pool.dispatch.checkout)
 
     db = DatabaseManager(engine=external_engine)
-    assert len(external_engine.sync_engine.pool.dispatch.connect) == baseline_connect + 1
-    assert len(external_engine.sync_engine.pool.dispatch.checkout) == baseline_checkout + 1
+    assert len(external_engine.sync_engine.pool.dispatch.connect) == baseline_connect
+    assert len(external_engine.sync_engine.pool.dispatch.checkout) == baseline_checkout
 
     try:
         await db.initialize()
+        assert len(external_engine.sync_engine.pool.dispatch.connect) == baseline_connect
+        assert len(external_engine.sync_engine.pool.dispatch.checkout) == baseline_checkout
         cache = SqlCacheAdapter(db)
         await cache.upsert_objects(
             [

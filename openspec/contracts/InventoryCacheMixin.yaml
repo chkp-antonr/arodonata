@@ -1,7 +1,7 @@
 component: InventoryCacheMixin
 symbol: arodonata.adapters.storage.cache.inventory.InventoryCacheMixin
 intent: Dialect-isolated SQLite and PostgreSQL cache query compilation and execution for cached network objects and services.
-adr: [ADR-004, ADR-012, ADR-013]
+adr: [ADR-004, ADR-012, ADR-013, ADR-016]
 boundaries:
   forbidden_imports:
     - aiohttp

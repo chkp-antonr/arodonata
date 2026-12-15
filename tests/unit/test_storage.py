@@ -1632,8 +1632,8 @@ async def test_scn_topo_032_1_portable_128bit_ipv6_persistence() -> None:
 
 @pytest.mark.spec("SCN-CACHE-030-3")
 async def test_external_sqlite_listener_detach_and_cpobject_round_trip(tmp_path: Path) -> None:
-    """SCN-CACHE-030-3 (DA-013, DA-037): DatabaseManager.close() detaches its listener; CPObject metadata survives cache round-trip."""
-    from sqlalchemy import event
+    """SCN-CACHE-030-3 (DA-013, DA-037): DatabaseManager performs zero listener mutations on external SQLite engines; CPObject metadata survives cache round-trip."""
+    from sqlalchemy import event, text
     from sqlalchemy.ext.asyncio import create_async_engine
 
     from arodonata.core.models.objects import CPObject
@@ -1646,12 +1646,22 @@ async def test_external_sqlite_listener_detach_and_cpobject_round_trip(tmp_path:
         sibling_calls += 1
 
     event.listen(engine.sync_engine, "connect", _sibling_listener)
+    baseline_connect = len(engine.sync_engine.pool.dispatch.connect)
+    baseline_checkout = len(engine.sync_engine.pool.dispatch.checkout)
     try:
         db1 = DatabaseManager(engine=engine)
-        listener_ref = db1._sqlite_connect_listener
-        assert listener_ref is not None
-        assert event.contains(engine.sync_engine, "connect", listener_ref) is True
+        assert len(engine.sync_engine.pool.dispatch.connect) == baseline_connect
+        assert len(engine.sync_engine.pool.dispatch.checkout) == baseline_checkout
+        assert event.contains(engine.sync_engine, "connect", _sibling_listener) is True
         await db1.initialize()
+        assert len(engine.sync_engine.pool.dispatch.connect) == baseline_connect
+        assert len(engine.sync_engine.pool.dispatch.checkout) == baseline_checkout
+
+        async with db1.session() as session:
+            busy_timeout = (await session.execute(text("PRAGMA busy_timeout"))).scalar_one()
+            assert int(busy_timeout) >= 30000
+            lowered = (await session.execute(text("SELECT arodonata_lower('ОФИС')"))).scalar_one()
+            assert lowered == "офис"
 
         cache = SqlCacheAdapter(db1)
         direct_obj = CPObject(
@@ -1680,9 +1690,10 @@ async def test_external_sqlite_listener_detach_and_cpobject_round_trip(tmp_path:
         assert loaded.groups == ["AppGrp1"]
 
         await db1.close()
-        assert db1._sqlite_connect_listener is None
-        assert event.contains(engine.sync_engine, "connect", listener_ref) is False
+        assert len(engine.sync_engine.pool.dispatch.connect) == baseline_connect
+        assert len(engine.sync_engine.pool.dispatch.checkout) == baseline_checkout
         assert event.contains(engine.sync_engine, "connect", _sibling_listener) is True
+        assert sibling_calls >= 1
     finally:
         await engine.dispose()
 
@@ -2029,3 +2040,334 @@ async def test_legacy_sqlite_upgrade_migrates_shared_objects_and_services_preser
             assert {(r.domain_name, r.status) for r in sync_rows} == {("Domain4", "ok"), ("Global", "ok")}
     finally:
         await upgraded_db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-039-1")
+async def test_external_sqlite_non_downgrading_busy_timeout_nullpool_invalidation_and_fallbacks(tmp_path: Path) -> None:
+    """SCN-CACHE-039-1: External SQLite engines preserve higher host busy_timeout, raise lower timeouts, survive NullPool & invalidation, and handle conn_record/fetchone edge cases."""
+    from types import SimpleNamespace
+
+    from sqlalchemy import event, text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool, StaticPool
+
+    from arodonata import ObjectQuery
+    from arodonata.core.models.objects import CPObject
+
+    # 1. Higher host-configured busy_timeout (60000 ms) is never downgraded by default 30000 ms DatabaseManager
+    host_engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
+
+    def _host_high_timeout(dbapi_conn: Any, _rec: Any) -> None:
+        cur = dbapi_conn.cursor()
+        try:
+            cur.execute("PRAGMA busy_timeout = 60000")
+        finally:
+            cur.close()
+
+    event.listen(host_engine.sync_engine, "connect", _host_high_timeout)
+    base_connect = len(host_engine.sync_engine.pool.dispatch.connect)
+    base_checkout = len(host_engine.sync_engine.pool.dispatch.checkout)
+    try:
+        db_default = DatabaseManager(engine=host_engine, busy_timeout_ms=30000)
+        await db_default.initialize()
+        async with db_default.session() as session:
+            assert int((await session.execute(text("PRAGMA busy_timeout"))).scalar_one()) == 60000
+            assert (await session.execute(text("SELECT arodonata_lower('СЕТИ')"))).scalar_one() == "сети"
+        await db_default.close()
+        assert len(host_engine.sync_engine.pool.dispatch.connect) == base_connect
+        assert len(host_engine.sync_engine.pool.dispatch.checkout) == base_checkout
+    finally:
+        await host_engine.dispose()
+
+    # 2. Lower timeout is raised cleanly when a later DatabaseManager requests higher busy_timeout_ms (30000 -> 45000)
+    raise_engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
+    try:
+        db_low = DatabaseManager(engine=raise_engine, busy_timeout_ms=30000)
+        await db_low.initialize()
+        async with db_low.session() as session:
+            assert int((await session.execute(text("PRAGMA busy_timeout"))).scalar_one()) == 30000
+
+        db_high = DatabaseManager(engine=raise_engine, busy_timeout_ms=45000)
+        async with db_high.session() as session:
+            assert int((await session.execute(text("PRAGMA busy_timeout"))).scalar_one()) == 45000
+
+        # Subsequent low-timeout manager never downgrades the raised 45000 ms timeout
+        async with db_low.session() as session:
+            assert int((await session.execute(text("PRAGMA busy_timeout"))).scalar_one()) == 45000
+
+        await db_low.close()
+        await db_high.close()
+    finally:
+        await raise_engine.dispose()
+
+    # 3. NullPool external file-backed SQLite engine works with arodonata_lower and busy_timeout with zero listeners
+    null_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'nullpool_ext.db'}", poolclass=NullPool)
+    base_null_connect = len(null_engine.sync_engine.pool.dispatch.connect)
+    base_null_checkout = len(null_engine.sync_engine.pool.dispatch.checkout)
+    try:
+        db_null = DatabaseManager(engine=null_engine, busy_timeout_ms=30000)
+        await db_null.initialize()
+        cache_null = SqlCacheAdapter(db_null)
+        await cache_null.upsert_objects(
+            [CPObject(uid="u-null-1", name="Филиал_Юг", type="host", mgmt_name="mds", domain_name="DomA")]
+        )
+        hits = await cache_null.get_objects(
+            query=ObjectQuery(mgmt_name="mds", domain_name="DomA", names=["филиал_юг"], case_insensitive=True)
+        )
+        assert [o.name for o in hits] == ["Филиал_Юг"]
+        async with db_null.session() as session:
+            assert int((await session.execute(text("PRAGMA busy_timeout"))).scalar_one()) >= 30000
+        await db_null.close()
+        assert len(null_engine.sync_engine.pool.dispatch.connect) == base_null_connect
+        assert len(null_engine.sync_engine.pool.dispatch.checkout) == base_null_checkout
+    finally:
+        await null_engine.dispose()
+
+    # 4. Connection invalidation/reconnect clears conn_record.info and re-registers arodonata_lower cleanly
+    inv_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'inv_ext.db'}")
+    try:
+        db_inv = DatabaseManager(engine=inv_engine, busy_timeout_ms=30000)
+        await db_inv.initialize()
+        async with db_inv.session() as session:
+            assert (await session.execute(text("SELECT arodonata_lower('ОФИС')"))).scalar_one() == "офис"
+
+        async with inv_engine.connect() as raw_conn:
+            await raw_conn.invalidate()
+
+        async with db_inv.session() as session:
+            assert (await session.execute(text("SELECT arodonata_lower('ОФИС')"))).scalar_one() == "офис"
+            assert int((await session.execute(text("PRAGMA busy_timeout"))).scalar_one()) >= 30000
+        await db_inv.close()
+    finally:
+        await inv_engine.dispose()
+
+    # 5. Direct defensive unit test for conn_record is None and empty fetchone() is None
+    executed_sql: list[str] = []
+    registered_udfs: list[tuple[str, int]] = []
+    cursor_closed = False
+
+    class _FakeCursor:
+        def execute(self, sql: str) -> None:
+            executed_sql.append(sql)
+
+        def fetchone(self) -> None:
+            return None
+
+        def close(self) -> None:
+            nonlocal cursor_closed
+            cursor_closed = True
+
+    class _FakeDbapiConn:
+        def create_function(self, name: str, num_params: int, _fn: Any, **_kwargs: Any) -> None:
+            registered_udfs.append((name, num_params))
+
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor()
+
+    fake_fairy = SimpleNamespace(_connection_record=None, dbapi_connection=_FakeDbapiConn())
+    fake_sync_conn = SimpleNamespace(connection=fake_fairy)
+
+    db_stub = DatabaseManager(
+        engine=create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool), busy_timeout_ms=35000
+    )
+    try:
+        db_stub._ensure_sqlite_connection_ready_sync(fake_sync_conn)  # type: ignore[arg-type]
+        assert registered_udfs == [("arodonata_lower", 1)]
+        assert executed_sql == ["PRAGMA busy_timeout", "PRAGMA busy_timeout = 35000"]
+        assert cursor_closed is True
+    finally:
+        await db_stub.engine.dispose()
+
+
+@pytest.mark.spec("SCN-CACHE-039-2")
+async def test_external_sqlite_clean_transaction_state_pool_return_and_initialize_ordering(tmp_path: Path) -> None:
+    """SCN-CACHE-039-2: External SQLite preserves clean transaction state, works with session.begin() and rulebase snapshot reads, returns pooled connections, and initializes before BEGIN IMMEDIATE."""
+    import asyncio
+
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool, StaticPool
+
+    from arodonata.core.models.objects import CPObject
+
+    # 1. Clean transaction state, session.begin() persistence, and rulebase._begin_snapshot_read() on StaticPool & NullPool
+    for label, pool_cls, url in [
+        ("static", StaticPool, "sqlite+aiosqlite:///:memory:"),
+        ("null", NullPool, f"sqlite+aiosqlite:///{tmp_path / 'tx_null.db'}"),
+    ]:
+        ext_engine = create_async_engine(url, poolclass=pool_cls)
+        try:
+            db = DatabaseManager(engine=ext_engine)
+            await db.initialize()
+
+            async with db.session() as session:
+                assert session.in_transaction() is False, f"{label}: session autobegin triggered before caller work"
+                assert session.bind is not None
+                assert session.bind.in_transaction() is False, f"{label}: bound connection already in transaction"
+                async with session.begin():
+                    await session.execute(
+                        text("CREATE TABLE IF NOT EXISTS _tx_probe (id INTEGER PRIMARY KEY, val TEXT)")
+                    )
+                    await session.execute(
+                        text("INSERT INTO _tx_probe (id, val) VALUES (1, :val)"),
+                        {"val": label},
+                    )
+
+            # Verify commit persisted across a new session
+            async with db.session() as session:
+                row_val = (await session.execute(text("SELECT val FROM _tx_probe WHERE id = 1"))).scalar_one()
+                assert row_val == label
+
+            # Verify rulebase._begin_snapshot_read() works cleanly on external SQLite
+            cache = SqlCacheAdapter(db)
+            snapshot = await cache.get_domain_rulebase_packages("mds", f"Dom_{label}")
+            assert snapshot.package_layers == []
+            assert snapshot.nat_rules == []
+
+            await db.close()
+        finally:
+            await ext_engine.dispose()
+
+    # 2. Pool checkedout() returns to baseline after normal exit, exception, and CancelledError
+    pool_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'pool_return.db'}")
+    try:
+        db_pool = DatabaseManager(engine=pool_engine)
+        await db_pool.initialize()
+        baseline_checkedout = pool_engine.sync_engine.pool.checkedout()
+
+        # Normal exit
+        async with db_pool.session() as session:
+            await session.execute(text("SELECT 1"))
+        assert pool_engine.sync_engine.pool.checkedout() == baseline_checkedout
+
+        # Application exception
+        with pytest.raises(ValueError, match="boom"):
+            async with db_pool.session() as session:
+                await session.execute(text("SELECT 1"))
+                raise ValueError("boom")
+        assert pool_engine.sync_engine.pool.checkedout() == baseline_checkedout
+
+        # CancelledError
+        with pytest.raises(asyncio.CancelledError):
+            async with db_pool.session() as session:
+                await session.execute(text("SELECT 1"))
+                raise asyncio.CancelledError
+        assert pool_engine.sync_engine.pool.checkedout() == baseline_checkedout
+
+        # Verify cache still usable after error & cancellation
+        cache_pool = SqlCacheAdapter(db_pool)
+        await cache_pool.upsert_objects(
+            [CPObject(uid="u-after-err", name="AfterErr", type="host", mgmt_name="mds", domain_name="DomA")]
+        )
+        assert await cache_pool.get_object_by_uid("mds", "DomA", "u-after-err") is not None
+
+        await db_pool.close()
+    finally:
+        await pool_engine.dispose()
+
+    # 3. initialize() runs _ensure_sqlite_connection_ready_sync strictly BEFORE BEGIN IMMEDIATE
+    from sqlalchemy import event
+
+    order_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'init_order.db'}")
+    call_order: list[str] = []
+
+    def _on_before_cursor_execute(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement == "BEGIN IMMEDIATE":
+            call_order.append("BEGIN IMMEDIATE")
+
+    event.listen(order_engine.sync_engine, "before_cursor_execute", _on_before_cursor_execute)
+    try:
+        db_order = DatabaseManager(engine=order_engine)
+        orig_ready = db_order._ensure_sqlite_connection_ready_sync
+
+        def _spy_ready(sync_conn: Any) -> None:
+            call_order.append("ensure_ready")
+            orig_ready(sync_conn)
+
+        db_order._ensure_sqlite_connection_ready_sync = _spy_ready  # type: ignore[method-assign]
+        await db_order.initialize()
+        assert call_order[:2] == ["ensure_ready", "BEGIN IMMEDIATE"]
+        await db_order.close()
+    finally:
+        event.remove(order_engine.sync_engine, "before_cursor_execute", _on_before_cursor_execute)
+        await order_engine.dispose()
+
+
+@pytest.mark.spec("SCN-CACHE-039-1")
+def test_ast_barrier_zero_listener_mutations_on_external_sqlite_engines() -> None:
+    """SCN-CACHE-039-1 (Barrier 2): Whole-module AST check guaranteeing event.listen is restricted solely to owned _create_engine path."""
+    import ast
+
+    db_path = Path(__file__).resolve().parents[2] / "src" / "arodonata" / "adapters" / "storage" / "database.py"
+    source = db_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(db_path))
+
+    # 1. Ban `from sqlalchemy.event import ...`
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "sqlalchemy.event":
+            raise AssertionError("`from sqlalchemy.event import ...` is forbidden in database.py")
+
+    # 2. Ban removed symbols anywhere in database.py
+    forbidden_names = {
+        "_attach_sqlite_lower_checkout_listener",
+        "_sqlite_connect_listener",
+        "_sqlite_checkout_listener",
+        "listens_for",
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in forbidden_names:
+            raise AssertionError(f"Forbidden function `{node.name}` found in database.py")
+        if isinstance(node, ast.Name) and node.id in forbidden_names:
+            raise AssertionError(f"Forbidden identifier `{node.id}` found in database.py")
+        if isinstance(node, ast.Attribute) and node.attr in forbidden_names:
+            raise AssertionError(f"Forbidden attribute `{node.attr}` found in database.py")
+
+    # 3. Walk scopes to enforce where `event.listen`, `event.remove`, `_attach_sqlite_busy_timeout`, and `event` appear
+    event_listen_scopes: list[str] = []
+    event_remove_scopes: list[str] = []
+    attach_busy_call_scopes: list[str] = []
+    restricted_methods = {
+        "DatabaseManager.__init__",
+        "DatabaseManager.initialize",
+        "DatabaseManager.session",
+        "DatabaseManager.close",
+    }
+
+    def _visit(node: ast.AST, scope: str) -> None:
+        if isinstance(node, ast.ClassDef):
+            next_scope = f"{scope}.{node.name}" if scope else node.name
+            for child in ast.iter_child_nodes(node):
+                _visit(child, next_scope)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            next_scope = f"{scope}.{node.name}" if scope else node.name
+            for child in ast.iter_child_nodes(node):
+                _visit(child, next_scope)
+            return
+
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "event":
+            if node.attr == "listen":
+                event_listen_scopes.append(scope)
+            elif node.attr == "remove":
+                event_remove_scopes.append(scope)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_attach_sqlite_busy_timeout"
+        ):
+            attach_busy_call_scopes.append(scope)
+        if scope in restricted_methods and isinstance(node, ast.Name) and node.id == "event":
+            raise AssertionError(f"Forbidden `event` reference inside `{scope}`")
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child, scope)
+
+    _visit(tree, "")
+
+    assert event_listen_scopes == ["_attach_sqlite_busy_timeout"], (
+        f"event.listen must appear ONLY in _attach_sqlite_busy_timeout, found in: {event_listen_scopes}"
+    )
+    assert event_remove_scopes == [], f"event.remove is forbidden in database.py, found in: {event_remove_scopes}"
+    assert attach_busy_call_scopes == ["DatabaseManager._create_engine"], (
+        f"_attach_sqlite_busy_timeout must be called ONLY from DatabaseManager._create_engine, found in: {attach_busy_call_scopes}"
+    )
