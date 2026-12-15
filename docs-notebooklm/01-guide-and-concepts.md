@@ -1,6 +1,6 @@
 # Arodonata v2 — Concepts, Architecture & User Guide
 
-This document is the consolidated narrative guide to **Arodonata v2 (`2.9.2`)**: hexagonal architecture, the 22 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
+This document is the consolidated narrative guide to **Arodonata v2 (`2.9.3`)**: hexagonal architecture, the 22 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
 
 
 ---
@@ -339,7 +339,7 @@ await client.discard_staged_session("mdsm-prod", "Domain4", session_uid=staged.s
 
 # Arodonata v2: Capabilities & Downstream Integration Guide
 
-**Version:** 2.9.2 · **Status:** Canonical Architecture Specification · **Date:** December 2026
+**Version:** 2.9.3 · **Status:** Canonical Architecture Specification · **Date:** December 2026
 
 ## 1. Executive Summary & Architectural Role
 
@@ -3381,7 +3381,7 @@ Operational rules and field-proven edge cases for building Check Point automatio
 
 ---
 
-## Project Changelog (v2.9.2)
+## Project Changelog (v2.9.3)
 
 *(source: `docs/CHANGELOG.md`)*
 
@@ -3391,6 +3391,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## v2.9.3 (2026-12-15)
+
+### Fix
+
+- **gateway-exec**: route cross-domain VSX CPRID via node_domain_name and fix CPMI L2 switch classification (#165)
+
+### Fixed
+
+- **gateway-exec,topology,assets,testing** (`REQ-TOPO-033`, `REQ-TOPO-035`, `REQ-GWEXEC-004`, `REQ-GWEXEC-015`, `REQ-CACHE-029`, `REQ-ITEST-051`, `ADR-014`, `EA-035`, `EA-036`): Added `node_domain_name` on `GatewayCliTarget` and `NodeExecutionResult` so cross-domain VSX CPRID `run-script` execution, `AutoScriptModeResolver`, and `VsxNodeCoalescer` CPRID isolation route via the physical VSX member's parent domain while preserving Virtual System `domain_name` persistence and on-demand targeted parent-domain hydration; added public `extract_cprid_execution_domains()` and `resolve_cprid_execution_domains()` downstream seams on `ArodonataClient`, `GatewayExecutionService`, and `TopologyService`; updated `_is_l2_virtual_switch()` and `VSXRelationshipManager._merge_generic_vsx_objects()` to classify CPMI `show-generic-objects` L2 Virtual Switches (`isBridge=True` or `firewall="NOT_MINUS_INSTALLED"`) as `virtual_switch` while guarding Bridge-mode L2 Firewall Virtual Systems; and hardened `FileReplayApiMock` to reject cross-domain `run-script` targets with HTTP 404 `generic_err_object_not_found`.
 
 ## v2.9.2 (2026-12-14)
 
