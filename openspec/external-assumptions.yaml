@@ -441,3 +441,21 @@
     note: "Verified on live R82+ MDSM 192.168.5.140 (Domain4): show-group on existing host returned HTTP 404 generic_err_object_not_found, and CMA show-host on assigned Global host 't-glb-host-1' returned HTTP 200 with matching Global UID 39db41ba-f937-4968-9800-a1476f601738."
   quirks_doc: "4. MDSM Global Domain & Failover Semantics"
   refs: [REQ-TOPO-004, REQ-TOPO-043]
+
+- id: EA-035
+  statement: On Check Point MDSM, run-script targets physical gateway or VSX member UIDs/names in the physical node's owning CMA domain; invoking run-script in a tenant Virtual System domain that does not own the physical node returns HTTP 404 generic_err_object_not_found.
+  status: unverified
+  evidence:
+    none: true
+    note: "Observed live on rocky_fpcr MDSM when targeting physical VSX members from tenant CMA domains; guarded offline by FileReplayApiMock HTTP 404 cross-domain ownership barrier (SCN-ITEST-051-1) and read-only B1 probe tests/integration/b1/test_external_assumptions_probe.py::test_ea_035_run_script_foreign_domain_404 (skipped on non-VSX labs or when allow_ro_cprid=False)."
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [REQ-TOPO-033, REQ-GWEXEC-004, REQ-GWEXEC-015, REQ-ITEST-051]
+
+- id: EA-036
+  statement: Check Point CPMI show-generic-objects payloads for L2 Virtual Switches (such as vsw207) expose isBridge=True, firewall='NOT_MINUS_INSTALLED', and empty ipaddr='' while omitting network-security-blades, whereas Bridge-mode L2 Firewall Virtual Systems carry firewall='INSTALLED'.
+  status: unverified
+  evidence:
+    none: true
+    note: "Observed live on rocky_fpcr CPMI show-generic-objects vsw207 payload; guarded offline by enterprise_raw_dataset vsw207 fixture (SCN-ITEST-051-2), classification matrix/property tests (SCN-CACHE-029-4), and B1 probe tests/integration/b1/test_external_assumptions_probe.py::test_ea_036_vsw_generic_object_shape (skipped on non-VSX labs)."
+  quirks_doc: "1. Asset, ClusterXL, VSX & Platform Boundaries"
+  refs: [REQ-CACHE-029, REQ-ITEST-051]

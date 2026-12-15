@@ -22,7 +22,7 @@ from arodonata.adapters.storage.tables import (
     TopologyNetworkExclusionRecord,
     _ensure_utc,
 )
-from arodonata.core.models.assets import Asset
+from arodonata.core.models.assets import Asset, classify_asset
 from arodonata.core.models.common import utc_now
 from arodonata.core.models.domains import DomainInfo, DomainSyncState, SIDCacheEntry
 from arodonata.core.models.objects import CPObject
@@ -551,6 +551,11 @@ def _cp_service_to_row(svc: CPService) -> dict[str, Any]:
     }
 
 
+_VS_CHILD_RECORD_TYPES: frozenset[str] = frozenset(
+    {"virtual-system", "vs-netobj", "CpmiVsNetobj", "CpmiVsClusterNetobj"}
+)
+
+
 def _record_to_asset(rec: AssetRecord) -> Asset:
     extra_kwargs: dict[str, Any] = {}
     if rec.management_blades is not None:
@@ -564,7 +569,7 @@ def _record_to_asset(rec: AssetRecord) -> Asset:
     if rec.is_execution_target is not None:
         extra_kwargs["is_execution_target"] = bool(rec.is_execution_target)
 
-    return Asset(
+    asset = Asset(
         id=rec.id,
         asset_id=rec.asset_id or f"{rec.mgmt_name}:{rec.domain_name}:{rec.name}",
         uid=rec.uid,
@@ -594,6 +599,9 @@ def _record_to_asset(rec: AssetRecord) -> Asset:
         updated_at=_ensure_utc(rec.updated_at) or utc_now(),
         **extra_kwargs,
     )
+    if asset.type.strip() in _VS_CHILD_RECORD_TYPES and asset.asset_role == "virtual_system":
+        return classify_asset(asset)
+    return asset
 
 
 def _asset_to_row(asset: Asset) -> dict[str, Any]:

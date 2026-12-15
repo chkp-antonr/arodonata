@@ -678,7 +678,7 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 **Intent**: Align asset role/platform classification, nested MDS version parsing, and cross-domain VSX slot linking with observed R81.20–R82.20 Check Point API payloads.\
 **Non-goals**: Live gateway SSH/CPRID route collection target selection (`REQ-TOPO-033`).
 
-`Asset` normalization and classification SHALL map `hardware="ElasticXL"` to `platform_family="elasticxl"`, classify Domain Log Servers (`logging-and-status=True`, `network-policy-management=False`, even if `secondary=True`) as `asset_role="log_server"`, mark L2-only VSX Virtual Switches as `asset_role="virtual_switch"` (`is_policy_target=False`), unwrap nested `CPVersion` dicts, and correlate standalone `vs_slot_obj` assets across domains in `VSXRelationshipManager`.
+`Asset` classification SHALL map `hardware="ElasticXL"` to `elasticxl`, Domain Log Servers (`logging-and-status=True`, `network-policy-management=False`) to `log_server`, unwrap `CPVersion` dicts, correlate `vs_slot_obj` across domains, and classify empty-IP `CpmiVsClusterNetobj`/`CpmiVsNetobj` payloads (`ipv4/ipv6-address`, `ipaddr/6`) with `isBridge=True` or `firewall="NOT_MINUS_INSTALLED"` and no active blades as `virtual_switch` (keeping Bridge VS and stubs as `virtual_system`).
 
 #### Scenario: SCN-CACHE-029-1 — ElasticXL Platform, Domain Log Server Role, and CPVersion Dict Extraction
 
@@ -699,6 +699,13 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 - **WHEN** `VSXRelationshipManager.reconcile_cross_domain()` reconciles cached assets across domains for that management server
 - **THEN** the cross-domain Virtual System SHALL receive the parent VSX chassis's `parent_uid`, `parent_name`, `parent_id`, and `parent_asset_id`
 - **AND** the `vs_slot_obj` stub SHALL remain excluded from `is_policy_target=True`
+
+#### Scenario: SCN-CACHE-029-4 — CPMI show-generic-objects L2 Virtual Switch classification guards Bridge-mode L2 Firewall VS and minimal stubs
+
+- **GIVEN** CPMI `show-generic-objects` payloads for (1) an L2 Virtual Switch (`isBridge=True`, `firewall="NOT_MINUS_INSTALLED"`, `ipaddr=""`, absent `network-security-blades`), (2) a Bridge-mode L2 Firewall VS (`isBridge=True` with `firewall="INSTALLED"`, `firewall=True`, unrecognized `firewall`, active `network-security-blades`, or non-empty `ipaddr`), and (3) a minimal L3 VS stub lacking IP, `isBridge`, `firewall`, and `network-security-blades`, plus pre-existing cached VS rows
+- **WHEN** `Asset` classification, `VSXRelationshipManager` generic-object merging, or cache read hydration runs
+- **THEN** the CPMI L2 Virtual Switch SHALL classify (and reclassify upon generic-object merge or cache read) as `asset_role="virtual_switch"`, `is_policy_target=False`, and `is_execution_target=False`
+- **AND** both the Bridge-mode L2 Firewall VS (including unrecognized `firewall` values) and the minimal L3 VS stub SHALL classify as `asset_role="virtual_system"` (`is_policy_target=True`)
 
 ### Requirement: Discovery Failure Visibility, SQL-Pushed Inventory Filters, SQLite Listener Cleanup, and Lossless CPObject Mapping
 

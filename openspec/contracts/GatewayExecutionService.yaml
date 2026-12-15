@@ -1,7 +1,7 @@
 component: GatewayExecutionService
 symbol: arodonata.core.services.gateway_exec.orchestrator.GatewayExecutionService
 intent: Orchestrate read-only and ad-hoc command execution across Check Point gateways via SSH and CPRID ports with deterministic static framing, fail-closed parsing, split concurrency ceilings, and SID scrubbing.
-adr: [ADR-005, ADR-010]
+adr: [ADR-005, ADR-010, ADR-014]
 boundaries:
   forbidden_imports:
     - arodonata.adapters           # transport and CLI only via GatewayCliPort / GatewayTransportPort
@@ -12,7 +12,7 @@ boundaries:
     - sqlalchemy
     - sqlmodel
 concurrency:
-  model: per-instance loop-scoped single-flight VsxNodeCoalescer (cross-domain SSH vs domain-scoped CPRID fallback) with shared SSH and per-management CPRID ceiling semaphores and optional per-call outer-first narrowing semaphores plus per-node asyncio.Lock serialization
+  model: per-instance loop-scoped single-flight VsxNodeCoalescer (cross-domain SSH vs execution-domain-scoped CPRID fallback via node_domain_name) with shared SSH and per-management CPRID ceiling semaphores and optional per-call outer-first narrowing semaphores plus per-node asyncio.Lock serialization
   cancel_cleanup: close() marks service closed before shielded cleanup of all transports/CLI handles and re-raises first CancelledError; failed or cancelled coalescer leader futures reclaim their slot without unretrieved-exception warnings
 lifecycle:
   states: [unconfigured, ready, closed]
@@ -60,4 +60,9 @@ public_contracts:
     guarantees: [transitions state to closed immediately and closes every registered transport and gateway_cli before re-raising first CancelledError]
     enforces: [INV-GWEXEC-005]
     fail_mode: best_effort
-assumptions: [EA-016, EA-P1, EA-028, EA-029, EA-030, EA-031]
+  - method: resolve_cprid_execution_domains
+    forbids: [add-repository-script, publish, whole-MDS scan, executing after close()]
+    guarantees: [validated parent-domain hydration, non-SIC and unresolved-VS exclusion, sorted unique execution domains]
+    enforces: [INV-GWEXEC-005]
+    fail_mode: raise
+assumptions: [EA-016, EA-024, EA-P1, EA-028, EA-029, EA-030, EA-031, EA-035, EA-036]

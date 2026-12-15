@@ -1015,3 +1015,90 @@ async def test_ea_s3_standalone_sms_rejects_mds_commands(tmp_path: Path) -> None
         assert not mdss_res.success, f"Expected show-mdss to fail on SMS, got {mdss_res.data}"
     finally:
         await transport.close()
+
+
+async def test_ea_035_run_script_foreign_domain_404(
+    apikey_client: ArodonataClient,
+    mgmt_name: str,
+    all_domains: list[str],
+) -> None:
+    """EA-035: Targeting a physical node UID via ``run-script`` from a foreign CMA domain returns HTTP 404."""
+    from tests.integration.ro_guard import ReadOnlyLabViolationError
+
+    outcome = await apikey_client.refresh_assets(mgmt_name=mgmt_name, domains=all_domains, mode="smart")
+    assert not outcome.failed_domains, f"Asset refresh failed: {outcome.failed_domains}"
+
+    assets = await apikey_client.get_gateways(mgmt_name=mgmt_name, cache_mode="cache")
+    by_uid = {a.uid: a for a in assets}
+    cross_pair: tuple[str, str, str] | None = None
+    for asset in assets:
+        if asset.asset_role == "virtual_system" and asset.parent_uid and asset.parent_uid in by_uid:
+            parent = by_uid[asset.parent_uid]
+            if parent.domain_name != asset.domain_name:
+                cross_pair = (asset.domain_name, parent.domain_name, parent.uid)
+                break
+    if cross_pair is None:
+        pytest.skip(f"No cross-domain VSX parent/child pair present across domains {all_domains}")
+
+    vs_domain, parent_domain, parent_uid = cross_pair
+    try:
+        foreign_res = await apikey_client.api_call(
+            mgmt_name,
+            "run-script",
+            {"script-name": "arodonata-collect-routes-v1", "targets": [parent_uid]},
+            domain=vs_domain,
+            wait_for_task=False,
+        )
+    except ReadOnlyLabViolationError:
+        pytest.skip("EA-035 live run-script probe requires allow_ro_cprid=True on ReadOnlyTransportGuard")
+
+    logger.info(
+        f"ea_035_probe vs_domain={vs_domain} parent_domain={parent_domain} "
+        f"status={foreign_res.status_code} error_code={foreign_res.error_code}"
+    )
+    assert not foreign_res.success
+    assert foreign_res.status_code == 404
+    assert foreign_res.error_code == "generic_err_object_not_found"
+
+
+async def test_ea_036_vsw_generic_object_shape(
+    apikey_client: ArodonataClient,
+    mgmt_name: str,
+    all_domains: list[str],
+) -> None:
+    """EA-036: Inspect CPMI ``show-generic-objects`` L2 Virtual Switch vs Bridge Firewall VS payload shape."""
+    from arodonata.core.models.assets import Asset
+
+    vsw_objects: list[tuple[str, dict[str, Any]]] = []
+    for dom in all_domains[:6]:
+        for cls_name in (
+            "com.checkpoint.objects.classes.dummy.CpmiVsClusterNetobj",
+            "com.checkpoint.objects.classes.dummy.CpmiVsNetobj",
+        ):
+            res = await apikey_client.api_call(
+                mgmt_name,
+                "show-generic-objects",
+                {"class-name": cls_name, "limit": 50, "details-level": "full"},
+                domain=dom,
+            )
+            if not res.success:
+                continue
+            for obj in list((res.data or {}).get("objects") or []):
+                if not isinstance(obj, dict):
+                    continue
+                if (
+                    obj.get("isBridge") is True
+                    or str(obj.get("firewall") or "").strip().upper() == "NOT_MINUS_INSTALLED"
+                ):
+                    vsw_objects.append((dom, obj))
+
+    if not vsw_objects:
+        pytest.skip(f"No L2 Virtual Switch / Bridge VS generic objects present in domains {all_domains[:6]}")
+
+    for dom, obj in vsw_objects:
+        classified = Asset.from_cp_dict(mgmt_name, dom, obj)
+        fw_val = str(obj.get("firewall") or "").strip().upper()
+        if fw_val == "INSTALLED":
+            assert classified.asset_role == "virtual_system"
+        elif fw_val == "NOT_MINUS_INSTALLED" and not str(obj.get("ipaddr") or "").strip():
+            assert classified.asset_role == "virtual_switch"

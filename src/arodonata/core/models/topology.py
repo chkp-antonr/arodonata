@@ -392,6 +392,8 @@ class GatewayCliTarget(BaseModel):
 
     mgmt_name: str
     domain_name: str
+    node_domain_name: str = ""
+    node_domain_unresolved: bool = False
     gateway_id: str = ""
     gateway_asset_id: str = ""
     gateway_uid: str
@@ -407,6 +409,8 @@ class GatewayCliTarget(BaseModel):
     ssh_port: int | None = None
 
     def model_post_init(self, __context: Any) -> None:
+        if not self.node_domain_name.strip():
+            self.node_domain_name = self.domain_name
         if not self.gateway_id:
             self.gateway_id = format_composite_id(self.mgmt_name, self.domain_name, self.gateway_uid)
         if not self.gateway_asset_id:

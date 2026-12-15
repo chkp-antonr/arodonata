@@ -17,6 +17,16 @@ def target_node_key(target: GatewayCliTarget) -> str:
     return str(target.node_uid or target.node_ipv4 or target.node_name or target.gateway_uid)
 
 
+def target_execution_domain(target: GatewayCliTarget) -> str:
+    """Return the physical CPRID execution domain (`node_domain_name`) with `domain_name` fallback."""
+    return (target.node_domain_name or "").strip() or target.domain_name
+
+
+def exec_domain_key(target: GatewayCliTarget) -> str:
+    """Return the normalized CPRID execution-domain key for `target`."""
+    return normalize_domain_key(target_execution_domain(target))
+
+
 def is_vs_target(target: GatewayCliTarget) -> bool:
     """Return `True` when `target` addresses a non-zero Virtual System / VSNext VGW."""
     return (target.vsid is not None and int(target.vsid) > 0) or bool(target.vs_name and target.vs_name.strip())
@@ -43,7 +53,7 @@ class VsxNodeCoalescer[T]:
         self._cross_domain_ssh = cross_domain_ssh
         self._ssh_counts: Counter[tuple[str, str]] = Counter((t.mgmt_name, target_node_key(t)) for t in targets)
         self._domain_counts: Counter[tuple[str, str, str]] = Counter(
-            (t.mgmt_name, normalize_domain_key(t.domain_name), target_node_key(t)) for t in targets
+            (t.mgmt_name, exec_domain_key(t), target_node_key(t)) for t in targets
         )
         self._ssh_locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
         self._ssh_flights: dict[tuple[str, str], asyncio.Future[CoalescedFlightPayload[T]]] = {}
@@ -54,9 +64,7 @@ class VsxNodeCoalescer[T]:
         return self._ssh_counts[(target.mgmt_name, target_node_key(target))]
 
     def domain_target_count(self, target: GatewayCliTarget) -> int:
-        return self._domain_counts[
-            (target.mgmt_name, normalize_domain_key(target.domain_name), target_node_key(target))
-        ]
+        return self._domain_counts[(target.mgmt_name, exec_domain_key(target), target_node_key(target))]
 
     def should_coalesce_ssh(self, target: GatewayCliTarget) -> bool:
         return self._cross_domain_ssh and is_vs_target(target) and self.ssh_target_count(target) > 1
@@ -125,8 +133,8 @@ class VsxNodeCoalescer[T]:
         on_leader_error: Callable[[BaseException], T],
         reclaim_on_failed_future: bool = True,
     ) -> T:
-        """Coalesce an SSH-primary VSX flight across domains, isolating CPRID fallback per domain."""
-        dom_key = normalize_domain_key(target.domain_name)
+        """Coalesce an SSH-primary VSX flight across domains, isolating CPRID fallback per execution domain."""
+        dom_key = exec_domain_key(target)
 
         async def _handle(payload: CoalescedFlightPayload[T]) -> T:
             if payload.used_cprid and payload.leader_domain_key != dom_key:
@@ -152,9 +160,9 @@ class VsxNodeCoalescer[T]:
         on_leader_error: Callable[[BaseException], T],
         reclaim_on_failed_future: bool = True,
     ) -> T:
-        """Coalesce a domain-scoped CPRID flight keyed strictly by `(mgmt_name, domain_key, node_key)`."""
+        """Coalesce an execution-domain-scoped CPRID flight keyed by `(mgmt_name, exec_domain_key, node_key)`."""
         return await self._run_flight(
-            (target.mgmt_name, normalize_domain_key(target.domain_name), target_node_key(target)),
+            (target.mgmt_name, exec_domain_key(target), target_node_key(target)),
             self._cprid_locks,
             self._cprid_flights,
             leader_fn=leader_fn,
@@ -167,6 +175,8 @@ class VsxNodeCoalescer[T]:
 __all__ = [
     "CoalescedFlightPayload",
     "VsxNodeCoalescer",
+    "exec_domain_key",
     "is_vs_target",
+    "target_execution_domain",
     "target_node_key",
 ]

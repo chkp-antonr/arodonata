@@ -578,7 +578,12 @@
     "parent-uid": "uid-dc-vsx-chassis-02",
     "vsx-gateway": {
       "uid": "uid-dc-vsx-chassis-02",
-      "name": "dc-vsx-chassis-02"
+      "name": "dc-vsx-chassis-02",
+      "domain": {
+        "uid": "uid-dom-dc_spine",
+        "name": "DC_Spine",
+        "domain-type": "domain"
+      }
     },
     "ipv4-address": "10.183.44.1",
     "policy": {
@@ -615,7 +620,12 @@
     "parent-uid": "uid-reg-vsx-hub-01",
     "vsx-gateway": {
       "uid": "uid-reg-vsx-hub-01",
-      "name": "reg-vsx-hub-01"
+      "name": "reg-vsx-hub-01",
+      "domain": {
+        "uid": "uid-dom-regional",
+        "name": "Regional",
+        "domain-type": "domain"
+      }
     },
     "ipv4-address": "10.183.54.1",
     "policy": {

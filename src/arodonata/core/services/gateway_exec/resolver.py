@@ -10,6 +10,7 @@ from typing import Any
 from arodonata.core.models.assets import Asset, classify_asset_platform, classify_asset_role
 from arodonata.core.models.gateway_exec import RawSshTarget
 from arodonata.core.models.topology import GatewayCliTarget
+from arodonata.core.services.gateway_exec._coalescer import target_execution_domain
 
 NON_SIC_ROLES: frozenset[str] = frozenset(
     {
@@ -286,6 +287,7 @@ def resolve_gateway_cli_targets(
             GatewayCliTarget(
                 mgmt_name=gateway_asset.mgmt_name,
                 domain_name=gateway_asset.domain_name,
+                node_domain_name=gateway_asset.domain_name,
                 gateway_id=gateway_asset.id,
                 gateway_asset_id=gateway_asset.asset_id,
                 gateway_uid=gateway_asset.uid,
@@ -312,11 +314,14 @@ def resolve_gateway_cli_targets(
     vsid_val: int | None = _extract_raw_vsid(gateway_asset) if is_vs else None
     use_vs_context = is_vs
     execution_root = gateway_asset
+    vsx_parent_resolved = True
 
     if is_vs:
         parent, slot_vsid = _find_vsx_parent(gateway_asset, scoped_assets, by_uid, by_id, by_asset_id)
         if parent is not None:
             execution_root = parent
+        else:
+            vsx_parent_resolved = False
         if vsid_val is None and slot_vsid is not None:
             vsid_val = slot_vsid
     else:
@@ -334,6 +339,7 @@ def resolve_gateway_cli_targets(
                 GatewayCliTarget(
                     mgmt_name=gateway_asset.mgmt_name,
                     domain_name=gateway_asset.domain_name,
+                    node_domain_name=gateway_asset.domain_name,
                     gateway_id=gateway_asset.id,
                     gateway_asset_id=gateway_asset.asset_id,
                     gateway_uid=gateway_asset.uid,
@@ -374,12 +380,15 @@ def resolve_gateway_cli_targets(
             member_assets.append(other)
 
     nodes = member_assets if member_assets else [execution_root]
+    node_domain_unresolved = is_vs and not vsx_parent_resolved
     targets: list[GatewayCliTarget] = []
     for node in nodes:
         targets.append(
             GatewayCliTarget(
                 mgmt_name=gateway_asset.mgmt_name,
                 domain_name=gateway_asset.domain_name,
+                node_domain_name=node.domain_name,
+                node_domain_unresolved=node_domain_unresolved,
                 gateway_id=gateway_asset.id,
                 gateway_asset_id=gateway_asset.asset_id,
                 gateway_uid=gateway_asset.uid,
@@ -448,10 +457,12 @@ def resolve_execution_targets(
                 raw_ipv4 = raw.host
         except ValueError:
             raw_ipv4 = None
+        raw_dom = raw.domain_name or "__raw__"
         _append(
             GatewayCliTarget(
                 mgmt_name=raw.mgmt_name or "__raw__",
-                domain_name=raw.domain_name or "__raw__",
+                domain_name=raw_dom,
+                node_domain_name=raw_dom,
                 gateway_uid=raw.host,
                 gateway_name=raw.name or raw.host,
                 gateway_type="raw_ssh",
@@ -467,11 +478,27 @@ def resolve_execution_targets(
     return resolved
 
 
+def extract_cprid_execution_domains(targets: Sequence[GatewayCliTarget]) -> dict[str, list[str]]:
+    """Return sorted unique physical CPRID execution domains per `mgmt_name`, excluding non-SIC and unresolved VS targets."""
+    grouped: dict[str, dict[str, str]] = {}
+    for target in targets:
+        if is_non_sic_target(target) or target.node_domain_unresolved:
+            continue
+        m_name = (target.mgmt_name or "").strip()
+        exec_dom = target_execution_domain(target).strip()
+        if not m_name or not exec_dom or m_name == "__raw__" or exec_dom == "__raw__":
+            continue
+        dom_map = grouped.setdefault(m_name, {})
+        dom_map.setdefault(exec_dom.casefold(), exec_dom)
+    return {m_name: sorted(dom_map.values()) for m_name, dom_map in sorted(grouped.items())}
+
+
 __all__ = [
     "NON_SIC_ROLES",
     "_extract_raw_vsid",
     "_is_unlinked_vgw_candidate",
     "classify_execution_role",
+    "extract_cprid_execution_domains",
     "is_non_sic_target",
     "resolve_execution_targets",
     "resolve_gateway_cli_targets",

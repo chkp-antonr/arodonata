@@ -1110,7 +1110,12 @@
       "parent-uid": "uid-dc-pod-vsx-local-01",
       "vsx-gateway": {
         "uid": "uid-dc-pod-vsx-local-01",
-        "name": "dc-pod-vsx-local-01"
+        "name": "dc-pod-vsx-local-01",
+        "domain": {
+          "uid": "uid-dom-dc_pod",
+          "name": "DC_Pod",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.187.63.1",
       "policy": {
@@ -1147,7 +1152,12 @@
       "parent-uid": "uid-dc-pod-vsx-local-01",
       "vsx-gateway": {
         "uid": "uid-dc-pod-vsx-local-01",
-        "name": "dc-pod-vsx-local-01"
+        "name": "dc-pod-vsx-local-01",
+        "domain": {
+          "uid": "uid-dom-dc_pod",
+          "name": "DC_Pod",
+          "domain-type": "domain"
+        }
       },
       "ipv4-address": "10.187.64.1",
       "policy": {
@@ -1252,10 +1262,12 @@
     {
       "uid": "uid-dc-pod-vsw207",
       "name": "dc-pod-vsw207",
-      "type": "CpmiVsNetobj",
+      "type": "CpmiVsClusterNetobj",
       "vsid": 500,
       "parent-uid": "uid-dc-pod-vsx-local-01",
-      "network-security-blades": {}
+      "isBridge": true,
+      "firewall": "NOT_MINUS_INSTALLED",
+      "ipaddr": ""
     }
   ],
   "from": 1,
