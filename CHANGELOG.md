@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **topology,client,contracts,adr,testing** (`REQ-TOPO-044`, `REQ-TOPO-045`, `REQ-CLIENT-009`, `ADR-015`, `INV-TOPO-007`): Added keyword-only `include_routing_defined_live_routes: bool = False` (fail-closed `ValidationError` on non-`bool`) to `find_affected_gateways()` on `ArodonataClient`, `TopologyService`, and `policy_matcher` for cache-only 4-tuple-scoped `(mgmt_name, domain_name, gateway_uid, interface_name)` hybrid static + routing-defined live route prediction with zero extra MDSM/SSH/CPRID calls, zero false `conflict_missing_in_live_routes` penalties on sibling static interfaces, pure-LPM single-tier comparison (`prefer_live_tier=False`), static-first external fallback, and deterministic live-source tie-breaking (`connected_route` < `gaia_static_route`/`clish_route`/`vs_static_route` < `bgp_route`/`ospf_route`); added plain Python `@property` actionable helpers (`TopologyDiscrepancy.is_actionable`, `TopologyReconciliationReport.actionable_discrepancies`, `active_discrepancies_count`) preserving Pydantic `model_dump()` and JSON schemas; and published accepted `ADR-015` plus `INV-TOPO-007` in `openspec/contracts/TopologyService.yaml`.
+
+### Fixed
+
+- **topology** (`REQ-TOPO-044`, `ADR-015`): Added shared `_is_routing_defined_behind_mode()` and `_is_routing_defined_interface()` helpers in `core/services/topology/_shared.py` (adopted in both `reconciler.py` and `diagnostics.py`) so only non-external routing-defined interfaces (`network defined by routing`, `defined by routes`, `route`/`routes`) emit `resolved_by_routing` (`severity="info"`), while `not defined`, empty `behind_mode`, missing SmartConsole interfaces, and `is_external=True` interfaces emit `missing_in_topology` (`"info"` when suppressed, else `"warning"`).
+
 ## v2.9.3 (2026-12-15)
 
 ### Fix

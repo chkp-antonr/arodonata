@@ -1,7 +1,7 @@
 component: TopologyService
 symbol: arodonata.core.services.topology.service.TopologyService
 intent: Dual-stack IPv4/IPv6 gateway topology extraction, OS/clish route collection, static-vs-live reconciliation, persistent annotations/exclusions, and LPM/policy candidate matching facade.
-adr: [ADR-005, ADR-009, ADR-012, ADR-014]
+adr: [ADR-005, ADR-009, ADR-012, ADR-014, ADR-015]
 boundaries:
   forbidden_imports:
     - arodonata.adapters           # Persistence and CLI execution strictly via CachePort and GatewayCliPort
@@ -34,6 +34,9 @@ invariants:
   - id: INV-TOPO-006
     statement: Topology extraction, refresh, diagnostics, cold-topology fallback, and rulebase index loading execute zero unfiltered whole-domain cache.get_objects() calls (O(referenced closure) chunked <=500 BFS, 0 DB object reads on mode="force", fail-closed ValidationError when force_object_refresh=True with allow_live_detail=False and objects=None), keeping peak tracemalloc allocation < 25 MB on 20,000+ host caches.
     check_kind: unit
+  - id: INV-TOPO-007
+    statement: Routing-defined classification (_is_routing_defined_behind_mode / _is_routing_defined_interface) restricts resolved_by_routing and hybrid find_affected_gateways(..., include_routing_defined_live_routes=True) live-route inclusion strictly to non-external routing-defined interfaces scoped by (mgmt_name, domain_name, gateway_uid, interface_name) with zero extra API/CLI calls, fail-closed bool validation, zero false static missing-live-route penalties, pure-LPM single-tier comparison, static-first external fallback, deterministic live-source tie-breaking, and unchanged Pydantic model_dump() schemas.
+    check_kind: unit
 public_contracts:
   - method: refresh_topology
     forbids: [mutating shared SQL tables during cache mode, leaking WriteSession overlays into shared topology, ignoring collect_routes failed_gateways]
@@ -51,14 +54,14 @@ public_contracts:
     enforces: [INV-TOPO-004, INV-TOPO-005]
     fail_mode: raise
   - method: find_affected_gateways
-    forbids: [cross-AF matches, src_interface == dst_interface flows, external-to-external flows, CIDR-vs-range self-matches, silent bool coercion on filter bounds]
-    guarantees: [strict AF isolation, exact LPM/ECMP and symmetric multi-external resolution, fail-closed ValidationError on bool or out-of-range bounds]
-    enforces: [INV-TOPO-001, INV-TOPO-002, INV-TOPO-005, INV-TOPO-006]
+    forbids: [cross-AF matches, src_interface == dst_interface flows, external-to-external flows, CIDR-vs-range self-matches, silent bool coercion on filter bounds or include_routing_defined_live_routes]
+    guarantees: [strict AF isolation, exact LPM/ECMP and symmetric multi-external resolution, fail-closed ValidationError on bool or out-of-range bounds, cache-only 4-tuple routing-defined live route hybrid prediction without false static penalties]
+    enforces: [INV-TOPO-001, INV-TOPO-002, INV-TOPO-005, INV-TOPO-006, INV-TOPO-007]
     fail_mode: raise
   - method: reconcile_gateway_topology
-    forbids: [flagging static IPv6 entries stale_in_topology when only IPv4 live routes were collected]
-    guarantees: [per-address-family static-vs-live reconciliation with canonical IPv6 annotation matching]
-    enforces: [INV-TOPO-001, INV-TOPO-003, INV-TOPO-006]
+    forbids: [flagging static IPv6 entries stale_in_topology when only IPv4 live routes were collected, classifying not-defined/empty/missing/external interfaces as resolved_by_routing]
+    guarantees: [per-address-family static-vs-live reconciliation with canonical IPv6 annotation matching, strict routing-defined vs missing_in_topology split with non-breaking actionable report properties]
+    enforces: [INV-TOPO-001, INV-TOPO-003, INV-TOPO-006, INV-TOPO-007]
     fail_mode: raise
   - method: export_topology_prefixes
     forbids: [returning stale non-canonical IPv6 annotations or excluded intervals when include_excluded=False]

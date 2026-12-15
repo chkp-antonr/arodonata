@@ -696,6 +696,7 @@ class TopologyService:
         include_policy_inferred: bool = True,
         min_internal_prefix_len: int | None = None,
         min_internal_ipv6_prefix_len: int | None = None,
+        include_routing_defined_live_routes: bool = False,
         cache_mode: CacheMode = "smart",
         cache_ttl: float | None = None,
     ) -> list[AffectedGatewayCandidate]:
@@ -718,6 +719,7 @@ class TopologyService:
             include_policy_inferred=include_policy_inferred,
             min_internal_prefix_len=min_internal_prefix_len,
             min_internal_ipv6_prefix_len=min_internal_ipv6_prefix_len,
+            include_routing_defined_live_routes=include_routing_defined_live_routes,
             cache_mode=cache_mode,
             cache_ttl=cache_ttl,
         )

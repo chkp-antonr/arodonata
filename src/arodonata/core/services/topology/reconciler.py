@@ -30,6 +30,7 @@ from arodonata.core.services.topology._interval_index import ContainingIntervalI
 from arodonata.core.services.topology._shared import (
     RepositoryScriptArgsCallable,
     _CollectRoutesFn,
+    _is_routing_defined_interface,
     _make_discrepancy,
     _matches_gateway_filter,
     _normalize_gateway_filter_tokens,
@@ -284,7 +285,6 @@ def _reconcile_routes_against_static(
             continue
 
         nif = norm_ifs_by_name.get(re_entry.interface_name)
-        mode_lower = (nif.behind_mode if nif else "").lower()
         ann_match = _lookup_topology_annotation(
             re_entry.interface_name, re_entry.cidr_or_range, ann_by_if_cidr, ann_by_if_wildcard
         )
@@ -292,7 +292,7 @@ def _reconcile_routes_against_static(
         if_untrusted = if_trust_static.get(re_entry.interface_name, gw_trust_static) is False
         suppressed = disp in ("confirmed", "standby_dynamic", "ignore") or if_untrusted
 
-        if "routing" in mode_lower or not mode_lower or "not defined" in mode_lower:
+        if _is_routing_defined_interface(nif):
             discrepancies.append(
                 _make_discrepancy(
                     gw_asset,

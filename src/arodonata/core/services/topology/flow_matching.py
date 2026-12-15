@@ -52,6 +52,7 @@ def _match_l3_cross_interface_flows(
     include_standby: bool,
     seen_flow_keys: set[tuple[str, str, str, str, str, str]],
     ann_by_if_wildcard: dict[str, TopologyAnnotation] | None = None,
+    prefer_live_tier: bool = True,
 ) -> list[TrafficFlowMatch]:
     """Match source and destination intervals onto distinct gateway interfaces via LPM."""
     matched_flows: list[TrafficFlowMatch] = []
@@ -69,6 +70,7 @@ def _match_l3_cross_interface_flows(
             if_trust_static=if_trust_static,
             internal_live_entries=internal_live,
             internal_static_entries=internal_static,
+            prefer_live_tier=prefer_live_tier,
         )
         if not src_matches:
             continue
@@ -91,6 +93,7 @@ def _match_l3_cross_interface_flows(
                     if_trust_static=if_trust_static,
                     internal_live_entries=internal_live,
                     internal_static_entries=internal_static,
+                    prefer_live_tier=prefer_live_tier,
                 )
                 dst_match_cache[dst_key] = dst_matches
             if not dst_matches:

@@ -462,7 +462,7 @@ await client.publish_staged_session(mgmt, "Domain4", session_uid=staged_uid)
 
 - **Native SSRF / Peer-IP Pinning (`PeerAddressPolicy`, `PeerAddressBlockedError`)**: Pass `peer_address_policy=PeerAddressPolicy(peer_ip_validator=..., pinned_ips={...}, require_pinned_hostnames=True)` to `TrustPolicy` or `ArodonataClient`. Enforcement runs pre-connect (`_resolve_host`), on pooled reuse, and post-connect (`peername`) while preserving hostname SNI (`server_hostname`), per-SNI `VerifiedConnectionPool` isolation, `3xx` rejection, and fail-closed `PeerAddressBlockedError(ServerIdentityError)` blocking of poisoned dynamic CMA/failover IPs with zero retries.
 - **Top-Level Downstream Re-Exports**: Import `ARODONATA_TABLE_NAMES`, `TaskWaiter`, `extract_task_ids`, `TrustPolicy`, `TrustStore`, `PeerAddressPolicy`, `PeerIpValidator`, and `PeerAddressBlockedError` directly from `arodonata` instead of `arodonata.adapters.*`.
-- **Static Supernet Filtering**: Pass `min_internal_prefix_len=16` to `client.find_affected_gateways(...)` alongside `source_types=STATIC_TOPOLOGY_SOURCES, include_annotations=False, include_policy_inferred=False` to exclude broad internal IPv4 CIDRs and ranges while keeping external `0.0.0.0/0` intact.
+- **Static Supernet Filtering & Hybrid Routing-Defined Prediction**: Pass `min_internal_prefix_len=16` to `client.find_affected_gateways(...)` alongside `source_types=STATIC_TOPOLOGY_SOURCES, include_annotations=False, include_policy_inferred=False` to exclude broad internal IPv4 CIDRs and ranges while keeping external `0.0.0.0/0` intact; add `include_routing_defined_live_routes=True` to selectively include cached live routes strictly on non-external routing-defined interfaces without false static penalties or live-tier shadowing. Use `TopologyReconciliationReport.actionable_discrepancies` and `active_discrepancies_count` to filter non-actionable (`resolved_by_routing` / suppressed `info`) items without altering serialized schemas.
 - **Consumer Testing Kit & Port Conformance (`arodonata.testing`)**: Use `make_replay_client(profile=...)` / `async with replay_client(profile=...) as client:` with `mock.register_command_override(...)` and `mock.seed_domain_object(...)` instead of hand-rolled `ArodonataClientLike` fakes, and validate custom `GatewayTransportPort` / `SshHostKeyVerifier` adapters via `assert_gateway_transport_port_conformance(...)` and `assert_ssh_host_key_verifier_conformance(...)`.
 
 ### 3.6 Unified Gateway Command Execution & Async SSH
@@ -1420,7 +1420,7 @@ During `refresh_assets` / `stream_refresh_assets`, `AssetRefreshService` runs `C
 
 - **Targeted On-Demand Extraction**: Expands interface specific-network groups on demand via targeted `show-object` / `show-group` lookups rather than downloading every host/network object in a domain.
 - **Live Route Collection**: Executes route collection scripts bounded by `route_collect_concurrency` (default `min(4, max(1, concurrent_limit // 2))`) and serialized per VSX physical chassis node, trying `GatewayCliPort` (SSH) first and falling back to Check Point `cprid` `run-script` (via `ScriptRepositoryService` in `"auto"` or `"repository"` mode, or inline bash).
-- **Reconciliation, Confidence & Matching**: Persists dual-stack IPv4/IPv6 intervals (`GatewayTopologyEntry.ip_version`, sortable 128-bit `ip_first_hex`/`ip_last_hex` bounds, nullable 64-bit `ip_first_int`/`ip_last_int`) into `arodonata_gateway_topology`, honors persistent `arodonata_topology_annotations` (`ignore`, `standby_dynamic`, `trust_static_topology`), computes `ConfidenceDelta` scores using `TopologyConfidenceWeights` and policy rule evidence, and exposes `reconcile_gateway_topology()`, `get_topology_diagnostics()`, `find_affected_gateways()`, and `export_topology_prefixes()`.
+- **Reconciliation, Confidence & Matching**: Persists dual-stack IPv4/IPv6 intervals (`GatewayTopologyEntry.ip_version`, sortable 128-bit `ip_first_hex`/`ip_last_hex` bounds, nullable 64-bit `ip_first_int`/`ip_last_int`) into `arodonata_gateway_topology`, honors persistent `arodonata_topology_annotations` (`ignore`, `standby_dynamic`, `trust_static_topology`), computes `ConfidenceDelta` scores using `TopologyConfidenceWeights` and policy rule evidence, and exposes `reconcile_gateway_topology()` (with `actionable_discrepancies` / `active_discrepancies_count` helpers), `get_topology_diagnostics()`, `find_affected_gateways(..., include_routing_defined_live_routes=...)`, and `export_topology_prefixes()`.
 
 ## 7. Rulebase Snapshots & Selective Package Refresh
 
@@ -3391,6 +3391,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- **topology,client,contracts,adr,testing** (`REQ-TOPO-044`, `REQ-TOPO-045`, `REQ-CLIENT-009`, `ADR-015`, `INV-TOPO-007`): Added keyword-only `include_routing_defined_live_routes: bool = False` (fail-closed `ValidationError` on non-`bool`) to `find_affected_gateways()` on `ArodonataClient`, `TopologyService`, and `policy_matcher` for cache-only 4-tuple-scoped `(mgmt_name, domain_name, gateway_uid, interface_name)` hybrid static + routing-defined live route prediction with zero extra MDSM/SSH/CPRID calls, zero false `conflict_missing_in_live_routes` penalties on sibling static interfaces, pure-LPM single-tier comparison (`prefer_live_tier=False`), static-first external fallback, and deterministic live-source tie-breaking (`connected_route` < `gaia_static_route`/`clish_route`/`vs_static_route` < `bgp_route`/`ospf_route`); added plain Python `@property` actionable helpers (`TopologyDiscrepancy.is_actionable`, `TopologyReconciliationReport.actionable_discrepancies`, `active_discrepancies_count`) preserving Pydantic `model_dump()` and JSON schemas; and published accepted `ADR-015` plus `INV-TOPO-007` in `openspec/contracts/TopologyService.yaml`.
+
+### Fixed
+
+- **topology** (`REQ-TOPO-044`, `ADR-015`): Added shared `_is_routing_defined_behind_mode()` and `_is_routing_defined_interface()` helpers in `core/services/topology/_shared.py` (adopted in both `reconciler.py` and `diagnostics.py`) so only non-external routing-defined interfaces (`network defined by routing`, `defined by routes`, `route`/`routes`) emit `resolved_by_routing` (`severity="info"`), while `not defined`, empty `behind_mode`, missing SmartConsole interfaces, and `is_external=True` interfaces emit `missing_in_topology` (`"info"` when suppressed, else `"warning"`).
 
 ## v2.9.3 (2026-12-15)
 

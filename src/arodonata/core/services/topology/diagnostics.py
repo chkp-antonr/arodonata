@@ -31,6 +31,7 @@ from arodonata.core.services.topology._exclusions import (
 )
 from arodonata.core.services.topology._object_loader import _load_targeted_objects_from_cache
 from arodonata.core.services.topology._shared import (
+    _is_routing_defined_behind_mode,
     _matches_gateway_filter,
     _normalize_gateway_filter_tokens,
     _NormalizedInterface,
@@ -331,7 +332,7 @@ def _diagnose_gateway_interface(
                     ),
                 )
             )
-    elif "routing" in mode_lower:
+    elif _is_routing_defined_behind_mode(nif.behind_mode):
         if not non_connected_route_entries:
             diags.append(
                 _make_diagnostic(

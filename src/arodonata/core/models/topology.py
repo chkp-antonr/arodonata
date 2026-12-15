@@ -543,6 +543,15 @@ class TopologyDiscrepancy(BaseModel):
         if not self.gateway_asset_id:
             self.gateway_asset_id = format_composite_id(self.mgmt_name, self.domain_name, self.gateway_name)
 
+    @property
+    def is_actionable(self) -> bool:
+        """Return `True` when this discrepancy represents an unsuppressed, non-informational drift item."""
+        return (
+            self.severity != "info"
+            and not self.suppressed_by_annotation
+            and self.discrepancy_type != "resolved_by_routing"
+        )
+
 
 class TopologyReconciliationReport(BaseModel):
     """Combined static topology diagnostics and static-vs-live route reconciliation report."""
@@ -554,6 +563,16 @@ class TopologyReconciliationReport(BaseModel):
     gateway_count: int = 0
     diagnostics: list[TopologyDiagnostic] = Field(default_factory=list)
     discrepancies: list[TopologyDiscrepancy] = Field(default_factory=list)
+
+    @property
+    def actionable_discrepancies(self) -> list[TopologyDiscrepancy]:
+        """Return only actionable (unsuppressed, non-informational) discrepancies."""
+        return [d for d in self.discrepancies if d.is_actionable]
+
+    @property
+    def active_discrepancies_count(self) -> int:
+        """Return the count of actionable (unsuppressed, non-informational) discrepancies."""
+        return sum(1 for d in self.discrepancies if d.is_actionable)
 
 
 class TopologyAnnotation(BaseModel):
