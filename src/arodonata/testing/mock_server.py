@@ -14,9 +14,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import copy
 import datetime
 import hmac
+import importlib
 import ipaddress
 import json
 import secrets
@@ -25,6 +25,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -46,21 +47,37 @@ except ImportError:
 from arodonata.adapters.checkpoint.tls import compute_der_fingerprint
 from arodonata.core.errors import ValidationError
 from arodonata.core.telemetry import span_attrs, traced
+from arodonata.testing._extensions import MockExtension, parse_extension_spec, validate_extension
+from arodonata.testing._mock_cli_args import build_arg_parser, format_profiles_listing
+from arodonata.testing._testing_control import (
+    handle_testing_cli_override,
+    handle_testing_faults,
+    handle_testing_profile,
+    handle_testing_seed,
+)
+from arodonata.testing._testing_control import is_loopback_host as _is_loopback_host
+from arodonata.testing._testing_control import rewrite_server_ips as _rewrite_server_ips
 from arodonata.testing.dataset_generator import DEFAULT_DATASET_DIR, ensure_enterprise_raw_dataset
+from arodonata.testing.profiles import ServerProfile, TransportProfile
 from arodonata.testing.replay_mock import FileReplayApiMock, ReplayStateSnapshot
 
 logger = arlogi.get_logger(__name__)
 
 
-def _is_loopback_host(host: str) -> bool:
-    """Return `True` when `host` resolves syntactically to a loopback interface address."""
-    clean = host.strip().strip("[]").lower()
-    if clean in ("localhost", "127.0.0.1", "::1"):
-        return True
-    try:
-        return ipaddress.ip_address(clean).is_loopback
-    except ValueError:
-        return False
+def _load_cli_extensions(specs: Sequence[str]) -> tuple[MockExtension, ...]:
+    """Load and validate CLI-only `--extension module.path:factory` specs fail-closed before server start."""
+    loaded: list[MockExtension] = []
+    for raw_spec in specs:
+        module_path, attr_name = parse_extension_spec(raw_spec)
+        module = importlib.import_module(module_path)
+        target = getattr(module, attr_name)
+        candidate = (
+            target()
+            if isinstance(target, type) or (callable(target) and not isinstance(target, MockExtension))
+            else target
+        )
+        loaded.append(validate_extension(candidate, source=f"--extension {raw_spec!r}"))
+    return tuple(loaded)
 
 
 def _generate_self_signed_cert(cert_dir: Path, host: str = "127.0.0.1") -> tuple[Path, Path, str]:
@@ -160,36 +177,6 @@ def _generate_self_signed_cert(cert_dir: Path, host: str = "127.0.0.1") -> tuple
     return cert_path, key_path, fp
 
 
-def _rewrite_server_ips(data: dict[str, Any], target_host: str) -> dict[str, Any]:
-    """Rewrite CMA and MDS `ipv4-address` fields in `show-domains` / `show-global-domain` / `show-mdss` to `target_host`."""
-    rewritten = copy.deepcopy(data)
-
-    def _patch_domain_dict(dom_obj: dict[str, Any]) -> None:
-        servers = dom_obj.get("servers")
-        if isinstance(servers, list):
-            for srv in servers:
-                if isinstance(srv, dict):
-                    if "ipv4-address" in srv:
-                        srv["original-ipv4-address"] = srv["ipv4-address"]
-                        srv["ipv4-address"] = target_host
-                    mds_sub = srv.get("multi-domain-server")
-                    if isinstance(mds_sub, dict) and "ipv4-address" in mds_sub:
-                        mds_sub["original-ipv4-address"] = mds_sub["ipv4-address"]
-                        mds_sub["ipv4-address"] = target_host
-
-    if isinstance(rewritten.get("objects"), list):
-        for item in rewritten["objects"]:
-            if isinstance(item, dict):
-                if "ipv4-address" in item and item.get("type") == "mds":
-                    item["original-ipv4-address"] = item["ipv4-address"]
-                    item["ipv4-address"] = target_host
-                _patch_domain_dict(item)
-    else:
-        _patch_domain_dict(rewritten)
-
-    return rewritten
-
-
 class CheckPointReplayHttpServer:
     """Embeddable `aiohttp.web` HTTPS server exposing Check Point `/web_api/<command>` backed by `FileReplayApiMock`."""
 
@@ -198,6 +185,10 @@ class CheckPointReplayHttpServer:
         *,
         dataset_dir: Path | str = DEFAULT_DATASET_DIR,
         api_mock: FileReplayApiMock | None = None,
+        profile: ServerProfile | str | None = None,
+        transport_profile: TransportProfile | str | None = None,
+        overlay_dirs: Sequence[Path | str] = (),
+        extensions: Sequence[MockExtension] = (),
         host: str = "127.0.0.1",
         port: int = 0,
         advertise_host: str | None = None,
@@ -208,7 +199,13 @@ class CheckPointReplayHttpServer:
         test_control_token: str | None = None,
     ) -> None:
         self._dataset_dir = ensure_enterprise_raw_dataset(dataset_dir)
-        self._api_mock = api_mock or FileReplayApiMock(self._dataset_dir)
+        self._api_mock = api_mock or FileReplayApiMock(
+            self._dataset_dir,
+            profile=profile,
+            transport_profile=transport_profile,
+            overlay_dirs=overlay_dirs,
+            extensions=extensions,
+        )
         self._host = host
         self._requested_port = port
         self._bound_port: int = port
@@ -236,6 +233,10 @@ class CheckPointReplayHttpServer:
             self._app.router.add_post("/__testing__/snapshot", self._handle_testing_snapshot)
             self._app.router.add_post("/__testing__/restore", self._handle_testing_restore)
             self._app.router.add_get("/__testing__/call-log", self._handle_testing_call_log)
+            self._app.router.add_post("/__testing__/profile", self._handle_testing_profile)
+            self._app.router.add_post("/__testing__/cli-override", self._handle_testing_cli_override)
+            self._app.router.add_post("/__testing__/faults", self._handle_testing_faults)
+            self._app.router.add_post("/__testing__/seed", self._handle_testing_seed)
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
 
@@ -363,6 +364,34 @@ class CheckPointReplayHttpServer:
         if auth_err is not None:
             return auth_err
         return web.json_response({"calls": self._api_mock.call_log})
+
+    async def _handle_testing_profile(self, request: web.Request) -> web.Response:
+        auth_err = self._authorize_testing_request(request)
+        if auth_err is not None:
+            return auth_err
+        status, body = handle_testing_profile(self._api_mock, await self._read_json_dict(request))
+        return web.json_response(body, status=status)
+
+    async def _handle_testing_cli_override(self, request: web.Request) -> web.Response:
+        auth_err = self._authorize_testing_request(request)
+        if auth_err is not None:
+            return auth_err
+        status, body = handle_testing_cli_override(self._api_mock, await self._read_json_dict(request))
+        return web.json_response(body, status=status)
+
+    async def _handle_testing_faults(self, request: web.Request) -> web.Response:
+        auth_err = self._authorize_testing_request(request)
+        if auth_err is not None:
+            return auth_err
+        status, body = handle_testing_faults(self._api_mock, await self._read_json_dict(request))
+        return web.json_response(body, status=status)
+
+    async def _handle_testing_seed(self, request: web.Request) -> web.Response:
+        auth_err = self._authorize_testing_request(request)
+        if auth_err is not None:
+            return auth_err
+        status, body = handle_testing_seed(self._api_mock, await self._read_json_dict(request))
+        return web.json_response(body, status=status)
 
     @traced
     async def _handle_web_api(self, request: web.Request) -> web.Response:
@@ -522,66 +551,13 @@ class CheckPointReplayHttpServer:
         await self.stop()
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
-    """Build the CLI argument parser for `python -m arodonata.testing.mock_server`."""
-    parser = argparse.ArgumentParser(
-        prog="python -m arodonata.testing.mock_server",
-        description=(
-            "Run the standalone Check Point Management HTTPS replay mock server "
-            "serving the 10-domain enterprise raw dataset for MMP, FPCR, or integration testing."
-        ),
-    )
-    parser.add_argument(
-        "--host",
-        default="127.0.0.1",
-        help="Bind address for the HTTPS server (default: 127.0.0.1; use 0.0.0.0 for all interfaces).",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=8443,
-        help="TCP port for the HTTPS server (default: 8443; use 443 with root privileges or port forwarding).",
-    )
-    parser.add_argument(
-        "--dataset-dir",
-        type=Path,
-        default=DEFAULT_DATASET_DIR,
-        help="Path to the enterprise raw dataset directory (auto-generated if missing).",
-    )
-    parser.add_argument(
-        "--advertise-host",
-        default=None,
-        help="Optional IP/hostname written into show-domains server entries (defaults to request host).",
-    )
-    parser.add_argument(
-        "--cert",
-        type=Path,
-        default=None,
-        help="Optional path to a PEM TLS certificate file (auto-generated if omitted).",
-    )
-    parser.add_argument(
-        "--key",
-        type=Path,
-        default=None,
-        help="Optional path to a PEM TLS private key file (auto-generated if omitted).",
-    )
-    parser.add_argument(
-        "--enable-test-control",
-        action="store_true",
-        default=False,
-        help="Expose /__testing__/* state reset/snapshot/call-log endpoints for external integration tests.",
-    )
-    parser.add_argument(
-        "--test-control-token",
-        default=None,
-        help="Optional shared secret token for X-Arodonata-Test-Token authentication on /__testing__/* endpoints.",
-    )
-    return parser
-
-
-async def _run_cli_server(args: argparse.Namespace) -> None:
+async def _run_cli_server(args: argparse.Namespace, extensions: tuple[MockExtension, ...]) -> None:
     server = CheckPointReplayHttpServer(
         dataset_dir=args.dataset_dir,
+        profile=args.profile,
+        transport_profile=args.transport,
+        overlay_dirs=args.overlay_dirs,
+        extensions=extensions,
         host=args.host,
         port=args.port,
         advertise_host=args.advertise_host,
@@ -617,11 +593,15 @@ async def _run_cli_server(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for `python -m arodonata.testing.mock_server`."""
+    """CLI entrypoint for `arodonata-mock` / `python -m arodonata.testing.mock_server`."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.list_profiles:
+        print(format_profiles_listing())
+        return 0
+    extensions = _load_cli_extensions(args.extensions)
     with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(_run_cli_server(args))
+        asyncio.run(_run_cli_server(args, extensions))
     return 0
 
 

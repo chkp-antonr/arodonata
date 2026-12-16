@@ -80,6 +80,47 @@ def test_testing_modules_within_loc_budget() -> None:
     assert not oversized, f"Oversized testing modules (> {MAX_MODULE_LOC} LOC): {oversized}"
 
 
+@pytest.mark.spec("SCN-ITEST-052-3")
+def test_protocol_pure_testing_modules_extraction_boundary() -> None:
+    """Protocol-pure modules under src/arodonata/testing must not import SDK client/config/service/storage."""
+    allowed_importers = frozenset({"kit.py", "conformance.py"})
+    forbidden_prefixes = (
+        "arodonata.client",
+        "arodonata.core.config",
+        "arodonata.core.services",
+        "arodonata.adapters.storage",
+    )
+    package_parts = ("arodonata", "testing")
+    violations: list[str] = []
+
+    for path in _iter_testing_modules():
+        if path.name in allowed_importers:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            targets: list[str] = []
+            if isinstance(node, ast.Import):
+                targets.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    up = node.level - 1
+                    base_parts = package_parts[: len(package_parts) - up] if up <= len(package_parts) else ()
+                    base = ".".join(base_parts)
+                    mod = f"{base}.{node.module}" if base and node.module else (node.module or base)
+                else:
+                    mod = node.module or ""
+                if mod:
+                    targets.append(mod)
+                for alias in node.names:
+                    if alias.name != "*":
+                        targets.append(f"{mod}.{alias.name}" if mod else alias.name)
+            for target in targets:
+                if any(target == prefix or target.startswith(f"{prefix}.") for prefix in forbidden_prefixes):
+                    violations.append(f"{path.name}:{getattr(node, 'lineno', 0)} imports {target}")
+
+    assert not violations, f"Option 3 extraction boundary violations: {violations}"
+
+
 def test_testing_submodules_cold_import_cleanly() -> None:
     """Every submodule under arodonata.testing cold-imports cleanly in both orders."""
     module_names = [f"arodonata.testing.{path.stem}" for path in _iter_testing_modules() if path.stem != "__init__"]

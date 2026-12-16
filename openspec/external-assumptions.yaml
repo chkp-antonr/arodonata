@@ -459,3 +459,11 @@
     note: "Observed live on rocky_fpcr CPMI show-generic-objects vsw207 payload; guarded offline by enterprise_raw_dataset vsw207 fixture (SCN-ITEST-051-2), classification matrix/property tests (SCN-CACHE-029-4), and B1 probe tests/integration/b1/test_external_assumptions_probe.py::test_ea_036_vsw_generic_object_shape (skipped on non-VSX labs)."
   quirks_doc: "1. Asset, ClusterXL, VSX & Platform Boundaries"
   refs: [REQ-CACHE-029, REQ-ITEST-051]
+
+- id: EA-037
+  statement: Check Point Management API run-script targeting a gateway with unreachable SIC/CPRID returns a completed task with outer tasks[].status='failed', task-details[].statusCode='failed', descriptive statusDescription, and Base64-encoded responseError.
+  status: unverified
+  evidence:
+    none: true
+    note: "Offline replay fault-injection model for FileReplayApiMock fail_cprid_nodes (REQ-ITEST-056); pending a dedicated live lab SIC-unreachable run-script probe."
+  refs: [REQ-ITEST-056]

@@ -10,7 +10,9 @@ from typing import TYPE_CHECKING, Any
 
 from arodonata.core.models.common import ApiCallResult
 
+from ._cli_hooks import CliCallContext, CliHookResult, invoke_cli_hooks, match_runtime_cli_override
 from ._emulator_models import SidBinding, WorkSession, cp_error, summarize_payload
+from ._faults import build_cprid_failed_task
 from ._replay_cli import VS_NAME_SCRIPT_RE, VSID_SCRIPT_RE
 from ._replay_repo_scripts import extract_repo_script_body
 
@@ -165,10 +167,48 @@ def handle_run_script(
         prepend_resolved = False
         script_error: str | None = None
         custom_stdout: str | None = None
+        hook_result: CliHookResult | None = None
+
+        task_id = mock._next_task_id()
+        default_task_name = (
+            str(repo_script.get("name"))
+            if repo_script is not None
+            else str(payload.get("script-name") or f"arodonata-route-collect-{node_name}")
+        )
+
+        fault_state = mock.__dict__.get("_fault_state")
+        cprid_fault_msg = fault_state.consume_cprid_fault(node_name, target_ref) if fault_state is not None else None
+        if cprid_fault_msg is not None:
+            if first_script_error is None:
+                first_script_error = cprid_fault_msg
+            task_obj = build_cprid_failed_task(
+                task_id=task_id,
+                task_name=default_task_name,
+                target_ref=target_ref,
+                node_name=node_name,
+                error_message=cprid_fault_msg,
+            )
+            mock._tasks[task_id] = task_obj
+            built_tasks.append(task_obj)
+            async_task_refs.append(
+                {
+                    "target": target_ref,
+                    "task-id": task_id,
+                    "task-name": task_obj.get("task-name", "run-script"),
+                }
+            )
+            continue
 
         if script_type == "one time":
             if "===ARODONATA_EXEC_BUNDLE_START===" in inline_script:
-                custom_stdout = mock._cli_mock.render_exec_bundle_stdout(node_name, inline_script)
+                custom_stdout = mock._cli_mock.render_exec_bundle_stdout(
+                    node_name,
+                    inline_script,
+                    transport="cprid",
+                    domain=dom_name,
+                    script_type="one time",
+                    script_name=default_task_name,
+                )
             else:
                 m_vsid = VSID_SCRIPT_RE.search(inline_script)
                 m_vs_name = VS_NAME_SCRIPT_RE.search(inline_script)
@@ -191,12 +231,33 @@ def handle_run_script(
                         else:
                             vsid = resolved
                             prepend_resolved = True
+                if script_error is None:
+                    cprid_ctx = CliCallContext(
+                        node_name=node_name,
+                        command=inline_script,
+                        transport="cprid",
+                        vsid=vsid,
+                        script_type="one time",
+                        script_name=default_task_name,
+                        domain=dom_name,
+                    )
+                    hook_result = match_runtime_cli_override(
+                        mock._cli_mock._command_overrides, cprid_ctx
+                    ) or invoke_cli_hooks(mock._cli_mock._command_handlers, cprid_ctx)
         else:
             assert repo_script is not None
             repo_body = str(repo_script.get("script-body") or "")
             raw_args = str(payload.get("args") or "").strip()
             if "===ARODONATA_EXEC_BUNDLE_START===" in repo_body:
-                custom_stdout = mock._cli_mock.render_exec_bundle_stdout(node_name, repo_body)
+                custom_stdout = mock._cli_mock.render_exec_bundle_stdout(
+                    node_name,
+                    repo_body,
+                    transport="cprid",
+                    domain=dom_name,
+                    script_type="repository",
+                    script_name=default_task_name,
+                    args=raw_args,
+                )
             elif "===ARODONATA_IP_ROUTE_START===" in repo_body or "===ARODONATA_VSX_BUNDLE_START===" in repo_body:
                 if raw_args:
                     tokens = raw_args.split()
@@ -234,20 +295,91 @@ def handle_run_script(
                         custom_stdout = "".join(bundle_parts)
                     else:
                         vsid = 0
+                if script_error is None and custom_stdout is None:
+                    cprid_ctx = CliCallContext(
+                        node_name=node_name,
+                        command=repo_body,
+                        transport="cprid",
+                        vsid=vsid,
+                        script_type="repository",
+                        script_name=default_task_name,
+                        args=raw_args,
+                        domain=dom_name,
+                    )
+                    hook_result = match_runtime_cli_override(
+                        mock._cli_mock._command_overrides, cprid_ctx
+                    ) or invoke_cli_hooks(mock._cli_mock._command_handlers, cprid_ctx)
             else:
-                if (node_name, 0) in mock._cli_mock._cli_overrides:
-                    custom_stdout = mock._cli_mock.get_raw_cli_stdout(node_name, 0) or ""
-                else:
-                    custom_stdout = f"target={node_name} script={repo_script.get('name')} args={raw_args}\n"
+                cprid_ctx = CliCallContext(
+                    node_name=node_name,
+                    command=repo_body,
+                    transport="cprid",
+                    vsid=0,
+                    script_type="repository",
+                    script_name=default_task_name,
+                    args=raw_args,
+                    domain=dom_name,
+                )
+                hook_result = match_runtime_cli_override(
+                    mock._cli_mock._command_overrides, cprid_ctx
+                ) or invoke_cli_hooks(mock._cli_mock._command_handlers, cprid_ctx)
+                if hook_result is None:
+                    if (node_name, 0) in mock._cli_mock._cli_overrides:
+                        custom_stdout = mock._cli_mock.get_raw_cli_stdout(node_name, 0) or ""
+                    else:
+                        custom_stdout = f"target={node_name} script={repo_script.get('name')} args={raw_args}\n"
 
-        task_id = mock._next_task_id()
-        default_task_name = (
-            str(repo_script.get("name"))
-            if repo_script is not None
-            else str(payload.get("script-name") or f"arodonata-route-collect-{node_name}")
-        )
-
-        if script_error is not None:
+        if hook_result is not None:
+            if hook_result.exit_code != 0:
+                err_text = (hook_result.stderr or hook_result.stdout or f"exit_code={hook_result.exit_code}").strip()
+                if first_script_error is None:
+                    first_script_error = err_text
+                b64_out = base64.b64encode(hook_result.stdout.encode("utf-8")).decode("ascii")
+                b64_err = base64.b64encode((err_text + "\n").encode("utf-8")).decode("ascii")
+                task_obj = {
+                    "uid": task_id,
+                    "task-id": task_id,
+                    "task-name": default_task_name,
+                    "status": "failed",
+                    "progress-percentage": 100,
+                    "suppressed": False,
+                    "task-details": [
+                        {
+                            "uid": f"td-{task_id}",
+                            "gatewayId": target_ref,
+                            "gatewayName": node_name,
+                            "statusCode": "failed",
+                            "statusDescription": err_text,
+                            "responseMessage": b64_out,
+                            "responseError": b64_err,
+                        }
+                    ],
+                }
+            else:
+                out_str = hook_result.stdout
+                if prepend_resolved and out_str and f"===ARODONATA_VSID_RESOLVED={vsid}===" not in out_str:
+                    out_str = f"===ARODONATA_VSID_RESOLVED={vsid}===\n{out_str}"
+                b64_msg = base64.b64encode(out_str.encode("utf-8")).decode("ascii")
+                task_obj = {
+                    "uid": task_id,
+                    "task-id": task_id,
+                    "task-name": default_task_name,
+                    "status": "succeeded",
+                    "progress-percentage": 100,
+                    "suppressed": False,
+                    "task-details": [
+                        {
+                            "uid": f"td-{task_id}",
+                            "gatewayId": target_ref,
+                            "gatewayName": node_name,
+                            "statusCode": "succeeded",
+                            "statusDescription": "Succeeded",
+                            "responseMessage": b64_msg,
+                            "responseError": "",
+                        }
+                    ],
+                }
+        elif script_error is not None:
             if first_script_error is None:
                 first_script_error = script_error
             b64_err = base64.b64encode((script_error + "\n").encode("utf-8")).decode("ascii")

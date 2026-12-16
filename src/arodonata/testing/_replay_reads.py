@@ -272,7 +272,7 @@ def handle_domain_read_command(
 
     if clean_cmd in dom_files and isinstance(dom_files[clean_cmd], dict):
         file_payload = dom_files[clean_cmd]
-        col_key = "objects"
+        col_key: str | None = None
         for candidate_key in (
             "objects",
             "packages",
@@ -285,8 +285,20 @@ def handle_domain_read_command(
             if isinstance(file_payload.get(candidate_key), list):
                 col_key = candidate_key
                 break
-        items = file_payload.get(col_key, [])
-        return cp_ok(mock._paginate_list(items, req, collection_key=col_key))
+        if col_key is not None:
+            items = file_payload.get(col_key, [])
+            return cp_ok(mock._paginate_list(items, req, collection_key=col_key))
+        lookup_ref = str(req.get("uid") or req.get("name") or "")
+        if lookup_ref:
+            if lookup_ref in file_payload and isinstance(file_payload[lookup_ref], dict):
+                details_lvl = str(req.get("details-level") or "full")
+                return cp_ok(project_replay_details_level(file_payload[lookup_ref], details_lvl))
+            return cp_error(
+                "generic_err_object_not_found",
+                f"Requested object [{lookup_ref}] not found in {dom_name}",
+                status_code=404,
+            )
+        return cp_ok(copy.deepcopy(file_payload))
 
     if clean_cmd == "show-https-layers":
         return cp_ok({"https-layers": [], "from": 0, "to": 0, "total": 0})

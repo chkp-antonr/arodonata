@@ -140,3 +140,37 @@ async with replay_client(
 - Use `make_replay_client(...)` for synchronous DI factories (`CPExecutionManager`) or `async with make_replay_client(...) as client:`.
 - Use `mock.register_command_override(command, handler)`, `mock.clear_command_overrides()`, and `mock.seed_domain_object(domain, collection_command, obj)` instead of mutating `_domain_data` or subclassing `FileReplayApiMock` (overrides run strictly after `ApiContractChecker` and isolate cleanly across `snapshot_state()`, `restore_state()`, and `reset()`).
 - Validate third-party hexagonal port adapters with `assert_gateway_transport_port_conformance(...)` and `assert_ssh_host_key_verifier_conformance(...)` from `arodonata.testing`.
+
+## Standalone `arodonata-mock` CLI, Profiles, Overlays & Runtime Control (Wave M1)
+
+Install the standalone `[mock]` extra (`pip install 'arodonata[mock]'` or `uvx --from 'arodonata[mock]' arodonata-mock`) or build `Dockerfile.mock` to run the HTTPS replay server without writing Python code:
+
+```bash
+# List available server and transport profiles
+arodonata-mock --list-profiles
+
+# Start with a composite profile, dataset overlays, and a CLI-only MockExtension
+arodonata-mock \
+  --host 127.0.0.1 \
+  --port 8443 \
+  --profile mdsm_cprid_only \
+  --overlay-dir ./fixtures/overlay-base \
+  --overlay-dir ./fixtures/overlay-rma \
+  --extension my_pkg.mock_ext:build_extension \
+  --enable-test-control \
+  --test-control-token "$MOCK_TEST_TOKEN"
+```
+
+### Transport Profiles & Named Registry
+
+`arodonata.testing` decouples SSH/CPRID transport and script-RBAC presets (`TransportProfile`: `hybrid`, `cprid_only`, `cprid_repo_only`, `ssh_only`) from Check Point API quirks (`ServerProfile` / `ALL_PROFILES`). Composite presets (`mdsm_hybrid`, `mdsm_cprid_only`, `mdsm_cprid_repo_only`) and all 5 base profiles resolve via `get_profile(name)` / `list_profiles()` and `get_transport_profile(name)` / `list_transport_profiles()`.
+
+### Declarative Dataset Overlays (`overlay_dirs`)
+
+Pass `overlay_dirs=[...]` (or repeatable `--overlay-dir`) to layer JSON fixtures and `cli/` outputs in memory without mutating `dataset_dir` on disk. Overlays support new domains, new schema-valid `show-*.json` files, collection upsert + `{"__delete__": true}` tombstones (recomputing `from`/`to`/`total`), detail/rulebase deep merges + `{"__replace__": true}`, layered `cli/` resolution (including M2 command-keyed `<node>__sgm_<sgm>__vs_<vsid>__cmd_<key>.txt` fixtures), and optional `logs/` path recording (`mock.logs_dirs`).
+
+### Composable Hooks, `MockExtension`, and `/__testing__/*` Control Endpoints
+
+- **API middleware hooks**: `mock.register_api_hook(handler, commands=...)` composes in LIFO order via `ctx.call_default()`, strictly after `ApiContractChecker` (when `enforce_api_contract=True`) and runtime fault rules.
+- **Unified SSH/CPRID CLI hooks**: `cli_mock.register_cli_command_handler(...)` and `cli_mock.set_command_override(...)` share deterministic precedence across SSH and CPRID (`cli-override` > CLI hooks > legacy overrides > M2 disk fixtures > legacy disk/`tasks/` fixtures).
+- **Authenticated runtime control (`enable_test_control=True`)**: `POST /__testing__/profile`, `POST /__testing__/cli-override`, `POST /__testing__/faults`, and `POST /__testing__/seed` mutate runtime state in memory with full `snapshot_state()` / `restore_state()` / `reset()` isolation.

@@ -2570,6 +2570,40 @@ async with replay_client(
 - Use `mock.register_command_override(command, handler)`, `mock.clear_command_overrides()`, and `mock.seed_domain_object(domain, collection_command, obj)` instead of mutating `_domain_data` or subclassing `FileReplayApiMock` (overrides run strictly after `ApiContractChecker` and isolate cleanly across `snapshot_state()`, `restore_state()`, and `reset()`).
 - Validate third-party hexagonal port adapters with `assert_gateway_transport_port_conformance(...)` and `assert_ssh_host_key_verifier_conformance(...)` from `arodonata.testing`.
 
+## Standalone `arodonata-mock` CLI, Profiles, Overlays & Runtime Control (Wave M1)
+
+Install the standalone `[mock]` extra (`pip install 'arodonata[mock]'` or `uvx --from 'arodonata[mock]' arodonata-mock`) or build `Dockerfile.mock` to run the HTTPS replay server without writing Python code:
+
+```bash
+# List available server and transport profiles
+arodonata-mock --list-profiles
+
+# Start with a composite profile, dataset overlays, and a CLI-only MockExtension
+arodonata-mock \
+  --host 127.0.0.1 \
+  --port 8443 \
+  --profile mdsm_cprid_only \
+  --overlay-dir ./fixtures/overlay-base \
+  --overlay-dir ./fixtures/overlay-rma \
+  --extension my_pkg.mock_ext:build_extension \
+  --enable-test-control \
+  --test-control-token "$MOCK_TEST_TOKEN"
+```
+
+### Transport Profiles & Named Registry
+
+`arodonata.testing` decouples SSH/CPRID transport and script-RBAC presets (`TransportProfile`: `hybrid`, `cprid_only`, `cprid_repo_only`, `ssh_only`) from Check Point API quirks (`ServerProfile` / `ALL_PROFILES`). Composite presets (`mdsm_hybrid`, `mdsm_cprid_only`, `mdsm_cprid_repo_only`) and all 5 base profiles resolve via `get_profile(name)` / `list_profiles()` and `get_transport_profile(name)` / `list_transport_profiles()`.
+
+### Declarative Dataset Overlays (`overlay_dirs`)
+
+Pass `overlay_dirs=[...]` (or repeatable `--overlay-dir`) to layer JSON fixtures and `cli/` outputs in memory without mutating `dataset_dir` on disk. Overlays support new domains, new schema-valid `show-*.json` files, collection upsert + `{"__delete__": true}` tombstones (recomputing `from`/`to`/`total`), detail/rulebase deep merges + `{"__replace__": true}`, layered `cli/` resolution (including M2 command-keyed `<node>__sgm_<sgm>__vs_<vsid>__cmd_<key>.txt` fixtures), and optional `logs/` path recording (`mock.logs_dirs`).
+
+### Composable Hooks, `MockExtension`, and `/__testing__/*` Control Endpoints
+
+- **API middleware hooks**: `mock.register_api_hook(handler, commands=...)` composes in LIFO order via `ctx.call_default()`, strictly after `ApiContractChecker` (when `enforce_api_contract=True`) and runtime fault rules.
+- **Unified SSH/CPRID CLI hooks**: `cli_mock.register_cli_command_handler(...)` and `cli_mock.set_command_override(...)` share deterministic precedence across SSH and CPRID (`cli-override` > CLI hooks > legacy overrides > M2 disk fixtures > legacy disk/`tasks/` fixtures).
+- **Authenticated runtime control (`enable_test_control=True`)**: `POST /__testing__/profile`, `POST /__testing__/cli-override`, `POST /__testing__/faults`, and `POST /__testing__/seed` mutate runtime state in memory with full `snapshot_state()` / `restore_state()` / `reset()` isolation.
+
 
 ---
 
@@ -2799,6 +2833,17 @@ Across 315 policy-enforcing gateways, full reconciliation surfaces **13 static d
 | `DC_Pod` | `dc-vs-tier1-web` | `eth2.11` | `missing_in_topology` | Connected `10.216.11.0/24` missing when `eth2.11` uses `specific` network |
 | `DB_Seg` | `db-seg-internal-fw-01` | `eth1` | `missing_in_topology` | Connected `10.210.1.0/24` missing when `eth1` uses `specific` group |
 | `Branch` | `br-spb-gw-01`, `br-reg-gw-002..140` | `eth2` | `resolved_by_routing` | `10.12.1.0/24`..`10.12.140.0/24` OSPF VoIP subnets resolved via CLI routes |
+
+---
+
+## Scenario 6 – Runtime Profile Switching, Fault Injection & Mid-Chain RMA Mutations
+
+Use `enable_test_control=True` (or Python APIs on `FileReplayApiMock`) to exercise mid-scenario mutations – such as hardware RMA replacement, one-shot `429`/`503` API throttling, or temporary SIC/CPRID failures – and snap back cleanly with `snapshot_state()` / `restore_state()` / `reset()`:
+
+1. Switch profiles or transport modes at runtime via `mock.set_profile("mdsm_cprid_repo_only", reset_sessions=True)` or `POST /__testing__/profile`.
+2. Inject persistent or one-shot API/SSH/CPRID faults via `mock.configure_faults(...)` or `POST /__testing__/faults` (`api_faults` with `times`, `fail_cprid_nodes` with `count`, `fail_all_ssh`).
+3. Patch gateway attributes (`hardware`, `version`, `interfaces`) or upsert domain objects via `mock.patch_gateway_attributes(...)` / `POST /__testing__/seed`, and override per-command CLI/CPRID output via `POST /__testing__/cli-override`.
+4. Restore exact mid-scenario state (including remaining one-shot fault counts) with `restore_state(snapshot)`, or revert to the clean overlaid + `MockExtension` baseline with `reset()`.
 
 
 ---

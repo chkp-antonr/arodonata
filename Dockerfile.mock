@@ -1,0 +1,38 @@
+# syntax=docker/dockerfile:1
+
+FROM python:3.13-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    XDG_CACHE_HOME=/opt/arodonata/cache
+
+WORKDIR /build
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+COPY plugins/arodonata-aibuilder/skills/arodonata-aibuilder ./plugins/arodonata-aibuilder/skills/arodonata-aibuilder
+
+RUN pip install --no-cache-dir --prefix=/install '.[mock]' \
+    && mkdir -p /opt/arodonata/cache \
+    && PYTHONPATH=/install/lib/python3.13/site-packages python -c \
+        "from arodonata.testing.dataset_generator import ensure_enterprise_raw_dataset; ensure_enterprise_raw_dataset()"
+
+FROM python:3.13-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    XDG_CACHE_HOME=/opt/arodonata/cache
+
+RUN groupadd --gid 10001 arodonata \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin arodonata
+
+COPY --from=builder /install /usr/local
+COPY --from=builder --chown=arodonata:arodonata /opt/arodonata/cache /opt/arodonata/cache
+
+USER arodonata
+WORKDIR /home/arodonata
+
+EXPOSE 8443
+
+ENTRYPOINT ["arodonata-mock"]
+CMD ["--host", "0.0.0.0", "--port", "8443"]

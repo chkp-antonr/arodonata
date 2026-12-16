@@ -5,12 +5,32 @@ from __future__ import annotations
 import base64
 import re
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
 from arodonata.core.ports import GatewayCliPort
 
+from ._cli_hooks import (
+    CliCallContext,
+    CliCommandHandler,
+    CliCommandOverride,
+    CliHookResult,
+    CliOverrideKey,
+    CliPredicate,
+    RegisteredCliHook,
+    invoke_cli_hooks,
+    match_runtime_cli_override,
+    resolve_cli_command_output,
+)
+from ._overlays import (
+    cli_search_dirs,
+    resolve_legacy_cli_fixture,
+    resolve_m2_cli_fixture,
+    resolve_vsx_stat_fixture,
+    validate_overlay_dirs,
+)
 from .dataset_generator import DEFAULT_DATASET_DIR, ensure_enterprise_raw_dataset
 
 VSID_SCRIPT_RE = re.compile(r"(?:^|\n)vsid=(\d+)\b")
@@ -27,20 +47,91 @@ class FileReplayCliMock(GatewayCliPort):
         dataset_dir: Path | str = DEFAULT_DATASET_DIR,
         *,
         fail_ssh_nodes: set[str] | None = None,
+        fail_all_ssh: bool = False,
+        overlay_dirs: Sequence[Path | str] = (),
     ) -> None:
         self._dataset_dir = ensure_enterprise_raw_dataset(dataset_dir)
+        self._overlay_dirs: tuple[Path, ...] = validate_overlay_dirs(overlay_dirs)
         self._cli_dir = self._dataset_dir / "cli"
+        self._cli_dirs: tuple[Path, ...] = cli_search_dirs(self._dataset_dir, self._overlay_dirs)
         # Default branch gateways that fail SSH so cprid `run-script` fallback is exercised
         self.fail_ssh_nodes: set[str] = (
             set(fail_ssh_nodes) if fail_ssh_nodes is not None else {"br-reg-gw-138", "br-reg-gw-139", "br-reg-gw-140"}
         )
         self._initial_fail_ssh_nodes: frozenset[str] = frozenset(self.fail_ssh_nodes)
+        self.fail_all_ssh: bool = bool(fail_all_ssh)
+        self._initial_fail_all_ssh: bool = self.fail_all_ssh
         self._cli_overrides: dict[tuple[str, int], str] = {}
         self._bundle_overrides: dict[str, str] = {}
         self._sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = {}
+        self._command_overrides: dict[CliOverrideKey, CliCommandOverride] = {}
+        self._command_handlers: list[RegisteredCliHook] = []
         self.cli_call_counts: Counter[tuple[str, int]] = Counter()
         self.node_call_counts: Counter[str] = Counter()
         self.cli_call_log: list[dict[str, Any]] = []
+
+    def set_command_override(
+        self,
+        node_name: str,
+        stdout: str,
+        *,
+        stderr: str = "",
+        exit_code: int = 0,
+        vsid: int | None = None,
+        sgm_id: str | None = None,
+        command_key: str | None = None,
+    ) -> None:
+        """Set a runtime CLI/CPRID override keyed by `(node_name, vsid, sgm_id, command_key)`."""
+        key: CliOverrideKey = (node_name, int(vsid) if vsid is not None else None, sgm_id, command_key)
+        self._command_overrides[key] = CliCommandOverride(
+            node_name=node_name,
+            stdout=stdout,
+            stderr=stderr,
+            exit_code=int(exit_code),
+            vsid=int(vsid) if vsid is not None else None,
+            sgm_id=sgm_id,
+            command_key=command_key,
+        )
+
+    def clear_command_overrides(
+        self,
+        *,
+        node_name: str | None = None,
+        vsid: int | None = None,
+        sgm_id: str | None = None,
+        command_key: str | None = None,
+        clear_all: bool = False,
+    ) -> None:
+        """Clear a specific runtime CLI/CPRID override or all runtime overrides."""
+        if clear_all or node_name is None:
+            self._command_overrides.clear()
+            return
+        key: CliOverrideKey = (node_name, int(vsid) if vsid is not None else None, sgm_id, command_key)
+        self._command_overrides.pop(key, None)
+
+    def register_cli_command_handler(
+        self,
+        handler: CliCommandHandler,
+        *,
+        command_key: str | None = None,
+        node_name: str | None = None,
+        predicate: CliPredicate | None = None,
+    ) -> None:
+        """Register a unified SSH/CPRID CLI command hook evaluated in LIFO order."""
+        if not callable(handler):
+            raise TypeError("CLI command handler must be callable.")
+        self._command_handlers.append(
+            RegisteredCliHook(
+                handler=handler,
+                command_key=command_key,
+                node_name=node_name,
+                predicate=predicate,
+            )
+        )
+
+    def clear_cli_command_handlers(self) -> None:
+        """Remove all registered unified CLI command hooks."""
+        self._command_handlers.clear()
 
     def reset_counters(self) -> None:
         """Clear all CLI execution counters and logs."""
@@ -72,8 +163,53 @@ class FileReplayCliMock(GatewayCliPort):
         entries = by_sgm.setdefault(sgm_id, [])
         entries.append((int(vsid), vs_name, command_key, stdout, int(exit_code)))
 
-    def render_exec_bundle_stdout(self, node_name: str, command: str) -> str:
-        """Render a synthetic `GatewayCommandBundle` execution output for `node_name`."""
+    def render_exec_bundle_stdout(
+        self,
+        node_name: str,
+        command: str,
+        *,
+        transport: Literal["ssh", "cprid"] = "ssh",
+        vsid: int = 0,
+        sgm_id: str = "local",
+        domain: str | None = None,
+        script_type: str | None = None,
+        script_name: str | None = None,
+        args: str = "",
+    ) -> str:
+        """Render a synthetic `GatewayCommandBundle` execution output honoring unified precedence."""
+        cmd_keys = self._extract_exec_command_keys(command)
+
+        # Tier 1 & 2: check per-key runtime overrides or registered CLI hooks first
+        key_hits: dict[str, CliHookResult] = {}
+        for key in cmd_keys:
+            ctx = CliCallContext(
+                node_name=node_name,
+                command=command,
+                transport=transport,
+                vsid=vsid,
+                sgm_id=sgm_id,
+                command_key=key,
+                script_type=script_type,
+                script_name=script_name,
+                args=args,
+                domain=domain,
+            )
+            hit = match_runtime_cli_override(self._command_overrides, ctx) or invoke_cli_hooks(
+                self._command_handlers, ctx
+            )
+            if hit is not None:
+                key_hits[key] = hit
+
+        if key_hits:
+            return self._render_resolved_bundle(
+                node_name,
+                cmd_keys,
+                key_hits,
+                vsid=vsid,
+                sgm_id=sgm_id,
+            )
+
+        # Tier 3: legacy bundle and SGM overrides
         if node_name in self._bundle_overrides:
             return self._bundle_overrides[node_name]
 
@@ -81,33 +217,59 @@ class FileReplayCliMock(GatewayCliPort):
         if by_sgm:
             lines: list[str] = ["===ARODONATA_EXEC_BUNDLE_START==="]
             gexec_sgms: list[tuple[str, list[tuple[int, str, str, str, int]]]] = []
-            for sgm_id, entries in by_sgm.items():
-                if sgm_id in ("local", "global"):
-                    lines.append(f"===ARODONATA_SGM_START id={sgm_id}===")
+            for cur_sgm, entries in by_sgm.items():
+                if cur_sgm in ("local", "global"):
+                    lines.append(f"===ARODONATA_SGM_START id={cur_sgm}===")
                     lines.extend(self._format_sgm_entries(entries))
                     lines.append("===ARODONATA_SGM_END===")
                 else:
-                    gexec_sgms.append((sgm_id, entries))
+                    gexec_sgms.append((cur_sgm, entries))
             if gexec_sgms:
                 lines.append("===ARODONATA_GEXEC_START===")
-                for sgm_id, entries in gexec_sgms:
+                for cur_sgm, entries in gexec_sgms:
                     for inner_line in self._format_sgm_entries(entries):
-                        lines.append(f"[{sgm_id}] {inner_line}")
+                        lines.append(f"[{cur_sgm}] {inner_line}")
                 lines.append("===ARODONATA_GEXEC_END===")
             lines.append("===ARODONATA_EXEC_BUNDLE_END===")
             return "\n".join(lines) + "\n"
 
-        cmd_keys = self._extract_exec_command_keys(command)
-        fallback_text = (self.get_raw_cli_stdout(node_name, 0) or f"replay-ok:{node_name}").rstrip()
+        # Tier 4 & 5: M2 command-keyed disk fixtures -> legacy fallback
+        return self._render_resolved_bundle(node_name, cmd_keys, {}, vsid=vsid, sgm_id=sgm_id)
+
+    def _render_resolved_bundle(
+        self,
+        node_name: str,
+        cmd_keys: list[str],
+        key_hits: dict[str, CliHookResult],
+        *,
+        vsid: int = 0,
+        sgm_id: str = "local",
+    ) -> str:
+        fallback_text = (self.get_raw_cli_stdout(node_name, vsid) or f"replay-ok:{node_name}").rstrip()
         lines = [
             "===ARODONATA_EXEC_BUNDLE_START===",
-            "===ARODONATA_SGM_START id=local===",
-            "===ARODONATA_VS_START vsid=0 name=VS0===",
+            f"===ARODONATA_SGM_START id={sgm_id}===",
+            f"===ARODONATA_VS_START vsid={vsid} name={'VS0' if vsid == 0 else f'VS_{vsid}'}===",
         ]
         for key in cmd_keys or ["default"]:
+            hit = key_hits.get(key)
+            if hit is not None:
+                text = hit.stdout.rstrip("\n")
+                rc = hit.exit_code
+            else:
+                m2_disk = resolve_m2_cli_fixture(
+                    self._cli_dirs,
+                    node_name=node_name,
+                    command_key=key,
+                    vsid=vsid,
+                    sgm_id=sgm_id,
+                )
+                text = m2_disk.rstrip("\n") if m2_disk is not None else fallback_text
+                rc = 0
             lines.append(f"===ARODONATA_CMD_START {key}===")
-            lines.append(fallback_text)
-            lines.append(f"===ARODONATA_CMD_END {key} rc=0===")
+            if text:
+                lines.append(text)
+            lines.append(f"===ARODONATA_CMD_END {key} rc={rc}===")
         lines.extend(
             [
                 "===ARODONATA_VS_END===",
@@ -153,27 +315,21 @@ class FileReplayCliMock(GatewayCliPort):
         return deduped
 
     def get_raw_cli_stdout(self, node_name: str, vsid: int | None = 0) -> str | None:
-        """Return the raw CLI stdout for `(node_name, vsid)` from memory override or disk fixture."""
+        """Return the raw CLI stdout for `(node_name, vsid)` from memory override or layered disk fixture."""
         eff_vsid = int(vsid) if vsid is not None else 0
         key = (node_name, eff_vsid)
         if key in self._cli_overrides:
             return self._cli_overrides[key]
-        candidates = [self._cli_dir / f"{node_name}__vs_{eff_vsid}.txt"]
-        if eff_vsid == 0:
-            candidates.append(self._cli_dir / f"{node_name}__vs_none.txt")
-        for cli_path in candidates:
-            if cli_path.is_file():
-                return cli_path.read_text(encoding="utf-8")
-        return None
+        return resolve_legacy_cli_fixture(self._cli_dirs, node_name=node_name, vsid=eff_vsid)
 
     def resolve_vsid_from_stat(self, node_name: str, vs_name: str) -> int | None:
         """Emulate `vsx stat -l` awk resolution of `vs_name` -> `vsid` on `node_name` (`VS0`)."""
-        stat_path = self._cli_dir / f"{node_name}__vsx_stat_l.txt"
-        if not stat_path.is_file():
+        stat_text = resolve_vsx_stat_fixture(self._cli_dirs, node_name=node_name)
+        if stat_text is None:
             return None
         current_id: int | None = None
         clean_target = vs_name.strip().strip("'\"")
-        for raw_line in stat_path.read_text(encoding="utf-8").splitlines():
+        for raw_line in stat_text.splitlines():
             line = raw_line.strip()
             if line.startswith("VSID:"):
                 parts = line.split()
@@ -190,11 +346,11 @@ class FileReplayCliMock(GatewayCliPort):
 
     def list_virtual_systems(self, node_name: str) -> list[tuple[int, str]]:
         """Return list of `(vsid, vs_name)` for all non-switch Virtual Systems on `node_name`."""
-        stat_path = self._cli_dir / f"{node_name}__vsx_stat_l.txt"
+        stat_text = resolve_vsx_stat_fixture(self._cli_dirs, node_name=node_name)
         results: list[tuple[int, str]] = []
         seen_vsids: set[int] = set()
 
-        if stat_path.is_file():
+        if stat_text is not None:
             current_id: int | None = None
             current_name: str | None = None
             current_type: str | None = None
@@ -215,7 +371,7 @@ class FileReplayCliMock(GatewayCliPort):
                 current_name = None
                 current_type = None
 
-            for raw_line in stat_path.read_text(encoding="utf-8").splitlines():
+            for raw_line in stat_text.splitlines():
                 line = raw_line.strip()
                 if line.startswith("VSID:"):
                     _flush()
@@ -253,7 +409,7 @@ class FileReplayCliMock(GatewayCliPort):
         node_name = target.node_name
         self.node_call_counts[node_name] += 1
 
-        if node_name in self.fail_ssh_nodes or target.gateway_name in self.fail_ssh_nodes:
+        if self.fail_all_ssh or node_name in self.fail_ssh_nodes or target.gateway_name in self.fail_ssh_nodes:
             self.cli_call_log.append(
                 {
                     "node_name": node_name,
@@ -273,8 +429,13 @@ class FileReplayCliMock(GatewayCliPort):
             )
 
         if "===ARODONATA_EXEC_BUNDLE_START===" in command:
-            bundle_out = self.render_exec_bundle_stdout(node_name, command)
             eff_vsid = int(target.vsid) if target.vsid is not None else 0
+            bundle_out = self.render_exec_bundle_stdout(
+                node_name,
+                command,
+                transport="ssh",
+                vsid=eff_vsid,
+            )
             self.cli_call_counts[(node_name, eff_vsid)] += 1
             self.cli_call_log.append(
                 {
@@ -384,8 +545,17 @@ class FileReplayCliMock(GatewayCliPort):
             }
         )
 
-        stdout = self.get_raw_cli_stdout(node_name, resolved_vsid)
-        if stdout is None:
+        ctx = CliCallContext(
+            node_name=node_name,
+            command=command,
+            transport="ssh",
+            vsid=resolved_vsid,
+            vs_name=target.vs_name,
+            sgm_id=None,
+            command_key=None,
+        )
+        resolved_hook = resolve_cli_command_output(self, ctx)
+        if resolved_hook is None:
             err_msg = f"_vs_error=vsenv {resolved_vsid} failed\n" if resolved_vsid > 0 else "No CLI fixture found"
             return GatewayCliResult(
                 success=False,
@@ -396,13 +566,16 @@ class FileReplayCliMock(GatewayCliPort):
                 error_message=err_msg.strip(),
             )
 
+        stdout = resolved_hook.stdout
         if prepend_resolved_marker and f"===ARODONATA_VSID_RESOLVED={resolved_vsid}===" not in stdout:
             stdout = f"===ARODONATA_VSID_RESOLVED={resolved_vsid}===\n{stdout}"
 
+        ok = resolved_hook.exit_code == 0
         return GatewayCliResult(
-            success=True,
+            success=ok,
             stdout=stdout,
-            stderr="",
-            exit_code=0,
+            stderr=resolved_hook.stderr,
+            exit_code=resolved_hook.exit_code,
             executor="ssh",
+            error_message=(resolved_hook.stderr or stdout).strip() if not ok else None,
         )

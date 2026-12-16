@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from arodonata.core.models.common import ApiCallResult
@@ -12,7 +12,9 @@ from ._emulator_entity_crud import handle_entity_crud
 from ._emulator_lookup import delete_unused_objects
 from ._emulator_models import (
     CMD_TO_ENTITY_ACTION,
+    ApiHookHandler,
     MutationRecord,
+    RegisteredApiHook,
     ReplayCallContext,
     SidBinding,
     WorkSession,
@@ -21,6 +23,7 @@ from ._emulator_models import (
     is_mutating_command,
 )
 from ._emulator_rulebase_crud import handle_rulebase_crud
+from ._faults import MockFaultState
 from ._replay_global_and_policy import (
     check_cross_session_locks,
     handle_global_assignments_cmd,
@@ -252,6 +255,41 @@ def _get_contract_checker(mock: FileReplayApiMock) -> ApiContractChecker:
     return checker
 
 
+def _invoke_middleware_handler(
+    handler: ApiHookHandler,
+    *,
+    mock: FileReplayApiMock,
+    mgmt_name: str,
+    clean_cmd: str,
+    req: dict[str, Any],
+    dom_name: str,
+    sid: str | None,
+    wait_for_task: bool,
+    next_handler: Callable[[], ApiCallResult],
+) -> ApiCallResult:
+    ctx = ReplayCallContext(
+        mgmt_name=mgmt_name,
+        command=clean_cmd,
+        payload=copy.deepcopy(req),
+        domain=dom_name,
+        sid=sid,
+        wait_for_task=wait_for_task,
+        mock=mock,
+        _default_handler=next_handler,
+    )
+    out = handler(ctx)
+    if out is None:
+        return next_handler()
+    if isinstance(out, ApiCallResult):
+        return out
+    if isinstance(out, Mapping):
+        return cp_ok(dict(out))
+    raise TypeError(
+        f"Command override/hook for {clean_cmd!r} must return ApiCallResult, Mapping, or None, "
+        f"got {type(out).__name__}."
+    )
+
+
 def dispatch_api_call(
     mock: FileReplayApiMock,
     mgmt_name: str,
@@ -270,27 +308,89 @@ def dispatch_api_call(
         if violations:
             return checker.to_mock_error(violations)
 
+    fault_state = mock.__dict__.get("_fault_state")
+    if isinstance(fault_state, MockFaultState):
+        fault_res = fault_state.consume_api_fault(clean_cmd, dom_name, req, mock._node_uid_to_name)
+        if fault_res is not None:
+            return fault_res
+
+    def _builtin() -> ApiCallResult:
+        return _dispatch_builtin(
+            mock,
+            mgmt_name,
+            clean_cmd,
+            req,
+            dom_name=dom_name,
+            sid=sid,
+            binding=binding,
+            wait_for_task=wait_for_task,
+        )
+
+    chain: Callable[[], ApiCallResult] = _builtin
+
+    raw_hooks = mock.__dict__.get("_api_hooks")
+    if raw_hooks:
+        for hook in raw_hooks:
+            if not isinstance(hook, RegisteredApiHook):
+                continue
+            if hook.commands is not None and clean_cmd not in hook.commands:
+                continue
+            prev_next = chain
+            hook_fn = hook.handler
+
+            def _wrap_hook(fn: ApiHookHandler = hook_fn, nxt: Callable[[], ApiCallResult] = prev_next) -> ApiCallResult:
+                return _invoke_middleware_handler(
+                    fn,
+                    mock=mock,
+                    mgmt_name=mgmt_name,
+                    clean_cmd=clean_cmd,
+                    req=req,
+                    dom_name=dom_name,
+                    sid=sid,
+                    wait_for_task=wait_for_task,
+                    next_handler=nxt,
+                )
+
+            chain = _wrap_hook
+
     overrides = mock.__dict__.get("_command_overrides")
     if overrides and clean_cmd in overrides:
-        ctx = ReplayCallContext(
-            mgmt_name=mgmt_name,
-            command=clean_cmd,
-            payload=copy.deepcopy(req),
-            domain=dom_name,
-            sid=sid,
-            wait_for_task=wait_for_task,
-            mock=mock,
-        )
-        override_out = overrides[clean_cmd](ctx)
-        if override_out is not None:
-            if isinstance(override_out, ApiCallResult):
-                return override_out
-            if isinstance(override_out, Mapping):
-                return cp_ok(dict(override_out))
-            raise TypeError(
-                f"Command override for {clean_cmd!r} must return ApiCallResult, Mapping, or None, "
-                f"got {type(override_out).__name__}."
+        override_fn = overrides[clean_cmd]
+        prev_next = chain
+
+        def _wrap_override(
+            fn: ApiHookHandler = override_fn,
+            nxt: Callable[[], ApiCallResult] = prev_next,
+        ) -> ApiCallResult:
+            return _invoke_middleware_handler(
+                fn,
+                mock=mock,
+                mgmt_name=mgmt_name,
+                clean_cmd=clean_cmd,
+                req=req,
+                dom_name=dom_name,
+                sid=sid,
+                wait_for_task=wait_for_task,
+                next_handler=nxt,
             )
+
+        chain = _wrap_override
+
+    return chain()
+
+
+def _dispatch_builtin(
+    mock: FileReplayApiMock,
+    mgmt_name: str,
+    clean_cmd: str,
+    req: dict[str, Any],
+    *,
+    dom_name: str,
+    sid: str | None,
+    binding: SidBinding | None,
+    wait_for_task: bool,
+) -> ApiCallResult:
+    """Built-in emulator dispatch after contract, fault, and middleware layers."""
 
     if clean_cmd == "login":
         return handle_login(mock, mgmt_name, req, dom_name=dom_name)
