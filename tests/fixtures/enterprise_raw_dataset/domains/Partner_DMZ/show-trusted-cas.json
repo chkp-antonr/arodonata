@@ -1,0 +1,55 @@
+{
+  "objects": [
+    {
+      "uid": "uid-tca-partner_dmz-https-inspect",
+      "name": "CA_Partner_DMZ_HTTPS_Inspect",
+      "type": "trusted-ca",
+      "domain": {
+        "uid": "uid-dom-partner_dmz",
+        "name": "Partner_DMZ",
+        "domain-type": "domain"
+      },
+      "status": "valid",
+      "subject": "CN=CA_Partner_DMZ_HTTPS_Inspect,O=Enterprise Corp",
+      "issuer": "CN=Enterprise Root CA,O=Enterprise Corp",
+      "valid-from": {
+        "iso-8601": "2025-01-01T00:00:00Z",
+        "posix": 1735689600000
+      },
+      "valid-to": {
+        "iso-8601": "2030-01-01T00:00:00Z",
+        "posix": 1893456000000
+      },
+      "signature-algorithm": "SHA-256 with RSA",
+      "key-size": 4096,
+      "comments": "Enterprise outbound HTTPS inspection CA for Partner_DMZ"
+    },
+    {
+      "uid": "uid-tca-partner_dmz-vpn-root",
+      "name": "CA_Partner_DMZ_VPN_Root",
+      "type": "trusted-ca",
+      "domain": {
+        "uid": "uid-dom-partner_dmz",
+        "name": "Partner_DMZ",
+        "domain-type": "domain"
+      },
+      "status": "valid",
+      "subject": "CN=CA_Partner_DMZ_VPN_Root,O=Enterprise Corp",
+      "issuer": "CN=Enterprise Root CA,O=Enterprise Corp",
+      "valid-from": {
+        "iso-8601": "2025-01-01T00:00:00Z",
+        "posix": 1735689600000
+      },
+      "valid-to": {
+        "iso-8601": "2031-01-01T00:00:00Z",
+        "posix": 1924992000000
+      },
+      "signature-algorithm": "SHA-384 with ECDSA",
+      "key-size": 384,
+      "comments": "Enterprise VPN IKEv2 certificate authority for Partner_DMZ"
+    }
+  ],
+  "from": 1,
+  "to": 2,
+  "total": 2
+}

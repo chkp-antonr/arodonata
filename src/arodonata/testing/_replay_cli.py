@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
-import base64
 import re
-from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
 from arodonata.core.ports import GatewayCliPort
 
+from ._cli_builtin_fixtures import (
+    GatewayFixtureIndex,
+    GatewayFixtureMetadata,
+    ParsedBundleCommand,
+    ParsedBundleSection,
+    is_scalable_node_name,
+    parse_exec_bundle_script,
+)
 from ._cli_hooks import (
     CliCallContext,
     CliCommandHandler,
@@ -20,14 +27,12 @@ from ._cli_hooks import (
     CliOverrideKey,
     CliPredicate,
     RegisteredCliHook,
-    invoke_cli_hooks,
-    match_runtime_cli_override,
+    render_legacy_sgm_overrides,
     resolve_cli_command_output,
 )
 from ._overlays import (
     cli_search_dirs,
     resolve_legacy_cli_fixture,
-    resolve_m2_cli_fixture,
     resolve_vsx_stat_fixture,
     validate_overlay_dirs,
 )
@@ -35,8 +40,6 @@ from .dataset_generator import DEFAULT_DATASET_DIR, ensure_enterprise_raw_datase
 
 VSID_SCRIPT_RE = re.compile(r"(?:^|\n)vsid=(\d+)\b")
 VS_NAME_SCRIPT_RE = re.compile(r"(?:^|\n)vs_name=([^\n]+)")
-_EXEC_CMD_START_RE = re.compile(r"===ARODONATA_CMD_START\s+([A-Za-z0-9._-]+)===")
-_GEXEC_B64_RE = re.compile(r"echo\s+([A-Za-z0-9+/=]+)\s+\|\s+base64\s+-d\s+\|\s+bash")
 
 
 class FileReplayCliMock(GatewayCliPort):
@@ -66,9 +69,25 @@ class FileReplayCliMock(GatewayCliPort):
         self._sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = {}
         self._command_overrides: dict[CliOverrideKey, CliCommandOverride] = {}
         self._command_handlers: list[RegisteredCliHook] = []
+        self._gateway_index = GatewayFixtureIndex(self._dataset_dir, self._overlay_dirs)
+        self._live_metadata_provider: Callable[[str], GatewayFixtureMetadata | None] | None = None
         self.cli_call_counts: Counter[tuple[str, int]] = Counter()
         self.node_call_counts: Counter[str] = Counter()
         self.cli_call_log: list[dict[str, Any]] = []
+
+    def attach_live_metadata_provider(self, provider: Callable[[str], GatewayFixtureMetadata | None] | None) -> None:
+        """Attach an authoritative live metadata callback (e.g. from `FileReplayApiMock`)."""
+        self._live_metadata_provider = provider
+
+    def invalidate_gateway_index(self) -> None:
+        """Clear lazy disk gateway metadata index on `reset()` or `restore_state()`."""
+        self._gateway_index.clear()
+
+    def get_gateway_metadata(self, node_name: str) -> GatewayFixtureMetadata | None:
+        """Return live gateway metadata if attached, else lazy disk metadata."""
+        if self._live_metadata_provider is not None:
+            return self._live_metadata_provider(node_name)
+        return self._gateway_index.get(node_name)
 
     def set_command_override(
         self,
@@ -163,6 +182,55 @@ class FileReplayCliMock(GatewayCliPort):
         entries = by_sgm.setdefault(sgm_id, [])
         entries.append((int(vsid), vs_name, command_key, stdout, int(exit_code)))
 
+    def _resolve_section_vs_targets(
+        self,
+        node_name: str,
+        section: ParsedBundleSection,
+        *,
+        default_vsid: int,
+    ) -> list[tuple[int | None, str | None, str | None]]:
+        """Return `(vsid, vs_name, error_msg)` entries for one parsed bundle section."""
+        if section.sgm_scope == "global":
+            return [(None, None, None)]
+        spec = section.vs_spec
+        if spec.mode == "vs0":
+            eff_name = "VS0" if default_vsid == 0 else f"VS_{default_vsid}"
+            return [(default_vsid, eff_name, None)]
+        if spec.mode == "all":
+            vs_list = self.list_virtual_systems(node_name)
+            return [(0, "VS0", None), *((vid, vname, None) for vid, vname in vs_list)]
+        if spec.mode == "auto":
+            vs_list = self.list_virtual_systems(node_name)
+            if vs_list:
+                return [(vid, vname, None) for vid, vname in vs_list]
+            return [(0, "VS0", None)]
+        if not spec.explicit_items:
+            return [(default_vsid, "VS0" if default_vsid == 0 else f"VS_{default_vsid}", None)]
+        valid_vs = dict(self.list_virtual_systems(node_name))
+        targets: list[tuple[int | None, str | None, str | None]] = []
+        for item in spec.explicit_items:
+            if isinstance(item, int):
+                if item == 0:
+                    targets.append((0, "VS0", None))
+                elif item == 500 or item not in valid_vs:
+                    targets.append((item, f"VS_{item}", f"vsenv {item} failed"))
+                else:
+                    targets.append((item, valid_vs[item], None))
+            else:
+                if item.upper() == "VS0" or item == "0":
+                    targets.append((0, "VS0", None))
+                else:
+                    vid = self.resolve_vsid_from_stat(node_name, item)
+                    if vid is None or vid <= 0 or vid == 500:
+                        targets.append((-1, item, f"unable to resolve vsid for {item}"))
+                    else:
+                        meta = self.get_gateway_metadata(item)
+                        if meta is not None and meta.is_virtual_switch:
+                            targets.append((-1, item, f"unable to resolve vsid for {item}"))
+                        else:
+                            targets.append((vid, item, None))
+        return targets
+
     def render_exec_bundle_stdout(
         self,
         node_name: str,
@@ -176,143 +244,138 @@ class FileReplayCliMock(GatewayCliPort):
         script_name: str | None = None,
         args: str = "",
     ) -> str:
-        """Render a synthetic `GatewayCommandBundle` execution output honoring unified precedence."""
-        cmd_keys = self._extract_exec_command_keys(command)
+        """Render a synthetic `GatewayCommandBundle` execution output honoring unified 6-tier precedence."""
+        parsed = parse_exec_bundle_script(command)
+        meta = self.get_gateway_metadata(node_name)
+        is_scalable = meta.is_scalable_platform if meta is not None else is_scalable_node_name(node_name)
 
-        # Tier 1 & 2: check per-key runtime overrides or registered CLI hooks first
-        key_hits: dict[str, CliHookResult] = {}
-        for key in cmd_keys:
-            ctx = CliCallContext(
-                node_name=node_name,
-                command=command,
-                transport=transport,
-                vsid=vsid,
-                sgm_id=sgm_id,
-                command_key=key,
-                script_type=script_type,
-                script_name=script_name,
-                args=args,
-                domain=domain,
-            )
-            hit = match_runtime_cli_override(self._command_overrides, ctx) or invoke_cli_hooks(
-                self._command_handlers, ctx
-            )
-            if hit is not None:
-                key_hits[key] = hit
-
-        if key_hits:
-            return self._render_resolved_bundle(
-                node_name,
-                cmd_keys,
-                key_hits,
-                vsid=vsid,
-                sgm_id=sgm_id,
-            )
-
-        # Tier 3: legacy bundle and SGM overrides
-        if node_name in self._bundle_overrides:
-            return self._bundle_overrides[node_name]
-
-        by_sgm = self._sgm_command_overrides.get(node_name)
-        if by_sgm:
-            lines: list[str] = ["===ARODONATA_EXEC_BUNDLE_START==="]
-            gexec_sgms: list[tuple[str, list[tuple[int, str, str, str, int]]]] = []
-            for cur_sgm, entries in by_sgm.items():
-                if cur_sgm in ("local", "global"):
-                    lines.append(f"===ARODONATA_SGM_START id={cur_sgm}===")
-                    lines.extend(self._format_sgm_entries(entries))
-                    lines.append("===ARODONATA_SGM_END===")
-                else:
-                    gexec_sgms.append((cur_sgm, entries))
-            if gexec_sgms:
-                lines.append("===ARODONATA_GEXEC_START===")
-                for cur_sgm, entries in gexec_sgms:
-                    for inner_line in self._format_sgm_entries(entries):
-                        lines.append(f"[{cur_sgm}] {inner_line}")
-                lines.append("===ARODONATA_GEXEC_END===")
-            lines.append("===ARODONATA_EXEC_BUNDLE_END===")
-            return "\n".join(lines) + "\n"
-
-        # Tier 4 & 5: M2 command-keyed disk fixtures -> legacy fallback
-        return self._render_resolved_bundle(node_name, cmd_keys, {}, vsid=vsid, sgm_id=sgm_id)
-
-    def _render_resolved_bundle(
-        self,
-        node_name: str,
-        cmd_keys: list[str],
-        key_hits: dict[str, CliHookResult],
-        *,
-        vsid: int = 0,
-        sgm_id: str = "local",
-    ) -> str:
-        fallback_text = (self.get_raw_cli_stdout(node_name, vsid) or f"replay-ok:{node_name}").rstrip()
-        lines = [
-            "===ARODONATA_EXEC_BUNDLE_START===",
-            f"===ARODONATA_SGM_START id={sgm_id}===",
-            f"===ARODONATA_VS_START vsid={vsid} name={'VS0' if vsid == 0 else f'VS_{vsid}'}===",
-        ]
-        for key in cmd_keys or ["default"]:
-            hit = key_hits.get(key)
-            if hit is not None:
-                text = hit.stdout.rstrip("\n")
-                rc = hit.exit_code
+        # Build execution plan and evaluate Tiers 1 & 2 strictly once per leaf
+        section_plans: list[
+            tuple[ParsedBundleSection, tuple[str, ...], list[tuple[int | None, str | None, str | None]]]
+        ] = []
+        tier12_hits: dict[tuple[int, str, int | None, str], CliHookResult] = {}
+        for sec_idx, sec in enumerate(parsed.sections):
+            if sec.gexec_decode_error:
+                section_plans.append((sec, (), []))
+                continue
+            if sec.sgm_scope == "all_sgms":
+                sgms: tuple[str, ...] = ("1_01", "1_02") if is_scalable else (sgm_id,)
+            elif sec.sgm_scope == "global":
+                sgms = ("global",)
             else:
-                m2_disk = resolve_m2_cli_fixture(
-                    self._cli_dirs,
-                    node_name=node_name,
-                    command_key=key,
-                    vsid=vsid,
-                    sgm_id=sgm_id,
+                sgms = (sgm_id,)
+            vs_targets = self._resolve_section_vs_targets(node_name, sec, default_vsid=vsid)
+            section_plans.append((sec, sgms, vs_targets))
+            cmds = sec.commands or (ParsedBundleCommand(key="default", shell="bash", inner_command=""),)
+            for cur_sgm in sgms:
+                for cur_vid, cur_vname, cur_err in vs_targets:
+                    if cur_err is not None:
+                        continue
+                    for p_cmd in cmds:
+                        leaf_ctx = CliCallContext(
+                            node_name=node_name,
+                            command=p_cmd.inner_command or command,
+                            transport=transport,
+                            vsid=cur_vid,
+                            vs_name=cur_vname,
+                            sgm_id=cur_sgm,
+                            command_key=p_cmd.key,
+                            script_type=script_type,
+                            script_name=script_name,
+                            args=args,
+                            domain=domain,
+                        )
+                        hit = resolve_cli_command_output(
+                            self,
+                            leaf_ctx,
+                            legacy_fallback=lambda: None,
+                            include_disk_fixtures=False,
+                            include_builtin_fixtures=False,
+                        )
+                        if hit is not None:
+                            tier12_hits[(sec_idx, cur_sgm, cur_vid, p_cmd.key)] = hit
+
+        # Tier 3 whole-bundle overrides apply only when zero leaves hit Tiers 1-2
+        if not tier12_hits:
+            if node_name in self._bundle_overrides:
+                return self._bundle_overrides[node_name]
+            by_sgm = self._sgm_command_overrides.get(node_name)
+            if by_sgm:
+                return render_legacy_sgm_overrides(by_sgm)
+
+        lines: list[str] = ["===ARODONATA_EXEC_BUNDLE_START==="]
+        for sec_idx, (sec, sgms, vs_targets) in enumerate(section_plans):
+            if sec.gexec_decode_error:
+                lines.extend(
+                    [
+                        "===ARODONATA_GEXEC_START===",
+                        "===ARODONATA_GEXEC_ERROR rc=1===",
+                        "===ARODONATA_GEXEC_END===",
+                    ]
                 )
-                text = m2_disk.rstrip("\n") if m2_disk is not None else fallback_text
-                rc = 0
-            lines.append(f"===ARODONATA_CMD_START {key}===")
-            if text:
-                lines.append(text)
-            lines.append(f"===ARODONATA_CMD_END {key} rc={rc}===")
-        lines.extend(
-            [
-                "===ARODONATA_VS_END===",
-                "===ARODONATA_SGM_END===",
-                "===ARODONATA_EXEC_BUNDLE_END===",
-            ]
-        )
+                continue
+            cmds = sec.commands or (ParsedBundleCommand(key="default", shell="bash", inner_command=""),)
+            use_gexec_wrapper = sec.sgm_scope == "all_sgms" and is_scalable
+            if use_gexec_wrapper:
+                lines.append("===ARODONATA_GEXEC_START===")
+            for cur_sgm in sgms:
+                inner_lines: list[str] = []
+                for cur_vid, cur_vname, cur_err in vs_targets:
+                    if cur_err is not None:
+                        inner_lines.extend(
+                            [
+                                f"===ARODONATA_VS_START vsid={cur_vid} name={cur_vname}===",
+                                f"===ARODONATA_VS_ERROR vsid={cur_vid} name={cur_vname} error={cur_err}===",
+                                "===ARODONATA_VS_END===",
+                            ]
+                        )
+                        continue
+                    if cur_vid is not None:
+                        inner_lines.append(f"===ARODONATA_VS_START vsid={cur_vid} name={cur_vname}===")
+                    for p_cmd in cmds:
+                        slot_key = (sec_idx, cur_sgm, cur_vid, p_cmd.key)
+                        resolved = tier12_hits.get(slot_key)
+                        if resolved is None:
+                            leaf_ctx = CliCallContext(
+                                node_name=node_name,
+                                command=p_cmd.inner_command or command,
+                                transport=transport,
+                                vsid=cur_vid,
+                                vs_name=cur_vname,
+                                sgm_id=cur_sgm,
+                                command_key=p_cmd.key,
+                                script_type=script_type,
+                                script_name=script_name,
+                                args=args,
+                                domain=domain,
+                            )
+                            resolved = resolve_cli_command_output(
+                                self,
+                                leaf_ctx,
+                                include_disk_fixtures=True,
+                                include_builtin_fixtures=True,
+                                include_legacy_disk_fixtures=True,
+                                skip_tiers_1_2=True,
+                            )
+                        text = resolved.stdout.rstrip("\n") if resolved is not None else f"replay-ok:{node_name}"
+                        rc = resolved.exit_code if resolved is not None else 0
+                        inner_lines.append(f"===ARODONATA_CMD_START {p_cmd.key}===")
+                        if text:
+                            inner_lines.extend(text.splitlines())
+                        inner_lines.append(f"===ARODONATA_CMD_END {p_cmd.key} rc={rc}===")
+                    if cur_vid is not None:
+                        inner_lines.append("===ARODONATA_VS_END===")
+                if use_gexec_wrapper:
+                    for inner_ln in inner_lines:
+                        lines.append(f"[{cur_sgm}] {inner_ln}")
+                else:
+                    lines.append(f"===ARODONATA_SGM_START id={cur_sgm}===")
+                    lines.extend(inner_lines)
+                    lines.append("===ARODONATA_SGM_END===")
+            if use_gexec_wrapper:
+                lines.append("===ARODONATA_GEXEC_END===")
+        lines.append("===ARODONATA_EXEC_BUNDLE_END===")
         return "\n".join(lines) + "\n"
-
-    @staticmethod
-    def _format_sgm_entries(entries: list[tuple[int, str, str, str, int]]) -> list[str]:
-        by_vs: dict[tuple[int, str], list[tuple[str, str, int]]] = defaultdict(list)
-        for vsid, vs_name, key, stdout, rc in entries:
-            eff_name = vs_name or (f"VS_{vsid}" if vsid > 0 else "VS0")
-            by_vs[(vsid, eff_name)].append((key, stdout, rc))
-
-        lines: list[str] = []
-        for (vsid, vs_name), cmds in by_vs.items():
-            if vsid >= 0:
-                lines.append(f"===ARODONATA_VS_START vsid={vsid} name={vs_name}===")
-            for key, stdout, rc in cmds:
-                lines.append(f"===ARODONATA_CMD_START {key}===")
-                if stdout:
-                    lines.extend(stdout.rstrip("\n").splitlines())
-                lines.append(f"===ARODONATA_CMD_END {key} rc={rc}===")
-            if vsid >= 0:
-                lines.append("===ARODONATA_VS_END===")
-        return lines
-
-    @staticmethod
-    def _extract_exec_command_keys(command: str) -> list[str]:
-        keys = _EXEC_CMD_START_RE.findall(command)
-        for b64_tok in _GEXEC_B64_RE.findall(command):
-            try:
-                decoded = base64.b64decode(b64_tok).decode("utf-8", errors="replace")
-                keys.extend(_EXEC_CMD_START_RE.findall(decoded))
-            except Exception:
-                pass
-        deduped: list[str] = []
-        for key in keys:
-            if key not in deduped:
-                deduped.append(key)
-        return deduped
 
     def get_raw_cli_stdout(self, node_name: str, vsid: int | None = 0) -> str | None:
         """Return the raw CLI stdout for `(node_name, vsid)` from memory override or layered disk fixture."""

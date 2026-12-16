@@ -11,6 +11,7 @@ from arodonata.core.models.common import ApiCallResult
 from ._emulator_lookup import filter_show_objects, find_effective_object, find_unused_objects
 from ._emulator_models import SidBinding, cp_error, cp_ok
 from ._emulator_projection import paginate_items, project_replay_details_level, slice_rulebase_with_sections
+from ._replay_pqc_reads import filter_https_rulebase_payload, handle_pqc_and_policy_read
 from ._replay_queries import (
     SHOW_OBJECTS_TYPE_TO_CMD,
     build_where_used_response,
@@ -155,6 +156,8 @@ def handle_domain_read_command(
                 f"Requested {label} layer [{lookup}] not found in {dom_name}",
                 status_code=404,
             )
+        if clean_cmd == "show-https-rulebase" and req.get("filter"):
+            layer_payload = filter_https_rulebase_payload(layer_payload, str(req["filter"]).strip().lower())
         sliced_rb = slice_rulebase_with_sections(
             layer_payload,
             dom_files=dom_files,
@@ -220,10 +223,9 @@ def handle_domain_read_command(
                     return cp_ok(copy.deepcopy(pkg))
         return cp_error("generic_err_object_not_found", f"Package [{pkg_lookup}] not found", status_code=404)
 
-    if clean_cmd in ("show-access-layer", "show-https-layer", "show-threat-layer"):
+    if clean_cmd in ("show-access-layer", "show-threat-layer"):
         layer_cmd_meta = {
             "show-access-layer": ("show-access-layers", "access-layers", "Access"),
-            "show-https-layer": ("show-https-layers", "https-layers", "HTTPS"),
             "show-threat-layer": ("show-threat-layers", "threat-layers", "Threat"),
         }
         lyr_store, lyr_key, lyr_label = layer_cmd_meta[clean_cmd]
@@ -235,6 +237,16 @@ def handle_domain_read_command(
         return cp_error(
             "generic_err_object_not_found", f"{lyr_label} layer [{layer_lookup}] not found", status_code=404
         )
+
+    pqc_res = handle_pqc_and_policy_read(
+        clean_cmd,
+        req,
+        dom_name=dom_name,
+        dom_files=dom_files,
+        global_files=global_files,
+    )
+    if pqc_res is not None:
+        return pqc_res
 
     if clean_cmd == "show-object":
         lookup_uid = str(req.get("uid") or req.get("name") or "")

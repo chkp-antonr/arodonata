@@ -1,0 +1,27 @@
+{
+  "objects": [
+    {
+      "uid": "uid-interop-perimeter-peer-01",
+      "name": "Peer_Perimeter_External_GW_01",
+      "type": "interoperable-device",
+      "domain": {
+        "uid": "uid-dom-perimeter",
+        "name": "Perimeter",
+        "domain-type": "domain"
+      },
+      "ipv4-address": "198.51.101.12",
+      "interfaces": [
+        {
+          "name": "eth0",
+          "ipv4-address": "198.51.101.12",
+          "ipv4-mask-length": 24,
+          "topology": "external"
+        }
+      ],
+      "comments": "External interoperable VPN peer for Perimeter"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

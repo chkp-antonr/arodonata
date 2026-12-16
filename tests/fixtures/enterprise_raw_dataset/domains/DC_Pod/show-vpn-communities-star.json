@@ -1,0 +1,70 @@
+{
+  "objects": [
+    {
+      "uid": "uid-vpn-star-dc_pod-hub",
+      "name": "VPN_Star_DC_Pod_Hub",
+      "type": "vpn-community-star",
+      "domain": {
+        "uid": "uid-dom-dc_pod",
+        "name": "DC_Pod",
+        "domain-type": "domain"
+      },
+      "center-gateways": [
+        {
+          "uid": "uid-dc-vs-tier1-web",
+          "name": "dc-vs-tier1-web",
+          "type": "CpmiVsNetobj",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "satellite-gateways": [
+        {
+          "uid": "uid-dc-vs-tier2-app",
+          "name": "dc-vs-tier2-app",
+          "type": "CpmiVsNetobj",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-interop-dc_pod-peer-01",
+          "name": "Peer_DC_Pod_External_GW_01",
+          "type": "interoperable-device",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "ike-phase-1": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha384",
+        "diffie-hellman-group": "group-19",
+        "use-multiple-key-exchanges": true,
+        "multiple-key-exchanges": {
+          "uid": "uid-mke-dc_pod-pqc1024",
+          "name": "MKE_DC_Pod_Hybrid_ECP256_MLKEM1024",
+          "type": "multiple-key-exchanges",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        }
+      },
+      "comments": "Star VPN community for DC_Pod (hybrid PQC)"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

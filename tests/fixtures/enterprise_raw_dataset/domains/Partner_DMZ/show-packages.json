@@ -110,6 +110,14 @@
           "type": "access-layer",
           "position": 1
         }
+      ],
+      "https-layers": [
+        {
+          "uid": "uid-https-layer-partner_dmz",
+          "name": "Partner_DMZ_Pkg HTTPS",
+          "type": "https-layer",
+          "position": 1
+        }
       ]
     }
   ],
@@ -222,6 +230,14 @@
           "uid": "uid-layer-partner_dmz-security",
           "name": "Partner_DMZ_Pkg Network",
           "type": "access-layer",
+          "position": 1
+        }
+      ],
+      "https-layers": [
+        {
+          "uid": "uid-https-layer-partner_dmz",
+          "name": "Partner_DMZ_Pkg HTTPS",
+          "type": "https-layer",
           "position": 1
         }
       ]

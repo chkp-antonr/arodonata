@@ -750,6 +750,14 @@
           "type": "access-layer",
           "position": 1
         }
+      ],
+      "https-layers": [
+        {
+          "uid": "uid-https-layer-branch",
+          "name": "Branch_Standard_Pkg HTTPS",
+          "type": "https-layer",
+          "position": 1
+        }
       ]
     }
   ],
@@ -1502,6 +1510,14 @@
           "uid": "uid-layer-branch-security",
           "name": "Branch_Standard_Pkg Network",
           "type": "access-layer",
+          "position": 1
+        }
+      ],
+      "https-layers": [
+        {
+          "uid": "uid-https-layer-branch",
+          "name": "Branch_Standard_Pkg HTTPS",
+          "type": "https-layer",
           "position": 1
         }
       ]

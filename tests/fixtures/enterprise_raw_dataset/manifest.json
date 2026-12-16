@@ -1,5 +1,5 @@
 {
-  "version": "1.3.1",
+  "version": "1.4.0",
   "seed": 20261108,
   "domains": [
     "Global",
@@ -33,7 +33,17 @@
     "total_service_objects": 210,
     "total_access_rules": 1050,
     "total_nat_rules": 120,
-    "total_cli_targets": 327
+    "total_cli_targets": 327,
+    "total_https_layers": 4,
+    "total_https_rules": 8,
+    "total_multiple_key_exchanges": 12,
+    "total_vpn_communities_meshed": 4,
+    "total_vpn_communities_star": 4,
+    "total_vpn_communities_remote_access": 4,
+    "total_trusted_cas": 8,
+    "total_external_trusted_cas": 4,
+    "total_opsec_trusted_cas": 4,
+    "total_interoperable_devices": 4
   },
   "cprid_fallback_gateways": [
     "br-reg-gw-138",

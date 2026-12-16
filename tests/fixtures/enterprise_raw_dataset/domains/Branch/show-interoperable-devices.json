@@ -1,0 +1,27 @@
+{
+  "objects": [
+    {
+      "uid": "uid-interop-branch-peer-01",
+      "name": "Peer_Branch_External_GW_01",
+      "type": "interoperable-device",
+      "domain": {
+        "uid": "uid-dom-branch",
+        "name": "Branch",
+        "domain-type": "domain"
+      },
+      "ipv4-address": "198.51.101.11",
+      "interfaces": [
+        {
+          "name": "eth0",
+          "ipv4-address": "198.51.101.11",
+          "ipv4-mask-length": 24,
+          "topology": "external"
+        }
+      ],
+      "comments": "External interoperable VPN peer for Branch"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

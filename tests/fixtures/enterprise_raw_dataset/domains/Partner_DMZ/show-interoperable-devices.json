@@ -1,0 +1,27 @@
+{
+  "objects": [
+    {
+      "uid": "uid-interop-partner_dmz-peer-01",
+      "name": "Peer_Partner_DMZ_External_GW_01",
+      "type": "interoperable-device",
+      "domain": {
+        "uid": "uid-dom-partner_dmz",
+        "name": "Partner_DMZ",
+        "domain-type": "domain"
+      },
+      "ipv4-address": "198.51.101.14",
+      "interfaces": [
+        {
+          "name": "eth0",
+          "ipv4-address": "198.51.101.14",
+          "ipv4-mask-length": 24,
+          "topology": "external"
+        }
+      ],
+      "comments": "External interoperable VPN peer for Partner_DMZ"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

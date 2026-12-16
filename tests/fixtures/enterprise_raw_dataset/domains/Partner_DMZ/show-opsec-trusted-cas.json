@@ -1,0 +1,20 @@
+{
+  "objects": [
+    {
+      "uid": "uid-opsecca-partner_dmz-siem",
+      "name": "OPSEC_CA_Partner_DMZ_SIEM",
+      "type": "opsec-trusted-ca",
+      "domain": {
+        "uid": "uid-dom-partner_dmz",
+        "name": "Partner_DMZ",
+        "domain-type": "domain"
+      },
+      "status": "valid",
+      "subject": "CN=OPSEC_Partner_DMZ_SIEM,O=Enterprise Corp",
+      "comments": "OPSEC PKI CA for Partner_DMZ telemetry relay"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

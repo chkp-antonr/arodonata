@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
-DATASET_VERSION = "1.3.1"
+DATASET_VERSION = "1.4.0"
 DEFAULT_SEED = 20261108
 
 USER_DOMAINS: tuple[str, ...] = (
@@ -266,6 +266,17 @@ class DatasetBuildContext:
     access_layers_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
     access_rulebases_by_domain: dict[str, dict[str, dict[str, Any]]] = field(default_factory=_domain_dicts)
     nat_rulebases_by_domain: dict[str, dict[str, dict[str, Any]]] = field(default_factory=_domain_dicts)
+
+    https_layers_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+    https_rulebases_by_domain: dict[str, dict[str, dict[str, Any]]] = field(default_factory=_domain_dicts)
+    multiple_key_exchanges_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+    vpn_meshed_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+    vpn_star_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+    vpn_remote_access_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+    trusted_cas_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+    external_trusted_cas_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+    opsec_trusted_cas_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+    interoperable_devices_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
 
     cli_outputs: dict[tuple[str, int | None], str] = field(default_factory=dict)
     vsx_stat_lines_by_host: dict[str, list[str]] = field(default_factory=dict)

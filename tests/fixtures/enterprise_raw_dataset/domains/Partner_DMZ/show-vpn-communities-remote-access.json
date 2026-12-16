@@ -1,0 +1,39 @@
+{
+  "objects": [
+    {
+      "uid": "uid-vpn-ra-partner_dmz-users",
+      "name": "VPN_RemoteAccess_Partner_DMZ",
+      "type": "vpn-community-remote-access",
+      "domain": {
+        "uid": "uid-dom-partner_dmz",
+        "name": "Partner_DMZ",
+        "domain-type": "domain"
+      },
+      "gateways": [
+        {
+          "uid": "uid-part-onearm-01",
+          "name": "partner-onearm-gw-01",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-partner_dmz",
+            "name": "Partner_DMZ",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "user-groups": [
+        {
+          "uid": "uid-ugrp-partner_dmz-remote",
+          "name": "All_Partner_DMZ_Users",
+          "type": "user-group"
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "comments": "Remote access VPN community in Partner_DMZ"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

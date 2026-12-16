@@ -1,0 +1,84 @@
+{
+  "objects": [
+    {
+      "uid": "uid-vpn-meshed-branch-pqc",
+      "name": "VPN_Meshed_Branch_PQC",
+      "type": "vpn-community-meshed",
+      "domain": {
+        "uid": "uid-dom-branch",
+        "name": "Branch",
+        "domain-type": "domain"
+      },
+      "gateways": [
+        {
+          "uid": "uid-branch-gw-001",
+          "name": "br-spb-gw-01",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-branch",
+            "name": "Branch",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-branch-gw-002",
+          "name": "br-reg-gw-002",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-branch",
+            "name": "Branch",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-interop-branch-peer-01",
+          "name": "Peer_Branch_External_GW_01",
+          "type": "interoperable-device",
+          "domain": {
+            "uid": "uid-dom-branch",
+            "name": "Branch",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "ike-phase-1": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha256",
+        "diffie-hellman-group": "group-14",
+        "use-multiple-key-exchanges": true,
+        "multiple-key-exchanges": {
+          "uid": "uid-mke-branch-pqc768",
+          "name": "MKE_Branch_Hybrid_DH14_MLKEM768",
+          "type": "multiple-key-exchanges",
+          "domain": {
+            "uid": "uid-dom-branch",
+            "name": "Branch",
+            "domain-type": "domain"
+          }
+        }
+      },
+      "ike-phase-2": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha256",
+        "use-multiple-key-exchanges": true,
+        "multiple-key-exchanges": {
+          "uid": "uid-mke-branch-pqc768",
+          "name": "MKE_Branch_Hybrid_DH14_MLKEM768",
+          "type": "multiple-key-exchanges",
+          "domain": {
+            "uid": "uid-dom-branch",
+            "name": "Branch",
+            "domain-type": "domain"
+          }
+        }
+      },
+      "tunnel-granularity": "per-subnet",
+      "comments": "Hybrid PQC meshed VPN community in Branch"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

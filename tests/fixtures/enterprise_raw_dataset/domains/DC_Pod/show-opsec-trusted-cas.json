@@ -1,0 +1,20 @@
+{
+  "objects": [
+    {
+      "uid": "uid-opsecca-dc_pod-siem",
+      "name": "OPSEC_CA_DC_Pod_SIEM",
+      "type": "opsec-trusted-ca",
+      "domain": {
+        "uid": "uid-dom-dc_pod",
+        "name": "DC_Pod",
+        "domain-type": "domain"
+      },
+      "status": "valid",
+      "subject": "CN=OPSEC_DC_Pod_SIEM,O=Enterprise Corp",
+      "comments": "OPSEC PKI CA for DC_Pod telemetry relay"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

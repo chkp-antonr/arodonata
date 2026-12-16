@@ -1,0 +1,156 @@
+{
+  "uid-https-layer-branch": {
+    "uid": "uid-https-layer-branch",
+    "name": "Branch_Standard_Pkg HTTPS",
+    "rulebase": [
+      {
+        "uid": "uid-hsec-branch-01",
+        "name": "Branch HTTPS Inspection Policy",
+        "type": "https-section",
+        "from": 1,
+        "to": 2,
+        "rulebase": [
+          {
+            "uid": "uid-hrule-branch-001",
+            "name": "Branch_HTTPS_Inspect_Outbound",
+            "type": "https-rule",
+            "rule-number": 1,
+            "enabled": true,
+            "action": "Inspect",
+            "blade": [
+              "IPS",
+              "Application Control",
+              "URL Filtering"
+            ],
+            "certificate": "uid-tca-branch-https-inspect",
+            "site-category": [
+              "Any"
+            ],
+            "source": [
+              "uid-br-host-srv-002"
+            ],
+            "destination": [
+              "uid-br-net-voip-001"
+            ],
+            "service": [
+              "uid-branch-svc-tcp-22"
+            ],
+            "install-on": [
+              "uid-branch-gw-001"
+            ],
+            "track": {
+              "type": "598ead32-aa42-4615-90ed-f51a5928d41d"
+            },
+            "comments": "Inspect outbound HTTPS traffic for Branch"
+          },
+          {
+            "uid": "uid-hrule-branch-002",
+            "name": "Branch_HTTPS_Bypass_Financial",
+            "type": "https-rule",
+            "rule-number": 2,
+            "enabled": true,
+            "action": "Bypass",
+            "blade": [
+              "All"
+            ],
+            "certificate": "uid-tca-branch-https-inspect",
+            "site-category": [
+              "Financial Services",
+              "Health"
+            ],
+            "source": [
+              "uid-br-host-srv-003"
+            ],
+            "destination": [
+              "97aeb369-9aea-11d5-bd16-0090272ccb30"
+            ],
+            "service": [
+              "uid-branch-svc-tcp-22"
+            ],
+            "install-on": [
+              "97aeb369-9aea-11d5-bd16-0090272ccb30"
+            ],
+            "track": {
+              "type": "598ead32-aa42-4615-90ed-f51a5928d41d"
+            },
+            "comments": "Bypass regulated categories in Branch"
+          }
+        ]
+      }
+    ],
+    "objects-dictionary": [
+      {
+        "uid": "97aeb369-9aea-11d5-bd16-0090272ccb30",
+        "name": "Any",
+        "type": "CpmiAnyObject"
+      },
+      {
+        "uid": "598ead32-aa42-4615-90ed-f51a5928d41d",
+        "name": "Log",
+        "type": "Track"
+      },
+      {
+        "uid": "uid-tca-branch-https-inspect",
+        "name": "CA_Branch_HTTPS_Inspect",
+        "type": "trusted-ca",
+        "domain": {
+          "uid": "uid-dom-branch",
+          "name": "Branch",
+          "domain-type": "domain"
+        },
+        "status": "valid",
+        "subject": "CN=CA_Branch_HTTPS_Inspect,O=Enterprise Corp",
+        "issuer": "CN=Enterprise Root CA,O=Enterprise Corp",
+        "valid-from": {
+          "iso-8601": "2025-01-01T00:00:00Z",
+          "posix": 1735689600000
+        },
+        "valid-to": {
+          "iso-8601": "2030-01-01T00:00:00Z",
+          "posix": 1893456000000
+        },
+        "signature-algorithm": "SHA-256 with RSA",
+        "key-size": 4096,
+        "comments": "Enterprise outbound HTTPS inspection CA for Branch"
+      },
+      {
+        "uid": "uid-br-host-srv-002",
+        "name": "H_Branch_002_Server",
+        "type": "host",
+        "ipv4-address": "10.11.2.10"
+      },
+      {
+        "uid": "uid-br-host-srv-003",
+        "name": "H_Branch_003_Server",
+        "type": "host",
+        "ipv4-address": "10.11.3.10"
+      },
+      {
+        "uid": "uid-br-net-voip-001",
+        "name": "N_Branch_001_VoIP",
+        "type": "network",
+        "subnet4": "10.12.1.0",
+        "mask-length4": 24
+      },
+      {
+        "uid": "uid-branch-svc-tcp-22",
+        "name": "SVC_Branch_TCP_22",
+        "type": "service-tcp",
+        "port": "22"
+      },
+      {
+        "uid": "uid-branch-gw-001",
+        "name": "br-spb-gw-01",
+        "type": "simple-gateway",
+        "domain": {
+          "uid": "uid-dom-branch",
+          "name": "Branch",
+          "domain-type": "domain"
+        }
+      }
+    ],
+    "from": 1,
+    "to": 2,
+    "total": 2
+  }
+}

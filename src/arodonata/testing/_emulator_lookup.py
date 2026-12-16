@@ -21,7 +21,7 @@ from ._emulator_projection import (
     ACCESS_REF_COLS,
     EXTRA_OBJECT_BUCKETS,
     GROUP_PLURAL_SHOW_CMDS,
-    HTTPS_CELL_LIST_FIELDS,
+    HTTPS_REF_FIELDS,
     NAT_REF_COLS,
     THREAT_CELL_LIST_FIELDS,
     build_scope_ref_to_uids,
@@ -29,6 +29,7 @@ from ._emulator_projection import (
     iter_flat_rule_entries,
     iter_gateway_topology_refs,
 )
+from ._replay_pqc_reads import iter_vpn_community_refs
 
 
 def as_list(val: Any) -> list[Any]:
@@ -308,7 +309,7 @@ def collect_blocking_references(
 
         for rb_cmd, ref_cols, rb_label in (
             ("show-access-rulebase", ACCESS_REF_COLS, "Access"),
-            ("show-https-rulebase", HTTPS_CELL_LIST_FIELDS, "HTTPS"),
+            ("show-https-rulebase", HTTPS_REF_FIELDS, "HTTPS"),
             ("show-threat-rulebase", THREAT_CELL_LIST_FIELDS, "Threat"),
         ):
             rb_store = scope_files.get(rb_cmd, {})
@@ -347,6 +348,9 @@ def collect_blocking_references(
                     refs.append(f"Gateway '{gw_label}' VPN domain in domain '{scope_dom}'")
                 else:
                     refs.append(f"Gateway '{gw_label}' interface '{iface_name}' topology in domain '{scope_dom}'")
+        for comm, vpn_refs in iter_vpn_community_refs(scope_files, ref_to_uid):
+            if target_uid in vpn_refs:
+                refs.append(f"VPN community '{comm.get('name', comm.get('uid'))}' in domain '{scope_dom}'")
     return list(dict.fromkeys(refs))
 
 
@@ -455,7 +459,7 @@ def collect_referenced_uids(
 
         for rb_cmd, ref_cols in (
             ("show-access-rulebase", ACCESS_REF_COLS),
-            ("show-https-rulebase", HTTPS_CELL_LIST_FIELDS),
+            ("show-https-rulebase", HTTPS_REF_FIELDS),
             ("show-threat-rulebase", THREAT_CELL_LIST_FIELDS),
             ("show-nat-rulebase", NAT_REF_COLS),
         ):
@@ -472,6 +476,8 @@ def collect_referenced_uids(
         ref_to_uid = build_scope_ref_to_uids(scope_files, global_files)
         for _, _, topo_uids in iter_gateway_topology_refs(scope_files, ref_to_uid):
             referenced.update(topo_uids)
+        for _, vpn_refs in iter_vpn_community_refs(scope_files, ref_to_uid):
+            referenced.update(vpn_refs)
 
     return referenced
 

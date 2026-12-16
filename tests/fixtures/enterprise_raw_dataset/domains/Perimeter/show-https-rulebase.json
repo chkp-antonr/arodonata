@@ -1,0 +1,158 @@
+{
+  "uid-https-layer-perimeter": {
+    "uid": "uid-https-layer-perimeter",
+    "name": "Perimeter_Edge_Pkg HTTPS",
+    "rulebase": [
+      {
+        "uid": "uid-hsec-perimeter-01",
+        "name": "Perimeter HTTPS Inspection Policy",
+        "type": "https-section",
+        "from": 1,
+        "to": 2,
+        "rulebase": [
+          {
+            "uid": "uid-hrule-perimeter-001",
+            "name": "Perimeter_HTTPS_Inspect_Outbound",
+            "type": "https-rule",
+            "rule-number": 1,
+            "enabled": true,
+            "action": "Inspect",
+            "blade": [
+              "IPS",
+              "Application Control",
+              "URL Filtering"
+            ],
+            "certificate": "uid-tca-perimeter-https-inspect",
+            "site-category": [
+              "Any"
+            ],
+            "source": [
+              "uid-perimeter-bulk-host-002"
+            ],
+            "destination": [
+              "uid-perimeter-bulk-net-002"
+            ],
+            "service": [
+              "uid-perimeter-svc-tcp-22"
+            ],
+            "install-on": [
+              "uid-perim-edge-cluster"
+            ],
+            "track": {
+              "type": "598ead32-aa42-4615-90ed-f51a5928d41d"
+            },
+            "comments": "Inspect outbound HTTPS traffic for Perimeter"
+          },
+          {
+            "uid": "uid-hrule-perimeter-002",
+            "name": "Perimeter_HTTPS_Bypass_Financial",
+            "type": "https-rule",
+            "rule-number": 2,
+            "enabled": true,
+            "action": "Bypass",
+            "blade": [
+              "All"
+            ],
+            "certificate": "uid-tca-perimeter-https-inspect",
+            "site-category": [
+              "Financial Services",
+              "Health"
+            ],
+            "source": [
+              "uid-perimeter-bulk-host-003"
+            ],
+            "destination": [
+              "97aeb369-9aea-11d5-bd16-0090272ccb30"
+            ],
+            "service": [
+              "uid-perimeter-svc-tcp-22"
+            ],
+            "install-on": [
+              "97aeb369-9aea-11d5-bd16-0090272ccb30"
+            ],
+            "track": {
+              "type": "598ead32-aa42-4615-90ed-f51a5928d41d"
+            },
+            "comments": "Bypass regulated categories in Perimeter"
+          }
+        ]
+      }
+    ],
+    "objects-dictionary": [
+      {
+        "uid": "97aeb369-9aea-11d5-bd16-0090272ccb30",
+        "name": "Any",
+        "type": "CpmiAnyObject"
+      },
+      {
+        "uid": "598ead32-aa42-4615-90ed-f51a5928d41d",
+        "name": "Log",
+        "type": "Track"
+      },
+      {
+        "uid": "uid-tca-perimeter-https-inspect",
+        "name": "CA_Perimeter_HTTPS_Inspect",
+        "type": "trusted-ca",
+        "domain": {
+          "uid": "uid-dom-perimeter",
+          "name": "Perimeter",
+          "domain-type": "domain"
+        },
+        "status": "valid",
+        "subject": "CN=CA_Perimeter_HTTPS_Inspect,O=Enterprise Corp",
+        "issuer": "CN=Enterprise Root CA,O=Enterprise Corp",
+        "valid-from": {
+          "iso-8601": "2025-01-01T00:00:00Z",
+          "posix": 1735689600000
+        },
+        "valid-to": {
+          "iso-8601": "2030-01-01T00:00:00Z",
+          "posix": 1893456000000
+        },
+        "signature-algorithm": "SHA-256 with RSA",
+        "key-size": 4096,
+        "comments": "Enterprise outbound HTTPS inspection CA for Perimeter"
+      },
+      {
+        "uid": "uid-perimeter-bulk-host-002",
+        "name": "H_Perimeter_AppNode_002",
+        "type": "host",
+        "ipv4-address": "10.124.0.3",
+        "comments": "Enterprise host #2 in Perimeter"
+      },
+      {
+        "uid": "uid-perimeter-bulk-host-003",
+        "name": "H_Perimeter_AppNode_003",
+        "type": "host",
+        "ipv4-address": "10.124.0.4",
+        "comments": "Enterprise host #3 in Perimeter"
+      },
+      {
+        "uid": "uid-perimeter-bulk-net-002",
+        "name": "N_Perimeter_Segment_002",
+        "type": "network",
+        "subnet4": "10.144.2.0",
+        "mask-length4": 24
+      },
+      {
+        "uid": "uid-perimeter-svc-tcp-22",
+        "name": "SVC_Perimeter_TCP_22",
+        "type": "service-tcp",
+        "port": "22"
+      },
+      {
+        "uid": "uid-perim-edge-cluster",
+        "name": "perim-edge-cluster",
+        "type": "CpmiGatewayCluster",
+        "domain": {
+          "uid": "uid-dom-perimeter",
+          "name": "Perimeter",
+          "domain-type": "domain"
+        }
+      }
+    ],
+    "from": 1,
+    "to": 2,
+    "total": 2
+  }
+}

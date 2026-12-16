@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from arodonata.api_reference.engine import DEFAULT_API_VERSION
 from arodonata.core.primitives import validate_command_name
 
+from ._cli_builtin_fixtures import build_gateway_metadata_from_domain_data
 from ._emulator_models import (
     CommandOverrideHandler,
     ReplayStateSnapshot,
@@ -127,6 +128,10 @@ def initialize_mock_runtime(
     mock._initial_enforce_api_contract = mock._enforce_api_contract
 
     initialize_dataset_state(mock)
+    if hasattr(mock._cli_mock, "attach_live_metadata_provider"):
+        mock._cli_mock.attach_live_metadata_provider(
+            lambda node_name: build_gateway_metadata_from_domain_data(mock._domain_data, node_name)
+        )
 
     mock._sid_seq = 0
     mock._task_seq = 0
@@ -310,6 +315,8 @@ def apply_snapshot(mock: FileReplayApiMock, snapshot: ReplayStateSnapshot) -> No
     mock._cli_mock._sgm_command_overrides = copy.deepcopy(snapshot.sgm_command_overrides)
     mock._cli_mock._command_overrides = copy.deepcopy(getattr(snapshot, "cli_command_overrides", None) or {})
     mock._cli_mock._command_handlers = list(getattr(snapshot, "cli_command_handlers", None) or ())
+    if hasattr(mock._cli_mock, "invalidate_gateway_index"):
+        mock._cli_mock.invalidate_gateway_index()
     mock.call_log = copy.deepcopy(snapshot.call_log)
     mock.api_call_counts.clear()
     mock.command_counts.clear()
@@ -352,6 +359,8 @@ def reset_mock_state(mock: FileReplayApiMock) -> None:
     mock._cli_mock._sgm_command_overrides.clear()
     mock._cli_mock._command_overrides.clear()
     mock._cli_mock._command_handlers.clear()
+    if hasattr(mock._cli_mock, "invalidate_gateway_index"):
+        mock._cli_mock.invalidate_gateway_index()
     mock._cli_mock.fail_ssh_nodes = set(mock._cli_mock._initial_fail_ssh_nodes)
     mock._cli_mock.fail_all_ssh = bool(getattr(mock._cli_mock, "_initial_fail_all_ssh", False))
     mock._profile = getattr(mock, "_initial_profile", MDSM_DEFAULT)
@@ -585,14 +594,21 @@ def seed_domain_object(
 
     mock._mark_domain_mutated(dom_name)
     dom_files = mock._domain_data[dom_name]
+    col_key_map = {
+        "show-https-layers": "https-layers",
+        "show-access-layers": "access-layers",
+        "show-threat-layers": "threat-layers",
+        "show-packages": "packages",
+    }
+    col_key = col_key_map.get(clean_cmd, "objects")
     bucket = dom_files.get(clean_cmd)
     if not isinstance(bucket, dict):
-        bucket = {"objects": [], "from": 0, "to": 0, "total": 0}
+        bucket = {col_key: [], "from": 0, "to": 0, "total": 0}
         dom_files[clean_cmd] = bucket
-    items = bucket.get("objects")
+    items = bucket.get(col_key)
     if not isinstance(items, list):
         items = []
-        bucket["objects"] = items
+        bucket[col_key] = items
 
     stored = copy.deepcopy(dict(obj))
     if not stored.get("uid"):

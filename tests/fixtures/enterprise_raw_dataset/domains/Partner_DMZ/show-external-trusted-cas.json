@@ -1,0 +1,21 @@
+{
+  "objects": [
+    {
+      "uid": "uid-extca-partner_dmz-partner",
+      "name": "ExtCA_Partner_DMZ_Partner_Root",
+      "type": "external-trusted-ca",
+      "domain": {
+        "uid": "uid-dom-partner_dmz",
+        "name": "Partner_DMZ",
+        "domain-type": "domain"
+      },
+      "status": "valid",
+      "subject": "CN=Partner_Partner_DMZ_Root_CA,O=Partner Org",
+      "issuer": "CN=Partner_Partner_DMZ_Root_CA,O=Partner Org",
+      "comments": "External partner root CA for Partner_DMZ B2B VPN"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

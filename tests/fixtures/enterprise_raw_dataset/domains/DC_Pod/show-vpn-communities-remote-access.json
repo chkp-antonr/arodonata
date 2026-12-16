@@ -1,0 +1,39 @@
+{
+  "objects": [
+    {
+      "uid": "uid-vpn-ra-dc_pod-users",
+      "name": "VPN_RemoteAccess_DC_Pod",
+      "type": "vpn-community-remote-access",
+      "domain": {
+        "uid": "uid-dom-dc_pod",
+        "name": "DC_Pod",
+        "domain-type": "domain"
+      },
+      "gateways": [
+        {
+          "uid": "uid-dc-vs-tier1-web",
+          "name": "dc-vs-tier1-web",
+          "type": "CpmiVsNetobj",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "user-groups": [
+        {
+          "uid": "uid-ugrp-dc_pod-remote",
+          "name": "All_DC_Pod_Users",
+          "type": "user-group"
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "comments": "Remote access VPN community in DC_Pod"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

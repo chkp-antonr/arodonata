@@ -200,6 +200,14 @@
           "type": "access-layer",
           "position": 1
         }
+      ],
+      "https-layers": [
+        {
+          "uid": "uid-https-layer-dc_pod",
+          "name": "DC_Pod_Tier_Pkg HTTPS",
+          "type": "https-layer",
+          "position": 1
+        }
       ]
     }
   ],
@@ -402,6 +410,14 @@
           "uid": "uid-layer-dc_pod-security",
           "name": "DC_Pod_Tier_Pkg Network",
           "type": "access-layer",
+          "position": 1
+        }
+      ],
+      "https-layers": [
+        {
+          "uid": "uid-https-layer-dc_pod",
+          "name": "DC_Pod_Tier_Pkg HTTPS",
+          "type": "https-layer",
           "position": 1
         }
       ]
