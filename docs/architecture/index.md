@@ -25,7 +25,7 @@ flowchart TB
         CPCRUD["CPCRUDService (Expressions, Validator, Planner, Differ, Executor, Inverse)"]
         Reports["ChangeReport Collector & Renderer"]
         ApiRef["ApiReferenceEngine (Bundled Offline Index)"]
-        Ports["Protocols: ApiPort | CachePort | LockPort | AuthProvider | GatewayCliPort"]
+        Ports["Protocols: ApiPort | CachePort | LockPort | AuthProvider | GatewayCliPort | GatewayTransportPort | SshHostKeyVerifier | RulebaseRefreshPort"]
     end
 
     subgraph Adapters["Infrastructure Adapters (adapters & testing)"]
@@ -38,7 +38,7 @@ flowchart TB
     subgraph External["External Systems"]
         MDSM["Check Point SMS / MDSM Clusters (HTTPS Web API)"]
         Gateways["Check Point Gateways / VSX (SSH / cprid run-script)"]
-        SQL[("PostgreSQL (asyncpg) / SQLite (aiosqlite)\n18 arodonata_* Tables")]
+        SQL[("PostgreSQL (asyncpg) / SQLite (aiosqlite)\n22 arodonata_* Tables")]
     end
 
     SDK --> Client
@@ -71,7 +71,7 @@ flowchart TB
 ## Key Architectural Invariants
 
 1. **Pure Core Domain (`arodonata.core`, `arodonata.rulebase`, `arodonata.cpcrud`, `arodonata.reports`, `arodonata.api_reference`)**:
-   - Business logic depends exclusively on typed Python `Protocol` interfaces (`ApiPort`, `CachePort`, `LockPort`, `AuthProvider`, `GatewayCliPort`).
+   - Business logic depends exclusively on typed Python `Protocol` interfaces (`ApiPort`, `CachePort` and its eight ISP sub-protocols, `LockPort`, `AuthProvider`, `GatewayCliPort`, `GatewayTransportPort`, `SshHostKeyVerifier`, `RulebaseRefreshPort`).
    - Core modules never import `aiohttp`, `asyncpg`, `aiosqlite`, or HTTP transport primitives directly.
 2. **Database-First Synchronization & Multi-Worker Coordination**:
    - All cached state lives in **22 `arodonata_*` SQLModel tables** ([Database Schema Reference](database-schema.md)).
@@ -90,10 +90,10 @@ flowchart TB
 
 | Package | Responsibility |
 | --- | --- |
-| `arodonata.client` & `arodonata.core` | Composition root (`ArodonataClient`), typed settings/contexts, error hierarchy, five core protocols, domain/object/service/asset/search/topology/script services, and background warm-up |
+| `arodonata.client` & `arodonata.core` | Composition root (`ArodonataClient`), typed settings/contexts, error hierarchy, core port protocols, domain/object/service/asset/search/topology/script services, and background warm-up |
 | `arodonata.rulebase` | Normalized policy package, inline layer, section, SmartConsole numbering, local filtering (`RulebaseRefreshService`, `CachedRulebaseSource`), and CPCRUD export |
 | `arodonata.cpcrud` | Declarative Policy-as-Code engine: shorthand expression parser, draft-07 schema validator, `HybridStateReader`, differ, cleanup-aware planner, executor (retries + staged sessions), and inverse rollback builder |
-| `arodonata.reports` | Auditable `ChangeReport` collector (session/range scopes + offline `build_change_report_from_plan`), live rule placement numbering, and self-contained HTML/Markdown/JSON renderer |
+| `arodonata.reports` | Auditable `ChangeReport` collector (session/range scopes + offline `build_change_report_from_plan`), live rule placement numbering, and self-contained HTML/Markdown/JSON/PDF renderer |
 | `arodonata.api_reference` | Offline bundled `cp_api_index.json.gz` engine (`ApiReferenceEngine`) supporting version-filtered command search, payload schema description, and offline validation |
 | `arodonata.mcp` | Streamable-HTTP MCP server (`arodonata-mcp` CLI + `ArodonataASGIApp`), static bearer / JWT / host auth, DNS-rebinding & Origin guards, HMAC-signed CPCRUD plans, and read/topology/API tools |
 | `arodonata.testing` | Enterprise replay dataset generator, stateful in-process emulator (`FileReplayApiMock`, `FileReplayCliMock`), and standalone HTTPS mock server (`CheckPointReplayHttpServer`) |
