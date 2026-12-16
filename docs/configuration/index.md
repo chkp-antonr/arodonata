@@ -24,7 +24,7 @@ Arodonata v2 uses `ArodonataSettings` (`src/arodonata/core/config.py`) built on 
 | `api_key` | `ARODONATA_API_KEY`, `MGMT_API_KEY` | `str \| None` | `None` | Single-server API key fallback |
 | `username` | `ARODONATA_USERNAME`, `MGMT_USER`, `MGMT_USERNAME` | `str \| None` | `None` | Administrator username for `"credential"` auth mode |
 | `password` | `ARODONATA_PASSWORD`, `MGMT_PASSWORD` | `str \| None` | `None` | Administrator password for `"credential"` auth mode |
-| `auth_mode` | `ARODONATA_AUTH_MODE` | `"api_key" \| "credential" \| "dynamic"` | Auto-inferred | Inferred from configured keys/credentials (`dynamic` when neither is static) |
+| `auth_mode` | `ARODONATA_AUTH_MODE` | `"api_key" \| "credential" \| "dynamic"` | `"dynamic"` | Effective mode is inferred at validation time from configured keys/credentials (`"dynamic"` when neither is static) |
 
 ### Timeouts, Concurrency & Rate Limiting
 

@@ -503,7 +503,7 @@ flowchart TB
         CPCRUD["CPCRUDService (Expressions, Validator, Planner, Differ, Executor, Inverse)"]
         Reports["ChangeReport Collector & Renderer"]
         ApiRef["ApiReferenceEngine (Bundled Offline Index)"]
-        Ports["Protocols: ApiPort | CachePort | LockPort | AuthProvider | GatewayCliPort"]
+        Ports["Protocols: ApiPort | CachePort | LockPort | AuthProvider | GatewayCliPort | GatewayTransportPort | SshHostKeyVerifier | RulebaseRefreshPort"]
     end
 
     subgraph Adapters["Infrastructure Adapters (adapters & testing)"]
@@ -516,7 +516,7 @@ flowchart TB
     subgraph External["External Systems"]
         MDSM["Check Point SMS / MDSM Clusters (HTTPS Web API)"]
         Gateways["Check Point Gateways / VSX (SSH / cprid run-script)"]
-        SQL[("PostgreSQL (asyncpg) / SQLite (aiosqlite)\n18 arodonata_* Tables")]
+        SQL[("PostgreSQL (asyncpg) / SQLite (aiosqlite)\n22 arodonata_* Tables")]
     end
 
     SDK --> Client
@@ -549,7 +549,7 @@ flowchart TB
 ## Key Architectural Invariants
 
 1. **Pure Core Domain (`arodonata.core`, `arodonata.rulebase`, `arodonata.cpcrud`, `arodonata.reports`, `arodonata.api_reference`)**:
-   - Business logic depends exclusively on typed Python `Protocol` interfaces (`ApiPort`, `CachePort`, `LockPort`, `AuthProvider`, `GatewayCliPort`).
+   - Business logic depends exclusively on typed Python `Protocol` interfaces (`ApiPort`, `CachePort` and its eight ISP sub-protocols, `LockPort`, `AuthProvider`, `GatewayCliPort`, `GatewayTransportPort`, `SshHostKeyVerifier`, `RulebaseRefreshPort`).
    - Core modules never import `aiohttp`, `asyncpg`, `aiosqlite`, or HTTP transport primitives directly.
 2. **Database-First Synchronization & Multi-Worker Coordination**:
    - All cached state lives in **22 `arodonata_*` SQLModel tables** ([Database Schema Reference](database-schema.md)).
@@ -568,10 +568,10 @@ flowchart TB
 
 | Package | Responsibility |
 | --- | --- |
-| `arodonata.client` & `arodonata.core` | Composition root (`ArodonataClient`), typed settings/contexts, error hierarchy, five core protocols, domain/object/service/asset/search/topology/script services, and background warm-up |
+| `arodonata.client` & `arodonata.core` | Composition root (`ArodonataClient`), typed settings/contexts, error hierarchy, core port protocols, domain/object/service/asset/search/topology/script services, and background warm-up |
 | `arodonata.rulebase` | Normalized policy package, inline layer, section, SmartConsole numbering, local filtering (`RulebaseRefreshService`, `CachedRulebaseSource`), and CPCRUD export |
 | `arodonata.cpcrud` | Declarative Policy-as-Code engine: shorthand expression parser, draft-07 schema validator, `HybridStateReader`, differ, cleanup-aware planner, executor (retries + staged sessions), and inverse rollback builder |
-| `arodonata.reports` | Auditable `ChangeReport` collector (session/range scopes + offline `build_change_report_from_plan`), live rule placement numbering, and self-contained HTML/Markdown/JSON renderer |
+| `arodonata.reports` | Auditable `ChangeReport` collector (session/range scopes + offline `build_change_report_from_plan`), live rule placement numbering, and self-contained HTML/Markdown/JSON/PDF renderer |
 | `arodonata.api_reference` | Offline bundled `cp_api_index.json.gz` engine (`ApiReferenceEngine`) supporting version-filtered command search, payload schema description, and offline validation |
 | `arodonata.mcp` | Streamable-HTTP MCP server (`arodonata-mcp` CLI + `ArodonataASGIApp`), static bearer / JWT / host auth, DNS-rebinding & Origin guards, HMAC-signed CPCRUD plans, and read/topology/API tools |
 | `arodonata.testing` | Enterprise replay dataset generator, stateful in-process emulator (`FileReplayApiMock`, `FileReplayCliMock`), and standalone HTTPS mock server (`CheckPointReplayHttpServer`) |
@@ -1399,7 +1399,8 @@ sequenceDiagram
 
 `SearchService` also provides:
 
-- `describe_objects()` and `query_objects()` for cross-domain SQL-backed filtering (`scope_origin="local"|"global"|"all"`, `ip_subnet` supporting both IPv4 and IPv6 CIDRs, `port`, `protocol`, `tags`, and `raw_filters` for raw attribute predicates such as `subnet4`/`subnet6`), `group_by` aggregation with CPMI type aliases, and `aggregate="count" | "list" | "describe"`.
+- `describe_objects()` for progressive-disclosure schema and summary counts across cached objects, services, and assets (scoped via `mgmt_name`, `domain_name`, `domains`, and `include_global`).
+- `query_objects()` for cross-domain SQL-backed filtering (`scope_origin="local"|"global"|"all"`, `ip_subnet` supporting both IPv4 and IPv6 CIDRs, `port`, `protocol`, `tags`, and `raw_filters` for raw attribute predicates such as `subnet4`/`subnet6`), `group_by` aggregation with CPMI type aliases, and `aggregate="count" | "list" | "describe"`.
 - `get_cache_status()` inspecting `arodonata_domain_sync_state` per `(mgmt_name, domain_name, scope, item_type)`.
 - `get_group_members()` / `resolve_group_with_members()` resolving recursive group, service-group, cluster, and cross-domain VSX members while raising `AmbiguousObjectError` if an unqualified name matches multiple cached domains.
 
@@ -1625,8 +1626,8 @@ Arodonata v2 solves all three problems with **progressive disclosure**, **multi-
 | **Collection Listing** | `list_services` | Lists cached services (`arodonata_services` with `id` and `service_id`), accepting both short (`"tcp"`, `"udp"`, `"icmp"`, `"group"`) and canonical (`"service-tcp"`, etc.) `types` filters |
 | **Collection Listing** | `list_assets` | Lists cached gateways, clusters, cluster members, VSX gateways/virtual systems, and management servers (`arodonata_assets` with `id`, `asset_id`, `parent_id`, `parent_asset_id`, `member_asset_ids`, `virtual_system_asset_ids`), with optional `parent` UID/name/`asset_id` filtering |
 | **Multi-Table Entity Lookup** | `show_object` | Searches across **`arodonata_objects`**, **`arodonata_services`**, **`arodonata_assets`** (including gateway `interfaces`, `network_security_blades`, `member_uids`, `member_asset_ids`, `virtual_system_asset_ids`), and **`arodonata_rulebase_layer` / `package_layer`** by UID, exact name, or composite ID (`object_id`/`service_id`/`asset_id`) using **3-tier matching** (`exact`, strict `wildcard` via `fnmatchcase`, and paginated `substring_candidates` fallback) |
-| **Structured Analytics** | `query_objects` | Executes cross-domain filtering (`name_pattern`, `ip_subnet`, `port`, `protocol`, `tags`, `scope_origin="all"\|"local"\|"global"`, `object_id`, `service_id`, `asset_id`, `parent_id`, `parent_asset_id`), `group_by`, and aggregation (`aggregate="list"\|"count"\|"describe"`) over cached SQL tables in a single tool call |
-| **Cache Management** | `cache_control` | Unified cache inspection (`action="status"`, returning per-domain/per-type freshness from `arodonata_domain_sync_state`) and scoped refresh (`action="refresh"`, `scope="domains"\|"objects"\|"services"\|"assets"\|"rulebase"`) |
+| **Structured Analytics** | `query_objects` | Executes cross-domain filtering (`name_pattern`, `ip_subnet`, `port`, `protocol`, `tags`, `scope_origin="all"\|"local"\|"global"`, `roles`, `platforms`, `is_policy_target`, `is_execution_target`, `parent_id`, `parent_asset_id`), `group_by`, and aggregation (`aggregate="list"\|"count"\|"describe"`) over cached SQL tables in a single tool call |
+| **Cache Management** | `cache_control` | Unified cache inspection (`action="status"`, returning per-domain/per-type freshness from `arodonata_domain_sync_state`) and scoped refresh (`action="refresh"`, `scope="domains"\|"objects"\|"services"\|"assets"\|"rulebase"\|"topology"`) |
 | **Search & Membership** | `search_objects` | Multi-term IP/CIDR/range/wildcard/UID/composite-ID/name search with `exact_match: bool = False` and recursive parent group resolution (`max_depth`, including `object_id` and `parent_object_ids`) |
 | **Search & Membership** | `get_group_members` | Expands direct or recursive members of a network `group`, `service-group`, gateway cluster (`member_uids` / `member_asset_ids`), or VSX container (`virtual_system_uids` / `virtual_system_asset_ids`, including cross-domain Virtual Systems) by UID, name, or composite ID |
 | **Policy & Rulebase** | `show_rulebase` | **Catalog + Rulebase Hybrid**: when `package` and `layer` are omitted (or unmatched), returns the domain's cached packages and layers catalog! When specified, evaluates `filter` locally against cached rules/objects/services (`markdown`, `model_friendly`, `raw`, `cpcrud`) or switches to live API when `show_hits` / `cache_mode="live"` is used |
@@ -1696,17 +1697,17 @@ from arodonata import ArodonataClient, ArodonataMCPSettings, create_asgi_app, cr
 client = ArodonataClient()
 mcp_settings = ArodonataMCPSettings(auth_mode="host", path="/mcp")
 mcp_server = create_mcp_server(client, mcp_settings=mcp_settings)
-mcp_asgi = create_asgi_app(client, mcp_settings=mcp_settings, server=mcp_server)
+mcp_asgi = create_asgi_app(client, mcp_server=mcp_server, mcp_settings=mcp_settings)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    async with client, mcp_asgi.lifespan(app):
+async def lifespan(_app: FastAPI):
+    async with client, mcp_asgi.router.lifespan_context(mcp_asgi.starlette_app):
         yield
 
 
 app = FastAPI(lifespan=lifespan)
-app.mount("/mcp", mcp_asgi)
+app.mount("/", mcp_asgi)
 ```
 
 ---
@@ -1722,8 +1723,8 @@ app.mount("/mcp", mcp_asgi)
 | `ARODONATA_MCP_TOKEN_VARS` | `list[str]` (CSV) | `[]` | Env var names holding bearer tokens (`>= 32` chars); each var name becomes `client_id` in `UserContext` |
 | `ARODONATA_MCP_TOKENS` | `list[str]` (CSV) | `[]` | Direct `"client_id=secret"`, `"client_id:secret"`, or bare base64 token secrets (`>= 32` chars; safe with trailing `=` base64 padding) |
 | `ARODONATA_MCP_ENABLE_DNS_REBINDING_PROTECTION` | `bool` | `True` | Enforces `Host` (`HTTP 421`) and `Origin` (`HTTP 403`) header allowlists |
-| `ARODONATA_MCP_ALLOWED_HOSTS` | `list[str]` (CSV) | `127.0.0.1:*,localhost:*,[::1]:*` | Permitted `Host` headers (validates numeric ports on wildcard `:port` patterns) |
-| `ARODONATA_MCP_ALLOWED_ORIGINS` | `list[str]` (CSV) | `http(s)://localhost:*`, `127.0.0.1:*` | Permitted browser `Origin` headers |
+| `ARODONATA_MCP_ALLOWED_HOSTS` | `list[str]` (CSV) | `127.0.0.1:*,localhost:*,[::1]:*,127.0.0.1,localhost,[::1]` | Permitted `Host` headers (validates numeric ports on wildcard `:port` patterns) |
+| `ARODONATA_MCP_ALLOWED_ORIGINS` | `list[str]` (CSV) | `http(s)://127.0.0.1:*`, `http(s)://localhost:*`, `http(s)://[::1]:*` | Permitted browser `Origin` headers |
 | `ARODONATA_MCP_ALLOW_WRITE_API` | `bool` | `False` | When `False`, `api_call` permits only the explicit read-only allowlist (`show-*`, `where-used`, `keepalive`); when `True`, mutating calls run in an isolated dedicated session |
 | `ARODONATA_MCP_CPCRUD` | `bool` | `False` | Registers the 5 tamper-proof HMAC-signed CPCRUD tools (`cpcrud_validate`, `cpcrud_plan`, `cpcrud_apply`, `cpcrud_inverse`, `cpcrud_staged_session`) |
 | `ARODONATA_MCP_ALLOW_INSECURE_UNAUTHENTICATED` | `bool` | `False` | Explicit opt-in required to pair `ARODONATA_MCP_AUTH_MODE=none` with non-loopback `host`, disabled DNS rebinding protection, wildcard or non-loopback allowlist entries, `allow_write_api=true`, or `cpcrud=true` (emits a `SECURITY WARNING`) |
@@ -1934,7 +1935,7 @@ async with ArodonataClient() as client:
 A key capability in Arodonata v2 is accurate SmartConsole rule numbering (`1`, `2.1`, `3`) even for **uncommitted rules inside an open `WriteSession` or staged CPCRUD session**:
 
 1. **Live Unpublished Session (`OwnedSession`)**:
-   - When you pass `owned_sessions=[OwnedSession(mgmt_name=..., domain=..., session_uid=..., sid=ws.sid, server_ip=ws.server_ip)]` in `SessionScope` (or `RangeScope`), the collector reads the rulebase directly through that unpublished `sid` (strictly read-only `show-*` calls) so newly added or moved rules receive their exact post-change SmartConsole rule numbers before `publish`!
+   - When you pass `owned_sessions=[OwnedSession(mgmt_name=..., domain=..., session_uid=..., sid=ws.sid, server_ip=ws.server_ip)]` in `SessionScope` (supported only on `SessionScope`, not `RangeScope`), the collector reads the rulebase directly through that unpublished `sid` (strictly read-only `show-*` calls) so newly added or moved rules receive their exact post-change SmartConsole rule numbers before `publish`!
    - The `OwnedSession.sid` is never stored in `ChangeReport` and is redacted in `__repr__` and all rendered outputs.
 2. **Published Session Fallback**:
    - For already-published sessions (or when no `OwnedSession` is provided), the collector resolves rule numbers and layer locations from the cached rulebase snapshot (`arodonata_rulebase_*`), complemented by bounded (`MAX_UID_LOOKUPS = 200`) live `show-object` UID resolution for referenced objects.
@@ -2087,7 +2088,7 @@ Arodonata v2 uses `ArodonataSettings` (`src/arodonata/core/config.py`) built on 
 | `api_key` | `ARODONATA_API_KEY`, `MGMT_API_KEY` | `str \| None` | `None` | Single-server API key fallback |
 | `username` | `ARODONATA_USERNAME`, `MGMT_USER`, `MGMT_USERNAME` | `str \| None` | `None` | Administrator username for `"credential"` auth mode |
 | `password` | `ARODONATA_PASSWORD`, `MGMT_PASSWORD` | `str \| None` | `None` | Administrator password for `"credential"` auth mode |
-| `auth_mode` | `ARODONATA_AUTH_MODE` | `"api_key" \| "credential" \| "dynamic"` | Auto-inferred | Inferred from configured keys/credentials (`dynamic` when neither is static) |
+| `auth_mode` | `ARODONATA_AUTH_MODE` | `"api_key" \| "credential" \| "dynamic"` | `"dynamic"` | Effective mode is inferred at validation time from configured keys/credentials (`"dynamic"` when neither is static) |
 
 ### Timeouts, Concurrency & Rate Limiting
 
