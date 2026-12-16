@@ -527,11 +527,11 @@
   refs: [REQ-ITEST-059]
 
 - id: EA-044
-  statement: Check Point Management API show-logs executes synchronously returning ShowLogsReply (from, to, total, logs-count, query-id, logs; and from=0, to=0, logs-count=0, logs=[] when exhausted) with cursor pagination via query-id, and HTTPS Inspection logs expose dual-leg TLS/PQC posture fields (client_to_gateway_* / gateway_to_server_*, https_inspection_action, HTTPS_inspection_rule_name, bypass_reason, failure_details, resource, proxied_server_ip) plus type="Control" records alongside type="Log".
+  statement: Check Point Management API show-logs executes synchronously returning ShowLogsReply (from, to, total, logs-count, query-id, logs; and from=0, to=0, logs-count=0, logs=[] when exhausted) with cursor pagination via query-id, and HTTPS Inspection logs expose dual-leg TLS/PQC posture fields (client_to_gateway_ciphers, client_to_gateway_group, gateway_to_server_ciphers, gateway_to_server_group, https_inspection_action, HTTPS_inspection_rule_name, bypass_reason, failure_details, resource, proxied_server_ip) with type="Connection" (Inspect/TLS-failure), type="Session" (Bypass), and type="Control" records.
   status: unverified
   evidence:
     none: true
-    note: "Offline Wave M3 show-logs emulator and HTTPS Inspection PQC dual-leg log fixture model (REQ-ITEST-060, REQ-ITEST-061, REQ-ITEST-062); synchronous ShowLogsReply pagination and dual-leg HTTPS Inspection log field names are pending live R82+ Management API show-logs lab verification."
+    note: "Offline Wave M3 show-logs emulator and HTTPS Inspection PQC dual-leg log fixture model (REQ-ITEST-060, REQ-ITEST-061, REQ-ITEST-062); manual R82.20 mds6 SmartLog observation confirmed client_to_gateway_ciphers/group, gateway_to_server_ciphers/group, and Connection/Session/Control types, pending automated tests/integration/b1/ live-lab probe."
   refs: [REQ-ITEST-060, REQ-ITEST-061, REQ-ITEST-062]
 
 - id: EA-045
@@ -543,3 +543,23 @@
       present_fields: [new-query, query-id, ignore-warnings]
       versions: [v1.9, v2, v2.1, v2.2]
   refs: [REQ-ITEST-060]
+
+- id: EA-046
+  statement: Check Point Management API show-simple-gateways defines top-level parameters filter, limit, offset, order, and details-level across v1.9, v2, v2.1, and v2.2.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-simple-gateways
+      present_fields: [filter, limit, offset, order, details-level]
+      versions: [v1.9, v2, v2.1, v2.2]
+  refs: [REQ-ITEST-063]
+
+- id: EA-047
+  statement: Check Point Management API show-simple-clusters defines top-level parameters filter, limit, offset, order, and details-level across v1.9, v2, v2.1, and v2.2.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-simple-clusters
+      present_fields: [filter, limit, offset, order, details-level]
+      versions: [v1.9, v2, v2.1, v2.2]
+  refs: [REQ-ITEST-063]
