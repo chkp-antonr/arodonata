@@ -1,6 +1,6 @@
 # Arodonata v2: Capabilities & Downstream Integration Guide
 
-**Version:** 2.9.3 · **Status:** Canonical Architecture Specification · **Date:** December 2026
+**Version:** 2.9.4 · **Status:** Canonical Architecture Specification · **Date:** December 2026
 
 ## 1. Executive Summary & Architectural Role
 
