@@ -1,0 +1,19 @@
+{
+  "https-layers": [
+    {
+      "uid": "uid-https-layer-partner_dmz",
+      "name": "Partner_DMZ_Pkg HTTPS",
+      "type": "https-layer",
+      "domain": {
+        "uid": "uid-dom-partner_dmz",
+        "name": "Partner_DMZ",
+        "domain-type": "domain"
+      },
+      "shared": false,
+      "comments": "HTTPS Inspection policy layer for Partner_DMZ_Pkg"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

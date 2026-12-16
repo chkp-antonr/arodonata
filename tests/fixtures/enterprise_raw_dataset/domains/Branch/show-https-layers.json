@@ -1,0 +1,19 @@
+{
+  "https-layers": [
+    {
+      "uid": "uid-https-layer-branch",
+      "name": "Branch_Standard_Pkg HTTPS",
+      "type": "https-layer",
+      "domain": {
+        "uid": "uid-dom-branch",
+        "name": "Branch",
+        "domain-type": "domain"
+      },
+      "shared": false,
+      "comments": "HTTPS Inspection policy layer for Branch_Standard_Pkg"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

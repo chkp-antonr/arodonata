@@ -26,6 +26,7 @@ def write_dataset_and_manifest(
     seed: int,
     total_access_rules: int,
     total_nat_rules: int,
+    extra_counts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Write MDS, per-domain, CLI, task, and manifest JSON files to `root` and return manifest."""
     for subdir in ("mds", "domains", "cli", "tasks"):
@@ -215,6 +216,38 @@ def write_dataset_and_manifest(
         write_json(dom_dir / "show-access-rulebase.json", ctx.access_rulebases_by_domain[dom])
         write_json(dom_dir / "show-nat-rulebase.json", ctx.nat_rulebases_by_domain[dom])
 
+        https_layers = ctx.https_layers_by_domain[dom]
+        write_json(
+            dom_dir / "show-https-layers.json",
+            {
+                "https-layers": https_layers,
+                "from": 1 if https_layers else 0,
+                "to": len(https_layers),
+                "total": len(https_layers),
+            },
+        )
+        write_json(dom_dir / "show-https-rulebase.json", ctx.https_rulebases_by_domain[dom])
+
+        for pqc_cmd, pqc_items in (
+            ("show-multiple-key-exchanges-objects", ctx.multiple_key_exchanges_by_domain[dom]),
+            ("show-vpn-communities-meshed", ctx.vpn_meshed_by_domain[dom]),
+            ("show-vpn-communities-star", ctx.vpn_star_by_domain[dom]),
+            ("show-vpn-communities-remote-access", ctx.vpn_remote_access_by_domain[dom]),
+            ("show-trusted-cas", ctx.trusted_cas_by_domain[dom]),
+            ("show-external-trusted-cas", ctx.external_trusted_cas_by_domain[dom]),
+            ("show-opsec-trusted-cas", ctx.opsec_trusted_cas_by_domain[dom]),
+            ("show-interoperable-devices", ctx.interoperable_devices_by_domain[dom]),
+        ):
+            write_json(
+                dom_dir / f"{pqc_cmd}.json",
+                {
+                    "objects": pqc_items,
+                    "from": 1 if pqc_items else 0,
+                    "to": len(pqc_items),
+                    "total": len(pqc_items),
+                },
+            )
+
     for (node_name, vsid), stdout_text in sorted(ctx.cli_outputs.items(), key=lambda x: (x[0][0], x[0][1] or 0)):
         suffix = f"__vs_{vsid}" if vsid is not None else "__vs_none"
         write_text(root / "cli" / f"{node_name}{suffix}.txt", stdout_text)
@@ -242,6 +275,7 @@ def write_dataset_and_manifest(
             "total_access_rules": total_access_rules,
             "total_nat_rules": total_nat_rules,
             "total_cli_targets": len(ctx.cli_outputs),
+            **(extra_counts or {}),
         },
         "cprid_fallback_gateways": [
             "br-reg-gw-138",

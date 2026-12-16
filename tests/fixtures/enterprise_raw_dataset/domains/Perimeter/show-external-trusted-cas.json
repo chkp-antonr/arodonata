@@ -1,0 +1,21 @@
+{
+  "objects": [
+    {
+      "uid": "uid-extca-perimeter-partner",
+      "name": "ExtCA_Perimeter_Partner_Root",
+      "type": "external-trusted-ca",
+      "domain": {
+        "uid": "uid-dom-perimeter",
+        "name": "Perimeter",
+        "domain-type": "domain"
+      },
+      "status": "valid",
+      "subject": "CN=Partner_Perimeter_Root_CA,O=Partner Org",
+      "issuer": "CN=Partner_Perimeter_Root_CA,O=Partner Org",
+      "comments": "External partner root CA for Perimeter B2B VPN"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

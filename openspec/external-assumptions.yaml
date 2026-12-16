@@ -467,3 +467,61 @@
     none: true
     note: "Offline replay fault-injection model for FileReplayApiMock fail_cprid_nodes (REQ-ITEST-056); pending a dedicated live lab SIC-unreachable run-script probe."
   refs: [REQ-ITEST-056]
+
+- id: EA-038
+  statement: Check Point Gaia R81.20 vs R82/R82.20 CLI outputs for clish -c "show configuration", clish -c "show asset all", clish -c "show version all", fw ver, cpinfo -y all, cpstat os -f all, cphaprob state, and asg stat follow the field labels and version-specific syntax modeled in _cli_builtin_fixtures.py.
+  status: unverified
+  evidence:
+    none: true
+    note: "Offline replay built-in CLI fixture model for Wave M2 (REQ-ITEST-058); overridable per (node_name, vsid, sgm_id, command_key) via /__testing__/cli-override pending live R81.20 and R82/R82.20 lab verification."
+  refs: [REQ-ITEST-058]
+
+- id: EA-039
+  statement: Check Point Management API v2..v2.2 exposes show-multiple-key-exchanges-objects supporting filter, limit, offset, and details-level, whereas v1.9 does not expose this command.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-multiple-key-exchanges-objects
+      present_fields: [filter, limit, offset, details-level]
+      versions: [v2, v2.1, v2.2]
+  refs: [REQ-ITEST-059]
+
+- id: EA-040
+  statement: Check Point Management API v2..v2.2 exposes show-trusted-cas supporting filter, limit, offset, and details-level, whereas v1.9 does not expose this command.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-trusted-cas
+      present_fields: [filter, limit, offset, details-level]
+      versions: [v2, v2.1, v2.2]
+  refs: [REQ-ITEST-059]
+
+- id: EA-041
+  statement: Check Point Management API v2..v2.2 exposes show-external-trusted-cas supporting filter, limit, offset, and details-level, whereas v1.9 does not expose this command.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-external-trusted-cas
+      present_fields: [filter, limit, offset, details-level]
+      versions: [v2, v2.1, v2.2]
+  refs: [REQ-ITEST-059]
+
+- id: EA-042
+  statement: Check Point Management API v2..v2.2 exposes show-opsec-trusted-cas supporting filter, limit, offset, and details-level, whereas v1.9 does not expose this command.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-opsec-trusted-cas
+      present_fields: [filter, limit, offset, details-level]
+      versions: [v2, v2.1, v2.2]
+  refs: [REQ-ITEST-059]
+
+- id: EA-043
+  statement: Check Point Management API v2..v2.2 add-multiple-key-exchanges defines name, key-exchange-methods, and additional-key-exchange-1-methods for classical DH and hybrid PQC key exchanges.
+  status: schema-verified
+  evidence:
+    schema:
+      command: add-multiple-key-exchanges
+      present_fields: [name, key-exchange-methods, additional-key-exchange-1-methods]
+      versions: [v2, v2.1, v2.2]
+  refs: [REQ-ITEST-059]

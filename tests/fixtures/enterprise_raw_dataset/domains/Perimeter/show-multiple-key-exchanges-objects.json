@@ -1,0 +1,46 @@
+{
+  "objects": [
+    {
+      "uid": "uid-mke-perimeter-dh14",
+      "name": "MKE_Perimeter_Classical_DH14",
+      "type": "multiple-key-exchanges",
+      "domain": {
+        "uid": "uid-dom-perimeter",
+        "name": "Perimeter",
+        "domain-type": "domain"
+      },
+      "key-exchange-methods": "group-14",
+      "additional-key-exchange-1-methods": "none",
+      "comments": "Classical DH Group 14 (2048 bit)"
+    },
+    {
+      "uid": "uid-mke-perimeter-pqc768",
+      "name": "MKE_Perimeter_Hybrid_DH14_MLKEM768",
+      "type": "multiple-key-exchanges",
+      "domain": {
+        "uid": "uid-dom-perimeter",
+        "name": "Perimeter",
+        "domain-type": "domain"
+      },
+      "key-exchange-methods": "group-14",
+      "additional-key-exchange-1-methods": "kyber-768",
+      "comments": "Hybrid PQC Group 14 (2048 bit) + ML-KEM-768"
+    },
+    {
+      "uid": "uid-mke-perimeter-pqc1024",
+      "name": "MKE_Perimeter_Hybrid_ECP256_MLKEM1024",
+      "type": "multiple-key-exchanges",
+      "domain": {
+        "uid": "uid-dom-perimeter",
+        "name": "Perimeter",
+        "domain-type": "domain"
+      },
+      "key-exchange-methods": "group-19",
+      "additional-key-exchange-1-methods": "kyber-1024",
+      "comments": "Hybrid PQC Group 19 (256 bit ECP) + ML-KEM-1024"
+    }
+  ],
+  "from": 1,
+  "to": 3,
+  "total": 3
+}

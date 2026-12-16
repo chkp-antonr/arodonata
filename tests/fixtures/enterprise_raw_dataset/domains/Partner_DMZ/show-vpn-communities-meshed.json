@@ -1,0 +1,84 @@
+{
+  "objects": [
+    {
+      "uid": "uid-vpn-meshed-partner_dmz-pqc",
+      "name": "VPN_Meshed_Partner_DMZ_PQC",
+      "type": "vpn-community-meshed",
+      "domain": {
+        "uid": "uid-dom-partner_dmz",
+        "name": "Partner_DMZ",
+        "domain-type": "domain"
+      },
+      "gateways": [
+        {
+          "uid": "uid-part-onearm-01",
+          "name": "partner-onearm-gw-01",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-partner_dmz",
+            "name": "Partner_DMZ",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-part-onearm-02",
+          "name": "partner-onearm-gw-02",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-partner_dmz",
+            "name": "Partner_DMZ",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-interop-partner_dmz-peer-01",
+          "name": "Peer_Partner_DMZ_External_GW_01",
+          "type": "interoperable-device",
+          "domain": {
+            "uid": "uid-dom-partner_dmz",
+            "name": "Partner_DMZ",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "ike-phase-1": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha256",
+        "diffie-hellman-group": "group-14",
+        "use-multiple-key-exchanges": true,
+        "multiple-key-exchanges": {
+          "uid": "uid-mke-partner_dmz-pqc768",
+          "name": "MKE_Partner_DMZ_Hybrid_DH14_MLKEM768",
+          "type": "multiple-key-exchanges",
+          "domain": {
+            "uid": "uid-dom-partner_dmz",
+            "name": "Partner_DMZ",
+            "domain-type": "domain"
+          }
+        }
+      },
+      "ike-phase-2": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha256",
+        "use-multiple-key-exchanges": true,
+        "multiple-key-exchanges": {
+          "uid": "uid-mke-partner_dmz-pqc768",
+          "name": "MKE_Partner_DMZ_Hybrid_DH14_MLKEM768",
+          "type": "multiple-key-exchanges",
+          "domain": {
+            "uid": "uid-dom-partner_dmz",
+            "name": "Partner_DMZ",
+            "domain-type": "domain"
+          }
+        }
+      },
+      "tunnel-granularity": "per-subnet",
+      "comments": "Hybrid PQC meshed VPN community in Partner_DMZ"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

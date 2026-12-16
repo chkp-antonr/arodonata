@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from arodonata.core.models.common import ApiCallResult
 
-from ._cli_hooks import CliCallContext, CliHookResult, invoke_cli_hooks, match_runtime_cli_override
+from ._cli_hooks import CliCallContext, CliHookResult, resolve_cli_command_output
 from ._emulator_models import SidBinding, WorkSession, cp_error, summarize_payload
 from ._faults import build_cprid_failed_task
 from ._replay_cli import VS_NAME_SCRIPT_RE, VSID_SCRIPT_RE
@@ -241,9 +241,11 @@ def handle_run_script(
                         script_name=default_task_name,
                         domain=dom_name,
                     )
-                    hook_result = match_runtime_cli_override(
-                        mock._cli_mock._command_overrides, cprid_ctx
-                    ) or invoke_cli_hooks(mock._cli_mock._command_handlers, cprid_ctx)
+                    hook_result = resolve_cli_command_output(
+                        mock._cli_mock,
+                        cprid_ctx,
+                        include_legacy_disk_fixtures=False,
+                    )
         else:
             assert repo_script is not None
             repo_body = str(repo_script.get("script-body") or "")
@@ -306,9 +308,11 @@ def handle_run_script(
                         args=raw_args,
                         domain=dom_name,
                     )
-                    hook_result = match_runtime_cli_override(
-                        mock._cli_mock._command_overrides, cprid_ctx
-                    ) or invoke_cli_hooks(mock._cli_mock._command_handlers, cprid_ctx)
+                    hook_result = resolve_cli_command_output(
+                        mock._cli_mock,
+                        cprid_ctx,
+                        include_legacy_disk_fixtures=False,
+                    )
             else:
                 cprid_ctx = CliCallContext(
                     node_name=node_name,
@@ -320,14 +324,13 @@ def handle_run_script(
                     args=raw_args,
                     domain=dom_name,
                 )
-                hook_result = match_runtime_cli_override(
-                    mock._cli_mock._command_overrides, cprid_ctx
-                ) or invoke_cli_hooks(mock._cli_mock._command_handlers, cprid_ctx)
+                hook_result = resolve_cli_command_output(
+                    mock._cli_mock,
+                    cprid_ctx,
+                    include_legacy_disk_fixtures=False,
+                )
                 if hook_result is None:
-                    if (node_name, 0) in mock._cli_mock._cli_overrides:
-                        custom_stdout = mock._cli_mock.get_raw_cli_stdout(node_name, 0) or ""
-                    else:
-                        custom_stdout = f"target={node_name} script={repo_script.get('name')} args={raw_args}\n"
+                    custom_stdout = f"target={node_name} script={repo_script.get('name')} args={raw_args}\n"
 
         if hook_result is not None:
             if hook_result.exit_code != 0:

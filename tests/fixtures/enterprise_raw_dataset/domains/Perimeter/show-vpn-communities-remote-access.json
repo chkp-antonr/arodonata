@@ -1,0 +1,39 @@
+{
+  "objects": [
+    {
+      "uid": "uid-vpn-ra-perimeter-users",
+      "name": "VPN_RemoteAccess_Perimeter",
+      "type": "vpn-community-remote-access",
+      "domain": {
+        "uid": "uid-dom-perimeter",
+        "name": "Perimeter",
+        "domain-type": "domain"
+      },
+      "gateways": [
+        {
+          "uid": "uid-perim-edge-cluster",
+          "name": "perim-edge-cluster",
+          "type": "CpmiGatewayCluster",
+          "domain": {
+            "uid": "uid-dom-perimeter",
+            "name": "Perimeter",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "user-groups": [
+        {
+          "uid": "uid-ugrp-perimeter-remote",
+          "name": "All_Perimeter_Users",
+          "type": "user-group"
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "comments": "Remote access VPN community in Perimeter"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

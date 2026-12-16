@@ -8,7 +8,7 @@ This allows downstream applications such as **MMP** and **FPCR** to point `Arodo
 
 ## 1. Enterprise Dataset Overview (`tests/fixtures/enterprise_raw_dataset/`)
 
-Generated deterministically with `DEFAULT_SEED = 20261108` (`DATASET_VERSION = "1.2.0"`) via `ensure_enterprise_raw_dataset()`:
+Generated deterministically with `DEFAULT_SEED = 20261108` (`DATASET_VERSION = "1.4.0"`) via `ensure_enterprise_raw_dataset()`:
 
 - **Domains (10 total)**: 9 user domains (`Branch`, `Regional`, `WAN_Core`, `Perimeter`, `Transit`, `DC_Spine`, `DC_Pod`, `DB_Seg`, `Partner_DMZ`) plus `Global`.
 - **Gateways & Assets (341 total assets / 315 policy-enforcing gateways, 325 CLI routing targets)**:
@@ -18,9 +18,12 @@ Generated deterministically with `DEFAULT_SEED = 20261108` (`DATASET_VERSION = "
   - Hosts, networks, address ranges, DNS domains, and nested object groups up to 7 levels deep (`G_L1_*` through `G_L7_*`).
 - **Policy Packages & Rulebases (1,050 access rules, 120 NAT rules)**:
   - Ordered access layers, sections, inline layers, `Global` placeholder rules, and NAT rulebases across all domains.
-- **Raw Gateway CLI Routing Outputs (`cli/` & `tasks/`)**:
+- **Raw Gateway CLI Routing Outputs (`cli/` & `tasks/`) & Built-In Operational CLI Fixtures**:
   - `vsx stat -l`, `ip -4 route show`, and `clish -c "show route"` covering `kernel`/`C`, `static`/`S`, `bgp`/`B`, `ospf`/`O`, `routed`/`R`, `I` IS-IS, ECMP, and cluster member drift.
   - Base64-encoded `run-script` / `show-task` payloads (`tasks/<node>__vs_<vsid>.json`) for `cprid` fallback testing.
+  - Unified 6-tier SSH/CPRID command resolution (`resolve_cli_command_output` in `_cli_hooks.py`): runtime `cli-override` > LIFO CLI hooks > legacy memory overrides > M2 command-keyed disk fixtures > built-in standard Check Point CLI responder (`fw ver`, `cpinfo -y all`, `cpstat os -f all`, `cphaprob state`, `asg stat`, `clish -c "show asset all"`, `clish -c "show version all"`, `clish -c "show configuration"` with R81.20 vs R82/R82.20 syntax, SHA-256 hardware identity, multi-SGM `[1_01]`/`[1_02]`, and VSX `vsenv` blocks) > legacy disk/`tasks/` fixtures.
+- **PQC, HTTPS Inspection, VPN Communities, and PKI Fixtures (Dataset v1.4.0)**:
+  - Populates `show-https-layers`, `show-https-rulebase`, `show-multiple-key-exchanges-objects` (classical DH + hybrid `kyber-768`/`kyber-1024`), `show-vpn-communities-meshed`/`star`/`remote-access`, `show-trusted-cas`, `show-external-trusted-cas`, `show-opsec-trusted-cas`, and `show-interoperable-devices` with full pagination, `details-level`, `filter`, singular 404 lookups, `v1.9` vs `v2.2` contract gating, `where-used`, and delete referential integrity.
 
 ## 2. Running the Standalone HTTPS Mock Server for MMP / FPCR
 

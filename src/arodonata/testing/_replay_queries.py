@@ -11,12 +11,14 @@ from arodonata.core.primitives import canonicalize_ipv6
 from ._emulator_projection import (
     ACCESS_CELL_LIST_FIELDS,
     GROUP_PLURAL_SHOW_CMDS,
-    HTTPS_CELL_LIST_FIELDS,
+    HTTPS_REF_FIELDS,
     NAT_REF_COLS,
     THREAT_CELL_LIST_FIELDS,
+    build_scope_ref_to_uids,
     extract_ref_uids,
     iter_flat_rule_entries,
 )
+from ._replay_pqc_reads import iter_vpn_community_refs
 
 SHOW_OBJECTS_TYPE_TO_CMD: dict[str, str] = {
     "host": "show-hosts",
@@ -114,7 +116,7 @@ def find_domain_object_by_ref(dom_files: dict[str, Any], lookup: str) -> dict[st
             for obj in items:
                 if isinstance(obj, dict) and (obj.get("uid") == lookup or obj.get("name") == lookup):
                     return obj
-        if file_key in ("show-access-rulebase", "show-nat-rulebase"):
+        if file_key in ("show-access-rulebase", "show-https-rulebase", "show-nat-rulebase"):
             for layer_val in file_val.values():
                 if not isinstance(layer_val, dict):
                     continue
@@ -297,7 +299,7 @@ def build_where_used_response(
 
     layer_scans = (
         ("show-access-rulebase", ACCESS_CELL_LIST_FIELDS, "access-rule", "access-layer", "access-control-rules"),
-        ("show-https-rulebase", HTTPS_CELL_LIST_FIELDS, "https-rule", "https-layer", "https-rules"),
+        ("show-https-rulebase", HTTPS_REF_FIELDS, "https-rule", "https-layer", "https-rules"),
         (
             "show-threat-rulebase",
             THREAT_CELL_LIST_FIELDS,
@@ -387,6 +389,24 @@ def build_where_used_response(
                     used_directly["nat-rules"].append(entry)
                 elif indirect_cols:
                     used_indirectly["nat-rules"].append(entry)
+
+    ref_to_uid = build_scope_ref_to_uids(dom_files, global_files if dom_name != "Global" else None)
+    for comm, vpn_refs in iter_vpn_community_refs(dom_files, ref_to_uid):
+        c_uid = str(comm.get("uid") or "")
+        if not c_uid:
+            continue
+        comm_ref = {
+            "uid": c_uid,
+            "name": str(comm.get("name") or c_uid),
+            "type": str(comm.get("type") or "vpn-community"),
+            "domain": copy.deepcopy(comm.get("domain") or {"name": dom_name}),
+        }
+        if target_uid in vpn_refs and c_uid not in direct_seen:
+            direct_seen.add(c_uid)
+            used_directly["objects"].append(comm_ref)
+        elif indirect and (ancestor_group_uids & vpn_refs) and c_uid not in indirect_seen:
+            indirect_seen.add(c_uid)
+            used_indirectly["objects"].append(comm_ref)
 
     for bucket in (used_directly, used_indirectly):
         bucket["total"] = (

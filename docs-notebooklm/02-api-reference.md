@@ -13,7 +13,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
 - **client** — 8 module(s)
-- **testing** — 43 module(s)
+- **testing** — 46 module(s)
 
 
 ---
@@ -11818,6 +11818,137 @@ CLI entrypoint for `python -m arodonata.testing` (delegates to `arodonata.testin
 
 _No public classes or functions in this module._
 
+### `arodonata/testing/_cli_builtin_fixtures.py`
+
+Built-in Check Point operational CLI fixtures, bundle parser, and gateway metadata index.
+
+#### Module-Level Functions
+
+##### `def is_route_collection_script(command: str) -> bool`
+
+Return True when `command` is a multi-marker route or exec bundle script.
+
+##### `def infer_command_key(command: str) -> str | None`
+
+Infer canonical built-in command key from a standalone shell/clish command.
+
+##### `def parse_exec_bundle_script(command: str) -> ParsedExecBundle`
+
+Parse compiled `GatewayCommandBundle` sections, VS scopes, and base64 `gexec` payloads.
+
+##### `def is_scalable_node_name(node_name: str) -> bool`
+
+Return True when `node_name` contains a word-bounded `exl` or `maestro` token.
+
+##### `def build_gateway_metadata_from_domain_data(domain_data: Mapping[str, Mapping[str, Any]], node_name: str) -> GatewayFixtureMetadata | None`
+
+Resolve fresh immutable `GatewayFixtureMetadata` for `node_name` from live `_domain_data`.
+
+##### `def derive_hardware_identity(node_name: str, *, sgm_id: str | None = None, hardware: str = '') -> dict[str, str]`
+
+Derive deterministic SHA-256 hardware identity (`Serial Number`, `Model`, `Mgmt MAC`, `LOM`).
+
+##### `def render_builtin_cli_command(node_name: str, *, command: str, command_key: str | None = None, vsid: int | None = None, vs_name: str | None = None, sgm_id: str | None = None, metadata: GatewayFixtureMetadata | None = None) -> tuple[str, str, int] | None`
+
+Render deterministic built-in Check Point CLI output or `None` if command is not built-in.
+
+#### class `ParsedBundleCommand`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Single command extracted from a compiled `GatewayCommandBundle` script.
+
+##### Fields / Class Variables
+
+```python
+key: str
+shell: str
+inner_command: str
+```
+#### class `ParsedVsSpec`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Virtual System targeting mode parsed from a compiled bundle section.
+
+##### Fields / Class Variables
+
+```python
+mode: Literal['vs0', 'all', 'auto', 'explicit']
+explicit_items: tuple[int | str, ...] = ()
+```
+#### class `ParsedBundleSection`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+One SGM-scoped section inside a compiled `GatewayCommandBundle` script.
+
+##### Fields / Class Variables
+
+```python
+sgm_scope: Literal['global', 'local', 'all_sgms']
+vs_spec: ParsedVsSpec
+commands: tuple[ParsedBundleCommand, ...]
+gexec_decode_error: bool = False
+```
+#### class `ParsedExecBundle`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Structured representation of a compiled `GatewayCommandBundle` script.
+
+##### Fields / Class Variables
+
+```python
+sections: tuple[ParsedBundleSection, ...]
+```
+#### class `GatewayFixtureMetadata`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Immutable gateway metadata snapshot used by built-in CLI fixture responders.
+
+##### Fields / Class Variables
+
+```python
+node_name: str
+domain: str = ''
+obj_type: str = 'simple-gateway'
+version: str = 'R81.20'
+hardware: str = 'Open server'
+ipv4_address: str = '192.0.2.1'
+interfaces: tuple[dict[str, Any], ...] = ()
+cluster_name: str | None = None
+cluster_members: tuple[tuple[str, str], ...] = ()
+is_scalable_platform: bool = False
+is_vsx_chassis: bool = False
+is_virtual_switch: bool = False
+vsid: int | None = None
+parent_chassis: str | None = None
+```
+#### class `GatewayFixtureIndex`
+
+Lazy disk-backed gateway metadata index for standalone `FileReplayCliMock` instances.
+
+##### Methods
+
+###### `def __init__(self, dataset_dir: Path, overlay_dirs: Sequence[Path] = ()) -> None`
+
+_No docstring._
+
+###### `def clear(self) -> None`
+
+Invalidate cached disk metadata so subsequent reads reload fresh fixtures.
+
+###### `def get(self, node_name: str) -> GatewayFixtureMetadata | None`
+
+Return cached `GatewayFixtureMetadata` for `node_name`, loading lazily from disk.
+
 ### `arodonata/testing/_cli_hooks.py`
 
 Unified SSH and CPRID CLI command hooks, runtime overrides, and deterministic resolver.
@@ -11832,16 +11963,25 @@ Match runtime `cli-override` in deterministic specificity order.
 
 Invoke registered CLI command hooks in LIFO order; returning `None` falls through.
 
-##### `def resolve_cli_command_output(cli_mock: FileReplayCliMock, ctx: CliCallContext, *, legacy_fallback: Callable[[], CliHookResult | None] | None = None, include_disk_fixtures: bool = True) -> CliHookResult | None`
+##### `def resolve_cli_command_output(cli_mock: FileReplayCliMock, ctx: CliCallContext, *, legacy_fallback: Callable[[], CliHookResult | None] | None = None, include_disk_fixtures: bool = True, include_builtin_fixtures: bool = True, include_legacy_disk_fixtures: bool = True, skip_tiers_1_2: bool = False) -> CliHookResult | None`
 
-Resolve CLI/CPRID output with exact precedence.
+Resolve CLI/CPRID output with exact 6-tier precedence.
 
 Precedence:
 1. Runtime `cli-override` (`cli_mock._command_overrides`)
 2. Registered CLI command hooks (`cli_mock._command_handlers`, LIFO)
 3. Legacy memory overrides (`legacy_fallback` or `set_cli_stdout`)
 4. M2 command-keyed disk fixtures (`overlays` -> `base`)
-5. Legacy `<node>__vs_<vsid>.txt` / `<node>__vs_none.txt` disk fixtures
+5. Built-in standard Check Point CLI responder (`_cli_builtin_fixtures.py`)
+6. Legacy `<node>__vs_<vsid>.txt` / `<node>__vs_none.txt` disk fixtures
+
+##### `def format_sgm_entries(entries: Sequence[tuple[int, str, str, str, int]]) -> list[str]`
+
+Format legacy per-SGM `(vsid, vs_name, key, stdout, rc)` tuples into wire markers.
+
+##### `def render_legacy_sgm_overrides(by_sgm: Mapping[str, Sequence[tuple[int, str, str, str, int]]]) -> str`
+
+Render Tier 3 legacy `_sgm_command_overrides` into a `GatewayCommandBundle` envelope.
 
 #### class `CliCallContext`
 
@@ -12019,6 +12159,16 @@ packages_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_dom
 access_layers_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
 access_rulebases_by_domain: dict[str, dict[str, dict[str, Any]]] = field(default_factory=_domain_dicts)
 nat_rulebases_by_domain: dict[str, dict[str, dict[str, Any]]] = field(default_factory=_domain_dicts)
+https_layers_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+https_rulebases_by_domain: dict[str, dict[str, dict[str, Any]]] = field(default_factory=_domain_dicts)
+multiple_key_exchanges_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+vpn_meshed_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+vpn_star_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+vpn_remote_access_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+trusted_cas_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+external_trusted_cas_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+opsec_trusted_cas_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+interoperable_devices_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
 cli_outputs: dict[tuple[str, int | None], str] = field(default_factory=dict)
 vsx_stat_lines_by_host: dict[str, list[str]] = field(default_factory=dict)
 vsx_stat_outputs: dict[str, str] = field(default_factory=dict)
@@ -12141,13 +12291,23 @@ Populate bulk hosts/networks/ranges/groups across user domains and tag Global ow
 
 Build policy packages, access layers, access rulebases, and NAT rulebases for all domains.
 
+### `arodonata/testing/_dataset_pqc_policy.py`
+
+Deterministic PQC, HTTPS Inspection, VPN Community, PKI CA, and Interoperable Device fixtures.
+
+#### Module-Level Functions
+
+##### `def populate_pqc_and_https_policy(ctx: DatasetBuildContext) -> dict[str, int]`
+
+Populate deterministic HTTPS, Multiple Key Exchanges, VPN, CA, and Interoperable fixtures.
+
 ### `arodonata/testing/_dataset_writer.py`
 
 Disk writer and manifest assembly for the enterprise raw replay dataset.
 
 #### Module-Level Functions
 
-##### `def write_dataset_and_manifest(ctx: DatasetBuildContext, root: Path, *, seed: int, total_access_rules: int, total_nat_rules: int) -> dict[str, Any]`
+##### `def write_dataset_and_manifest(ctx: DatasetBuildContext, root: Path, *, seed: int, total_access_rules: int, total_nat_rules: int, extra_counts: dict[str, int] | None = None) -> dict[str, Any]`
 
 Write MDS, per-domain, CLI, task, and manifest JSON files to `root` and return manifest.
 
@@ -12888,6 +13048,18 @@ File-backed `GatewayCliPort` replay adapter for gateway SSH route collection.
 
 _No docstring._
 
+###### `def attach_live_metadata_provider(self, provider: Callable[[str], GatewayFixtureMetadata | None] | None) -> None`
+
+Attach an authoritative live metadata callback (e.g. from `FileReplayApiMock`).
+
+###### `def invalidate_gateway_index(self) -> None`
+
+Clear lazy disk gateway metadata index on `reset()` or `restore_state()`.
+
+###### `def get_gateway_metadata(self, node_name: str) -> GatewayFixtureMetadata | None`
+
+Return live gateway metadata if attached, else lazy disk metadata.
+
 ###### `def set_command_override(self, node_name: str, stdout: str, *, stderr: str = '', exit_code: int = 0, vsid: int | None = None, sgm_id: str | None = None, command_key: str | None = None) -> None`
 
 Set a runtime CLI/CPRID override keyed by `(node_name, vsid, sgm_id, command_key)`.
@@ -12922,7 +13094,7 @@ Register synthetic per-SGM/per-VS command output for `GatewayCommandBundle` repl
 
 ###### `def render_exec_bundle_stdout(self, node_name: str, command: str, *, transport: Literal['ssh', 'cprid'] = 'ssh', vsid: int = 0, sgm_id: str = 'local', domain: str | None = None, script_type: str | None = None, script_name: str | None = None, args: str = '') -> str`
 
-Render a synthetic `GatewayCommandBundle` execution output honoring unified precedence.
+Render a synthetic `GatewayCommandBundle` execution output honoring unified 6-tier precedence.
 
 ###### `def get_raw_cli_stdout(self, node_name: str, vsid: int | None = 0) -> str | None`
 
@@ -12979,6 +13151,28 @@ Handle `show-global-assignments`, `show-global-assignment`, and `assign-global-*
 ##### `def handle_verify_or_install_policy(mock: FileReplayApiMock, clean_cmd: str, req: Mapping[str, Any], *, dom_name: str, dom_files: Mapping[str, Any], global_files: Mapping[str, Any], wait_for_task: bool, binding: SidBinding | None = None, active_ws: WorkSession | None = None) -> ApiCallResult`
 
 Handle `verify-policy` and `install-policy` session/domain guards and async task synthesis.
+
+### `arodonata/testing/_replay_pqc_reads.py`
+
+PQC, HTTPS Inspection, VPN Community, CA, and Interoperable Device read handlers & reference helpers.
+
+#### Module-Level Functions
+
+##### `def matches_pqc_filter(item: Mapping[str, Any], filter_needle: str) -> bool`
+
+Case-insensitive substring match for PQC, HTTPS layer, VPN, CA, and interoperable listings.
+
+##### `def filter_https_rulebase_payload(layer_payload: Mapping[str, Any], filter_needle: str) -> dict[str, Any]`
+
+Filter HTTPS rulebase rules by substring while preserving section containers.
+
+##### `def handle_pqc_and_policy_read(clean_cmd: str, req: Mapping[str, Any], *, dom_name: str, dom_files: Mapping[str, Any], global_files: Mapping[str, Any]) -> ApiCallResult | None`
+
+Serve plural and singular PQC, HTTPS layer, VPN community, CA, and interoperable reads.
+
+##### `def iter_vpn_community_refs(scope_files: Mapping[str, Any], ref_to_uid: Mapping[str, str]) -> Iterator[tuple[Mapping[str, Any], set[str]]]`
+
+Yield `(community_dict, referenced_uids)` across meshed, star, and remote-access VPN communities.
 
 ### `arodonata/testing/_replay_queries.py`
 

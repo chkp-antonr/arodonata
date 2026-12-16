@@ -38,6 +38,7 @@ from ._dataset_domains_transit import populate_perimeter_domain, populate_transi
 from ._dataset_global import populate_global_and_services, populate_mdsm_domains_and_sessions
 from ._dataset_heterogeneous import populate_heterogeneous_mix
 from ._dataset_policies import populate_bulk_objects, populate_policies_and_rulebases
+from ._dataset_pqc_policy import populate_pqc_and_https_policy
 from ._dataset_writer import write_dataset_and_manifest
 
 
@@ -65,6 +66,7 @@ def generate_enterprise_raw_dataset(
     populate_heterogeneous_mix(ctx)
     populate_bulk_objects(ctx, rng)
     total_access_rules, total_nat_rules = populate_policies_and_rulebases(ctx)
+    pqc_counts = populate_pqc_and_https_policy(ctx)
 
     return write_dataset_and_manifest(
         ctx,
@@ -72,6 +74,7 @@ def generate_enterprise_raw_dataset(
         seed=seed,
         total_access_rules=total_access_rules,
         total_nat_rules=total_nat_rules,
+        extra_counts=pqc_counts,
     )
 
 

@@ -1,0 +1,228 @@
+"""Unit and HTTPS seam tests for Wave M2 Dataset v1.4.0 and PQC/HTTPS/VPN/CA Management API emulation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import aiohttp
+import pytest
+
+from arodonata.testing import FileReplayApiMock
+from arodonata.testing.dataset_generator import DATASET_VERSION, ensure_enterprise_raw_dataset
+from arodonata.testing.mock_server import CheckPointReplayHttpServer
+
+
+@pytest.mark.spec("SCN-ITEST-059-1")
+def test_dataset_v140_pqc_counts_and_non_collision_invariants() -> None:
+    """Dataset v1.4.0 preserves all 9 legacy counts, adds PQC/HTTPS/VPN/CA counts, and avoids collisions."""
+    root = ensure_enterprise_raw_dataset()
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == DATASET_VERSION == "1.4.0"
+    counts = manifest["counts"]
+
+    assert counts["total_domains"] == 10
+    assert counts["user_domains"] == 9
+    assert counts["total_assets"] == 346
+    assert counts["policy_enforcing_gateways"] == 317
+    assert counts["total_network_objects"] == 2951
+    assert counts["total_service_objects"] == 210
+    assert counts["total_access_rules"] == 1050
+    assert counts["total_nat_rules"] == 120
+    assert counts["total_cli_targets"] == 327
+
+    for key in (
+        "total_https_layers",
+        "total_https_rules",
+        "total_multiple_key_exchanges",
+        "total_vpn_communities_meshed",
+        "total_vpn_communities_star",
+        "total_vpn_communities_remote_access",
+        "total_trusted_cas",
+        "total_external_trusted_cas",
+        "total_opsec_trusted_cas",
+        "total_interoperable_devices",
+    ):
+        assert counts[key] > 0, f"Expected positive count for {key}"
+
+    # No collision with "Branch_HTTPS"
+    br_https = json.loads((root / "domains" / "Branch" / "show-https-layers.json").read_text(encoding="utf-8"))
+    names = {layer["name"] for layer in br_https["https-layers"]}
+    assert "Branch_Standard_Pkg HTTPS" in names
+    assert "Branch_HTTPS" not in names
+
+    # uid-perimeter-bulk-host-001 must NOT be referenced in Perimeter HTTPS rulebase
+    perim_rb_text = (root / "domains" / "Perimeter" / "show-https-rulebase.json").read_text(encoding="utf-8")
+    assert "uid-perimeter-bulk-host-001" not in perim_rb_text
+
+
+@pytest.mark.spec("SCN-ITEST-059-2")
+@pytest.mark.asyncio
+async def test_all_pqc_https_vpn_ca_plural_and_singular_commands() -> None:
+    """All 11 plural/rulebase and 7 singular PQC/HTTPS/VPN/CA/Interoperable commands work under contract enforcement."""
+    api = FileReplayApiMock(api_version="v2.2", enforce_api_contract=True)
+    sid, _ = await api.create_dedicated_session("mds", "Branch")
+
+    # 1. Plural listings with pagination, details-level, and filter
+    plural_cmds = (
+        ("show-https-layers", "https-layers"),
+        ("show-multiple-key-exchanges-objects", "objects"),
+        ("show-vpn-communities-meshed", "objects"),
+        ("show-vpn-communities-star", "objects"),
+        ("show-vpn-communities-remote-access", "objects"),
+        ("show-trusted-cas", "objects"),
+        ("show-external-trusted-cas", "objects"),
+        ("show-opsec-trusted-cas", "objects"),
+        ("show-interoperable-devices", "objects"),
+    )
+    for cmd, col_key in plural_cmds:
+        res_full = await api.api_call("mds", cmd, {"details-level": "full", "limit": 10}, domain="Branch", sid=sid)
+        assert res_full.success, f"{cmd} failed: {res_full.error_message}"
+        assert res_full.data["total"] >= 1
+        assert len(res_full.data[col_key]) >= 1
+
+        res_uid = await api.api_call(
+            "mds", cmd, {"details-level": "uid", "limit": 1, "offset": 0}, domain="Branch", sid=sid
+        )
+        assert res_uid.success
+        assert list(res_uid.data[col_key][0].keys()) == ["uid"]
+
+    # Filter substring matching
+    mke_filtered = await api.api_call(
+        "mds",
+        "show-multiple-key-exchanges-objects",
+        {"filter": "MLKEM768", "details-level": "full"},
+        domain="Branch",
+        sid=sid,
+    )
+    assert mke_filtered.success and mke_filtered.data["total"] == 1
+    assert mke_filtered.data["objects"][0]["additional-key-exchange-1-methods"] == "kyber-768"
+
+    # 2. HTTPS layer & rulebase (with filter)
+    lyr = await api.api_call(
+        "mds",
+        "show-https-layer",
+        {"name": "Branch_Standard_Pkg HTTPS", "details-level": "full"},
+        domain="Branch",
+        sid=sid,
+    )
+    assert lyr.success and lyr.data["name"] == "Branch_Standard_Pkg HTTPS"
+
+    rb = await api.api_call(
+        "mds", "show-https-rulebase", {"name": "Branch_Standard_Pkg HTTPS", "limit": 20}, domain="Branch", sid=sid
+    )
+    assert rb.success and rb.data["total"] == 2
+
+    rb_bypass = await api.api_call(
+        "mds",
+        "show-https-rulebase",
+        {"name": "Branch_Standard_Pkg HTTPS", "filter": "Bypass"},
+        domain="Branch",
+        sid=sid,
+    )
+    assert rb_bypass.success and rb_bypass.data["total"] == 1
+
+    # 3. All 7 singular commands (hit + 404 miss)
+    singular_cases = (
+        ("show-multiple-key-exchanges", "MKE_Branch_Hybrid_DH14_MLKEM768"),
+        ("show-vpn-community-meshed", "VPN_Meshed_Branch_PQC"),
+        ("show-vpn-community-star", "VPN_Star_Branch_Hub"),
+        ("show-vpn-community-remote-access", "VPN_RemoteAccess_Branch"),
+        ("show-external-trusted-ca", "ExtCA_Branch_Partner_Root"),
+        ("show-opsec-trusted-ca", "OPSEC_CA_Branch_SIEM"),
+        ("show-interoperable-device", "Peer_Branch_External_GW_01"),
+    )
+    for cmd, name in singular_cases:
+        hit = await api.api_call("mds", cmd, {"name": name, "details-level": "full"}, domain="Branch", sid=sid)
+        assert hit.success, f"{cmd} hit failed: {hit.error_message}"
+        assert hit.data["name"] == name
+
+        miss = await api.api_call("mds", cmd, {"name": "does-not-exist-xyz"}, domain="Branch", sid=sid)
+        assert not miss.success and miss.status_code == 404
+        assert miss.error_code == "generic_err_object_not_found"
+
+
+@pytest.mark.spec("SCN-ITEST-059-3")
+@pytest.mark.asyncio
+async def test_v19_vs_v22_contract_gating_for_pqc_and_ca_commands() -> None:
+    """`ApiContractChecker` rejects `v2+`-only PQC/CA commands on `v1.9` and serves them on `v2.2`."""
+    api_v19 = FileReplayApiMock(api_version="v1.9", enforce_api_contract=True)
+    sid19, _ = await api_v19.create_dedicated_session("mds", "Branch")
+
+    v2_only_cmds = (
+        ("show-multiple-key-exchanges-objects", {}),
+        ("show-multiple-key-exchanges", {"name": "MKE_Branch_Hybrid_DH14_MLKEM768"}),
+        ("show-trusted-cas", {}),
+        ("show-external-trusted-cas", {}),
+        ("show-opsec-trusted-cas", {}),
+    )
+    for cmd, payload in v2_only_cmds:
+        res = await api_v19.api_call("mds", cmd, payload, domain="Branch", sid=sid19)
+        assert not res.success, f"Expected {cmd} to be rejected on v1.9"
+
+    # v1.9 still serves HTTPS and VPN community commands cleanly
+    vpn_res = await api_v19.api_call("mds", "show-vpn-communities-meshed", {}, domain="Branch", sid=sid19)
+    assert vpn_res.success and vpn_res.data["total"] >= 1
+
+
+@pytest.mark.spec("SCN-ITEST-059-4")
+@pytest.mark.asyncio
+async def test_https_vpn_where_used_delete_blocking_seeding_and_https_seam(tmp_path: Path) -> None:
+    """HTTPS rules and VPN communities integrate with `where-used`, delete blocking, overlays, seeding, and snapshot/reset."""
+    api = FileReplayApiMock(api_version="v2.2", enforce_api_contract=True)
+    sid, _ = await api.create_dedicated_session("mds", "Branch")
+
+    # 1. Trusted CA referenced in HTTPS rulebase `certificate` appears in where-used
+    wu_ca = await api.api_call("mds", "where-used", {"uid": "uid-tca-branch-https-inspect"}, domain="Branch", sid=sid)
+    assert wu_ca.success
+    assert len(wu_ca.data["used-directly"]["https-rules"]) >= 1
+    assert "certificate" in wu_ca.data["used-directly"]["https-rules"][0]["rule-columns"]
+
+    # 2. Multiple Key Exchanges object referenced in Meshed VPN community appears in where-used
+    wu_mke = await api.api_call("mds", "where-used", {"uid": "uid-mke-branch-pqc768"}, domain="Branch", sid=sid)
+    assert wu_mke.success
+    used_obj_uids = {o["uid"] for o in wu_mke.data["used-directly"]["objects"]}
+    assert "uid-vpn-meshed-branch-pqc" in used_obj_uids
+
+    # 3. Host referenced in HTTPS rule blocks deletion
+    del_host = await api.api_call("mds", "delete-host", {"uid": "uid-br-host-srv-002"}, domain="Branch", sid=sid)
+    assert not del_host.success
+    assert del_host.error_code == "generic_err_object_cannot_be_deleted"
+
+    # 4. seed_domain_object supports show-https-layers and PQC collections + snapshot/restore isolation
+    snap = api.snapshot_state()
+    api.seed_domain_object(
+        "Branch",
+        "show-https-layers",
+        {"uid": "uid-https-seeded-01", "name": "Seeded_HTTPS_Layer", "type": "https-layer"},
+    )
+    seeded = await api.api_call("mds", "show-https-layer", {"name": "Seeded_HTTPS_Layer"}, domain="Branch")
+    assert seeded.success and seeded.data["uid"] == "uid-https-seeded-01"
+
+    api.restore_state(snap)
+    sid2, _ = await api.create_dedicated_session("mds", "Branch")
+    after_restore = await api.api_call(
+        "mds", "show-https-layer", {"name": "Seeded_HTTPS_Layer"}, domain="Branch", sid=sid2
+    )
+    assert not after_restore.success and after_restore.status_code == 404
+
+    # 5. HTTPS seam verification via CheckPointReplayHttpServer
+    server = CheckPointReplayHttpServer(api_mock=FileReplayApiMock(api_version="v2.2"))
+    await server.start()
+    try:
+        base_url = f"https://{server.host}:{server.port}"
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as session:
+            async with session.post(
+                f"{base_url}/web_api/login", json={"user": "admin", "password": "pw", "domain": "Branch"}
+            ) as r:
+                http_sid = (await r.json())["sid"]
+            async with session.post(
+                f"{base_url}/web_api/show-multiple-key-exchanges-objects",
+                json={"details-level": "full"},
+                headers={"X-chkp-sid": http_sid},
+            ) as r:
+                assert r.status == 200
+                data = await r.json()
+                assert data["total"] == 3
+    finally:
+        await server.stop()

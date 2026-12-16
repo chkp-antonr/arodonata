@@ -1,0 +1,70 @@
+{
+  "objects": [
+    {
+      "uid": "uid-vpn-star-branch-hub",
+      "name": "VPN_Star_Branch_Hub",
+      "type": "vpn-community-star",
+      "domain": {
+        "uid": "uid-dom-branch",
+        "name": "Branch",
+        "domain-type": "domain"
+      },
+      "center-gateways": [
+        {
+          "uid": "uid-branch-gw-001",
+          "name": "br-spb-gw-01",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-branch",
+            "name": "Branch",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "satellite-gateways": [
+        {
+          "uid": "uid-branch-gw-002",
+          "name": "br-reg-gw-002",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-branch",
+            "name": "Branch",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-interop-branch-peer-01",
+          "name": "Peer_Branch_External_GW_01",
+          "type": "interoperable-device",
+          "domain": {
+            "uid": "uid-dom-branch",
+            "name": "Branch",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "ike-phase-1": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha384",
+        "diffie-hellman-group": "group-19",
+        "use-multiple-key-exchanges": true,
+        "multiple-key-exchanges": {
+          "uid": "uid-mke-branch-pqc1024",
+          "name": "MKE_Branch_Hybrid_ECP256_MLKEM1024",
+          "type": "multiple-key-exchanges",
+          "domain": {
+            "uid": "uid-dom-branch",
+            "name": "Branch",
+            "domain-type": "domain"
+          }
+        }
+      },
+      "comments": "Star VPN community for Branch (hybrid PQC)"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

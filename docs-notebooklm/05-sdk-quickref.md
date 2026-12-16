@@ -486,6 +486,9 @@ async def close(self, *, logout: bool | None = None) -> None
 
 # FileReplayCliMock
 def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, fail_ssh_nodes: set[str] | None = None, fail_all_ssh: bool = False, overlay_dirs: Sequence[Path | str] = ()) -> None
+def attach_live_metadata_provider(self, provider: Callable[[str], GatewayFixtureMetadata | None] | None) -> None
+def invalidate_gateway_index(self) -> None
+def get_gateway_metadata(self, node_name: str) -> GatewayFixtureMetadata | None
 def set_command_override(self, node_name: str, stdout: str, *, stderr: str = '', exit_code: int = 0, vsid: int | None = None, sgm_id: str | None = None, command_key: str | None = None) -> None
 def clear_command_overrides(self, *, node_name: str | None = None, vsid: int | None = None, sgm_id: str | None = None, command_key: str | None = None, clear_all: bool = False) -> None
 def register_cli_command_handler(self, handler: CliCommandHandler, *, command_key: str | None = None, node_name: str | None = None, predicate: CliPredicate | None = None) -> None

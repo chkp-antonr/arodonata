@@ -1,0 +1,19 @@
+{
+  "https-layers": [
+    {
+      "uid": "uid-https-layer-perimeter",
+      "name": "Perimeter_Edge_Pkg HTTPS",
+      "type": "https-layer",
+      "domain": {
+        "uid": "uid-dom-perimeter",
+        "name": "Perimeter",
+        "domain-type": "domain"
+      },
+      "shared": false,
+      "comments": "HTTPS Inspection policy layer for Perimeter_Edge_Pkg"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

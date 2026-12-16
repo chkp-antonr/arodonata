@@ -1,0 +1,39 @@
+{
+  "objects": [
+    {
+      "uid": "uid-vpn-ra-branch-users",
+      "name": "VPN_RemoteAccess_Branch",
+      "type": "vpn-community-remote-access",
+      "domain": {
+        "uid": "uid-dom-branch",
+        "name": "Branch",
+        "domain-type": "domain"
+      },
+      "gateways": [
+        {
+          "uid": "uid-branch-gw-001",
+          "name": "br-spb-gw-01",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-branch",
+            "name": "Branch",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "user-groups": [
+        {
+          "uid": "uid-ugrp-branch-remote",
+          "name": "All_Branch_Users",
+          "type": "user-group"
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "comments": "Remote access VPN community in Branch"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

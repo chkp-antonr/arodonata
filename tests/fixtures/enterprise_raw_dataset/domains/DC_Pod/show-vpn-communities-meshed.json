@@ -1,0 +1,84 @@
+{
+  "objects": [
+    {
+      "uid": "uid-vpn-meshed-dc_pod-pqc",
+      "name": "VPN_Meshed_DC_Pod_PQC",
+      "type": "vpn-community-meshed",
+      "domain": {
+        "uid": "uid-dom-dc_pod",
+        "name": "DC_Pod",
+        "domain-type": "domain"
+      },
+      "gateways": [
+        {
+          "uid": "uid-dc-vs-tier1-web",
+          "name": "dc-vs-tier1-web",
+          "type": "CpmiVsNetobj",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-dc-vs-tier2-app",
+          "name": "dc-vs-tier2-app",
+          "type": "CpmiVsNetobj",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-interop-dc_pod-peer-01",
+          "name": "Peer_DC_Pod_External_GW_01",
+          "type": "interoperable-device",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "ike-phase-1": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha256",
+        "diffie-hellman-group": "group-14",
+        "use-multiple-key-exchanges": true,
+        "multiple-key-exchanges": {
+          "uid": "uid-mke-dc_pod-pqc768",
+          "name": "MKE_DC_Pod_Hybrid_DH14_MLKEM768",
+          "type": "multiple-key-exchanges",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        }
+      },
+      "ike-phase-2": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha256",
+        "use-multiple-key-exchanges": true,
+        "multiple-key-exchanges": {
+          "uid": "uid-mke-dc_pod-pqc768",
+          "name": "MKE_DC_Pod_Hybrid_DH14_MLKEM768",
+          "type": "multiple-key-exchanges",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        }
+      },
+      "tunnel-granularity": "per-subnet",
+      "comments": "Hybrid PQC meshed VPN community in DC_Pod"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

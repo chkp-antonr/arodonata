@@ -16,6 +16,14 @@ EXTRA_OBJECT_BUCKETS: tuple[tuple[str, str], ...] = (
     ("show-access-layers", "access-layers"),
     ("show-https-layers", "https-layers"),
     ("show-threat-layers", "threat-layers"),
+    ("show-multiple-key-exchanges-objects", "objects"),
+    ("show-vpn-communities-meshed", "objects"),
+    ("show-vpn-communities-star", "objects"),
+    ("show-vpn-communities-remote-access", "objects"),
+    ("show-trusted-cas", "objects"),
+    ("show-external-trusted-cas", "objects"),
+    ("show-opsec-trusted-cas", "objects"),
+    ("show-interoperable-devices", "objects"),
 )
 NETWORK_NAMESPACE_TYPES: frozenset[str] = frozenset(
     {
@@ -47,6 +55,7 @@ SERVICE_NAMESPACE_TYPES: frozenset[str] = frozenset(
 )
 ACCESS_CELL_LIST_FIELDS: tuple[str, ...] = ("source", "destination", "service", "install-on", "vpn", "content", "time")
 HTTPS_CELL_LIST_FIELDS: tuple[str, ...] = ("source", "destination", "service", "site-category", "install-on")
+HTTPS_REF_FIELDS: tuple[str, ...] = (*HTTPS_CELL_LIST_FIELDS, "certificate")
 THREAT_CELL_LIST_FIELDS: tuple[str, ...] = ("protected-scope", "source", "destination", "service", "install-on")
 NAT_CELL_SCALAR_FIELDS: tuple[str, ...] = (
     "original-source",
@@ -70,6 +79,7 @@ RULE_DICT_LIST_FIELDS: tuple[str, ...] = (
 RULE_DICT_SCALAR_FIELDS: tuple[str, ...] = (
     "action",
     "inline-layer",
+    "certificate",
     "original-source",
     "original-destination",
     "original-service",

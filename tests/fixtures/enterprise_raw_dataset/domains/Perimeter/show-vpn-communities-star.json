@@ -1,0 +1,60 @@
+{
+  "objects": [
+    {
+      "uid": "uid-vpn-star-perimeter-hub",
+      "name": "VPN_Star_Perimeter_Hub",
+      "type": "vpn-community-star",
+      "domain": {
+        "uid": "uid-dom-perimeter",
+        "name": "Perimeter",
+        "domain-type": "domain"
+      },
+      "center-gateways": [
+        {
+          "uid": "uid-perim-edge-cluster",
+          "name": "perim-edge-cluster",
+          "type": "CpmiGatewayCluster",
+          "domain": {
+            "uid": "uid-dom-perimeter",
+            "name": "Perimeter",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "satellite-gateways": [
+        {
+          "uid": "uid-perim-dmz-01",
+          "name": "perim-dmz-gw-01",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-perimeter",
+            "name": "Perimeter",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-interop-perimeter-peer-01",
+          "name": "Peer_Perimeter_External_GW_01",
+          "type": "interoperable-device",
+          "domain": {
+            "uid": "uid-dom-perimeter",
+            "name": "Perimeter",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "ike-phase-1": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha384",
+        "diffie-hellman-group": "group-19",
+        "use-multiple-key-exchanges": false
+      },
+      "comments": "Star VPN community for Perimeter (classical IKEv2)"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

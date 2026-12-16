@@ -1,0 +1,84 @@
+{
+  "objects": [
+    {
+      "uid": "uid-vpn-meshed-perimeter-pqc",
+      "name": "VPN_Meshed_Perimeter_PQC",
+      "type": "vpn-community-meshed",
+      "domain": {
+        "uid": "uid-dom-perimeter",
+        "name": "Perimeter",
+        "domain-type": "domain"
+      },
+      "gateways": [
+        {
+          "uid": "uid-perim-edge-cluster",
+          "name": "perim-edge-cluster",
+          "type": "CpmiGatewayCluster",
+          "domain": {
+            "uid": "uid-dom-perimeter",
+            "name": "Perimeter",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-perim-dmz-01",
+          "name": "perim-dmz-gw-01",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-perimeter",
+            "name": "Perimeter",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-interop-perimeter-peer-01",
+          "name": "Peer_Perimeter_External_GW_01",
+          "type": "interoperable-device",
+          "domain": {
+            "uid": "uid-dom-perimeter",
+            "name": "Perimeter",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "ike-phase-1": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha256",
+        "diffie-hellman-group": "group-14",
+        "use-multiple-key-exchanges": true,
+        "multiple-key-exchanges": {
+          "uid": "uid-mke-perimeter-pqc768",
+          "name": "MKE_Perimeter_Hybrid_DH14_MLKEM768",
+          "type": "multiple-key-exchanges",
+          "domain": {
+            "uid": "uid-dom-perimeter",
+            "name": "Perimeter",
+            "domain-type": "domain"
+          }
+        }
+      },
+      "ike-phase-2": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha256",
+        "use-multiple-key-exchanges": true,
+        "multiple-key-exchanges": {
+          "uid": "uid-mke-perimeter-pqc768",
+          "name": "MKE_Perimeter_Hybrid_DH14_MLKEM768",
+          "type": "multiple-key-exchanges",
+          "domain": {
+            "uid": "uid-dom-perimeter",
+            "name": "Perimeter",
+            "domain-type": "domain"
+          }
+        }
+      },
+      "tunnel-granularity": "per-subnet",
+      "comments": "Hybrid PQC meshed VPN community in Perimeter"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

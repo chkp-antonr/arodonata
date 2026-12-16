@@ -1,0 +1,21 @@
+{
+  "objects": [
+    {
+      "uid": "uid-extca-dc_pod-partner",
+      "name": "ExtCA_DC_Pod_Partner_Root",
+      "type": "external-trusted-ca",
+      "domain": {
+        "uid": "uid-dom-dc_pod",
+        "name": "DC_Pod",
+        "domain-type": "domain"
+      },
+      "status": "valid",
+      "subject": "CN=Partner_DC_Pod_Root_CA,O=Partner Org",
+      "issuer": "CN=Partner_DC_Pod_Root_CA,O=Partner Org",
+      "comments": "External partner root CA for DC_Pod B2B VPN"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

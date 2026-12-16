@@ -1,0 +1,60 @@
+{
+  "objects": [
+    {
+      "uid": "uid-vpn-star-partner_dmz-hub",
+      "name": "VPN_Star_Partner_DMZ_Hub",
+      "type": "vpn-community-star",
+      "domain": {
+        "uid": "uid-dom-partner_dmz",
+        "name": "Partner_DMZ",
+        "domain-type": "domain"
+      },
+      "center-gateways": [
+        {
+          "uid": "uid-part-onearm-01",
+          "name": "partner-onearm-gw-01",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-partner_dmz",
+            "name": "Partner_DMZ",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "satellite-gateways": [
+        {
+          "uid": "uid-part-onearm-02",
+          "name": "partner-onearm-gw-02",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-partner_dmz",
+            "name": "Partner_DMZ",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-interop-partner_dmz-peer-01",
+          "name": "Peer_Partner_DMZ_External_GW_01",
+          "type": "interoperable-device",
+          "domain": {
+            "uid": "uid-dom-partner_dmz",
+            "name": "Partner_DMZ",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "ike-phase-1": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha384",
+        "diffie-hellman-group": "group-19",
+        "use-multiple-key-exchanges": false
+      },
+      "comments": "Star VPN community for Partner_DMZ (classical IKEv2)"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}

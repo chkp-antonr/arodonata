@@ -1,0 +1,19 @@
+{
+  "https-layers": [
+    {
+      "uid": "uid-https-layer-dc_pod",
+      "name": "DC_Pod_Tier_Pkg HTTPS",
+      "type": "https-layer",
+      "domain": {
+        "uid": "uid-dom-dc_pod",
+        "name": "DC_Pod",
+        "domain-type": "domain"
+      },
+      "shared": false,
+      "comments": "HTTPS Inspection policy layer for DC_Pod_Tier_Pkg"
+    }
+  ],
+  "from": 1,
+  "to": 1,
+  "total": 1
+}
