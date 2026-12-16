@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v2.10.0 (2026-12-16)
+
+### Feat
+
+- **testing**: add stateful show-logs emulator and HTTPS Inspection/Firewall/VPN/IPS log fixtures (#172)
+- **testing**: add unified SSH/CPRID command fixtures and PQC/HTTPS/VPN/CA policy mock APIs (#171)
+- **testing**: add arodonata-mock CLI, transport profiles, dataset overlays, hooks, and runtime test controls (#170)
+
+### Added
+
+- **testing,cli,docker,adr** (`REQ-ITEST-052`, `REQ-ITEST-053`, `REQ-ITEST-054`, `REQ-ITEST-055`, `REQ-ITEST-056`, `ADR-017`, `EA-037`): Added standalone `arodonata-mock` CLI entrypoint (`arodonata.testing.mock_server:main`), optional `mock` extra (`cryptography>=44.0.0`), multi-stage non-root `Dockerfile.mock` (excluded from sdist), and AST extraction boundary enforcement in `tests/unit/test_wave6_testing_decomposition.py`; added frozen `TransportProfile` (`TRANSPORT_HYBRID`, `TRANSPORT_CPRID_ONLY`, `TRANSPORT_CPRID_REPO_ONLY`, `TRANSPORT_SSH_ONLY`), named profile registry (`get_profile`, `list_profiles`, `get_transport_profile`, `list_transport_profiles`, composite presets `mdsm_hybrid`, `mdsm_cprid_only`, `mdsm_cprid_repo_only`), `--profile`/`--transport`/`--list-profiles`, and runtime `FileReplayApiMock.set_profile()`; added declarative in-memory `overlay_dirs` (`--overlay-dir`, collection upsert + `__delete__` tombstones, detail/rulebase deep merge + `__replace__`, `cli/` overrides, and `logs/` seam); added composable Python API hooks (`ReplayCallContext.call_default()`, `register_api_hook`, `clear_api_hooks`), unified SSH/CPRID CLI hooks (`CliCallContext`, `CliHookResult`, `register_cli_command_handler`, `clear_cli_command_handlers`), and `MockExtension` protocol (`--extension`); added opt-in authenticated runtime control endpoints (`POST /__testing__/profile`, `POST /__testing__/cli-override`, `POST /__testing__/faults`, `POST /__testing__/seed`) with deterministic in-memory `snapshot_state()`/`restore_state()`/`reset()` isolation; and published accepted `ADR-017` (#170).
+- **testing,cli,pqc** (`REQ-ITEST-057`, `REQ-ITEST-058`, `REQ-ITEST-059`, `EA-038`..`EA-043`): Consolidated SSH and CPRID (`one time` and `repository`, compiled `GatewayCommandBundle` and standalone scripts) command resolution into single-source 6-tier `resolve_cli_command_output()` in `src/arodonata/testing/_cli_hooks.py`; added built-in deterministic Check Point CLI/CPRID fixture responder (`_cli_builtin_fixtures.py`) covering `fw ver`, `cpinfo -y all`, `cpstat os -f all`, `cphaprob state`, `asg stat`, `clish -c "show asset all"`, `clish -c "show version all"`, and `clish -c "show configuration"` (`R81.20` vs `R82`/`R82.20` syntax, Scalable Platform per-SGM `gexec -a` blocks, and VSX `vsenv` blocks); bumped `enterprise_raw_dataset` to `v1.4.0` (`_dataset_pqc_policy.py`) and added PQC/HTTPS Inspection/VPN/PKI Management API emulation (`_replay_pqc_reads.py`) for `show-https-layers`, `show-https-rulebase`, `show-multiple-key-exchanges*`, `show-vpn-communities-{meshed,star,remote-access}`, `show-{trusted,external-trusted,opsec-trusted}-cas`, and `show-interoperable-devices` with `v1.9` vs `v2.2` version gating, `ApiContractChecker` validation, `where-used`, and delete referential integrity (#171).
+- **testing,logs,pqc** (`REQ-ITEST-060`, `REQ-ITEST-061`, `REQ-ITEST-062`, `EA-044`, `EA-045`): Added stateful synchronous Check Point Management API `show-logs` emulator (`_replay_logs.py`) with two-phase `new-query`/`query-id` cursor pagination (256-cursor LRU), fail-closed recursive-descent SmartConsole filter parser (`_replay_log_filter.py`), `time-frame`/`custom` ISO-8601 window filtering, `top` aggregation, `returned-fields`/`sort`/`group` validation, and `v1.9`..`v2.2` `type` gating; bumped `enterprise_raw_dataset` to `v1.5.0` (`_dataset_logs.py`) with ~156 deterministic `relative_age_seconds` log entries across all 9 user domains covering all 4 HTTPS Inspection PQC dual-leg postures (`both_legs_pqc`, `gw_upgrades_to_pqc`, `gw_downgrades_from_pqc`, `both_legs_classical`), `Bypass`, TLS failures, `Control`, Firewall, VPN, IPS, Application Control, and Audit logs; and wired layered `logs/` overlays, `seed_logs()`/`set_log_reference_time()`, `POST /__testing__/seed` log support, and `snapshot_state()`/`restore_state()`/`reset()` isolation (#172).
+
+### Fixed
+
+- **docs** (#173): Remediated verified documentation drift across architecture, configuration, user-guide, and MCP documentation (`docs/architecture/caching-and-sync.md`, `docs/architecture/index.md`, `docs/configuration/index.md`, `docs/mcp/index.md`, `docs/user-guide/change-report.md`) and synchronized `docs-notebooklm/*`.
+
 ## v2.9.4 (2026-12-16)
 
 ### Feat
