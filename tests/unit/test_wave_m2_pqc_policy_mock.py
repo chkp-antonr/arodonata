@@ -18,7 +18,7 @@ def test_dataset_v140_pqc_counts_and_non_collision_invariants() -> None:
     """Dataset v1.4.0 preserves all 9 legacy counts, adds PQC/HTTPS/VPN/CA counts, and avoids collisions."""
     root = ensure_enterprise_raw_dataset()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == DATASET_VERSION == "1.5.0"
+    assert manifest["version"] == DATASET_VERSION == "1.5.1"
     counts = manifest["counts"]
 
     assert counts["total_domains"] == 10

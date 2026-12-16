@@ -1,4 +1,4 @@
-"""Wave M3 tests: stateful `show-logs` emulator, dataset v1.5.0 log fixtures, overlays, and HTTPS seam."""
+"""Wave M3 tests: stateful `show-logs` emulator, dataset v1.5.1 log fixtures, overlays, and HTTPS seam."""
 
 from __future__ import annotations
 
@@ -163,8 +163,8 @@ async def test_show_logs_safe_filter_parser_valid_and_malformed() -> None:
 
     # Free-text matching check
     compiled_ft = compile_log_filter("X25519MLKEM768")
-    assert matches_log_filter({"client_to_gateway_key_exchange": "X25519MLKEM768"}, compiled_ft)
-    assert not matches_log_filter({"client_to_gateway_key_exchange": "X25519"}, compiled_ft)
+    assert matches_log_filter({"client_to_gateway_group": "X25519MLKEM768"}, compiled_ft)
+    assert not matches_log_filter({"client_to_gateway_group": "X25519"}, compiled_ft)
 
 
 @pytest.mark.asyncio
@@ -323,10 +323,10 @@ async def test_show_logs_top_aggregation_returned_fields_log_servers_and_type() 
 
 @pytest.mark.spec("SCN-ITEST-061-1")
 def test_dataset_v150_log_counts_and_gateway_rule_cross_references() -> None:
-    """Dataset v1.5.0 preserves legacy + M2 counts and cross-references real policy gateways and rules."""
+    """Dataset v1.5.1 preserves legacy + M2 counts and cross-references real policy gateways and rules."""
     root = ensure_enterprise_raw_dataset()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == DATASET_VERSION == "1.5.0"
+    assert manifest["version"] == DATASET_VERSION == "1.5.1"
     counts = manifest["counts"]
     assert counts["total_logs"] == 156
     assert counts["total_https_inspection_logs"] == 48
@@ -375,9 +375,7 @@ async def test_builtin_https_inspection_logs_cover_all_pqc_postures_and_control_
         inspect_entries = [
             e for e in entries if e.get("https_inspection_action") == "Inspect" and "failure_details" not in e
         ]
-        kex_pairs = {
-            (e["client_to_gateway_key_exchange"], e["gateway_to_server_key_exchange"]) for e in inspect_entries
-        }
+        kex_pairs = {(e["client_to_gateway_group"], e["gateway_to_server_group"]) for e in inspect_entries}
         assert ("X25519MLKEM768", "X25519MLKEM768") in kex_pairs
         assert ("X25519", "X25519MLKEM768") in kex_pairs
         assert ("X25519MLKEM768", "X25519") in kex_pairs

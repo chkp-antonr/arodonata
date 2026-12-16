@@ -8467,24 +8467,24 @@ Dataset `v1.4.0` SHALL add deterministic HTTPS, Multiple Key Exchanges, VPN, CA,
 ### Requirement: Deterministic Dataset v1.5.0 Built-In Log Fixtures and Rolling-Window Materialization
 
 **ID**: REQ-ITEST-061\
-**Intent**: Provide deterministic, gateway- and rule-referenced HTTPS Inspection PQC dual-leg and Firewall/VPN/IPS/Application Control/Audit log fixtures whose rolling windows stay non-empty on any date.\
-**Non-goals**: Altering any of the 9 legacy manifest counts or 10 Wave M2 PQC/HTTPS/VPN/CA counts.
+**Intent**: Provide deterministic, gateway- and rule-referenced HTTPS Inspection PQC dual-leg and Firewall/VPN/IPS/Application Control/Audit log fixtures whose rolling windows stay non-empty on any date, aligned to R82.20 SmartLog field names.\
+**Non-goals**: Altering any of the 9 legacy manifest counts, 10 Wave M2 PQC/HTTPS/VPN/CA counts, or 3 Wave M3 log counts (`total_logs=156`, `total_https_inspection_logs=48`, `total_audit_logs=18`).
 
-Dataset `v1.5.0` SHALL generate deterministic per-domain log fixtures (`logs/<domain>.json`) storing `relative_age_seconds` offsets (zero wall-clock timestamps on disk) covering all 4 HTTPS Inspection PQC dual-leg postures, Bypass, TLS failure, `Control`, Firewall, VPN, IPS, Application Control, and Audit logs cross-referenced to real policy-enforcing gateways and rules, with additive log counts and query-time timestamp materialization.
+Dataset `v1.5.1` SHALL generate deterministic per-domain log fixtures (`logs/<domain>.json`) storing `relative_age_seconds` offsets (zero wall-clock timestamps on disk) covering all 4 HTTPS Inspection PQC dual-leg postures, Bypass, TLS failure, `Control`, Firewall, VPN, IPS, Application Control, and Audit logs cross-referenced to real policy-enforcing gateways and rules, with additive log counts and query-time timestamp materialization.
 
-#### Scenario: SCN-ITEST-061-1 — Dataset v1.5.0 preserves all 9 legacy and 10 Wave M2 counts while adding deterministic cross-referenced log fixtures
+#### Scenario: SCN-ITEST-061-1 — Dataset v1.5.1 preserves all 9 legacy, 10 Wave M2, and 3 Wave M3 counts while adding deterministic cross-referenced log fixtures
 
 - **GIVEN** `generate_enterprise_raw_dataset()` running with `DEFAULT_SEED`
 - **WHEN** the dataset is generated into a fresh directory and compared against `tests/fixtures/enterprise_raw_dataset/`
-- **THEN** `manifest["version"]` SHALL equal `"1.5.0"`, all 9 legacy counts (`10`, `9`, `346`, `317`, `2951`, `210`, `1050`, `120`, `327`) and all 10 Wave M2 PQC/HTTPS/VPN/CA counts SHALL remain unchanged, and additive `total_logs`, `total_https_inspection_logs`, and `total_audit_logs` counts SHALL be populated with byte-for-byte deterministic parity
+- **THEN** `manifest["version"]` SHALL equal `"1.5.1"`, all 9 legacy counts (`10`, `9`, `346`, `317`, `2951`, `210`, `1050`, `120`, `327`), all 10 Wave M2 PQC/HTTPS/VPN/CA counts, and all 3 Wave M3 log counts (`156`, `48`, `18`) SHALL remain unchanged with byte-for-byte deterministic parity
 - **AND** every generated log entry SHALL store `relative_age_seconds` (no wall-clock timestamps on disk) and reference only real policy-enforcing gateways (never L2 Virtual Switches such as `dc-pod-vsw207`) and exact dataset HTTPS/access rule UIDs and names
 
 #### Scenario: SCN-ITEST-061-2 — Built-in HTTPS Inspection logs cover all four PQC dual-leg postures, Bypass, TLS failure, and Control filtering
 
-- **GIVEN** the generated dataset `v1.5.0` loaded into `FileReplayApiMock`
+- **GIVEN** the generated dataset `v1.5.1` loaded into `FileReplayApiMock`
 - **WHEN** `show-logs` queries `Branch`, `Perimeter`, `DC_Pod`, and `Partner_DMZ` with `blade:"HTTPS Inspection"` and `blade:"HTTPS Inspection" AND NOT type:Control`
-- **THEN** each PQC-active domain SHALL expose `Inspect` logs covering `both_legs_pqc`, `gw_upgrades_to_pqc`, `gw_downgrades_from_pqc`, and `both_legs_classical` (TLSv1.3 and legacy TLSv1.2), plus `Bypass` logs (`HTTPS_inspection_rule_name`, `bypass_reason`, `resource`, `proxied_server_ip`) and TLS failure alerts (`failure_details`)
-- **AND** `blade:"HTTPS Inspection" AND NOT type:Control` SHALL exclude the `type: "Control"` records while retaining all `Inspect`, `Bypass`, and TLS failure entries
+- **THEN** each PQC-active domain SHALL expose `Inspect` logs (`type: "Connection"`) using `client_to_gateway_ciphers`, `client_to_gateway_group`, `gateway_to_server_ciphers`, and `gateway_to_server_group` covering `both_legs_pqc`, `gw_upgrades_to_pqc`, `gw_downgrades_from_pqc`, and `both_legs_classical` (TLSv1.3 and legacy TLSv1.2), plus `Bypass` logs (`type: "Session"`, `HTTPS_inspection_rule_name`, `bypass_reason`, `resource`, `proxied_server_ip`) and TLS failure alerts (`type: "Connection"`, `failure_details`)
+- **AND** `blade:"HTTPS Inspection" AND NOT type:Control` SHALL exclude the `type: "Control"` records while retaining all 11 `Inspect`, `Bypass`, and TLS failure entries per PQC-active domain
 
 #### Scenario: SCN-ITEST-061-3 — Relative-age timestamps materialize cleanly across all rolling-window and custom time frames with optional reference_time
 
@@ -8521,6 +8521,27 @@ Dataset `v1.5.0` SHALL generate deterministic per-domain log fixtures (`logs/<do
 - **WHEN** `snapshot_state()`, `restore_state(snapshot)`, and `reset()` execute, and an HTTPS client runs `login` + `show-logs` (`new-query` -> `query-id`) against `CheckPointReplayHttpServer`
 - **THEN** `snapshot_state()` and `restore_state()` SHALL preserve and restore seeded logs, replace flags, active cursors, cursor sequence, and `reference_time`, while `reset()` SHALL revert to the clean overlaid + extension baseline with zero disk I/O
 - **AND** legacy subclasses skipping `super().__init__()` SHALL remain compatible via `_log_state = None`, and real HTTPS `show-logs` pagination SHALL succeed end-to-end
+
+### Requirement: Paginated Plural Gateway and Cluster Reads in FileReplayApiMock
+
+**ID**: REQ-ITEST-063\
+**Intent**: Support paginated `show-simple-gateways` and `show-simple-clusters` reads in `FileReplayApiMock` with deterministic domain scoping, filtering, ordering, `details-level` projection, overlays, runtime seeding, and attribute patching.\
+**Non-goals**: Modifying `show-gateways-and-servers`, singular `show-simple-gateway` / `show-simple-cluster`, or `pager.py`.
+
+`FileReplayApiMock` SHALL handle `show-simple-gateways` and `show-simple-clusters` in `handle_domain_read_command()` by returning paginated, `uid`-deduplicated objects per domain with `limit`, `offset`, `details-level`, `filter`, `order`, `overlay_dirs`, `seed_domain_object`, and `patch_gateway_attributes` support, passing `enforce_api_contract=True` across `v1.9`..`v2.2`.
+
+#### Scenario: SCN-ITEST-063-1 — Paginated show-simple-gateways and show-simple-clusters honor filtering, ordering, details-level, and empty domains
+
+- **GIVEN** `FileReplayApiMock` loaded with the `v1.5.1` dataset and `enforce_api_contract=True` across `v1.9` and `v2.2`
+- **WHEN** `show-simple-gateways` and `show-simple-clusters` are queried with `limit`, `offset`, `details-level` (`uid`, `standard`, `full`), `filter`, `order`, and on an empty domain (`Global`)
+- **THEN** each query SHALL return `{"objects": [...], "from": ..., "to": ..., "total": ...}` with deterministic pagination, substring filtering, `name` ordering, and `details-level` projection
+- **AND** empty domains (`Global`) SHALL return `objects=[]`, `from=0`, `to=0`, `total=0`
+
+#### Scenario: SCN-ITEST-063-2 — Plural gateway/cluster reads reflect overlay_dirs, seed_domain_object, and patch_gateway_attributes over HTTPS
+
+- **GIVEN** a `CheckPointReplayHttpServer` backed by `FileReplayApiMock` with `overlay_dirs`, `seed_domain_object`, and `patch_gateway_attributes`
+- **WHEN** `show-simple-gateways` and `show-simple-clusters` are invoked over the HTTPS transport seam
+- **THEN** responses SHALL include seeded, overlaid, and patched objects deduplicated by `uid` with updated attributes reflected immediately
 
 
 ---
@@ -12661,11 +12682,11 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
   refs: [REQ-ITEST-059]
 
 - id: EA-044
-  statement: Check Point Management API show-logs executes synchronously returning ShowLogsReply (from, to, total, logs-count, query-id, logs; and from=0, to=0, logs-count=0, logs=[] when exhausted) with cursor pagination via query-id, and HTTPS Inspection logs expose dual-leg TLS/PQC posture fields (client_to_gateway_* / gateway_to_server_*, https_inspection_action, HTTPS_inspection_rule_name, bypass_reason, failure_details, resource, proxied_server_ip) plus type="Control" records alongside type="Log".
+  statement: Check Point Management API show-logs executes synchronously returning ShowLogsReply (from, to, total, logs-count, query-id, logs; and from=0, to=0, logs-count=0, logs=[] when exhausted) with cursor pagination via query-id, and HTTPS Inspection logs expose dual-leg TLS/PQC posture fields (client_to_gateway_ciphers, client_to_gateway_group, gateway_to_server_ciphers, gateway_to_server_group, https_inspection_action, HTTPS_inspection_rule_name, bypass_reason, failure_details, resource, proxied_server_ip) with type="Connection" (Inspect/TLS-failure), type="Session" (Bypass), and type="Control" records.
   status: unverified
   evidence:
     none: true
-    note: "Offline Wave M3 show-logs emulator and HTTPS Inspection PQC dual-leg log fixture model (REQ-ITEST-060, REQ-ITEST-061, REQ-ITEST-062); synchronous ShowLogsReply pagination and dual-leg HTTPS Inspection log field names are pending live R82+ Management API show-logs lab verification."
+    note: "Offline Wave M3 show-logs emulator and HTTPS Inspection PQC dual-leg log fixture model (REQ-ITEST-060, REQ-ITEST-061, REQ-ITEST-062); manual R82.20 mds6 SmartLog observation confirmed client_to_gateway_ciphers/group, gateway_to_server_ciphers/group, and Connection/Session/Control types, pending automated tests/integration/b1/ live-lab probe."
   refs: [REQ-ITEST-060, REQ-ITEST-061, REQ-ITEST-062]
 
 - id: EA-045
@@ -12677,4 +12698,24 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
       present_fields: [new-query, query-id, ignore-warnings]
       versions: [v1.9, v2, v2.1, v2.2]
   refs: [REQ-ITEST-060]
+
+- id: EA-046
+  statement: Check Point Management API show-simple-gateways defines top-level parameters filter, limit, offset, order, and details-level across v1.9, v2, v2.1, and v2.2.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-simple-gateways
+      present_fields: [filter, limit, offset, order, details-level]
+      versions: [v1.9, v2, v2.1, v2.2]
+  refs: [REQ-ITEST-063]
+
+- id: EA-047
+  statement: Check Point Management API show-simple-clusters defines top-level parameters filter, limit, offset, order, and details-level across v1.9, v2, v2.1, and v2.2.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-simple-clusters
+      present_fields: [filter, limit, offset, order, details-level]
+      versions: [v1.9, v2, v2.1, v2.2]
+  refs: [REQ-ITEST-063]
 ```

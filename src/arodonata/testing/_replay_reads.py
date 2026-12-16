@@ -121,6 +121,59 @@ def handle_domain_read_command(
                         return cp_ok(project_replay_details_level(g_obj, details_lvl))
         return cp_error("generic_err_object_not_found", f"Requested object [{lookup_key}] not found", status_code=404)
 
+    if clean_cmd in ("show-simple-gateways", "show-simple-clusters"):
+        detail_key = "show-simple-gateway" if clean_cmd == "show-simple-gateways" else "show-simple-cluster"
+        allowed_types = (
+            ("simple-gateway",) if clean_cmd == "show-simple-gateways" else ("simple-cluster", "CpmiGatewayCluster")
+        )
+        by_uid: dict[str, dict[str, Any]] = {}
+        # 1. Explicit plural bucket (overlay_dirs / seed_domain_object)
+        for obj in dom_files.get(clean_cmd, {}).get("objects", []):
+            if isinstance(obj, dict) and obj.get("uid"):
+                by_uid[str(obj["uid"])] = obj
+        # 2. Singular detail store (patched attributes always win over stale plural-bucket copies)
+        for uid_key, obj in dom_files.get(detail_key, {}).items():
+            if isinstance(obj, dict):
+                uid = str(obj.get("uid") or uid_key)
+                by_uid[uid] = obj
+        # 3. Additional matching-type entries in show-gateways-and-servers not already present
+        for obj in dom_files.get("show-gateways-and-servers", {}).get("objects", []):
+            if isinstance(obj, dict) and obj.get("type") in allowed_types:
+                uid = str(obj.get("uid") or "")
+                if uid and uid not in by_uid:
+                    by_uid[uid] = obj
+        gw_items = list(by_uid.values())
+        filter_text = str(req.get("filter") or "").strip().lower()
+        if filter_text:
+            str_fields = ("name", "uid", "ipv4-address", "ipv6-address", "comments", "version", "hardware", "os-name")
+
+            def _matches(entry: dict[str, Any]) -> bool:
+                if any(isinstance(entry.get(k), str) and filter_text in entry[k].lower() for k in str_fields):
+                    return True
+                tags = entry.get("tags")
+                if isinstance(tags, list):
+                    for tag in tags:
+                        tag_name = tag.get("name") if isinstance(tag, dict) else tag
+                        if isinstance(tag_name, str) and filter_text in tag_name.lower():
+                            return True
+                return False
+
+            gw_items = [it for it in gw_items if _matches(it)]
+        order_param = req.get("order")
+        if order_param is not None:
+            if not isinstance(order_param, list):
+                return cp_error("generic_err_invalid_parameter", "Invalid 'order' parameter", status_code=400)
+            for clause in order_param:
+                if not isinstance(clause, dict) or len(clause) != 1:
+                    return cp_error("generic_err_invalid_parameter", "Invalid 'order' clause", status_code=400)
+                direction, field = next(iter(clause.items()))
+                if direction not in ("ASC", "DESC") or field != "name":
+                    return cp_error(
+                        "generic_err_invalid_parameter", f"Unsupported 'order' clause: {clause}", status_code=400
+                    )
+                gw_items.sort(key=lambda o: str(o.get("name") or "").lower(), reverse=(direction == "DESC"))
+        return cp_ok(mock._paginate_list(gw_items, req, collection_key="objects"))
+
     if clean_cmd == "show-generic-objects":
         raw_gen = dom_files.get("show-generic-objects", {})
         cls_filter = req.get("class-name")

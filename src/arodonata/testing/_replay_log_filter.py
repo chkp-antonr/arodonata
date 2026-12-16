@@ -32,11 +32,11 @@ FREE_TEXT_FIELDS: tuple[str, ...] = (
     "failure_details",
     "proxied_server_ip",
     "client_to_gateway_tls_version",
-    "client_to_gateway_cipher",
-    "client_to_gateway_key_exchange",
+    "client_to_gateway_ciphers",
+    "client_to_gateway_group",
     "gateway_to_server_tls_version",
-    "gateway_to_server_cipher",
-    "gateway_to_server_key_exchange",
+    "gateway_to_server_ciphers",
+    "gateway_to_server_group",
 )
 
 
