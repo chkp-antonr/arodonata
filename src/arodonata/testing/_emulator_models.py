@@ -408,6 +408,7 @@ class ReplayStateSnapshot:
     api_hooks: list[Any] = field(default_factory=list)
     fault_state: Any = None
     node_uid_to_name: dict[str, str] = field(default_factory=dict)
+    log_state: Any = None
 
 
 def sanitize_call_payload(

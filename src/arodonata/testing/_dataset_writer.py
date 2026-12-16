@@ -29,7 +29,7 @@ def write_dataset_and_manifest(
     extra_counts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Write MDS, per-domain, CLI, task, and manifest JSON files to `root` and return manifest."""
-    for subdir in ("mds", "domains", "cli", "tasks"):
+    for subdir in ("mds", "domains", "cli", "tasks", "logs"):
         shutil.rmtree(root / subdir, ignore_errors=True)
 
     write_json(
@@ -259,6 +259,9 @@ def write_dataset_and_manifest(
 
     for chassis_name, stat_text in sorted(ctx.vsx_stat_outputs.items()):
         write_text(root / "cli" / f"{chassis_name}__vsx_stat_l.txt", stat_text)
+
+    for dom in USER_DOMAINS:
+        write_json(root / "logs" / f"{dom}.json", {"logs": ctx.logs_by_domain[dom]})
 
     manifest = {
         "version": DATASET_VERSION,

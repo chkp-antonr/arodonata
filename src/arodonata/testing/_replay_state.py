@@ -31,6 +31,7 @@ from ._overlays import (
     load_layered_json,
     validate_overlay_dirs,
 )
+from ._replay_logs import init_log_state, reset_log_state, restore_log_state, snapshot_log_state
 from ._testing_control import rebuild_contract_checker
 from .contract import ApiContractChecker
 from .dataset_generator import ALL_DOMAINS
@@ -215,6 +216,7 @@ def initialize_dataset_state(mock: FileReplayApiMock) -> None:
         if isinstance(last_pub, dict) and last_pub.get("uid"):
             mock._published_session_by_domain[dom_n] = str(last_pub["uid"])
     mock._published_deltas = {}
+    init_log_state(mock)
 
 
 def capture_snapshot(mock: FileReplayApiMock) -> ReplayStateSnapshot:
@@ -262,6 +264,7 @@ def capture_snapshot(mock: FileReplayApiMock) -> ReplayStateSnapshot:
         api_hooks=list(mock.__dict__.get("_api_hooks") or ()),
         fault_state=(cur_fs.copy() if isinstance(cur_fs, MockFaultState) else None),
         node_uid_to_name=dict(mock._node_uid_to_name),
+        log_state=snapshot_log_state(mock),
     )
 
 
@@ -301,6 +304,7 @@ def apply_snapshot(mock: FileReplayApiMock, snapshot: ReplayStateSnapshot) -> No
     snap_nodes = getattr(snapshot, "node_uid_to_name", None)
     if isinstance(snap_nodes, dict) and snap_nodes:
         mock._node_uid_to_name = dict(snap_nodes)
+    restore_log_state(mock, getattr(snapshot, "log_state", None))
 
     mock._sid_seq = snapshot.counters.get("sid_seq", mock._sid_seq)
     mock._task_seq = snapshot.counters.get("task_seq", mock._task_seq)
@@ -384,6 +388,7 @@ def reset_mock_state(mock: FileReplayApiMock) -> None:
     else:
         mock._fault_state = MockFaultState()
     _rebuild_node_uid_index(mock)
+    reset_log_state(mock)
     for ext in getattr(mock, "_extensions", ()):
         ext.apply(mock)
     mock.reset_counters()

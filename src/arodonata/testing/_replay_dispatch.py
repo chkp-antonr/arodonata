@@ -30,6 +30,7 @@ from ._replay_global_and_policy import (
     handle_verify_or_install_policy,
     preflight_target_uids,
 )
+from ._replay_logs import handle_show_logs
 from ._replay_queries import empty_where_used_bucket
 from ._replay_reads import handle_domain_read_command, handle_show_checkpoint_host
 from ._replay_repo_scripts import handle_repository_script_mutation
@@ -494,6 +495,8 @@ def _dispatch_builtin(
         return handle_show_changes(mock, dom_name, req, binding=binding, wait_for_task=wait_for_task)
     if clean_cmd == "show-checkpoint-host":
         return handle_show_checkpoint_host(mock, mgmt_name, dom_name, req, binding=binding)
+    if clean_cmd == "show-logs":
+        return handle_show_logs(mock, dom_name, req, binding=binding)
 
     if dom_name == "System Data":
         if clean_cmd == "show-last-published-session":

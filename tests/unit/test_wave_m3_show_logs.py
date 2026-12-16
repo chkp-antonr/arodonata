@@ -1,0 +1,683 @@
+"""Wave M3 tests: stateful `show-logs` emulator, dataset v1.5.0 log fixtures, overlays, and HTTPS seam."""
+
+from __future__ import annotations
+
+import json
+import ssl
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+import pytest
+
+from arodonata.testing._dataset_common import POLICY_GW_TYPES, USER_DOMAINS
+from arodonata.testing._dataset_logs import PQC_ACTIVE_DOMAINS
+from arodonata.testing._replay_log_filter import LogFilterSyntaxError, compile_log_filter, matches_log_filter
+from arodonata.testing._replay_logs import MAX_LOG_CURSORS
+from arodonata.testing.dataset_generator import DATASET_VERSION, ensure_enterprise_raw_dataset
+from arodonata.testing.mock_server import CheckPointReplayHttpServer
+from arodonata.testing.profiles import STANDALONE_SMS
+from arodonata.testing.replay_mock import FileReplayApiMock
+
+
+def _make_mock(*, api_version: str = "v2.2", **kwargs: Any) -> FileReplayApiMock:
+    return FileReplayApiMock(
+        ensure_enterprise_raw_dataset(),
+        api_version=api_version,
+        enforce_api_contract=True,
+        **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.spec("SCN-ITEST-060-1")
+async def test_show_logs_strict_new_query_validation_and_version_gating() -> None:
+    """`show-logs` strictly validates nested `new-query` fields across `v1.9`..`v2.2`."""
+    for legacy_ver in ("v1.9", "v2"):
+        mock = _make_mock(api_version=legacy_ver)
+        sid, _ = await mock.create_dedicated_session("mds", domain="Branch")
+
+        # v2.1+ keys and type="all" fail closed on v1.9 / v2
+        for bad_nq in (
+            {"unknown-key": 1},
+            {"returned-fields": ["blade"]},
+            {"show-total-record-count": True},
+            {"group": {"field": "blade"}},
+            {"sort": [{"field": "orig", "order": "asc"}]},
+            {"type": "all"},
+            {"time-frame": "all"},
+            {"time-frame": "custom"},
+            {"time-frame": "custom", "custom-start": "2026-12-16T10:00:00Z", "custom-end": "2026-12-15T10:00:00Z"},
+            {"custom-start": "not-a-date"},
+            {"max-logs-per-request": 0},
+            {"max-logs-per-request": 101},
+            {"max-logs-per-request": True},
+            {"log-servers": ["all", "br-spb-gw-01"]},
+            {"top": {"field": "invalid_field", "count": 5}},
+            {"top": {"field": "blades", "count": 51}},
+            {"top": {"field": "blades", "count": True}},
+        ):
+            res = await mock.api_call("mds", "show-logs", {"new-query": bad_nq}, domain="Branch", sid=sid)
+            assert not res.success, f"Expected failure on {legacy_ver} for {bad_nq}"
+            assert res.status_code == 400
+
+        # Non-mapping new-query fails closed
+        res_nm = await mock.api_call("mds", "show-logs", {"new-query": "bad"}, domain="Branch", sid=sid)
+        assert not res_nm.success and res_nm.status_code == 400
+
+    # v2.1 and v2.2 accept v2.1+ fields and type="all"
+    for modern_ver in ("v2.1", "v2.2"):
+        mock = _make_mock(api_version=modern_ver)
+        sid, _ = await mock.create_dedicated_session("mds", domain="Branch")
+        res = await mock.api_call(
+            "mds",
+            "show-logs",
+            {
+                "new-query": {
+                    "type": "all",
+                    "time-frame": "all-time",
+                    "max-logs-per-request": "5",
+                    "returned-fields": ["blade", "action"],
+                    "show-total-record-count": True,
+                    "sort": [{"field": "id", "order": "asc"}],
+                    "group": {},
+                }
+            },
+            domain="Branch",
+            sid=sid,
+        )
+        assert res.success, res.error_message
+        assert res.data["logs-count"] == 5
+        assert all(set(item.keys()) <= {"id", "blade", "action"} for item in res.data["logs"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.spec("SCN-ITEST-060-2")
+async def test_show_logs_safe_filter_parser_valid_and_malformed() -> None:
+    """Recursive-descent filter parser evaluates SmartConsole queries and fails closed on syntax errors."""
+    mock = _make_mock(api_version="v2.2")
+    sid, _ = await mock.create_dedicated_session("mds", domain="Branch")
+
+    res_https = await mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"filter": 'blade:"HTTPS Inspection" AND NOT type:Control', "time-frame": "all-time"}},
+        domain="Branch",
+        sid=sid,
+    )
+    assert res_https.success
+    assert res_https.data["total"] == 11
+    assert all(e["blade"] == "HTTPS Inspection" and e["type"] != "Control" for e in res_https.data["logs"])
+
+    # Wildcard, OR, implicit AND, free-text, and parentheses
+    res_wc = await mock.api_call(
+        "mds",
+        "show-logs",
+        {
+            "new-query": {
+                "filter": "(blade:Firewall OR blade:IPS) action:Drop",
+                "time-frame": "all-time",
+            }
+        },
+        domain="Branch",
+        sid=sid,
+    )
+    assert res_wc.success and res_wc.data["total"] >= 2
+    assert all(e["blade"] in ("Firewall", "IPS") and e["action"] == "Drop" for e in res_wc.data["logs"])
+
+    res_star = await mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"filter": "resource:*.finserv.example", "time-frame": "all-time"}},
+        domain="Branch",
+        sid=sid,
+    )
+    assert res_star.success and res_star.data["total"] == 2
+
+    # Direct parser unit checks for malformed syntax & hard bounds
+    for bad_expr in (
+        "(blade:Firewall",
+        "blade:Firewall)",
+        "()",
+        'blade:"unterminated',
+        "blade:Firewall AND",
+        "OR blade:Firewall",
+        "NOT",
+        "blade:",
+        ":value",
+        " ".join(["blade:Firewall"] * 260),
+        "(" * 20 + "blade:Firewall" + ")" * 20,
+    ):
+        with pytest.raises(LogFilterSyntaxError):
+            compile_log_filter(bad_expr)
+        res_bad = await mock.api_call(
+            "mds",
+            "show-logs",
+            {"new-query": {"filter": bad_expr, "time-frame": "all-time"}},
+            domain="Branch",
+            sid=sid,
+        )
+        assert not res_bad.success and res_bad.status_code == 400
+        assert res_bad.error_code == "generic_err_invalid_parameter"
+
+    # Free-text matching check
+    compiled_ft = compile_log_filter("X25519MLKEM768")
+    assert matches_log_filter({"client_to_gateway_key_exchange": "X25519MLKEM768"}, compiled_ft)
+    assert not matches_log_filter({"client_to_gateway_key_exchange": "X25519"}, compiled_ft)
+
+
+@pytest.mark.asyncio
+@pytest.mark.spec("SCN-ITEST-060-3")
+async def test_show_logs_cursor_pagination_isolation_freezing_and_lru() -> None:
+    """Two-phase `new-query` -> `query-id` pagination enforces freezing, domain isolation, exhaustion, and LRU."""
+    mock = _make_mock(api_version="v2.2")
+    sid_br, _ = await mock.create_dedicated_session("mds", domain="Branch")
+    sid_reg, _ = await mock.create_dedicated_session("mds", domain="Regional")
+    sid_sys, _ = await mock.create_dedicated_session("mds", domain="System Data")
+
+    p1 = await mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"time-frame": "all-time", "max-logs-per-request": 10}},
+        domain="Branch",
+        sid=sid_br,
+    )
+    assert p1.success
+    assert p1.data["from"] == 1 and p1.data["to"] == 10 and p1.data["total"] == 22
+    qid = p1.data["query-id"]
+
+    # Seed a new log mid-pagination: frozen cursor MUST NOT see it
+    mock.seed_logs(
+        "Branch",
+        [
+            {
+                "id": "log-mid-seed-001",
+                "relative_age_seconds": 1,
+                "orig": "br-spb-gw-01",
+                "blade": "Firewall",
+                "type": "Log",
+            }
+        ],
+    )
+
+    # Cross-domain query-id fails closed with 404 (CMA <-> CMA and CMA <-> System Data)
+    cross_cma = await mock.api_call("mds", "show-logs", {"query-id": qid}, domain="Regional", sid=sid_reg)
+    assert not cross_cma.success and cross_cma.status_code == 404
+    cross_sys = await mock.api_call("mds", "show-logs", {"query-id": qid}, domain="System Data", sid=sid_sys)
+    assert not cross_sys.success and cross_sys.status_code == 404
+
+    # Blank query-id -> 400; unknown query-id -> 404
+    blank = await mock.api_call("mds", "show-logs", {"query-id": "   "}, domain="Branch", sid=sid_br)
+    assert not blank.success and blank.status_code == 400
+    unknown = await mock.api_call("mds", "show-logs", {"query-id": "log-q-999999"}, domain="Branch", sid=sid_br)
+    assert not unknown.success and unknown.status_code == 404
+
+    # Paginate to completion and exhaustion
+    p2 = await mock.api_call("mds", "show-logs", {"query-id": qid}, domain="Branch", sid=sid_br)
+    assert p2.success and p2.data["from"] == 11 and p2.data["to"] == 20
+    p3 = await mock.api_call("mds", "show-logs", {"query-id": qid}, domain="Branch", sid=sid_br)
+    assert p3.success and p3.data["from"] == 21 and p3.data["to"] == 22 and p3.data["logs-count"] == 2
+    p4 = await mock.api_call("mds", "show-logs", {"query-id": qid}, domain="Branch", sid=sid_br)
+    assert p4.success and p4.data["from"] == 0 and p4.data["to"] == 0 and p4.data["logs"] == []
+
+    all_ids = [row["id"] for page in (p1, p2, p3) for row in page.data["logs"]]
+    assert len(all_ids) == 22 and "log-mid-seed-001" not in all_ids
+
+    # System Data aggregates all user domains (156 total + 1 seeded = 157 with type="all")
+    sys_res = await mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"type": "all", "time-frame": "all-time", "max-logs-per-request": 5}},
+        domain="System Data",
+        sid=sid_sys,
+    )
+    assert sys_res.success and sys_res.data["total"] == 157
+
+    # Standalone SMS maps to backing_domain (Branch)
+    sms_mock = _make_mock(profile=STANDALONE_SMS)
+    sms_sid, _ = await sms_mock.create_dedicated_session("sms")
+    sms_res = await sms_mock.api_call(
+        "sms",
+        "show-logs",
+        {"new-query": {"time-frame": "all-time"}},
+        sid=sms_sid,
+    )
+    assert sms_res.success and sms_res.data["total"] == 22
+
+    # LRU eviction beyond MAX_LOG_CURSORS (256)
+    lru_mock = _make_mock(api_version="v2.2")
+    lru_sid, _ = await lru_mock.create_dedicated_session("mds", domain="Regional")
+    first_res = await lru_mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"time-frame": "all-time", "max-logs-per-request": 1}},
+        domain="Regional",
+        sid=lru_sid,
+    )
+    first_qid = first_res.data["query-id"]
+    for _ in range(MAX_LOG_CURSORS):
+        await lru_mock.api_call(
+            "mds",
+            "show-logs",
+            {"new-query": {"time-frame": "all-time", "max-logs-per-request": 1}},
+            domain="Regional",
+            sid=lru_sid,
+        )
+    evicted = await lru_mock.api_call("mds", "show-logs", {"query-id": first_qid}, domain="Regional", sid=lru_sid)
+    assert not evicted.success and evicted.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.spec("SCN-ITEST-060-4")
+async def test_show_logs_top_aggregation_returned_fields_log_servers_and_type() -> None:
+    """`top`, `returned-fields`, `log-servers`, and `type` return deterministic results."""
+    mock = _make_mock(api_version="v2.2")
+    sid, _ = await mock.create_dedicated_session("mds", domain="Branch")
+
+    top_res = await mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"time-frame": "all-time", "top": {"field": "blades", "count": 3}}},
+        domain="Branch",
+        sid=sid,
+    )
+    assert top_res.success
+    assert top_res.data["total"] == 22
+    top_rows = top_res.data["top-results"]
+    assert len(top_rows) == 3
+    assert top_rows[0]["value"] == "HTTPS Inspection" and top_rows[0]["count"] == 12
+
+    audit_res = await mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"time-frame": "all-time", "type": "audit"}},
+        domain="Branch",
+        sid=sid,
+    )
+    assert audit_res.success and audit_res.data["total"] == 2
+    assert all(e["type"] == "Audit" for e in audit_res.data["logs"])
+
+    # Empty returned-fields returns full entries
+    full_res = await mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"time-frame": "all-time", "returned-fields": [], "max-logs-per-request": 2}},
+        domain="Branch",
+        sid=sid,
+    )
+    assert full_res.success and all("blade" in e and "orig" in e for e in full_res.data["logs"])
+
+    # log-servers filter
+    gw_name = full_res.data["logs"][0]["orig"]
+    srv_res = await mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"time-frame": "all-time", "log-servers": [gw_name]}},
+        domain="Branch",
+        sid=sid,
+    )
+    assert srv_res.success and srv_res.data["total"] >= 1
+    assert all(e["orig"] == gw_name for e in srv_res.data["logs"])
+
+
+@pytest.mark.spec("SCN-ITEST-061-1")
+def test_dataset_v150_log_counts_and_gateway_rule_cross_references() -> None:
+    """Dataset v1.5.0 preserves legacy + M2 counts and cross-references real policy gateways and rules."""
+    root = ensure_enterprise_raw_dataset()
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == DATASET_VERSION == "1.5.0"
+    counts = manifest["counts"]
+    assert counts["total_logs"] == 156
+    assert counts["total_https_inspection_logs"] == 48
+    assert counts["total_audit_logs"] == 18
+
+    for dom in USER_DOMAINS:
+        gws_doc = json.loads((root / "domains" / dom / "show-gateways-and-servers.json").read_text(encoding="utf-8"))
+        policy_gws = {
+            str(g["name"])
+            for g in gws_doc["objects"]
+            if str(g.get("type") or "") in POLICY_GW_TYPES and not bool(g.get("isBridge"))
+        }
+        logs_doc = json.loads((root / "logs" / f"{dom}.json").read_text(encoding="utf-8"))
+        for entry in logs_doc["logs"]:
+            assert "relative_age_seconds" in entry and "time" not in entry
+            assert entry["orig"] in policy_gws
+            assert entry["orig"] != "dc-pod-vsw207"
+            assert entry["rule_uid"].startswith(f"uid-arule-{dom.lower()}-")
+
+
+@pytest.mark.asyncio
+@pytest.mark.spec("SCN-ITEST-061-2")
+async def test_builtin_https_inspection_logs_cover_all_pqc_postures_and_control_filter() -> None:
+    """PQC-active domains expose all 4 dual-leg postures, Bypass, TLS failure, and Control filtering."""
+    mock = _make_mock(api_version="v2.2")
+    for dom in PQC_ACTIVE_DOMAINS:
+        sid, _ = await mock.create_dedicated_session("mds", domain=dom)
+        all_https = await mock.api_call(
+            "mds",
+            "show-logs",
+            {"new-query": {"filter": 'blade:"HTTPS Inspection"', "time-frame": "all-time"}},
+            domain=dom,
+            sid=sid,
+        )
+        no_ctrl = await mock.api_call(
+            "mds",
+            "show-logs",
+            {"new-query": {"filter": 'blade:"HTTPS Inspection" AND NOT type:Control', "time-frame": "all-time"}},
+            domain=dom,
+            sid=sid,
+        )
+        assert all_https.data["total"] == 12
+        assert no_ctrl.data["total"] == 11
+
+        entries = no_ctrl.data["logs"]
+        inspect_entries = [
+            e for e in entries if e.get("https_inspection_action") == "Inspect" and "failure_details" not in e
+        ]
+        kex_pairs = {
+            (e["client_to_gateway_key_exchange"], e["gateway_to_server_key_exchange"]) for e in inspect_entries
+        }
+        assert ("X25519MLKEM768", "X25519MLKEM768") in kex_pairs
+        assert ("X25519", "X25519MLKEM768") in kex_pairs
+        assert ("X25519MLKEM768", "X25519") in kex_pairs
+        assert ("X25519", "X25519") in kex_pairs
+        assert ("secp256r1", "secp256r1") in kex_pairs
+
+        bypass_entries = [e for e in entries if e.get("https_inspection_action") == "Bypass"]
+        assert len(bypass_entries) == 2
+        assert all(
+            e["HTTPS_inspection_rule_name"] == f"{dom}_HTTPS_Bypass_Financial" and e.get("bypass_reason")
+            for e in bypass_entries
+        )
+        fail_entries = [e for e in entries if e.get("failure_details")]
+        assert len(fail_entries) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.spec("SCN-ITEST-061-3")
+async def test_relative_age_materialization_across_all_time_frames() -> None:
+    """Relative-age timestamps materialize cleanly across all rolling-window and custom time frames."""
+    mock = _make_mock(api_version="v2.2")
+    mock.set_log_reference_time(datetime(2026, 12, 16, 15, 0, 0, tzinfo=UTC))
+    sid, _ = await mock.create_dedicated_session("mds", domain="Branch")
+
+    for tf in (
+        "last-hour",
+        "today",
+        "last-24-hours",
+        "yesterday",
+        "this-week",
+        "last-7-days",
+        "this-month",
+        "last-30-days",
+        "all-time",
+    ):
+        res = await mock.api_call("mds", "show-logs", {"new-query": {"time-frame": tf}}, domain="Branch", sid=sid)
+        assert res.success, f"time-frame {tf} failed: {res.error_message}"
+        assert res.data["total"] >= 1, f"Expected non-empty slice for {tf}"
+        for row in res.data["logs"]:
+            assert "relative_age_seconds" not in row
+            assert isinstance(row["time"], dict)
+            assert row["time"]["iso-8601"].endswith("Z")
+            assert isinstance(row["time"]["posix"], int)
+
+    custom_res = await mock.api_call(
+        "mds",
+        "show-logs",
+        {
+            "new-query": {
+                "time-frame": "custom",
+                "custom-start": "2026-12-10T00:00:00Z",
+                "custom-end": "2026-12-16T15:00:00Z",
+            }
+        },
+        domain="Branch",
+        sid=sid,
+    )
+    assert custom_res.success and custom_res.data["total"] >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.spec("SCN-ITEST-062-1")
+async def test_layered_logs_overlays_replace_all_json_and_explicit_time(tmp_path: Path) -> None:
+    """Layered `logs/` overlays support list upsert, `__replace__`, `all.json`, and explicit timestamps."""
+    ov1 = tmp_path / "ov1"
+    (ov1 / "logs").mkdir(parents=True)
+    explicit_time = {"iso-8601": "2026-12-16T14:30:00Z", "posix": 1797431400000}
+    (ov1 / "logs" / "Branch.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "log-ov-branch-1",
+                    "time": explicit_time,
+                    "orig": "br-spb-gw-01",
+                    "blade": "Firewall",
+                    "type": "Log",
+                    "action": "Accept",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (ov1 / "logs" / "Regional.json").write_text(
+        json.dumps(
+            {
+                "__replace__": True,
+                "logs": [
+                    {
+                        "id": "log-ov-reg-only",
+                        "relative_age_seconds": 30,
+                        "orig": "reg-nw-cluster",
+                        "blade": "Firewall",
+                        "type": "Log",
+                        "action": "Drop",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ov1 / "logs" / "all.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "log-ov-routed",
+                    "domain": "Transit",
+                    "relative_age_seconds": 60,
+                    "orig": "ix-transit-gw-01",
+                    "blade": "Firewall",
+                    "type": "Log",
+                },
+                {
+                    "id": "log-ov-broadcast",
+                    "relative_age_seconds": 90,
+                    "orig": "shared-log-gw",
+                    "blade": "Firewall",
+                    "type": "Log",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    mock = _make_mock(overlay_dirs=[ov1])
+    mock.set_log_reference_time("2026-12-16T15:00:00Z")
+    sid_br, _ = await mock.create_dedicated_session("mds", domain="Branch")
+    sid_reg, _ = await mock.create_dedicated_session("mds", domain="Regional")
+    sid_tr, _ = await mock.create_dedicated_session("mds", domain="Transit")
+
+    res_br = await mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"filter": "id:log-ov-branch-1", "time-frame": "last-hour"}},
+        domain="Branch",
+        sid=sid_br,
+    )
+    assert res_br.success and res_br.data["total"] == 1
+    assert res_br.data["logs"][0]["time"] == explicit_time
+
+    res_reg = await mock.api_call(
+        "mds", "show-logs", {"new-query": {"time-frame": "all-time"}}, domain="Regional", sid=sid_reg
+    )
+    assert res_reg.success and res_reg.data["total"] == 1
+    assert res_reg.data["logs"][0]["id"] == "log-ov-reg-only"
+
+    res_tr = await mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"filter": "id:log-ov-routed OR id:log-ov-broadcast", "time-frame": "all-time"}},
+        domain="Transit",
+        sid=sid_tr,
+    )
+    assert res_tr.success and res_tr.data["total"] == 2
+
+    bad_ov = tmp_path / "bad_ov"
+    (bad_ov / "logs").mkdir(parents=True)
+    (bad_ov / "logs" / "all.json").write_text(
+        json.dumps([{"id": "bad-1", "domain": "../evil", "relative_age_seconds": 10}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        _make_mock(overlay_dirs=[bad_ov])
+
+
+@pytest.mark.asyncio
+@pytest.mark.spec("SCN-ITEST-062-2", "SCN-ITEST-062-3")
+async def test_seed_logs_testing_endpoint_snapshot_reset_legacy_subclass_and_https_seam() -> None:
+    """`seed_logs`, `POST /__testing__/seed`, snapshot/restore/reset, legacy subclass, and HTTPS seam work end-to-end."""
+
+    # Legacy subclass skipping super().__init__() remains safe via _log_state = None
+    class _LegacySubMock(FileReplayApiMock):
+        def __init__(self) -> None:
+            pass
+
+    legacy = _LegacySubMock()
+    assert legacy._log_state is None
+
+    mock = _make_mock(api_version="v2.2")
+    snap = mock.snapshot_state()
+    mock.set_log_reference_time("2026-12-16T15:00:00Z")
+    mock.seed_logs(
+        "Branch",
+        [{"orig": "br-spb-gw-01", "blade": "Firewall", "type": "Log", "action": "Drop", "relative_age_seconds": 10}],
+        replace=True,
+    )
+    sid, _ = await mock.create_dedicated_session("mds", domain="Branch")
+    seeded_res = await mock.api_call(
+        "mds", "show-logs", {"new-query": {"time-frame": "all-time"}}, domain="Branch", sid=sid
+    )
+    assert seeded_res.success and seeded_res.data["total"] == 1
+
+    # Snapshot restore reverts logs, cursors, and reference_time
+    mock.restore_state(snap)
+    sid2, _ = await mock.create_dedicated_session("mds", domain="Branch")
+    restored_res = await mock.api_call(
+        "mds", "show-logs", {"new-query": {"time-frame": "all-time"}}, domain="Branch", sid=sid2
+    )
+    assert restored_res.success and restored_res.data["total"] == 22
+
+    # restore_state with legacy snapshot (log_state=None) resets cleanly
+    snap.log_state = None
+    mock.seed_logs(
+        "Branch", [{"id": "log-temp-1", "orig": "br-spb-gw-01", "blade": "Firewall", "type": "Log"}], replace=True
+    )
+    mock.restore_state(snap)
+    sid3, _ = await mock.create_dedicated_session("mds", domain="Branch")
+    assert (
+        await mock.api_call("mds", "show-logs", {"new-query": {"time-frame": "all-time"}}, domain="Branch", sid=sid3)
+    ).data["total"] == 22
+
+    # reset() reverts to clean baseline
+    mock.seed_logs(
+        "Branch", [{"id": "log-temp-2", "orig": "br-spb-gw-01", "blade": "Firewall", "type": "Log"}], replace=True
+    )
+    mock.reset()
+    sid4, _ = await mock.create_dedicated_session("mds", domain="Branch")
+    assert (
+        await mock.api_call("mds", "show-logs", {"new-query": {"time-frame": "all-time"}}, domain="Branch", sid=sid4)
+    ).data["total"] == 22
+
+    # Real HTTPS seam through CheckPointReplayHttpServer
+    token = "wave-m3-secret-token"
+    async with CheckPointReplayHttpServer(
+        api_mock=mock,
+        enable_test_control=True,
+        test_control_token=token,
+    ) as srv:
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_ctx)) as http:
+            root_url = srv.base_url.removesuffix("/web_api")
+            # Unauthorized /__testing__/seed -> 401
+            async with http.post(f"{root_url}/__testing__/seed", json={"domain": "Branch", "logs": []}) as r401:
+                assert r401.status == 401
+
+            headers = {"X-Arodonata-Test-Token": token}
+            # System Data rejected -> 400
+            async with http.post(
+                f"{root_url}/__testing__/seed",
+                headers=headers,
+                json={"domain": "System Data", "logs": []},
+            ) as r400:
+                assert r400.status == 400
+
+            # Authorized log + reference_time seeding -> 200
+            async with http.post(
+                f"{root_url}/__testing__/seed",
+                headers=headers,
+                json={
+                    "domain": "Branch",
+                    "replace": False,
+                    "reference_time": "2026-12-16T15:00:00Z",
+                    "logs": [
+                        {
+                            "id": "log-https-seam-001",
+                            "relative_age_seconds": 5,
+                            "orig": "br-spb-gw-01",
+                            "blade": "HTTPS Inspection",
+                            "type": "Log",
+                            "action": "Accept",
+                        }
+                    ],
+                },
+            ) as r200:
+                assert r200.status == 200
+                body = await r200.json()
+                assert body["seeded_count"] == 1 and body["reference_time"] == "2026-12-16T15:00:00Z"
+
+            # Real /web_api/login + /web_api/show-logs (new-query -> query-id)
+            async with http.post(
+                f"{srv.base_url}/login",
+                json={"api-key": "dummy-key", "domain": "Branch"},
+            ) as r_login:
+                assert r_login.status == 200
+                http_sid = (await r_login.json())["sid"]
+
+            api_headers = {"X-chkp-sid": http_sid}
+            async with http.post(
+                f"{srv.base_url}/show-logs",
+                headers=api_headers,
+                json={
+                    "new-query": {
+                        "filter": 'blade:"HTTPS Inspection" AND NOT type:Control',
+                        "time-frame": "all-time",
+                        "max-logs-per-request": 5,
+                    }
+                },
+            ) as r_p1:
+                assert r_p1.status == 200
+                p1_json = await r_p1.json()
+                assert p1_json["total"] == 12 and p1_json["logs-count"] == 5
+                assert p1_json["logs"][0]["id"] == "log-https-seam-001"
+                http_qid = p1_json["query-id"]
+
+            async with http.post(
+                f"{srv.base_url}/show-logs",
+                headers=api_headers,
+                json={"query-id": http_qid},
+            ) as r_p2:
+                assert r_p2.status == 200
+                p2_json = await r_p2.json()
+                assert p2_json["from"] == 6 and p2_json["to"] == 10

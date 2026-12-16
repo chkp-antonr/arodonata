@@ -231,3 +231,11 @@ Use `enable_test_control=True` (or Python APIs on `FileReplayApiMock`) to exerci
 2. Inject persistent or one-shot API/SSH/CPRID faults via `mock.configure_faults(...)` or `POST /__testing__/faults` (`api_faults` with `times`, `fail_cprid_nodes` with `count`, `fail_all_ssh`).
 3. Patch gateway attributes (`hardware`, `version`, `interfaces`) or upsert domain objects via `mock.patch_gateway_attributes(...)` / `POST /__testing__/seed`, and override per-command CLI/CPRID output via `POST /__testing__/cli-override`.
 4. Restore exact mid-scenario state (including remaining one-shot fault counts) with `restore_state(snapshot)`, or revert to the clean overlaid + `MockExtension` baseline with `reset()`.
+
+## 10. Querying HTTPS Inspection PQC Logs & Paginating `show-logs`
+
+To test downstream HTTPS Inspection PQC posture audits or log-collection pipelines offline:
+
+1. Pin a deterministic UTC clock with `mock.set_log_reference_time("2026-12-16T15:00:00Z")` (or via `POST /__testing__/seed` with `"reference_time"`) when testing calendar-aligned windows (`today`, `yesterday`, `this-week`, `this-month`).
+2. Issue `api_call("mds", "show-logs", {"new-query": {"filter": 'blade:"HTTPS Inspection" AND NOT type:Control', "time-frame": "all-time", "max-logs-per-request": 5}}, domain="Branch", sid=sid)` and paginate with `{"query-id": reply["query-id"]}` until `logs-count == 0`.
+3. Use `{"new-query": {"time-frame": "last-24-hours", "top": {"field": "blades", "count": 5}}}` for top-N aggregation, or seed scenario-specific log entries via `mock.seed_logs("Branch", [...], replace=True)` and revert cleanly with `mock.reset()`.
