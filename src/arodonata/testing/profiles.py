@@ -10,7 +10,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final
 
 from arodonata.api_reference.engine import DEFAULT_API_VERSION, normalize_api_version
 from arodonata.core.domain_target import ServerKind
@@ -30,6 +31,79 @@ class ServerQuirk(StrEnum):
     SMS_SHOW_DOMAINS_NOT_FOUND = "sms_show_domains_not_found"
 
 
+_VALID_REPO_SCRIPT_MODES: Final[frozenset[str]] = frozenset({"write", "read", "none"})
+
+
+@dataclass(frozen=True, slots=True)
+class TransportProfile:
+    """Immutable transport and script-RBAC preset orthogonal to Check Point API quirks."""
+
+    name: str
+    fail_all_ssh: bool = False
+    fail_ssh_nodes: frozenset[str] | None = None
+    allow_one_time_script: bool = True
+    allow_repository_script: bool = True
+    manage_repository_scripts: str = "write"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("TransportProfile.name must be a non-empty string.")
+        if self.manage_repository_scripts not in _VALID_REPO_SCRIPT_MODES:
+            raise ValueError(
+                f"Invalid manage_repository_scripts={self.manage_repository_scripts!r}: "
+                f"expected one of {sorted(_VALID_REPO_SCRIPT_MODES)}."
+            )
+
+
+TRANSPORT_HYBRID = TransportProfile(
+    name="hybrid",
+    fail_all_ssh=False,
+    fail_ssh_nodes=None,
+    allow_one_time_script=True,
+    allow_repository_script=True,
+    manage_repository_scripts="write",
+)
+
+TRANSPORT_CPRID_ONLY = TransportProfile(
+    name="cprid_only",
+    fail_all_ssh=True,
+    fail_ssh_nodes=frozenset(),
+    allow_one_time_script=True,
+    allow_repository_script=True,
+    manage_repository_scripts="write",
+)
+
+TRANSPORT_CPRID_REPO_ONLY = TransportProfile(
+    name="cprid_repo_only",
+    fail_all_ssh=True,
+    fail_ssh_nodes=frozenset(),
+    allow_one_time_script=False,
+    allow_repository_script=True,
+    manage_repository_scripts="read",
+)
+
+TRANSPORT_SSH_ONLY = TransportProfile(
+    name="ssh_only",
+    fail_all_ssh=False,
+    fail_ssh_nodes=frozenset(),
+    allow_one_time_script=False,
+    allow_repository_script=False,
+    manage_repository_scripts="none",
+)
+
+TRANSPORT_PROFILE_REGISTRY: Final[Mapping[str, TransportProfile]] = MappingProxyType(
+    {
+        prof.name: prof
+        for prof in (
+            TRANSPORT_HYBRID,
+            TRANSPORT_CPRID_ONLY,
+            TRANSPORT_CPRID_REPO_ONLY,
+            TRANSPORT_SSH_ONLY,
+        )
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ServerProfile:
     """Immutable server profile controlling server kind, schema version, and active quirks."""
@@ -39,6 +113,7 @@ class ServerProfile:
     api_version: str = DEFAULT_API_VERSION
     quirks: frozenset[ServerQuirk] = frozenset()
     backing_domain: str = "Branch"
+    transport: TransportProfile | None = None
 
 
 MDSM_DEFAULT = ServerProfile(
@@ -84,6 +159,68 @@ ALL_PROFILES: tuple[ServerProfile, ...] = (
     MDSM_R82_CHANGES,
 )
 
+MDSM_HYBRID = ServerProfile(
+    name="mdsm_hybrid",
+    kind=ServerKind.MDS,
+    api_version=DEFAULT_API_VERSION,
+    transport=TRANSPORT_HYBRID,
+)
+
+MDSM_CPRID_ONLY = ServerProfile(
+    name="mdsm_cprid_only",
+    kind=ServerKind.MDS,
+    api_version=DEFAULT_API_VERSION,
+    transport=TRANSPORT_CPRID_ONLY,
+)
+
+MDSM_CPRID_REPO_ONLY = ServerProfile(
+    name="mdsm_cprid_repo_only",
+    kind=ServerKind.MDS,
+    api_version=DEFAULT_API_VERSION,
+    transport=TRANSPORT_CPRID_REPO_ONLY,
+)
+
+PROFILE_REGISTRY: Final[Mapping[str, ServerProfile]] = MappingProxyType(
+    {
+        prof.name: prof
+        for prof in (
+            *ALL_PROFILES,
+            MDSM_HYBRID,
+            MDSM_CPRID_ONLY,
+            MDSM_CPRID_REPO_ONLY,
+        )
+    }
+)
+
+
+def list_profiles() -> tuple[str, ...]:
+    """Return all registered server profile names (base and composite presets)."""
+    return tuple(PROFILE_REGISTRY.keys())
+
+
+def get_profile(name: str) -> ServerProfile:
+    """Resolve a named `ServerProfile` from the registry or raise `ValueError`."""
+    clean = str(name or "").strip()
+    if clean in PROFILE_REGISTRY:
+        return PROFILE_REGISTRY[clean]
+    raise ValueError(f"Unknown server profile {name!r}. Available profiles: {', '.join(list_profiles())}.")
+
+
+def list_transport_profiles() -> tuple[str, ...]:
+    """Return all registered `TransportProfile` preset names."""
+    return tuple(TRANSPORT_PROFILE_REGISTRY.keys())
+
+
+def get_transport_profile(name: str) -> TransportProfile:
+    """Resolve a named `TransportProfile` from the registry or raise `ValueError`."""
+    clean = str(name or "").strip()
+    if clean in TRANSPORT_PROFILE_REGISTRY:
+        return TRANSPORT_PROFILE_REGISTRY[clean]
+    raise ValueError(
+        f"Unknown transport profile {name!r}. Available transport profiles: {', '.join(list_transport_profiles())}."
+    )
+
+
 _SMS_UNSUPPORTED_MDS_COMMANDS: frozenset[str] = frozenset(
     {
         "show-global-domain",
@@ -97,10 +234,12 @@ _SMS_UNSUPPORTED_MDS_COMMANDS: frozenset[str] = frozenset(
 
 
 def resolve_mock_profile(
-    profile: ServerProfile | None,
+    profile: ServerProfile | str | None,
     api_version: str | None,
 ) -> ServerProfile:
-    """Resolve effective `ServerProfile` from optional `profile` and `api_version` shorthand."""
+    """Resolve effective `ServerProfile` from optional `profile` (instance or name) and `api_version`."""
+    if isinstance(profile, str):
+        profile = get_profile(profile)
     if profile is None:
         if api_version is None:
             return MDSM_DEFAULT
@@ -124,6 +263,22 @@ def resolve_mock_profile(
                 f"for profile {profile.name!r}."
             )
     return profile
+
+
+def resolve_transport_profile(
+    transport_profile: TransportProfile | str | None,
+    resolved_profile: ServerProfile,
+) -> TransportProfile | None:
+    """Resolve effective `TransportProfile` with explicit override taking precedence over `resolved_profile.transport`."""
+    if transport_profile is None:
+        return resolved_profile.transport
+    if isinstance(transport_profile, str):
+        return get_transport_profile(transport_profile)
+    if not isinstance(transport_profile, TransportProfile):
+        raise TypeError(
+            f"transport_profile must be a TransportProfile, str, or None, got {type(transport_profile).__name__}."
+        )
+    return transport_profile
 
 
 def apply_profile_gate(
@@ -201,15 +356,30 @@ def wrap_r82_show_changes_entries(entries: list[dict[str, Any]]) -> list[dict[st
 
 __all__ = [
     "ALL_PROFILES",
+    "MDSM_CPRID_ONLY",
+    "MDSM_CPRID_REPO_ONLY",
     "MDSM_DEFAULT",
+    "MDSM_HYBRID",
     "MDSM_NO_SHOW_OBJECTS",
     "MDSM_R82_CHANGES",
+    "PROFILE_REGISTRY",
     "STANDALONE_SMS",
     "STANDALONE_SMS_NO_SHOW_DOMAINS",
+    "TRANSPORT_CPRID_ONLY",
+    "TRANSPORT_CPRID_REPO_ONLY",
+    "TRANSPORT_HYBRID",
+    "TRANSPORT_PROFILE_REGISTRY",
+    "TRANSPORT_SSH_ONLY",
     "ServerKind",
     "ServerProfile",
     "ServerQuirk",
+    "TransportProfile",
     "apply_profile_gate",
+    "get_profile",
+    "get_transport_profile",
+    "list_profiles",
+    "list_transport_profiles",
     "resolve_mock_profile",
+    "resolve_transport_profile",
     "wrap_r82_show_changes_entries",
 ]

@@ -254,6 +254,9 @@ mcp = [
     { name = "starlette" },
     { name = "uvicorn" },
 ]
+mock = [
+    { name = "cryptography" },
+]
 otel = [
     { name = "arlogi", extra = ["otel"] },
 ]
@@ -309,6 +312,7 @@ requires-dist = [
     { name = "asyncssh", marker = "extra == 'ssh'", specifier = ">=2.17.0" },
     { name = "cryptography", marker = "extra == 'all'", specifier = ">=44.0.0" },
     { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=44.0.0" },
+    { name = "cryptography", marker = "extra == 'mock'", specifier = ">=44.0.0" },
     { name = "jsonschema", specifier = ">=4.23.0" },
     { name = "mcp", marker = "extra == 'all'", specifier = ">=1.2.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.2.0" },
@@ -324,7 +328,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'all'", specifier = ">=0.34.0" },
     { name = "uvicorn", marker = "extra == 'mcp'", specifier = ">=0.34.0" },
 ]
-provides-extras = ["otel", "postgres", "mcp", "crypto", "ssh", "all"]
+provides-extras = ["otel", "postgres", "mcp", "crypto", "mock", "ssh", "all"]
 
 [package.metadata.requires-dev]
 dev = [

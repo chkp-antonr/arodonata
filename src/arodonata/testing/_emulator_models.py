@@ -336,7 +336,7 @@ class SidBinding:
 
 @dataclass(frozen=True, slots=True)
 class ReplayCallContext:
-    """Immutable context passed to `FileReplayApiMock` command override handlers."""
+    """Immutable context passed to `FileReplayApiMock` command override and API hook handlers."""
 
     mgmt_name: str
     command: str
@@ -345,6 +345,13 @@ class ReplayCallContext:
     sid: str | None = field(default=None, repr=False)
     wait_for_task: bool = True
     mock: FileReplayApiMock | None = field(default=None, repr=False)
+    _default_handler: Callable[[], ApiCallResult] | None = field(default=None, repr=False, compare=False)
+
+    def call_default(self) -> ApiCallResult:
+        """Invoke the next handler in the middleware chain (or the built-in emulator dispatch)."""
+        if self._default_handler is None:
+            raise RuntimeError("ReplayCallContext has no default handler attached.")
+        return self._default_handler()
 
     def __repr__(self) -> str:
         known = (self.sid,) if self.sid else None
@@ -356,6 +363,15 @@ class ReplayCallContext:
 
 
 CommandOverrideHandler = Callable[[ReplayCallContext], ApiCallResult | Mapping[str, Any] | None]
+ApiHookHandler = CommandOverrideHandler
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredApiHook:
+    """Registered API middleware hook with optional command-name filter."""
+
+    handler: ApiHookHandler
+    commands: frozenset[str] | None = None
 
 
 @dataclass
@@ -384,6 +400,14 @@ class ReplayStateSnapshot:
     bundle_overrides: dict[str, str] = field(default_factory=dict)
     sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = field(default_factory=dict)
     command_overrides: dict[str, CommandOverrideHandler] = field(default_factory=dict)
+    profile: Any = None
+    transport_profile: Any = None
+    fail_all_ssh: bool = False
+    cli_command_overrides: dict[Any, Any] = field(default_factory=dict)
+    cli_command_handlers: list[Any] = field(default_factory=list)
+    api_hooks: list[Any] = field(default_factory=list)
+    fault_state: Any = None
+    node_uid_to_name: dict[str, str] = field(default_factory=dict)
 
 
 def sanitize_call_payload(
@@ -518,10 +542,12 @@ __all__ = [
     "SINGULAR_SHOW_TO_SPEC",
     "TRACK_NAME_TO_UID",
     "TRACK_UID_TO_NAME",
+    "ApiHookHandler",
     "CommandOverrideHandler",
     "EntitySpec",
     "MutationRecord",
     "PublishedDelta",
+    "RegisteredApiHook",
     "ReplayCallContext",
     "ReplayStateSnapshot",
     "SidBinding",

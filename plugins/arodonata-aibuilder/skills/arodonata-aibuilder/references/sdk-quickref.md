@@ -440,17 +440,20 @@ def render_change_report(report: ChangeReport, *, formats: Sequence[str] = ('htm
 
 ## 8. `arodonata.testing` Replay & Mock Helpers
 
-Exports (`__all__`): `ALL_DOMAINS, ALL_PROFILES, CONTRACT_WAIVERS, DATASET_VERSION, DEFAULT_DATASET_DIR, DEFAULT_SEED, MDSM_DEFAULT, MDSM_NO_SHOW_OBJECTS, MDSM_R82_CHANGES, MOCK_EXTENSION_COMMANDS, STANDALONE_SMS, STANDALONE_SMS_NO_SHOW_DOMAINS, USER_DOMAINS, ApiContractChecker, ApiContractViolation, ApiContractViolationError, CheckPointReplayHttpServer, CommandOverrideHandler, ContractCheckingApiPort, FileReplayApiMock, FileReplayCliMock, GatewayTransportFactory, ReplayCallContext, ReplayStateSnapshot, ServerKind, ServerProfile, ServerQuirk, SshHostKeyConformanceScenario, assert_gateway_transport_port_conformance, assert_ssh_host_key_verifier_conformance, ensure_enterprise_raw_dataset, generate_enterprise_raw_dataset, make_replay_client, replay_client`.
+Exports (`__all__`): `ALL_DOMAINS, ALL_PROFILES, CONTRACT_WAIVERS, DATASET_VERSION, DEFAULT_DATASET_DIR, DEFAULT_SEED, MDSM_CPRID_ONLY, MDSM_CPRID_REPO_ONLY, MDSM_DEFAULT, MDSM_HYBRID, MDSM_NO_SHOW_OBJECTS, MDSM_R82_CHANGES, MOCK_EXTENSION_COMMANDS, STANDALONE_SMS, STANDALONE_SMS_NO_SHOW_DOMAINS, TRANSPORT_CPRID_ONLY, TRANSPORT_CPRID_REPO_ONLY, TRANSPORT_HYBRID, TRANSPORT_SSH_ONLY, USER_DOMAINS, ApiContractChecker, ApiContractViolation, ApiContractViolationError, ApiFaultRule, ApiHookHandler, CheckPointReplayHttpServer, CliCallContext, CliCommandHandler, CliCommandOverride, CliHookResult, CommandOverrideHandler, ContractCheckingApiPort, CpridNodeFault, FileReplayApiMock, FileReplayCliMock, GatewayTransportFactory, MockExtension, MockFaultState, ReplayCallContext, ReplayStateSnapshot, ServerKind, ServerProfile, ServerQuirk, SshHostKeyConformanceScenario, TransportProfile, assert_gateway_transport_port_conformance, assert_ssh_host_key_verifier_conformance, ensure_enterprise_raw_dataset, generate_enterprise_raw_dataset, get_profile, get_transport_profile, list_profiles, list_transport_profiles, make_replay_client, replay_client`.
 
 ```python
 # FileReplayApiMock
-def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, cli_mock: FileReplayCliMock | None = None, allow_one_time_script: bool = True, allow_repository_script: bool = True, manage_repository_scripts: str = 'write', encode_repository_script_body_base64: bool = False, profile: ServerProfile | None = None, api_version: str | None = None, enforce_api_contract: bool = True) -> None
+def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, cli_mock: FileReplayCliMock | None = None, allow_one_time_script: bool | None = None, allow_repository_script: bool | None = None, manage_repository_scripts: str | None = None, encode_repository_script_body_base64: bool = False, profile: ServerProfile | str | None = None, transport_profile: TransportProfile | str | None = None, api_version: str | None = None, enforce_api_contract: bool = True, overlay_dirs: Sequence[Path | str] = (), extensions: Sequence[MockExtension] = ()) -> None
 @property def dataset_dir(self) -> Path
 @property def cli_mock(self) -> FileReplayCliMock
 @property def manage_repository_scripts(self) -> str
 def manage_repository_scripts(self, value: str) -> None
 @property def manifest(self) -> dict[str, Any]
 @property def profile(self) -> ServerProfile
+@property def transport_profile(self) -> TransportProfile | None
+@property def overlay_dirs(self) -> tuple[Path, ...]
+@property def logs_dirs(self) -> tuple[Path, ...]
 @property def api_version(self) -> str
 @property def enforce_api_contract(self) -> bool
 def reset_counters(self) -> None
@@ -460,6 +463,12 @@ def restore_state(self, snapshot: ReplayStateSnapshot) -> None
 def reset(self) -> None
 def register_command_override(self, command: str, handler: CommandOverrideHandler) -> None
 def clear_command_overrides(self, command: str | None = None) -> None
+def set_profile(self, profile: ServerProfile | str, *, transport_profile: TransportProfile | str | None = None, reset_sessions: bool = True) -> None
+def register_api_hook(self, handler: ApiHookHandler, *, commands: Iterable[str] | None = None) -> None
+def clear_api_hooks(self) -> None
+def configure_faults(self, *, fail_all_ssh: bool | None = None, fail_ssh_nodes: Iterable[str] | None = None, fail_cprid_nodes: Mapping[str, Any] | Iterable[str] | None = None, allow_one_time_script: bool | None = None, allow_repository_script: bool | None = None, manage_repository_scripts: str | None = None, api_faults: Sequence[ApiFaultRule | Mapping[str, Any]] | None = None, clear_existing: bool = False) -> None
+def clear_faults(self) -> None
+def patch_gateway_attributes(self, domain: str, gateway_name_or_uid: str, patch: Mapping[str, Any]) -> dict[str, Any]
 def seed_domain_object(self, domain: str, collection_command: str, obj: Mapping[str, Any]) -> dict[str, Any]
 def get_calls(self, *, domain: str | None = None, command: str | None = None, mutating_only: bool = False) -> list[dict[str, Any]]
 def assert_no_global_mutations(self) -> None
@@ -476,19 +485,23 @@ def logout_sid(self, mgmt_name: str, sid: str, *, server_ip: str | None = None) 
 async def close(self, *, logout: bool | None = None) -> None
 
 # FileReplayCliMock
-def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, fail_ssh_nodes: set[str] | None = None) -> None
+def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, fail_ssh_nodes: set[str] | None = None, fail_all_ssh: bool = False, overlay_dirs: Sequence[Path | str] = ()) -> None
+def set_command_override(self, node_name: str, stdout: str, *, stderr: str = '', exit_code: int = 0, vsid: int | None = None, sgm_id: str | None = None, command_key: str | None = None) -> None
+def clear_command_overrides(self, *, node_name: str | None = None, vsid: int | None = None, sgm_id: str | None = None, command_key: str | None = None, clear_all: bool = False) -> None
+def register_cli_command_handler(self, handler: CliCommandHandler, *, command_key: str | None = None, node_name: str | None = None, predicate: CliPredicate | None = None) -> None
+def clear_cli_command_handlers(self) -> None
 def reset_counters(self) -> None
 def set_cli_stdout(self, node_name: str, vsid: int, stdout: str) -> None
 def set_bundle_stdout(self, node_name: str, stdout: str) -> None
 def set_sgm_command_output(self, node_name: str, sgm_id: str, command_key: str, stdout: str, *, vsid: int = 0, vs_name: str = '', exit_code: int = 0) -> None
-def render_exec_bundle_stdout(self, node_name: str, command: str) -> str
+def render_exec_bundle_stdout(self, node_name: str, command: str, *, transport: Literal['ssh', 'cprid'] = 'ssh', vsid: int = 0, sgm_id: str = 'local', domain: str | None = None, script_type: str | None = None, script_name: str | None = None, args: str = '') -> str
 def get_raw_cli_stdout(self, node_name: str, vsid: int | None = 0) -> str | None
 def resolve_vsid_from_stat(self, node_name: str, vs_name: str) -> int | None
 def list_virtual_systems(self, node_name: str) -> list[tuple[int, str]]
 async def execute_command(self, target: GatewayCliTarget, command: str, *, timeout: float = 30.0) -> GatewayCliResult
 
 # CheckPointReplayHttpServer
-def __init__(self, *, dataset_dir: Path | str = DEFAULT_DATASET_DIR, api_mock: FileReplayApiMock | None = None, host: str = '127.0.0.1', port: int = 0, advertise_host: str | None = None, rewrite_domain_ips: bool = True, cert_path: Path | str | None = None, key_path: Path | str | None = None, enable_test_control: bool = False, test_control_token: str | None = None) -> None
+def __init__(self, *, dataset_dir: Path | str = DEFAULT_DATASET_DIR, api_mock: FileReplayApiMock | None = None, profile: ServerProfile | str | None = None, transport_profile: TransportProfile | str | None = None, overlay_dirs: Sequence[Path | str] = (), extensions: Sequence[MockExtension] = (), host: str = '127.0.0.1', port: int = 0, advertise_host: str | None = None, rewrite_domain_ips: bool = True, cert_path: Path | str | None = None, key_path: Path | str | None = None, enable_test_control: bool = False, test_control_token: str | None = None) -> None
 @property def api_mock(self) -> FileReplayApiMock
 def snapshot_state(self) -> ReplayStateSnapshot
 def restore_state(self, snapshot: ReplayStateSnapshot) -> None
@@ -524,6 +537,14 @@ enforce_api_contract: bool = True
 bundle_overrides: dict[str, str] = field(default_factory=dict)
 sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = field(default_factory=dict)
 command_overrides: dict[str, CommandOverrideHandler] = field(default_factory=dict)
+profile: Any = None
+transport_profile: Any = None
+fail_all_ssh: bool = False
+cli_command_overrides: dict[Any, Any] = field(default_factory=dict)
+cli_command_handlers: list[Any] = field(default_factory=list)
+api_hooks: list[Any] = field(default_factory=list)
+fault_state: Any = None
+node_uid_to_name: dict[str, str] = field(default_factory=dict)
 
 # Dataset Generators
 def generate_enterprise_raw_dataset(output_dir: Path | str | None = None, *, seed: int = DEFAULT_SEED) -> dict[str, Any]

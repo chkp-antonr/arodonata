@@ -1,28 +1,13 @@
-"""File-backed Check Point Management API and Gateway CLI replay adapters (`replay_mock.py`).
-
-Provides:
-- `FileReplayApiMock` (`ApiPort`): serves raw Check Point Management API JSON fixtures from
-  `tests/fixtures/enterprise_raw_dataset/` with pagination (`limit`, `offset` -> `from`, `to`, `total`),
-  `details-level` (`uid`, `standard`, `full`), `uid`/`name` and `class-name` filtering, rulebase section
-  slicing (`show-access-rulebase`, `show-nat-rulebase`), `run-script` + `show-task` Base64 task execution,
-  in-memory mutation helpers for targeted refresh tests, and per-domain/per-command call counters.
-- `FileReplayCliMock` (`GatewayCliPort`): parses bash scripts produced by `build_route_collection_script`,
-  verifies `vsenv "$vsid"` / `vsx stat -l` and `CTX%05d` `$FWDIR` checks, returns raw stdout/stderr from
-  `cli/`, supports per-node SSH failure injection to trigger `cprid` `run-script` fallback, and records
-  CLI execution counters.
-"""
+"""File-backed Check Point Management API and Gateway CLI replay adapters (`replay_mock.py`)."""
 
 from __future__ import annotations
 
 import copy
 import warnings
 from collections import Counter
-from collections.abc import Awaitable, Iterable, Mapping
+from collections.abc import Awaitable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
-
-from opentelemetry import trace
-from opentelemetry.trace import Status, StatusCode
 
 from arodonata.adapters.checkpoint.pager import DEFAULT_PAGE_LIMIT, PageStopPredicate, paginate_objects
 from arodonata.core.context import AuthContext
@@ -32,22 +17,26 @@ from arodonata.core.ports import ApiPort
 from arodonata.core.primitives import validate_command_name
 from arodonata.core.telemetry import span_attrs, traced
 from arodonata.testing import _replay_state as _rs
+from arodonata.testing import _testing_control as _tc
 from arodonata.testing._emulator_models import (
+    ApiHookHandler,
     CommandOverrideHandler,
     PublishedDelta,
+    RegisteredApiHook,
     ReplayStateSnapshot,
     SidBinding,
     WorkSession,
-    is_mutating_command,
 )
 from arodonata.testing._emulator_projection import paginate_items, project_replay_details_level
+from arodonata.testing._extensions import MockExtension
+from arodonata.testing._faults import ApiFaultRule, MockFaultState
 from arodonata.testing._replay_cli import FileReplayCliMock
 from arodonata.testing._replay_dispatch import apply_domain_mutation, dispatch_api_call
 from arodonata.testing.dataset_generator import (
     DEFAULT_DATASET_DIR,
     ensure_enterprise_raw_dataset,
 )
-from arodonata.testing.profiles import MDSM_DEFAULT, ServerKind, ServerProfile
+from arodonata.testing.profiles import MDSM_DEFAULT, ServerKind, ServerProfile, TransportProfile
 
 if TYPE_CHECKING:
     from arodonata.testing.contract import ApiContractChecker
@@ -56,6 +45,9 @@ if TYPE_CHECKING:
 class FileReplayApiMock(ApiPort):
     """File-backed `ApiPort` replay adapter emulating Check Point MDSM and CMA domains from disk fixtures."""
 
+    _cli_mock: FileReplayCliMock
+    allow_one_time_script: bool = True
+    allow_repository_script: bool = True
     _manifest: dict[str, Any]
     _show_domains: dict[str, Any]
     _show_global_domain: dict[str, Any]
@@ -73,10 +65,18 @@ class FileReplayApiMock(ApiPort):
     _published_session_by_domain: dict[str, str]
     _published_deltas: dict[str, list[PublishedDelta]]
     _profile: ServerProfile = MDSM_DEFAULT
+    _initial_profile: ServerProfile = MDSM_DEFAULT
+    _transport_profile: TransportProfile | None = None
+    _initial_transport_profile: TransportProfile | None = None
+    _overlay_dirs: tuple[Path, ...] = ()
+    _logs_dirs: tuple[Path, ...] = ()
+    _extensions: tuple[MockExtension, ...] = ()
     _contract_checker: ApiContractChecker | None = None
     _api_version: str = MDSM_DEFAULT.api_version
     _enforce_api_contract: bool = True
     _command_overrides: dict[str, CommandOverrideHandler] | None = None
+    _api_hooks: list[RegisteredApiHook] | tuple[RegisteredApiHook, ...] = ()
+    _fault_state: MockFaultState | None = None
     _initial_allow_one_time_script: bool
     _initial_allow_repository_script: bool
     _initial_manage_repository_scripts: str
@@ -94,20 +94,19 @@ class FileReplayApiMock(ApiPort):
         dataset_dir: Path | str = DEFAULT_DATASET_DIR,
         *,
         cli_mock: FileReplayCliMock | None = None,
-        allow_one_time_script: bool = True,
-        allow_repository_script: bool = True,
-        manage_repository_scripts: str = "write",
+        allow_one_time_script: bool | None = None,
+        allow_repository_script: bool | None = None,
+        manage_repository_scripts: str | None = None,
         encode_repository_script_body_base64: bool = False,
-        profile: ServerProfile | None = None,
+        profile: ServerProfile | str | None = None,
+        transport_profile: TransportProfile | str | None = None,
         api_version: str | None = None,
         enforce_api_contract: bool = True,
+        overlay_dirs: Sequence[Path | str] = (),
+        extensions: Sequence[MockExtension] = (),
     ) -> None:
         self._dataset_dir = ensure_enterprise_raw_dataset(dataset_dir)
-        self._cli_mock = cli_mock or FileReplayCliMock(self._dataset_dir)
-        self.allow_one_time_script: bool = bool(allow_one_time_script)
-        self.allow_repository_script: bool = bool(allow_repository_script)
         self._manage_repository_scripts: str = "write"
-        self.manage_repository_scripts = manage_repository_scripts
         self.encode_repository_script_body_base64: bool = bool(encode_repository_script_body_base64)
         self.api_call_counts: Counter[tuple[str, str]]
         self.api_query_counts: Counter[tuple[str, str]]
@@ -117,8 +116,15 @@ class FileReplayApiMock(ApiPort):
         _rs.initialize_mock_runtime(
             self,
             profile=profile,
+            transport_profile=transport_profile,
             api_version=api_version,
             enforce_api_contract=enforce_api_contract,
+            overlay_dirs=overlay_dirs,
+            extensions=extensions,
+            cli_mock=cli_mock,
+            allow_one_time_script=allow_one_time_script,
+            allow_repository_script=allow_repository_script,
+            manage_repository_scripts=manage_repository_scripts,
         )
         if not self._enforce_api_contract:
             warnings.warn(
@@ -165,6 +171,21 @@ class FileReplayApiMock(ApiPort):
     def profile(self) -> ServerProfile:
         """Configured immutable server profile for this mock adapter."""
         return self._profile
+
+    @property
+    def transport_profile(self) -> TransportProfile | None:
+        """Configured orthogonal transport profile for this mock adapter, if any."""
+        return self._transport_profile
+
+    @property
+    def overlay_dirs(self) -> tuple[Path, ...]:
+        """Ordered declarative dataset overlay directories layered over `dataset_dir`."""
+        return self._overlay_dirs
+
+    @property
+    def logs_dirs(self) -> tuple[Path, ...]:
+        """Resolved `logs/` directories discovered across base dataset and overlays."""
+        return self._logs_dirs
 
     @property
     def api_version(self) -> str:
@@ -236,6 +257,59 @@ class FileReplayApiMock(ApiPort):
         """Clear a single command override or all registered command overrides."""
         _rs.clear_command_overrides(self, command)
 
+    def set_profile(
+        self,
+        profile: ServerProfile | str,
+        *,
+        transport_profile: TransportProfile | str | None = None,
+        reset_sessions: bool = True,
+    ) -> None:
+        """Switch active server profile, schema version, and transport toggles at runtime."""
+        _tc.set_mock_profile(self, profile, transport_profile=transport_profile, reset_sessions=reset_sessions)
+
+    def register_api_hook(self, handler: ApiHookHandler, *, commands: Iterable[str] | None = None) -> None:
+        """Register a composable API middleware hook evaluated in LIFO order."""
+        _tc.register_api_hook(self, handler, commands=commands)
+
+    def clear_api_hooks(self) -> None:
+        """Remove all registered composable API middleware hooks."""
+        _tc.clear_api_hooks(self)
+
+    def configure_faults(
+        self,
+        *,
+        fail_all_ssh: bool | None = None,
+        fail_ssh_nodes: Iterable[str] | None = None,
+        fail_cprid_nodes: Mapping[str, Any] | Iterable[str] | None = None,
+        allow_one_time_script: bool | None = None,
+        allow_repository_script: bool | None = None,
+        manage_repository_scripts: str | None = None,
+        api_faults: Sequence[ApiFaultRule | Mapping[str, Any]] | None = None,
+        clear_existing: bool = False,
+    ) -> None:
+        """Configure runtime SSH, CPRID, script-RBAC, and structured API fault injection rules."""
+        _tc.configure_mock_faults(
+            self,
+            fail_all_ssh=fail_all_ssh,
+            fail_ssh_nodes=fail_ssh_nodes,
+            fail_cprid_nodes=fail_cprid_nodes,
+            allow_one_time_script=allow_one_time_script,
+            allow_repository_script=allow_repository_script,
+            manage_repository_scripts=manage_repository_scripts,
+            api_faults=api_faults,
+            clear_existing=clear_existing,
+        )
+
+    def clear_faults(self) -> None:
+        """Clear all active runtime faults and restore initial transport toggles."""
+        _tc.clear_mock_faults(self)
+
+    def patch_gateway_attributes(
+        self, domain: str, gateway_name_or_uid: str, patch: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Deep-merge `patch` onto a gateway across summary and detail stores in memory."""
+        return _tc.patch_gateway_attributes(self, domain, gateway_name_or_uid, patch)
+
     def seed_domain_object(self, domain: str, collection_command: str, obj: Mapping[str, Any]) -> dict[str, Any]:
         """Insert or replace an object in `domain`'s `collection_command` fixture bucket cleanly."""
         return _rs.seed_domain_object(self, domain, collection_command, obj)
@@ -248,26 +322,26 @@ class FileReplayApiMock(ApiPort):
         mutating_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Return recorded `call_log` entries matching optional `domain`, `command`, and `mutating_only` filters."""
-        return _rs.filter_calls(self, domain=domain, command=command, mutating_only=mutating_only)
+        return _tc.filter_calls(self, domain=domain, command=command, mutating_only=mutating_only)
 
     def assert_no_global_mutations(self) -> None:
         """Fail if any mutating API command targeted the `Global` domain."""
-        _rs.assert_no_global_mutations(self)
+        _tc.assert_no_global_mutations(self)
 
     def assert_no_full_object_scans(
         self,
         commands: Iterable[str] = ("show-hosts", "show-networks", "show-address-ranges", "show-groups"),
     ) -> None:
         """Fail if any command in `commands` was invoked (e.g., to guard against uncached full-table scans)."""
-        _rs.assert_no_full_object_scans(self, commands)
+        _tc.assert_no_full_object_scans(self, commands)
 
     def assert_command_called(self, command: str, *, domain: str | None = None, times: int | None = None) -> None:
         """Assert that `command` was called (optionally within `domain` and exact `times` count)."""
-        _rs.assert_command_called(self, command, domain=domain, times=times)
+        _tc.assert_command_called(self, command, domain=domain, times=times)
 
     def assert_command_not_called(self, command: str, *, domain: str | None = None) -> None:
         """Assert that `command` was never called (optionally restricted to `domain`)."""
-        _rs.assert_command_not_called(self, command, domain=domain)
+        _tc.assert_command_not_called(self, command, domain=domain)
 
     # ------------------------------------------------------------------
     # Internal Session, Timestamp & Overlay Helpers
@@ -433,14 +507,7 @@ class FileReplayApiMock(ApiPort):
         wait_for_task: bool,
     ) -> ApiCallResult:
         return dispatch_api_call(
-            self,
-            mgmt_name,
-            clean_cmd,
-            req,
-            dom_name=dom_name,
-            sid=sid,
-            binding=binding,
-            wait_for_task=wait_for_task,
+            self, mgmt_name, clean_cmd, req, dom_name=dom_name, sid=sid, binding=binding, wait_for_task=wait_for_task
         )
 
     @traced
@@ -459,75 +526,9 @@ class FileReplayApiMock(ApiPort):
     ) -> ApiCallResult:
         """Execute a single Check Point Management API command with stateful sessions, overlays, and OTEL spans."""
         _ = (server_ip, timeout, task_timeout)
-        clean_cmd = validate_command_name(command)
-        req = dict(payload) if payload else {}
-        binding = self._sid_bindings.get(sid) if sid is not None else None
-
-        if clean_cmd == "login":
-            dom_name = self._normalize_domain(req.get("domain") or domain)
-        elif domain is not None:
-            dom_name = self._normalize_domain(domain)
-        elif req.get("domain") is not None:
-            dom_name = self._normalize_domain(req.get("domain"))
-        elif binding is not None:
-            dom_name = binding.domain
-        else:
-            dom_name = self._normalize_domain(None)
-
-        sid_ref: str | None = binding.sid_ref if binding is not None else ("invalid-sid" if sid is not None else None)
-        known_sids = self._known_sids(sid)
-
-        is_mut = is_mutating_command(clean_cmd)
-        self.api_call_counts[(dom_name, clean_cmd)] += 1
-        self.command_counts[clean_cmd] += 1
-        log_entry = _rs.build_call_log_entry(
-            mgmt_name=mgmt_name,
-            dom_name=dom_name,
-            clean_cmd=clean_cmd,
-            is_mut=is_mut,
-            sid_ref=sid_ref,
-            binding=binding,
-            req=req,
-            known_sids=known_sids,
+        return _tc.execute_api_call(
+            self, mgmt_name, command, payload, domain=domain, sid=sid, wait_for_task=wait_for_task
         )
-        self.call_log.append(log_entry)
-
-        span_attrs(
-            mgmt_name=mgmt_name,
-            domain=dom_name,
-            command=clean_cmd,
-            sid_ref=sid_ref or "",
-            session_uid=binding.session_uid if binding is not None else "",
-            mutating=is_mut,
-        )
-
-        res = self._dispatch_api_call(
-            mgmt_name,
-            clean_cmd,
-            req,
-            dom_name=dom_name,
-            sid=sid,
-            binding=binding,
-            wait_for_task=wait_for_task,
-        )
-
-        log_entry["status_code"] = res.status_code
-        log_entry["success"] = res.success
-        log_entry["error_code"] = res.error_code
-        if clean_cmd == "login" and res.success and isinstance(res.data, dict):
-            new_sid = str(res.data.get("sid") or "")
-            new_binding = self._sid_bindings.get(new_sid)
-            if new_binding is not None:
-                log_entry["sid_ref"] = new_binding.sid_ref
-                log_entry["session_uid"] = new_binding.session_uid
-                log_entry["read_only_session"] = new_binding.read_only
-                span_attrs(sid_ref=new_binding.sid_ref, session_uid=new_binding.session_uid)
-
-        span_attrs(status_code=res.status_code, success=res.success, error_code=res.error_code or "")
-        if not res.success:
-            span = trace.get_current_span()
-            span.set_status(Status(StatusCode.ERROR, res.error_code or "api_error"))
-        return res
 
     @traced
     async def api_query(

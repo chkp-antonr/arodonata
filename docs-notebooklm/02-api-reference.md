@@ -13,7 +13,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
 - **client** — 8 module(s)
-- **testing** — 37 module(s)
+- **testing** — 43 module(s)
 
 
 ---
@@ -11818,6 +11818,100 @@ CLI entrypoint for `python -m arodonata.testing` (delegates to `arodonata.testin
 
 _No public classes or functions in this module._
 
+### `arodonata/testing/_cli_hooks.py`
+
+Unified SSH and CPRID CLI command hooks, runtime overrides, and deterministic resolver.
+
+#### Module-Level Functions
+
+##### `def match_runtime_cli_override(overrides: Mapping[CliOverrideKey, CliCommandOverride], ctx: CliCallContext) -> CliHookResult | None`
+
+Match runtime `cli-override` in deterministic specificity order.
+
+##### `def invoke_cli_hooks(hooks: Sequence[RegisteredCliHook], ctx: CliCallContext) -> CliHookResult | None`
+
+Invoke registered CLI command hooks in LIFO order; returning `None` falls through.
+
+##### `def resolve_cli_command_output(cli_mock: FileReplayCliMock, ctx: CliCallContext, *, legacy_fallback: Callable[[], CliHookResult | None] | None = None, include_disk_fixtures: bool = True) -> CliHookResult | None`
+
+Resolve CLI/CPRID output with exact precedence.
+
+Precedence:
+1. Runtime `cli-override` (`cli_mock._command_overrides`)
+2. Registered CLI command hooks (`cli_mock._command_handlers`, LIFO)
+3. Legacy memory overrides (`legacy_fallback` or `set_cli_stdout`)
+4. M2 command-keyed disk fixtures (`overlays` -> `base`)
+5. Legacy `<node>__vs_<vsid>.txt` / `<node>__vs_none.txt` disk fixtures
+
+#### class `CliCallContext`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Immutable context passed to unified SSH and CPRID CLI command handlers.
+
+##### Fields / Class Variables
+
+```python
+node_name: str
+command: str
+transport: Literal['ssh', 'cprid']
+vsid: int | None = None
+vs_name: str | None = None
+sgm_id: str | None = None
+command_key: str | None = None
+script_type: str | None = None
+script_name: str | None = None
+args: str = ''
+domain: str | None = None
+```
+#### class `CliHookResult`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Structured result returned by CLI command hooks and runtime overrides.
+
+##### Fields / Class Variables
+
+```python
+stdout: str
+stderr: str = ''
+exit_code: int = 0
+```
+#### class `CliCommandOverride`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Runtime CLI command override keyed by `(node_name, vsid, sgm_id, command_key)`.
+
+##### Fields / Class Variables
+
+```python
+node_name: str
+stdout: str
+stderr: str = ''
+exit_code: int = 0
+vsid: int | None = None
+sgm_id: str | None = None
+command_key: str | None = None
+```
+#### class `RegisteredCliHook`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Registered CLI command hook with optional node, command-key, and predicate filters.
+
+##### Fields / Class Variables
+
+```python
+handler: CliCommandHandler
+command_key: str | None = None
+node_name: str | None = None
+predicate: CliPredicate | None = None
+```
 ### `arodonata/testing/_dataset_common.py`
 
 Shared constants, IO helpers, specs, and build context for the enterprise raw dataset generator.
@@ -12346,7 +12440,7 @@ active: bool = True
 ```python
 @dataclass(frozen=True, slots=True)
 ```
-Immutable context passed to `FileReplayApiMock` command override handlers.
+Immutable context passed to `FileReplayApiMock` command override and API hook handlers.
 
 ##### Fields / Class Variables
 
@@ -12358,6 +12452,26 @@ domain: str
 sid: str | None = field(default=None, repr=False)
 wait_for_task: bool = True
 mock: FileReplayApiMock | None = field(default=None, repr=False)
+_default_handler: Callable[[], ApiCallResult] | None = field(default=None, repr=False, compare=False)
+```
+##### Methods
+
+###### `def call_default(self) -> ApiCallResult`
+
+Invoke the next handler in the middleware chain (or the built-in emulator dispatch).
+
+#### class `RegisteredApiHook`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Registered API middleware hook with optional command-name filter.
+
+##### Fields / Class Variables
+
+```python
+handler: ApiHookHandler
+commands: frozenset[str] | None = None
 ```
 #### class `ReplayStateSnapshot`
 
@@ -12391,6 +12505,14 @@ enforce_api_contract: bool = True
 bundle_overrides: dict[str, str] = field(default_factory=dict)
 sgm_command_overrides: dict[str, dict[str, list[tuple[int, str, str, str, int]]]] = field(default_factory=dict)
 command_overrides: dict[str, CommandOverrideHandler] = field(default_factory=dict)
+profile: Any = None
+transport_profile: Any = None
+fail_all_ssh: bool = False
+cli_command_overrides: dict[Any, Any] = field(default_factory=dict)
+cli_command_handlers: list[Any] = field(default_factory=list)
+api_hooks: list[Any] = field(default_factory=list)
+fault_state: Any = None
+node_uid_to_name: dict[str, str] = field(default_factory=dict)
 ```
 ### `arodonata/testing/_emulator_projection.py`
 
@@ -12532,6 +12654,226 @@ Insert `sec` into top-level rulebase `nodes` according to `position` / `new-posi
 
 Recompute sequential 1-based `rule-number`s, section `from`/`to` bounds, `total`, and `objects-dictionary`.
 
+### `arodonata/testing/_extensions.py`
+
+Pure-Python `MockExtension` protocol, strict CLI spec parser, and fail-closed validator.
+
+#### Module-Level Functions
+
+##### `def parse_extension_spec(spec: str) -> tuple[str, str]`
+
+Validate and split a CLI `--extension` spec (`module.path:factory`) fail-closed.
+
+##### `def validate_extension(ext: Any, *, source: str = 'extensions') -> MockExtension`
+
+Verify `ext` satisfies `MockExtension` protocol with a non-empty `name`.
+
+##### `def validate_extensions(extensions: Sequence[MockExtension] | None) -> tuple[MockExtension, ...]`
+
+Validate a sequence of `MockExtension` instances.
+
+##### `def collect_extension_overlay_dirs(extensions: Sequence[MockExtension]) -> tuple[Path, ...]`
+
+Collect and validate all overlay directories contributed by `extensions` in order.
+
+#### class `MockExtension(Protocol)`
+
+```python
+@runtime_checkable
+```
+Protocol for packaged mock extensions bundling overlays and API/CLI hooks.
+
+##### Fields / Class Variables
+
+```python
+name: str
+```
+##### Methods
+
+###### `def overlay_dirs(self) -> Sequence[Path | str]`
+
+Return ordered overlay directories contributed by this extension.
+
+###### `def apply(self, mock: FileReplayApiMock) -> None`
+
+Register API/CLI hooks or initial state on `mock` (re-applied cleanly on `reset()`).
+
+### `arodonata/testing/_faults.py`
+
+Thread-safe structured API and CPRID fault injection state for `FileReplayApiMock`.
+
+#### Module-Level Functions
+
+##### `def build_cprid_failed_task(*, task_id: str, task_name: str, target_ref: str, node_name: str, error_message: str) -> dict[str, Any]`
+
+Build a realistic Check Point failed SIC/CPRID `run-script` task payload (`EA-037`).
+
+##### `def parse_cprid_fault_specs(fail_cprid_nodes: Mapping[str, Any] | Iterable[str]) -> list[CpridNodeFault]`
+
+Parse and validate `fail_cprid_nodes` mapping or iterable into `CpridNodeFault` instances.
+
+##### `def parse_api_fault_rules(api_faults: Sequence[ApiFaultRule | Mapping[str, Any]]) -> list[ApiFaultRule]`
+
+Parse and validate `api_faults` sequence into `ApiFaultRule` instances.
+
+#### class `ApiFaultRule`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Declarative API fault injection rule matching command, domain, and/or target node.
+
+##### Fields / Class Variables
+
+```python
+command: str | None = None
+domain: str | None = None
+node: str | None = None
+status_code: int = 500
+error_code: str = 'generic_err_internal_error'
+message: str = 'Injected replay mock fault'
+times: int | None = None
+```
+#### class `CpridNodeFault`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Declarative CPRID/SIC failure fault for a gateway node.
+
+##### Fields / Class Variables
+
+```python
+node: str
+message: str = 'SIC communication failed with gateway'
+count: int | None = None
+```
+#### class `MockFaultState`
+
+Thread-safe container for active API and CPRID fault rules with one-shot countdowns.
+
+##### Methods
+
+###### `def __init__(self) -> None`
+
+_No docstring._
+
+###### `def add_api_fault(self, rule: ApiFaultRule) -> None`
+
+Append a single `ApiFaultRule`.
+
+###### `def set_api_faults(self, rules: Sequence[ApiFaultRule]) -> None`
+
+Replace all active API fault rules.
+
+###### `def set_cprid_fault(self, node: str, *, message: str = 'SIC communication failed with gateway', count: int | None = None) -> None`
+
+Configure a persistent or one-shot CPRID/SIC failure for `node`.
+
+###### `def clear_cprid_fault(self, node: str | None = None) -> None`
+
+Clear a single node's CPRID fault or all CPRID faults.
+
+###### `def clear(self) -> None`
+
+Clear all active API and CPRID faults.
+
+###### `def consume_api_fault(self, command: str, domain: str, payload: Mapping[str, Any], node_uid_to_name: Mapping[str, str]) -> ApiCallResult | None`
+
+Return and decrement the first matching active `ApiFaultRule`, or `None`.
+
+###### `def consume_cprid_fault(self, node_name: str, target_ref: str) -> str | None`
+
+Return and decrement a matching CPRID/SIC fault for `node_name` or `target_ref`, or `None`.
+
+###### `def copy(self) -> MockFaultState`
+
+Return an independent deep copy preserving exact remaining countdowns.
+
+###### `def describe(self) -> dict[str, Any]`
+
+Return a JSON-serializable summary of active faults.
+
+### `arodonata/testing/_mock_cli_args.py`
+
+Pure-Python CLI argument parser and profile listing formatter for `arodonata-mock`.
+
+#### Module-Level Functions
+
+##### `def build_arg_parser() -> argparse.ArgumentParser`
+
+Build the CLI argument parser for `arodonata-mock` / `python -m arodonata.testing.mock_server`.
+
+##### `def format_profiles_listing() -> str`
+
+Format available server and transport profiles for `--list-profiles`.
+
+### `arodonata/testing/_overlays.py`
+
+Declarative dataset overlay layering, JSON merge, and layered CLI fixture resolution.
+
+#### Module-Level Functions
+
+##### `def validate_safe_token(token: str, *, field_name: str) -> str`
+
+Validate a filename/path token against `SAFE_TOKEN_RE` and reject path traversal.
+
+##### `def validate_overlay_dirs(overlay_dirs: Sequence[Path | str] | None) -> tuple[Path, ...]`
+
+Validate that every overlay path exists and is a directory; return resolved paths.
+
+##### `def collect_logs_dirs(dataset_dir: Path, overlay_dirs: Sequence[Path]) -> tuple[Path, ...]`
+
+Record existing `logs/` directories across base dataset and overlays (M3 seam).
+
+##### `def discover_domains(dataset_dir: Path, overlay_dirs: Sequence[Path], base_domains: Sequence[str]) -> tuple[str, ...]`
+
+Discover ordered union of `base_domains`, `dataset_dir/domains/*`, and `<overlay>/domains/*`.
+
+##### `def deep_merge_dicts(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]`
+
+Recursively merge `patch` into `base`, honoring `{"__replace__": true}`.
+
+##### `def merge_collection_payload(base: Mapping[str, Any], overlay: Mapping[str, Any], *, collection_key: str) -> dict[str, Any]`
+
+Merge collection JSON by `uid` (fallback `name`), honoring tombstones and recomputing `from`/`to`/`total`.
+
+##### `def merge_detail_map(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str, Any]`
+
+Merge detail/rulebase maps by top-level key with deep dict merge, `__replace__`, and `__delete__`.
+
+##### `def merge_generic_objects_payload(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str, Any]`
+
+Merge `show-generic-objects.json` (`class-name -> list`) by `uid`/`name` per class.
+
+##### `def merge_json_document(stem: str, base: Any, overlay: Any) -> Any`
+
+Merge `overlay` JSON onto `base` JSON according to Check Point fixture file category.
+
+##### `def load_layered_json(rel_path: Path, dataset_dir: Path, overlay_dirs: Sequence[Path], *, stem: str, default: Any = None) -> Any`
+
+Load `rel_path` from `dataset_dir` and fold matching files from `overlay_dirs` in order.
+
+##### `def load_layered_domain_files(dom_name: str, dataset_dir: Path, overlay_dirs: Sequence[Path]) -> dict[str, Any]`
+
+Load and merge all `*.json` files for `dom_name` across `dataset_dir` and `overlay_dirs`.
+
+##### `def cli_search_dirs(dataset_dir: Path, overlay_dirs: Sequence[Path]) -> tuple[Path, ...]`
+
+Return existing `cli/` directories ordered last-overlay-first -> base-dataset-last.
+
+##### `def resolve_m2_cli_fixture(cli_dirs: Sequence[Path], *, node_name: str, command_key: str, vsid: int | None = None, sgm_id: str | None = None) -> str | None`
+
+Resolve M2 command-keyed CLI fixture across layered `cli_dirs` (last overlay wins).
+
+##### `def resolve_legacy_cli_fixture(cli_dirs: Sequence[Path], *, node_name: str, vsid: int = 0) -> str | None`
+
+Resolve legacy `<node>__vs_<vsid>.txt` / `<node>__vs_none.txt` across layered `cli_dirs`.
+
+##### `def resolve_vsx_stat_fixture(cli_dirs: Sequence[Path], *, node_name: str) -> str | None`
+
+Resolve `<node>__vsx_stat_l.txt` across layered `cli_dirs`.
+
 ### `arodonata/testing/_replay_cli.py`
 
 File-backed `GatewayCliPort` replay adapter for gateway SSH and VSX route collection.
@@ -12542,9 +12884,25 @@ File-backed `GatewayCliPort` replay adapter for gateway SSH route collection.
 
 ##### Methods
 
-###### `def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, fail_ssh_nodes: set[str] | None = None) -> None`
+###### `def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, fail_ssh_nodes: set[str] | None = None, fail_all_ssh: bool = False, overlay_dirs: Sequence[Path | str] = ()) -> None`
 
 _No docstring._
+
+###### `def set_command_override(self, node_name: str, stdout: str, *, stderr: str = '', exit_code: int = 0, vsid: int | None = None, sgm_id: str | None = None, command_key: str | None = None) -> None`
+
+Set a runtime CLI/CPRID override keyed by `(node_name, vsid, sgm_id, command_key)`.
+
+###### `def clear_command_overrides(self, *, node_name: str | None = None, vsid: int | None = None, sgm_id: str | None = None, command_key: str | None = None, clear_all: bool = False) -> None`
+
+Clear a specific runtime CLI/CPRID override or all runtime overrides.
+
+###### `def register_cli_command_handler(self, handler: CliCommandHandler, *, command_key: str | None = None, node_name: str | None = None, predicate: CliPredicate | None = None) -> None`
+
+Register a unified SSH/CPRID CLI command hook evaluated in LIFO order.
+
+###### `def clear_cli_command_handlers(self) -> None`
+
+Remove all registered unified CLI command hooks.
 
 ###### `def reset_counters(self) -> None`
 
@@ -12562,13 +12920,13 @@ Override the full multi-SGM/bundle stdout returned for `node_name`.
 
 Register synthetic per-SGM/per-VS command output for `GatewayCommandBundle` replay tests.
 
-###### `def render_exec_bundle_stdout(self, node_name: str, command: str) -> str`
+###### `def render_exec_bundle_stdout(self, node_name: str, command: str, *, transport: Literal['ssh', 'cprid'] = 'ssh', vsid: int = 0, sgm_id: str = 'local', domain: str | None = None, script_type: str | None = None, script_name: str | None = None, args: str = '') -> str`
 
-Render a synthetic `GatewayCommandBundle` execution output for `node_name`.
+Render a synthetic `GatewayCommandBundle` execution output honoring unified precedence.
 
 ###### `def get_raw_cli_stdout(self, node_name: str, vsid: int | None = 0) -> str | None`
 
-Return the raw CLI stdout for `(node_name, vsid)` from memory override or disk fixture.
+Return the raw CLI stdout for `(node_name, vsid)` from memory override or layered disk fixture.
 
 ###### `def resolve_vsid_from_stat(self, node_name: str, vs_name: str) -> int | None`
 
@@ -12766,17 +13124,17 @@ Snapshot/restore, call-log assertions, and in-memory test mutation helpers for `
 
 #### Module-Level Functions
 
-##### `def initialize_mock_runtime(mock: FileReplayApiMock, *, profile: ServerProfile | None, api_version: str | None, enforce_api_contract: bool) -> None`
+##### `def initialize_mock_runtime(mock: FileReplayApiMock, *, profile: ServerProfile | str | None, transport_profile: TransportProfile | str | None, api_version: str | None, enforce_api_contract: bool, overlay_dirs: Sequence[Path | str], extensions: Sequence[MockExtension], cli_mock: Any, allow_one_time_script: bool | None, allow_repository_script: bool | None, manage_repository_scripts: str | None) -> None`
 
-Resolve immutable server profile, API contract checker, and runtime counters on `mock`.
+Resolve profiles, overlays, extensions, contract checker, and runtime counters on `mock`.
 
 ##### `def load_domain_files(mock: FileReplayApiMock, dom_name: str) -> dict[str, Any]`
 
-Load all per-command JSON fixture files for `dom_name` from disk.
+Load all per-command JSON fixture files for `dom_name` across base dataset and overlays.
 
 ##### `def initialize_dataset_state(mock: FileReplayApiMock) -> None`
 
-Load MDS/domain JSON fixtures and index node UIDs and published session pointers.
+Load MDS/domain JSON fixtures (with optional overlays) and index node UIDs and sessions.
 
 ##### `def capture_snapshot(mock: FileReplayApiMock) -> ReplayStateSnapshot`
 
@@ -12789,26 +13147,6 @@ Restore emulator state rapidly from a previously captured `ReplayStateSnapshot`.
 ##### `def reset_mock_state(mock: FileReplayApiMock) -> None`
 
 Reset all in-memory domain data, sessions, locks, tasks, counters, and CLI overrides to baseline.
-
-##### `def filter_calls(mock: FileReplayApiMock, *, domain: str | None = None, command: str | None = None, mutating_only: bool = False) -> list[dict[str, Any]]`
-
-Return recorded `call_log` entries matching optional `domain`, `command`, and `mutating_only` filters.
-
-##### `def assert_no_global_mutations(mock: FileReplayApiMock) -> None`
-
-Fail if any mutating API command targeted the `Global` domain.
-
-##### `def assert_no_full_object_scans(mock: FileReplayApiMock, commands: Iterable[str] = ('show-hosts', 'show-networks', 'show-address-ranges', 'show-groups')) -> None`
-
-Fail if any command in `commands` was invoked (e.g., to guard against uncached full-table scans).
-
-##### `def assert_command_called(mock: FileReplayApiMock, command: str, *, domain: str | None = None, times: int | None = None) -> None`
-
-Assert that `command` was called (optionally within `domain` and exact `times` count).
-
-##### `def assert_command_not_called(mock: FileReplayApiMock, command: str, *, domain: str | None = None) -> None`
-
-Assert that `command` was never called (optionally restricted to `domain`).
 
 ##### `def update_gateway_interfaces(mock: FileReplayApiMock, domain: str, gateway_name_or_uid: str, interfaces: list[dict[str, Any]]) -> None`
 
@@ -12845,6 +13183,88 @@ Clear a single command override or all registered command overrides.
 ##### `def seed_domain_object(mock: FileReplayApiMock, domain: str, collection_command: str, obj: Mapping[str, Any]) -> dict[str, Any]`
 
 Insert or replace an object in `domain`'s `collection_command` fixture bucket cleanly.
+
+### `arodonata/testing/_testing_control.py`
+
+Pure-Python handlers for `/__testing__/*` runtime control endpoints and server IP helpers.
+
+#### Module-Level Functions
+
+##### `def is_loopback_host(host: str) -> bool`
+
+Return `True` when `host` resolves syntactically to a loopback interface address.
+
+##### `def rewrite_server_ips(data: dict[str, Any], target_host: str) -> dict[str, Any]`
+
+Rewrite CMA and MDS `ipv4-address` fields in `show-domains` / `show-global-domain` / `show-mdss` to `target_host`.
+
+##### `def handle_testing_profile(mock: FileReplayApiMock, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]`
+
+Handle `POST /__testing__/profile` to switch active server and/or transport profile.
+
+##### `def handle_testing_cli_override(mock: FileReplayApiMock, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]`
+
+Handle `POST /__testing__/cli-override` to set, clear, or `clear_all` runtime CLI overrides.
+
+##### `def handle_testing_faults(mock: FileReplayApiMock, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]`
+
+Handle `POST /__testing__/faults` to configure or clear structured runtime faults.
+
+##### `def handle_testing_seed(mock: FileReplayApiMock, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]`
+
+Handle `POST /__testing__/seed` for domain object upserts and gateway attribute patches.
+
+##### `def rebuild_contract_checker(mock: FileReplayApiMock, api_version: str) -> ApiContractChecker`
+
+Rebuild `ApiContractChecker` for `api_version` while preserving custom extensions/waivers/cache size.
+
+##### `def set_mock_profile(mock: FileReplayApiMock, profile: ServerProfile | str, *, transport_profile: TransportProfile | str | None = None, reset_sessions: bool = True) -> None`
+
+Switch active server profile, schema version, and transport toggles at runtime.
+
+##### `def register_api_hook(mock: FileReplayApiMock, handler: ApiHookHandler, *, commands: Iterable[str] | None = None) -> None`
+
+Register a composable API middleware hook evaluated in LIFO order after contract and fault layers.
+
+##### `def clear_api_hooks(mock: FileReplayApiMock) -> None`
+
+Clear all registered composable API middleware hooks.
+
+##### `def configure_mock_faults(mock: FileReplayApiMock, *, fail_all_ssh: bool | None = None, fail_ssh_nodes: Iterable[str] | None = None, fail_cprid_nodes: Mapping[str, Any] | Iterable[str] | None = None, allow_one_time_script: bool | None = None, allow_repository_script: bool | None = None, manage_repository_scripts: str | None = None, api_faults: Sequence[ApiFaultRule | Mapping[str, Any]] | None = None, clear_existing: bool = False) -> None`
+
+Configure runtime SSH, CPRID, script-RBAC, and API fault injection rules atomically.
+
+##### `def clear_mock_faults(mock: FileReplayApiMock) -> None`
+
+Clear all runtime API/CPRID faults and restore initial SSH/script-RBAC toggles.
+
+##### `def patch_gateway_attributes(mock: FileReplayApiMock, domain: str, gateway_name_or_uid: str, patch: Mapping[str, Any]) -> dict[str, Any]`
+
+Deep-merge `patch` onto a gateway across summary and detail stores in memory.
+
+##### `def filter_calls(mock: FileReplayApiMock, *, domain: str | None = None, command: str | None = None, mutating_only: bool = False) -> list[dict[str, Any]]`
+
+Return recorded `call_log` entries matching optional `domain`, `command`, and `mutating_only` filters.
+
+##### `def assert_no_global_mutations(mock: FileReplayApiMock) -> None`
+
+Fail if any mutating API command targeted the `Global` domain.
+
+##### `def assert_no_full_object_scans(mock: FileReplayApiMock, commands: Iterable[str] = ('show-hosts', 'show-networks', 'show-address-ranges', 'show-groups')) -> None`
+
+Fail if any command in `commands` was invoked (e.g., to guard against uncached full-table scans).
+
+##### `def assert_command_called(mock: FileReplayApiMock, command: str, *, domain: str | None = None, times: int | None = None) -> None`
+
+Assert that `command` was called (optionally within `domain` and exact `times` count).
+
+##### `def assert_command_not_called(mock: FileReplayApiMock, command: str, *, domain: str | None = None) -> None`
+
+Assert that `command` was never called (optionally restricted to `domain`).
+
+##### `def execute_api_call(mock: FileReplayApiMock, mgmt_name: str, command: str, payload: dict[str, Any] | None, *, domain: str | None, sid: str | None, wait_for_task: bool) -> ApiCallResult`
+
+Execute a single normalized Check Point Management API command with call-log & OTEL recording.
 
 ### `arodonata/testing/conformance.py`
 
@@ -13055,13 +13475,13 @@ Consumer testing kit factories (`make_replay_client`, `replay_client`) backed by
 
 #### Module-Level Functions
 
-##### `def make_replay_client(*, profile: ServerProfile | None = None, mgmt_name: str = 'mds', api_key: str = 'test-replay-key', dataset_dir: Path | str = DEFAULT_DATASET_DIR, mock: FileReplayApiMock | None = None, command_overrides: Mapping[str, CommandOverrideHandler] | None = None, enforce_api_contract: bool | None = None, engine: AsyncEngine | str | None = None, settings_overrides: Mapping[str, Any] | None = None) -> ArodonataClient`
+##### `def make_replay_client(*, profile: ServerProfile | str | None = None, transport_profile: TransportProfile | str | None = None, mgmt_name: str = 'mds', api_key: str = 'test-replay-key', dataset_dir: Path | str = DEFAULT_DATASET_DIR, overlay_dirs: Sequence[Path | str] = (), extensions: Sequence[MockExtension] = (), mock: FileReplayApiMock | None = None, command_overrides: Mapping[str, CommandOverrideHandler] | None = None, enforce_api_contract: bool | None = None, engine: AsyncEngine | str | None = None, settings_overrides: Mapping[str, Any] | None = None) -> ArodonataClient`
 
 Build a real `ArodonataClient` backed by `FileReplayApiMock` and in-memory SQLite.
 
 Supports both synchronous DI factory injection and `async with make_replay_client(...) as client:`.
 
-##### `async def replay_client(*, profile: ServerProfile | None = None, mgmt_name: str = 'mds', api_key: str = 'test-replay-key', dataset_dir: Path | str = DEFAULT_DATASET_DIR, mock: FileReplayApiMock | None = None, command_overrides: Mapping[str, CommandOverrideHandler] | None = None, enforce_api_contract: bool | None = None, engine: AsyncEngine | str | None = None, settings_overrides: Mapping[str, Any] | None = None) -> AsyncIterator[ArodonataClient]`
+##### `async def replay_client(*, profile: ServerProfile | str | None = None, transport_profile: TransportProfile | str | None = None, mgmt_name: str = 'mds', api_key: str = 'test-replay-key', dataset_dir: Path | str = DEFAULT_DATASET_DIR, overlay_dirs: Sequence[Path | str] = (), extensions: Sequence[MockExtension] = (), mock: FileReplayApiMock | None = None, command_overrides: Mapping[str, CommandOverrideHandler] | None = None, enforce_api_contract: bool | None = None, engine: AsyncEngine | str | None = None, settings_overrides: Mapping[str, Any] | None = None) -> AsyncIterator[ArodonataClient]`
 
 ```python
 @asynccontextmanager
@@ -13082,13 +13502,9 @@ CLI usage:
 
 #### Module-Level Functions
 
-##### `def build_arg_parser() -> argparse.ArgumentParser`
-
-Build the CLI argument parser for `python -m arodonata.testing.mock_server`.
-
 ##### `def main(argv: list[str] | None = None) -> int`
 
-CLI entrypoint for `python -m arodonata.testing.mock_server`.
+CLI entrypoint for `arodonata-mock` / `python -m arodonata.testing.mock_server`.
 
 #### class `CheckPointReplayHttpServer`
 
@@ -13096,7 +13512,7 @@ Embeddable `aiohttp.web` HTTPS server exposing Check Point `/web_api/<command>` 
 
 ##### Methods
 
-###### `def __init__(self, *, dataset_dir: Path | str = DEFAULT_DATASET_DIR, api_mock: FileReplayApiMock | None = None, host: str = '127.0.0.1', port: int = 0, advertise_host: str | None = None, rewrite_domain_ips: bool = True, cert_path: Path | str | None = None, key_path: Path | str | None = None, enable_test_control: bool = False, test_control_token: str | None = None) -> None`
+###### `def __init__(self, *, dataset_dir: Path | str = DEFAULT_DATASET_DIR, api_mock: FileReplayApiMock | None = None, profile: ServerProfile | str | None = None, transport_profile: TransportProfile | str | None = None, overlay_dirs: Sequence[Path | str] = (), extensions: Sequence[MockExtension] = (), host: str = '127.0.0.1', port: int = 0, advertise_host: str | None = None, rewrite_domain_ips: bool = True, cert_path: Path | str | None = None, key_path: Path | str | None = None, enable_test_control: bool = False, test_control_token: str | None = None) -> None`
 
 _No docstring._
 
@@ -13172,9 +13588,29 @@ the exact status and evidence of each behavior modeled below.
 
 #### Module-Level Functions
 
-##### `def resolve_mock_profile(profile: ServerProfile | None, api_version: str | None) -> ServerProfile`
+##### `def list_profiles() -> tuple[str, ...]`
 
-Resolve effective `ServerProfile` from optional `profile` and `api_version` shorthand.
+Return all registered server profile names (base and composite presets).
+
+##### `def get_profile(name: str) -> ServerProfile`
+
+Resolve a named `ServerProfile` from the registry or raise `ValueError`.
+
+##### `def list_transport_profiles() -> tuple[str, ...]`
+
+Return all registered `TransportProfile` preset names.
+
+##### `def get_transport_profile(name: str) -> TransportProfile`
+
+Resolve a named `TransportProfile` from the registry or raise `ValueError`.
+
+##### `def resolve_mock_profile(profile: ServerProfile | str | None, api_version: str | None) -> ServerProfile`
+
+Resolve effective `ServerProfile` from optional `profile` (instance or name) and `api_version`.
+
+##### `def resolve_transport_profile(transport_profile: TransportProfile | str | None, resolved_profile: ServerProfile) -> TransportProfile | None`
+
+Resolve effective `TransportProfile` with explicit override taking precedence over `resolved_profile.transport`.
 
 ##### `def apply_profile_gate(mock: FileReplayApiMock, clean_cmd: str, req: dict[str, Any]) -> ApiCallResult | None`
 
@@ -13188,6 +13624,23 @@ Wrap object and rule change entries in `new-object` / `old-object` per R82+ (`EA
 
 Named Check Point Management API version or release behavior overrides.
 
+#### class `TransportProfile`
+
+```python
+@dataclass(frozen=True, slots=True)
+```
+Immutable transport and script-RBAC preset orthogonal to Check Point API quirks.
+
+##### Fields / Class Variables
+
+```python
+name: str
+fail_all_ssh: bool = False
+fail_ssh_nodes: frozenset[str] | None = None
+allow_one_time_script: bool = True
+allow_repository_script: bool = True
+manage_repository_scripts: str = 'write'
+```
 #### class `ServerProfile`
 
 ```python
@@ -13203,21 +13656,11 @@ kind: ServerKind
 api_version: str = DEFAULT_API_VERSION
 quirks: frozenset[ServerQuirk] = frozenset()
 backing_domain: str = 'Branch'
+transport: TransportProfile | None = None
 ```
 ### `arodonata/testing/replay_mock.py`
 
 File-backed Check Point Management API and Gateway CLI replay adapters (`replay_mock.py`).
-
-Provides:
-- `FileReplayApiMock` (`ApiPort`): serves raw Check Point Management API JSON fixtures from
-  `tests/fixtures/enterprise_raw_dataset/` with pagination (`limit`, `offset` -> `from`, `to`, `total`),
-  `details-level` (`uid`, `standard`, `full`), `uid`/`name` and `class-name` filtering, rulebase section
-  slicing (`show-access-rulebase`, `show-nat-rulebase`), `run-script` + `show-task` Base64 task execution,
-  in-memory mutation helpers for targeted refresh tests, and per-domain/per-command call counters.
-- `FileReplayCliMock` (`GatewayCliPort`): parses bash scripts produced by `build_route_collection_script`,
-  verifies `vsenv "$vsid"` / `vsx stat -l` and `CTX%05d` `$FWDIR` checks, returns raw stdout/stderr from
-  `cli/`, supports per-node SSH failure injection to trigger `cprid` `run-script` fallback, and records
-  CLI execution counters.
 
 #### class `FileReplayApiMock(ApiPort)`
 
@@ -13226,6 +13669,9 @@ File-backed `ApiPort` replay adapter emulating Check Point MDSM and CMA domains 
 ##### Fields / Class Variables
 
 ```python
+_cli_mock: FileReplayCliMock
+allow_one_time_script: bool = True
+allow_repository_script: bool = True
 _manifest: dict[str, Any]
 _show_domains: dict[str, Any]
 _show_global_domain: dict[str, Any]
@@ -13243,10 +13689,18 @@ _work_sessions: dict[str, WorkSession]
 _published_session_by_domain: dict[str, str]
 _published_deltas: dict[str, list[PublishedDelta]]
 _profile: ServerProfile = MDSM_DEFAULT
+_initial_profile: ServerProfile = MDSM_DEFAULT
+_transport_profile: TransportProfile | None = None
+_initial_transport_profile: TransportProfile | None = None
+_overlay_dirs: tuple[Path, ...] = ()
+_logs_dirs: tuple[Path, ...] = ()
+_extensions: tuple[MockExtension, ...] = ()
 _contract_checker: ApiContractChecker | None = None
 _api_version: str = MDSM_DEFAULT.api_version
 _enforce_api_contract: bool = True
 _command_overrides: dict[str, CommandOverrideHandler] | None = None
+_api_hooks: list[RegisteredApiHook] | tuple[RegisteredApiHook, ...] = ()
+_fault_state: MockFaultState | None = None
 _initial_allow_one_time_script: bool
 _initial_allow_repository_script: bool
 _initial_manage_repository_scripts: str
@@ -13261,7 +13715,7 @@ _ts_seq: int
 ```
 ##### Methods
 
-###### `def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, cli_mock: FileReplayCliMock | None = None, allow_one_time_script: bool = True, allow_repository_script: bool = True, manage_repository_scripts: str = 'write', encode_repository_script_body_base64: bool = False, profile: ServerProfile | None = None, api_version: str | None = None, enforce_api_contract: bool = True) -> None`
+###### `def __init__(self, dataset_dir: Path | str = DEFAULT_DATASET_DIR, *, cli_mock: FileReplayCliMock | None = None, allow_one_time_script: bool | None = None, allow_repository_script: bool | None = None, manage_repository_scripts: str | None = None, encode_repository_script_body_base64: bool = False, profile: ServerProfile | str | None = None, transport_profile: TransportProfile | str | None = None, api_version: str | None = None, enforce_api_contract: bool = True, overlay_dirs: Sequence[Path | str] = (), extensions: Sequence[MockExtension] = ()) -> None`
 
 _No docstring._
 
@@ -13307,6 +13761,27 @@ Loaded `manifest.json` metadata dictionary.
 ```
 Configured immutable server profile for this mock adapter.
 
+###### `def transport_profile(self) -> TransportProfile | None`
+
+```python
+@property
+```
+Configured orthogonal transport profile for this mock adapter, if any.
+
+###### `def overlay_dirs(self) -> tuple[Path, ...]`
+
+```python
+@property
+```
+Ordered declarative dataset overlay directories layered over `dataset_dir`.
+
+###### `def logs_dirs(self) -> tuple[Path, ...]`
+
+```python
+@property
+```
+Resolved `logs/` directories discovered across base dataset and overlays.
+
 ###### `def api_version(self) -> str`
 
 ```python
@@ -13348,6 +13823,30 @@ Register a handler intercepting `command` after API contract validation and befo
 ###### `def clear_command_overrides(self, command: str | None = None) -> None`
 
 Clear a single command override or all registered command overrides.
+
+###### `def set_profile(self, profile: ServerProfile | str, *, transport_profile: TransportProfile | str | None = None, reset_sessions: bool = True) -> None`
+
+Switch active server profile, schema version, and transport toggles at runtime.
+
+###### `def register_api_hook(self, handler: ApiHookHandler, *, commands: Iterable[str] | None = None) -> None`
+
+Register a composable API middleware hook evaluated in LIFO order.
+
+###### `def clear_api_hooks(self) -> None`
+
+Remove all registered composable API middleware hooks.
+
+###### `def configure_faults(self, *, fail_all_ssh: bool | None = None, fail_ssh_nodes: Iterable[str] | None = None, fail_cprid_nodes: Mapping[str, Any] | Iterable[str] | None = None, allow_one_time_script: bool | None = None, allow_repository_script: bool | None = None, manage_repository_scripts: str | None = None, api_faults: Sequence[ApiFaultRule | Mapping[str, Any]] | None = None, clear_existing: bool = False) -> None`
+
+Configure runtime SSH, CPRID, script-RBAC, and structured API fault injection rules.
+
+###### `def clear_faults(self) -> None`
+
+Clear all active runtime faults and restore initial transport toggles.
+
+###### `def patch_gateway_attributes(self, domain: str, gateway_name_or_uid: str, patch: Mapping[str, Any]) -> dict[str, Any]`
+
+Deep-merge `patch` onto a gateway across summary and detail stores in memory.
 
 ###### `def seed_domain_object(self, domain: str, collection_command: str, obj: Mapping[str, Any]) -> dict[str, Any]`
 

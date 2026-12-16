@@ -5,7 +5,8 @@ from __future__ import annotations
 import copy
 import json
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from arodonata.api_reference.engine import DEFAULT_API_VERSION
@@ -20,9 +21,26 @@ from ._emulator_models import (
     sanitize_call_payload,
     summarize_payload,
 )
+from ._extensions import MockExtension, collect_extension_overlay_dirs, validate_extensions
+from ._faults import MockFaultState
+from ._overlays import (
+    collect_logs_dirs,
+    discover_domains,
+    load_layered_domain_files,
+    load_layered_json,
+    validate_overlay_dirs,
+)
+from ._testing_control import rebuild_contract_checker
 from .contract import ApiContractChecker
 from .dataset_generator import ALL_DOMAINS
-from .profiles import ServerKind, ServerProfile, resolve_mock_profile
+from .profiles import (
+    MDSM_DEFAULT,
+    ServerKind,
+    ServerProfile,
+    TransportProfile,
+    resolve_mock_profile,
+    resolve_transport_profile,
+)
 
 if TYPE_CHECKING:
     from .replay_mock import FileReplayApiMock
@@ -31,17 +49,76 @@ if TYPE_CHECKING:
 def initialize_mock_runtime(
     mock: FileReplayApiMock,
     *,
-    profile: ServerProfile | None,
+    profile: ServerProfile | str | None,
+    transport_profile: TransportProfile | str | None,
     api_version: str | None,
     enforce_api_contract: bool,
+    overlay_dirs: Sequence[Path | str],
+    extensions: Sequence[MockExtension],
+    cli_mock: Any,
+    allow_one_time_script: bool | None,
+    allow_repository_script: bool | None,
+    manage_repository_scripts: str | None,
 ) -> None:
-    """Resolve immutable server profile, API contract checker, and runtime counters on `mock`."""
+    """Resolve profiles, overlays, extensions, contract checker, and runtime counters on `mock`."""
+    from ._replay_cli import FileReplayCliMock
+
     resolved_profile = resolve_mock_profile(profile, api_version)
+    resolved_transport = resolve_transport_profile(transport_profile, resolved_profile)
+    validated_exts = validate_extensions(extensions)
+    ext_overlays = collect_extension_overlay_dirs(validated_exts)
+    explicit_overlays = validate_overlay_dirs(overlay_dirs)
+    effective_overlays = (*ext_overlays, *explicit_overlays)
+
     mock._profile = resolved_profile
+    mock._initial_profile = resolved_profile
+    mock._transport_profile = resolved_transport
+    mock._initial_transport_profile = resolved_transport
+    mock._extensions = validated_exts
+    mock._overlay_dirs = effective_overlays
+    mock._logs_dirs = collect_logs_dirs(mock._dataset_dir, effective_overlays)
+
+    if cli_mock is not None:
+        mock._cli_mock = cli_mock
+    else:
+        fail_all = resolved_transport.fail_all_ssh if resolved_transport is not None else False
+        fail_nodes = (
+            set(resolved_transport.fail_ssh_nodes)
+            if resolved_transport is not None and resolved_transport.fail_ssh_nodes is not None
+            else None
+        )
+        mock._cli_mock = FileReplayCliMock(
+            mock._dataset_dir,
+            fail_ssh_nodes=fail_nodes,
+            fail_all_ssh=fail_all,
+            overlay_dirs=effective_overlays,
+        )
+
+    eff_one_time = (
+        bool(allow_one_time_script)
+        if allow_one_time_script is not None
+        else (resolved_transport.allow_one_time_script if resolved_transport is not None else True)
+    )
+    eff_repo = (
+        bool(allow_repository_script)
+        if allow_repository_script is not None
+        else (resolved_transport.allow_repository_script if resolved_transport is not None else True)
+    )
+    eff_manage_repo = (
+        str(manage_repository_scripts)
+        if manage_repository_scripts is not None
+        else (resolved_transport.manage_repository_scripts if resolved_transport is not None else "write")
+    )
+    mock.allow_one_time_script = eff_one_time
+    mock.allow_repository_script = eff_repo
+    mock.manage_repository_scripts = eff_manage_repo
+
     mock._contract_checker = ApiContractChecker(api_version=resolved_profile.api_version)
     mock._api_version = mock._contract_checker.api_version
     mock._enforce_api_contract = bool(enforce_api_contract)
     mock._command_overrides = {}
+    mock._api_hooks = []
+    mock._fault_state = MockFaultState()
     mock._initial_allow_one_time_script = mock.allow_one_time_script
     mock._initial_allow_repository_script = mock.allow_repository_script
     mock._initial_manage_repository_scripts = mock._manage_repository_scripts
@@ -63,9 +140,15 @@ def initialize_mock_runtime(
     mock.gateway_detail_queries = []
     mock.call_log = []
 
+    for ext in validated_exts:
+        ext.apply(mock)
+
 
 def load_domain_files(mock: FileReplayApiMock, dom_name: str) -> dict[str, Any]:
-    """Load all per-command JSON fixture files for `dom_name` from disk."""
+    """Load all per-command JSON fixture files for `dom_name` across base dataset and overlays."""
+    overlays = getattr(mock, "_overlay_dirs", ())
+    if overlays:
+        return load_layered_domain_files(dom_name, mock._dataset_dir, overlays)
     dom_dir = mock._dataset_dir / "domains" / dom_name
     dom_files: dict[str, Any] = {}
     if dom_dir.is_dir():
@@ -74,16 +157,7 @@ def load_domain_files(mock: FileReplayApiMock, dom_name: str) -> dict[str, Any]:
     return dom_files
 
 
-def initialize_dataset_state(mock: FileReplayApiMock) -> None:
-    """Load MDS/domain JSON fixtures and index node UIDs and published session pointers."""
-    mock._manifest = json.loads((mock._dataset_dir / "manifest.json").read_text(encoding="utf-8"))
-    mock._show_domains = json.loads((mock._dataset_dir / "mds" / "show-domains.json").read_text(encoding="utf-8"))
-    mock._show_global_domain = json.loads(
-        (mock._dataset_dir / "mds" / "show-global-domain.json").read_text(encoding="utf-8")
-    )
-    mock._show_mdss = json.loads((mock._dataset_dir / "mds" / "show-mdss.json").read_text(encoding="utf-8"))
-    mock._domain_data = {dom_name: load_domain_files(mock, dom_name) for dom_name in ALL_DOMAINS}
-
+def _rebuild_node_uid_index(mock: FileReplayApiMock) -> None:
     mock._node_uid_to_name = {}
     for dom_files in mock._domain_data.values():
         gw_and_srv = dom_files.get("show-gateways-and-servers", {}).get("objects", [])
@@ -96,9 +170,32 @@ def initialize_dataset_state(mock: FileReplayApiMock) -> None:
                         if isinstance(m, dict) and m.get("uid") and m.get("name"):
                             mock._node_uid_to_name[str(m["uid"])] = str(m["name"])
 
-    ga_path = mock._dataset_dir / "mds" / "show-global-assignments.json"
-    raw_ga = json.loads(ga_path.read_text(encoding="utf-8")) if ga_path.is_file() else {"objects": []}
-    mock._show_global_assignments = list(raw_ga.get("objects", []))
+
+def initialize_dataset_state(mock: FileReplayApiMock) -> None:
+    """Load MDS/domain JSON fixtures (with optional overlays) and index node UIDs and sessions."""
+    overlays = getattr(mock, "_overlay_dirs", ())
+    mock._manifest = load_layered_json(Path("manifest.json"), mock._dataset_dir, overlays, stem="manifest", default={})
+    mock._show_domains = load_layered_json(
+        Path("mds") / "show-domains.json", mock._dataset_dir, overlays, stem="show-domains", default={"objects": []}
+    )
+    mock._show_global_domain = load_layered_json(
+        Path("mds") / "show-global-domain.json", mock._dataset_dir, overlays, stem="show-global-domain", default={}
+    )
+    mock._show_mdss = load_layered_json(
+        Path("mds") / "show-mdss.json", mock._dataset_dir, overlays, stem="show-mdss", default={"objects": []}
+    )
+    domains = discover_domains(mock._dataset_dir, overlays, ALL_DOMAINS)
+    mock._domain_data = {dom_name: load_domain_files(mock, dom_name) for dom_name in domains}
+    _rebuild_node_uid_index(mock)
+
+    raw_ga = load_layered_json(
+        Path("mds") / "show-global-assignments.json",
+        mock._dataset_dir,
+        overlays,
+        stem="show-global-assignments",
+        default={"objects": []},
+    )
+    mock._show_global_assignments = list(raw_ga.get("objects", [])) if isinstance(raw_ga, dict) else []
     mock._initial_domain_data = {}
     mock._initial_global_assignments = copy.deepcopy(mock._show_global_assignments)
     mock._dirty_domains = set()
@@ -122,6 +219,7 @@ def capture_snapshot(mock: FileReplayApiMock) -> ReplayStateSnapshot:
         for dom_name in mock._dirty_domains
         if dom_name in mock._domain_data
     }
+    cur_fs = mock.__dict__.get("_fault_state")
     return ReplayStateSnapshot(
         domain_copies=domain_copies,
         dirty_domains=set(domain_copies.keys()),
@@ -151,6 +249,14 @@ def capture_snapshot(mock: FileReplayApiMock) -> ReplayStateSnapshot:
         api_version=mock.api_version,
         enforce_api_contract=mock.enforce_api_contract,
         command_overrides=dict(mock.__dict__.get("_command_overrides") or {}),
+        profile=mock._profile,
+        transport_profile=mock._transport_profile,
+        fail_all_ssh=mock._cli_mock.fail_all_ssh,
+        cli_command_overrides=copy.deepcopy(mock._cli_mock._command_overrides),
+        cli_command_handlers=list(mock._cli_mock._command_handlers),
+        api_hooks=list(mock.__dict__.get("_api_hooks") or ()),
+        fault_state=(cur_fs.copy() if isinstance(cur_fs, MockFaultState) else None),
+        node_uid_to_name=dict(mock._node_uid_to_name),
     )
 
 
@@ -174,12 +280,22 @@ def apply_snapshot(mock: FileReplayApiMock, snapshot: ReplayStateSnapshot) -> No
     mock.allow_repository_script = bool(snapshot.allow_repository_script)
     mock.manage_repository_scripts = str(snapshot.manage_repository_scripts)
     mock.encode_repository_script_body_base64 = bool(getattr(snapshot, "encode_repository_script_body_base64", False))
+    restored_prof = getattr(snapshot, "profile", None)
+    if isinstance(restored_prof, ServerProfile):
+        mock._profile = restored_prof
+    mock._transport_profile = getattr(snapshot, "transport_profile", None)
     restored_ver = str(getattr(snapshot, "api_version", DEFAULT_API_VERSION))
     if restored_ver != mock.api_version:
         mock._api_version = restored_ver
-        mock._contract_checker = ApiContractChecker(api_version=restored_ver)
+        mock._contract_checker = rebuild_contract_checker(mock, restored_ver)
     mock._enforce_api_contract = bool(getattr(snapshot, "enforce_api_contract", True))
     mock._command_overrides = dict(getattr(snapshot, "command_overrides", None) or {})
+    mock._api_hooks = list(getattr(snapshot, "api_hooks", None) or ())
+    snap_fs = getattr(snapshot, "fault_state", None)
+    mock._fault_state = snap_fs.copy() if isinstance(snap_fs, MockFaultState) else MockFaultState()
+    snap_nodes = getattr(snapshot, "node_uid_to_name", None)
+    if isinstance(snap_nodes, dict) and snap_nodes:
+        mock._node_uid_to_name = dict(snap_nodes)
 
     mock._sid_seq = snapshot.counters.get("sid_seq", mock._sid_seq)
     mock._task_seq = snapshot.counters.get("task_seq", mock._task_seq)
@@ -189,8 +305,11 @@ def apply_snapshot(mock: FileReplayApiMock, snapshot: ReplayStateSnapshot) -> No
 
     mock._cli_mock._cli_overrides = copy.deepcopy(snapshot.cli_overrides)
     mock._cli_mock.fail_ssh_nodes = set(snapshot.fail_ssh_nodes)
+    mock._cli_mock.fail_all_ssh = bool(getattr(snapshot, "fail_all_ssh", False))
     mock._cli_mock._bundle_overrides = copy.deepcopy(snapshot.bundle_overrides)
     mock._cli_mock._sgm_command_overrides = copy.deepcopy(snapshot.sgm_command_overrides)
+    mock._cli_mock._command_overrides = copy.deepcopy(getattr(snapshot, "cli_command_overrides", None) or {})
+    mock._cli_mock._command_handlers = list(getattr(snapshot, "cli_command_handlers", None) or ())
     mock.call_log = copy.deepcopy(snapshot.call_log)
     mock.api_call_counts.clear()
     mock.command_counts.clear()
@@ -231,7 +350,12 @@ def reset_mock_state(mock: FileReplayApiMock) -> None:
     mock._cli_mock._cli_overrides.clear()
     mock._cli_mock._bundle_overrides.clear()
     mock._cli_mock._sgm_command_overrides.clear()
+    mock._cli_mock._command_overrides.clear()
+    mock._cli_mock._command_handlers.clear()
     mock._cli_mock.fail_ssh_nodes = set(mock._cli_mock._initial_fail_ssh_nodes)
+    mock._cli_mock.fail_all_ssh = bool(getattr(mock._cli_mock, "_initial_fail_all_ssh", False))
+    mock._profile = getattr(mock, "_initial_profile", MDSM_DEFAULT)
+    mock._transport_profile = getattr(mock, "_initial_transport_profile", None)
     mock.allow_one_time_script = bool(getattr(mock, "_initial_allow_one_time_script", True))
     mock.allow_repository_script = bool(getattr(mock, "_initial_allow_repository_script", True))
     mock.manage_repository_scripts = str(getattr(mock, "_initial_manage_repository_scripts", "write"))
@@ -241,79 +365,19 @@ def reset_mock_state(mock: FileReplayApiMock) -> None:
     init_ver = str(getattr(mock, "_initial_api_version", DEFAULT_API_VERSION))
     if init_ver != mock.api_version:
         mock._api_version = init_ver
-        mock._contract_checker = ApiContractChecker(api_version=init_ver)
+        mock._contract_checker = rebuild_contract_checker(mock, init_ver)
     mock._enforce_api_contract = bool(getattr(mock, "_initial_enforce_api_contract", True))
     mock._command_overrides = {}
+    mock._api_hooks = []
+    cur_fs = mock.__dict__.get("_fault_state")
+    if isinstance(cur_fs, MockFaultState):
+        cur_fs.clear()
+    else:
+        mock._fault_state = MockFaultState()
+    _rebuild_node_uid_index(mock)
+    for ext in getattr(mock, "_extensions", ()):
+        ext.apply(mock)
     mock.reset_counters()
-
-
-def filter_calls(
-    mock: FileReplayApiMock,
-    *,
-    domain: str | None = None,
-    command: str | None = None,
-    mutating_only: bool = False,
-) -> list[dict[str, Any]]:
-    """Return recorded `call_log` entries matching optional `domain`, `command`, and `mutating_only` filters."""
-    norm_dom = mock._normalize_domain(domain) if domain is not None else None
-    out: list[dict[str, Any]] = []
-    for entry in mock.call_log:
-        if norm_dom is not None and entry.get("domain") != norm_dom:
-            continue
-        if command is not None and entry.get("command") != command:
-            continue
-        if mutating_only and not entry.get("is_mutating", entry.get("mutating")):
-            continue
-        out.append(entry)
-    return out
-
-
-def assert_no_global_mutations(mock: FileReplayApiMock) -> None:
-    """Fail if any mutating API command targeted the `Global` domain."""
-    global_writes = [
-        f"{e.get('command')} ({e.get('payload_summary')})"
-        for e in mock.call_log
-        if e.get("domain") == "Global" and e.get("is_mutating", e.get("mutating"))
-    ]
-    if global_writes:
-        raise AssertionError(f"Unexpected mutating commands in Global domain: {', '.join(global_writes)}")
-
-
-def assert_no_full_object_scans(
-    mock: FileReplayApiMock,
-    commands: Iterable[str] = ("show-hosts", "show-networks", "show-address-ranges", "show-groups"),
-) -> None:
-    """Fail if any command in `commands` was invoked (e.g., to guard against uncached full-table scans)."""
-    target_cmds = set(commands)
-    hits = [f"{e.get('domain')}:{e.get('command')}" for e in mock.call_log if e.get("command") in target_cmds]
-    if hits:
-        raise AssertionError(f"Unexpected full-object scan commands invoked: {', '.join(hits)}")
-
-
-def assert_command_called(
-    mock: FileReplayApiMock,
-    command: str,
-    *,
-    domain: str | None = None,
-    times: int | None = None,
-) -> None:
-    """Assert that `command` was called (optionally within `domain` and exact `times` count)."""
-    matches = filter_calls(mock, domain=domain, command=command)
-    if times is None:
-        if not matches:
-            scope = f" in domain {domain!r}" if domain else ""
-            raise AssertionError(f"Expected command {command!r}{scope} to be called at least once, got 0")
-    elif len(matches) != times:
-        scope = f" in domain {domain!r}" if domain else ""
-        raise AssertionError(f"Expected command {command!r}{scope} {times} time(s), got {len(matches)}")
-
-
-def assert_command_not_called(mock: FileReplayApiMock, command: str, *, domain: str | None = None) -> None:
-    """Assert that `command` was never called (optionally restricted to `domain`)."""
-    matches = filter_calls(mock, domain=domain, command=command)
-    if matches:
-        scope = f" in domain {domain!r}" if domain else ""
-        raise AssertionError(f"Expected command {command!r}{scope} not to be called, got {len(matches)}")
 
 
 def update_gateway_interfaces(
