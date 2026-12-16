@@ -23,6 +23,7 @@ from ._emulator_models import (
 )
 from ._faults import ApiFaultRule, MockFaultState, parse_api_fault_rules, parse_cprid_fault_specs
 from ._overlays import deep_merge_dicts, validate_safe_token
+from ._replay_logs import handle_testing_seed_logs
 from .contract import ApiContractChecker
 from .profiles import ServerProfile, TransportProfile, resolve_mock_profile, resolve_transport_profile
 
@@ -222,6 +223,8 @@ def handle_testing_seed(
     payload: Mapping[str, Any],
 ) -> tuple[int, dict[str, Any]]:
     """Handle `POST /__testing__/seed` for domain object upserts and gateway attribute patches."""
+    if "logs" in payload or "reference_time" in payload:
+        return handle_testing_seed_logs(mock, payload)
     raw_domain = payload.get("domain")
     if not isinstance(raw_domain, str) or not raw_domain.strip():
         return 400, {"code": "err_validation_failed", "message": "Parameter 'domain' is required"}

@@ -2437,7 +2437,7 @@ This allows downstream applications such as **MMP** and **FPCR** to point `Arodo
 
 ## 1. Enterprise Dataset Overview (`tests/fixtures/enterprise_raw_dataset/`)
 
-Generated deterministically with `DEFAULT_SEED = 20261108` (`DATASET_VERSION = "1.4.0"`) via `ensure_enterprise_raw_dataset()`:
+Generated deterministically with `DEFAULT_SEED = 20261108` (`DATASET_VERSION = "1.5.0"`) via `ensure_enterprise_raw_dataset()`:
 
 - **Domains (10 total)**: 9 user domains (`Branch`, `Regional`, `WAN_Core`, `Perimeter`, `Transit`, `DC_Spine`, `DC_Pod`, `DB_Seg`, `Partner_DMZ`) plus `Global`.
 - **Gateways & Assets (341 total assets / 315 policy-enforcing gateways, 325 CLI routing targets)**:
@@ -2606,6 +2606,14 @@ Pass `overlay_dirs=[...]` (or repeatable `--overlay-dir`) to layer JSON fixtures
 - **API middleware hooks**: `mock.register_api_hook(handler, commands=...)` composes in LIFO order via `ctx.call_default()`, strictly after `ApiContractChecker` (when `enforce_api_contract=True`) and runtime fault rules.
 - **Unified SSH/CPRID CLI hooks**: `cli_mock.register_cli_command_handler(...)` and `cli_mock.set_command_override(...)` share deterministic precedence across SSH and CPRID (`cli-override` > CLI hooks > legacy overrides > M2 disk fixtures > legacy disk/`tasks/` fixtures).
 - **Authenticated runtime control (`enable_test_control=True`)**: `POST /__testing__/profile`, `POST /__testing__/cli-override`, `POST /__testing__/faults`, and `POST /__testing__/seed` mutate runtime state in memory with full `snapshot_state()` / `restore_state()` / `reset()` isolation.
+
+## 5. Stateful `show-logs` Emulator, HTTPS Inspection PQC Logs & `logs/` Overlays (Dataset v1.5.0)
+
+`FileReplayApiMock` and `CheckPointReplayHttpServer` emulate Check Point Management API `show-logs` synchronously across `v1.9`..`v2.2` with strict `NewQueryRequest` / `TopRequest` validation, safe recursive-descent SmartConsole filter parsing (`()` > `NOT` > explicit/implicit `AND` > `OR`, `*` wildcards, max 256 tokens / depth 16), bounded 256-entry LRU `query-id` cursor pagination, domain / `System Data` / `standalone_sms` scoping, and reverse-chronological ordering:
+
+- **Built-in v1.5.0 log fixtures (`logs/<domain>.json`, 156 entries)**: Stored with deterministic `relative_age_seconds` offsets (no wall-clock timestamps on disk) and materialized at query time into `{"iso-8601": "...Z", "posix": <ms>}`. The 4 PQC-active domains (`Branch`, `Perimeter`, `DC_Pod`, `Partner_DMZ`) include all 4 asymmetric HTTPS Inspection dual-leg postures (`both_legs_pqc`, `gw_upgrades_to_pqc`, `gw_downgrades_from_pqc`, `both_legs_classical` [TLSv1.3 & TLSv1.2]), `Bypass` entries, TLS certificate failure alerts, and `type: "Control"` records (so `blade:"HTTPS Inspection" AND NOT type:Control` filters them cleanly), alongside Firewall, VPN, IPS, Application Control, and Audit logs cross-referenced to real policy-enforcing gateways and dataset rules.
+- **Declarative `logs/` overlays**: Place `logs/<domain>.json` or `logs/all.json` inside any `overlay_dirs` directory using either a JSON list `[...]` (append/upsert by `id`) or `{"logs": [...], "__replace__": true}` (replace lower layers for that domain). Explicit `"time"` fields are preserved verbatim while participating in time-window filtering.
+- **Programmatic & HTTP seeding**: Use `mock.seed_logs(domain, entries, replace=False)` and `mock.set_log_reference_time("2026-12-16T15:00:00Z")` in Python, or `POST /__testing__/seed` with `{"domain": "Branch", "logs": [...], "replace": false, "reference_time": "2026-12-16T15:00:00Z"}` behind `enable_test_control=True` and `X-Arodonata-Test-Token`. All log state, active cursors, and `reference_time` are isolated across `snapshot_state()`, `restore_state()`, and `reset()`.
 
 
 ---
@@ -2847,6 +2855,14 @@ Use `enable_test_control=True` (or Python APIs on `FileReplayApiMock`) to exerci
 2. Inject persistent or one-shot API/SSH/CPRID faults via `mock.configure_faults(...)` or `POST /__testing__/faults` (`api_faults` with `times`, `fail_cprid_nodes` with `count`, `fail_all_ssh`).
 3. Patch gateway attributes (`hardware`, `version`, `interfaces`) or upsert domain objects via `mock.patch_gateway_attributes(...)` / `POST /__testing__/seed`, and override per-command CLI/CPRID output via `POST /__testing__/cli-override`.
 4. Restore exact mid-scenario state (including remaining one-shot fault counts) with `restore_state(snapshot)`, or revert to the clean overlaid + `MockExtension` baseline with `reset()`.
+
+## 10. Querying HTTPS Inspection PQC Logs & Paginating `show-logs`
+
+To test downstream HTTPS Inspection PQC posture audits or log-collection pipelines offline:
+
+1. Pin a deterministic UTC clock with `mock.set_log_reference_time("2026-12-16T15:00:00Z")` (or via `POST /__testing__/seed` with `"reference_time"`) when testing calendar-aligned windows (`today`, `yesterday`, `this-week`, `this-month`).
+2. Issue `api_call("mds", "show-logs", {"new-query": {"filter": 'blade:"HTTPS Inspection" AND NOT type:Control', "time-frame": "all-time", "max-logs-per-request": 5}}, domain="Branch", sid=sid)` and paginate with `{"query-id": reply["query-id"]}` until `logs-count == 0`.
+3. Use `{"new-query": {"time-frame": "last-24-hours", "top": {"field": "blades", "count": 5}}}` for top-N aggregation, or seed scenario-specific log entries via `mock.seed_logs("Branch", [...], replace=True)` and revert cleanly with `mock.reset()`.
 
 
 ---

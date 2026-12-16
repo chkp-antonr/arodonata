@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
-DATASET_VERSION = "1.4.0"
+DATASET_VERSION = "1.5.0"
 DEFAULT_SEED = 20261108
 
 USER_DOMAINS: tuple[str, ...] = (
@@ -277,6 +277,7 @@ class DatasetBuildContext:
     external_trusted_cas_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
     opsec_trusted_cas_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
     interoperable_devices_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+    logs_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
 
     cli_outputs: dict[tuple[str, int | None], str] = field(default_factory=dict)
     vsx_stat_lines_by_host: dict[str, list[str]] = field(default_factory=dict)

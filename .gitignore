@@ -9,6 +9,7 @@ __pycache__/
 tls_known_hosts.json
 *.log
 logs/
+!tests/fixtures/enterprise_raw_dataset/logs/
 .pytest_cache/
 .hypothesis/
 .mypy_cache/

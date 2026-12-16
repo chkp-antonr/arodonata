@@ -482,6 +482,8 @@ async def api_call(self, mgmt_name: str, command: str, payload: dict[str, Any] |
 async def api_query(self, mgmt_name: str, command: str, *, domain: str | None = None, details_level: str = 'standard', payload: dict[str, Any] | None = None, sid: str | None = None, server_ip: str | None = None, limit: int = DEFAULT_PAGE_LIMIT, stop_when: PageStopPredicate | None = None) -> ApiQueryResult
 async def create_dedicated_session(self, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, session_name: str | None = None, session_description: str | None = None) -> tuple[str, str]
 def logout_sid(self, mgmt_name: str, sid: str, *, server_ip: str | None = None) -> Awaitable[bool]
+def seed_logs(self, domain: str, entries: Sequence[Mapping[str, Any]], *, replace: bool = False) -> list[dict[str, Any]]
+def set_log_reference_time(self, reference_time: Any) -> Any
 async def close(self, *, logout: bool | None = None) -> None
 
 # FileReplayCliMock
@@ -548,6 +550,7 @@ cli_command_handlers: list[Any] = field(default_factory=list)
 api_hooks: list[Any] = field(default_factory=list)
 fault_state: Any = None
 node_uid_to_name: dict[str, str] = field(default_factory=dict)
+log_state: Any = None
 
 # Dataset Generators
 def generate_enterprise_raw_dataset(output_dir: Path | str | None = None, *, seed: int = DEFAULT_SEED) -> dict[str, Any]

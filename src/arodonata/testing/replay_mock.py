@@ -16,6 +16,7 @@ from arodonata.core.models.common import ApiCallResult, ApiQueryResult
 from arodonata.core.ports import ApiPort
 from arodonata.core.primitives import validate_command_name
 from arodonata.core.telemetry import span_attrs, traced
+from arodonata.testing import _replay_logs as _rl
 from arodonata.testing import _replay_state as _rs
 from arodonata.testing import _testing_control as _tc
 from arodonata.testing._emulator_models import (
@@ -32,10 +33,7 @@ from arodonata.testing._extensions import MockExtension
 from arodonata.testing._faults import ApiFaultRule, MockFaultState
 from arodonata.testing._replay_cli import FileReplayCliMock
 from arodonata.testing._replay_dispatch import apply_domain_mutation, dispatch_api_call
-from arodonata.testing.dataset_generator import (
-    DEFAULT_DATASET_DIR,
-    ensure_enterprise_raw_dataset,
-)
+from arodonata.testing.dataset_generator import DEFAULT_DATASET_DIR, ensure_enterprise_raw_dataset
 from arodonata.testing.profiles import MDSM_DEFAULT, ServerKind, ServerProfile, TransportProfile
 
 if TYPE_CHECKING:
@@ -48,6 +46,7 @@ class FileReplayApiMock(ApiPort):
     _cli_mock: FileReplayCliMock
     allow_one_time_script: bool = True
     allow_repository_script: bool = True
+    _log_state: Any = None
     _manifest: dict[str, Any]
     _show_domains: dict[str, Any]
     _show_global_domain: dict[str, Any]
@@ -549,13 +548,7 @@ class FileReplayApiMock(ApiPort):
         binding = self._sid_bindings.get(sid) if sid is not None else None
         dom_name = self._normalize_domain(domain if domain is not None else (binding.domain if binding else None))
         self.api_query_counts[(dom_name, clean_cmd)] += 1
-        span_attrs(
-            mgmt_name=mgmt_name,
-            domain=dom_name,
-            command=clean_cmd,
-            details_level=details_level,
-            limit=limit,
-        )
+        span_attrs(mgmt_name=mgmt_name, domain=dom_name, command=clean_cmd, details_level=details_level, limit=limit)
 
         async def _call_page(page_payload: dict[str, Any]) -> ApiCallResult:
             return await self.api_call(
@@ -625,6 +618,16 @@ class FileReplayApiMock(ApiPort):
             return res.success
 
         return _do_logout()
+
+    def seed_logs(
+        self, domain: str, entries: Sequence[Mapping[str, Any]], *, replace: bool = False
+    ) -> list[dict[str, Any]]:
+        """Append/upsert or replace in-memory `show-logs` entries for `domain`."""
+        return _rl.seed_logs(self, domain, entries, replace=replace)
+
+    def set_log_reference_time(self, reference_time: Any) -> Any:
+        """Pin or clear the deterministic UTC clock for relative-age `show-logs` materialization."""
+        return _rl.set_log_reference_time(self, reference_time)
 
     async def close(self, *, logout: bool | None = None) -> None:
         """Close the mock adapter, optionally logging out all active sessions."""

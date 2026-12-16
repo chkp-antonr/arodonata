@@ -525,3 +525,21 @@
       present_fields: [name, key-exchange-methods, additional-key-exchange-1-methods]
       versions: [v2, v2.1, v2.2]
   refs: [REQ-ITEST-059]
+
+- id: EA-044
+  statement: Check Point Management API show-logs executes synchronously returning ShowLogsReply (from, to, total, logs-count, query-id, logs; and from=0, to=0, logs-count=0, logs=[] when exhausted) with cursor pagination via query-id, and HTTPS Inspection logs expose dual-leg TLS/PQC posture fields (client_to_gateway_* / gateway_to_server_*, https_inspection_action, HTTPS_inspection_rule_name, bypass_reason, failure_details, resource, proxied_server_ip) plus type="Control" records alongside type="Log".
+  status: unverified
+  evidence:
+    none: true
+    note: "Offline Wave M3 show-logs emulator and HTTPS Inspection PQC dual-leg log fixture model (REQ-ITEST-060, REQ-ITEST-061, REQ-ITEST-062); synchronous ShowLogsReply pagination and dual-leg HTTPS Inspection log field names are pending live R82+ Management API show-logs lab verification."
+  refs: [REQ-ITEST-060, REQ-ITEST-061, REQ-ITEST-062]
+
+- id: EA-045
+  statement: Check Point Management API show-logs defines top-level parameters new-query, query-id, and ignore-warnings across v1.9, v2, v2.1, and v2.2.
+  status: schema-verified
+  evidence:
+    schema:
+      command: show-logs
+      present_fields: [new-query, query-id, ignore-warnings]
+      versions: [v1.9, v2, v2.1, v2.2]
+  refs: [REQ-ITEST-060]

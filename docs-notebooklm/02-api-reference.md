@@ -13,7 +13,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
 - **client** — 8 module(s)
-- **testing** — 46 module(s)
+- **testing** — 49 module(s)
 
 
 ---
@@ -12169,6 +12169,7 @@ trusted_cas_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_
 external_trusted_cas_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
 opsec_trusted_cas_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
 interoperable_devices_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
+logs_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=_domain_buckets)
 cli_outputs: dict[tuple[str, int | None], str] = field(default_factory=dict)
 vsx_stat_lines_by_host: dict[str, list[str]] = field(default_factory=dict)
 vsx_stat_outputs: dict[str, str] = field(default_factory=dict)
@@ -12276,6 +12277,16 @@ Heterogeneous multi-domain gateways, HA clusters, VSX hosts, and cross-domain Vi
 ##### `def populate_heterogeneous_mix(ctx: DatasetBuildContext) -> None`
 
 Populate the +57 heterogeneous gateway/cluster/VSX/cross-domain VS assets and render `vsx stat -l`.
+
+### `arodonata/testing/_dataset_logs.py`
+
+Deterministic built-in Check Point log fixtures (Dataset v1.5.0) with relative-age timestamps.
+
+#### Module-Level Functions
+
+##### `def populate_logs_dataset(ctx: DatasetBuildContext) -> dict[str, int]`
+
+Populate deterministic per-domain log fixtures and return additive manifest log counts.
 
 ### `arodonata/testing/_dataset_policies.py`
 
@@ -12673,6 +12684,7 @@ cli_command_handlers: list[Any] = field(default_factory=list)
 api_hooks: list[Any] = field(default_factory=list)
 fault_state: Any = None
 node_uid_to_name: dict[str, str] = field(default_factory=dict)
+log_state: Any = None
 ```
 ### `arodonata/testing/_emulator_projection.py`
 
@@ -13152,6 +13164,104 @@ Handle `show-global-assignments`, `show-global-assignment`, and `assign-global-*
 
 Handle `verify-policy` and `install-policy` session/domain guards and async task synthesis.
 
+### `arodonata/testing/_replay_log_filter.py`
+
+Fail-closed recursive-descent SmartConsole log filter parser and evaluator.
+
+Pure stdlib leaf module (zero `eval`, zero regex backtracking).
+Precedence: `()` > `NOT` > explicit `AND` / implicit adjacency `AND` > `OR`.
+
+#### Module-Level Functions
+
+##### `def compile_log_filter(expr: str) -> FilterNode`
+
+Compile a Check Point `show-logs` filter string into an immutable AST node.
+
+##### `def matches_log_filter(entry: Mapping[str, Any], compiled: FilterNode) -> bool`
+
+Evaluate a compiled log filter AST node against a single log entry mapping.
+
+#### class `LogFilterSyntaxError(ValueError)`
+
+Raised when a Check Point `show-logs` filter expression is malformed or exceeds bounds.
+
+### `arodonata/testing/_replay_logs.py`
+
+Stateful synchronous Check Point `show-logs` emulator, `logs/` overlays, and seeding.
+
+#### Module-Level Functions
+
+##### `def parse_reference_time(value: datetime | str | None) -> datetime | None`
+
+Parse a timezone-aware UTC/offset `reference_time` or `None` to clear.
+
+##### `def init_log_state(mock: FileReplayApiMock) -> None`
+
+Load base and overlay `logs/` directories into immutable `base_logs_by_domain`.
+
+##### `def snapshot_log_state(mock: FileReplayApiMock) -> LogEmulatorState | None`
+
+Capture an isolated deep copy of `mock._log_state`.
+
+##### `def restore_log_state(mock: FileReplayApiMock, snap: Any) -> None`
+
+Restore `mock._log_state` from a snapshot (handling `None` safely for legacy subclasses).
+
+##### `def reset_log_state(mock: FileReplayApiMock) -> None`
+
+Reset in-memory logs, cursors, and reference clock from cached baseline with zero disk I/O.
+
+##### `def seed_logs(mock: FileReplayApiMock, domain: str, entries: Sequence[Mapping[str, Any]], *, replace: bool = False) -> list[dict[str, Any]]`
+
+Append/upsert or replace in-memory log entries for `domain` atomically.
+
+##### `def set_log_reference_time(mock: FileReplayApiMock, reference_time: datetime | str | None) -> datetime | None`
+
+Pin or clear the deterministic UTC clock used to materialize `relative_age_seconds`.
+
+##### `def handle_testing_seed_logs(mock: FileReplayApiMock, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]`
+
+Handle `POST /__testing__/seed` payloads containing `logs` and/or `reference_time`.
+
+##### `def handle_show_logs(mock: FileReplayApiMock, dom_name: str, req: Mapping[str, Any], *, binding: Any = None) -> ApiCallResult`
+
+Execute synchronous Check Point `show-logs` (`new-query` or `query-id`).
+
+#### class `LogCursor`
+
+```python
+@dataclass
+```
+Frozen cursor state for two-phase `show-logs` (`new-query` -> `query-id`) pagination.
+
+##### Fields / Class Variables
+
+```python
+query_id: str
+domain: str
+entries: list[dict[str, Any]]
+offset: int
+page_size: int
+total: int
+```
+#### class `LogEmulatorState`
+
+```python
+@dataclass
+```
+In-memory log storage, active cursors, and optional deterministic reference clock.
+
+##### Fields / Class Variables
+
+```python
+base_logs_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+logs_by_domain: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+replaced_domains: set[str] = field(default_factory=set)
+cursors: OrderedDict[str, LogCursor] = field(default_factory=OrderedDict)
+cursor_seq: int = 0
+seed_seq: int = 0
+reference_time: datetime | None = None
+```
 ### `arodonata/testing/_replay_pqc_reads.py`
 
 PQC, HTTPS Inspection, VPN Community, CA, and Interoperable Device read handlers & reference helpers.
@@ -13866,6 +13976,7 @@ File-backed `ApiPort` replay adapter emulating Check Point MDSM and CMA domains 
 _cli_mock: FileReplayCliMock
 allow_one_time_script: bool = True
 allow_repository_script: bool = True
+_log_state: Any = None
 _manifest: dict[str, Any]
 _show_domains: dict[str, Any]
 _show_global_domain: dict[str, Any]
@@ -14102,6 +14213,14 @@ Open a registered stateful mock session and return `(sid, server_ip)`.
 ###### `def logout_sid(self, mgmt_name: str, sid: str, *, server_ip: str | None = None) -> Awaitable[bool]`
 
 Log out a registered mock session identifier and clean up uncommitted work.
+
+###### `def seed_logs(self, domain: str, entries: Sequence[Mapping[str, Any]], *, replace: bool = False) -> list[dict[str, Any]]`
+
+Append/upsert or replace in-memory `show-logs` entries for `domain`.
+
+###### `def set_log_reference_time(self, reference_time: Any) -> Any`
+
+Pin or clear the deterministic UTC clock for relative-age `show-logs` materialization.
 
 ###### `async def close(self, *, logout: bool | None = None) -> None`
 
