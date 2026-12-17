@@ -1,4 +1,4 @@
-"""Wave M3 tests: stateful `show-logs` emulator, dataset v1.5.2 log fixtures, overlays, and HTTPS seam."""
+"""Wave M3 tests: stateful `show-logs` emulator, dataset v1.5.3 log fixtures, overlays, and HTTPS seam."""
 
 from __future__ import annotations
 
@@ -323,10 +323,10 @@ async def test_show_logs_top_aggregation_returned_fields_log_servers_and_type() 
 
 @pytest.mark.spec("SCN-ITEST-061-1")
 def test_dataset_v150_log_counts_and_gateway_rule_cross_references() -> None:
-    """Dataset v1.5.2 preserves legacy + M2 + HTTPS + Audit counts and adds 20 VPN IKE logs."""
+    """Dataset v1.5.3 preserves legacy + M2 + HTTPS + Audit counts and adds 20 canonical VPN IKE logs."""
     root = ensure_enterprise_raw_dataset()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == DATASET_VERSION == "1.5.2"
+    assert manifest["version"] == DATASET_VERSION == "1.5.3"
     counts = manifest["counts"]
     assert counts["total_logs"] == 176
     assert counts["total_https_inspection_logs"] == 48
@@ -685,11 +685,13 @@ async def test_seed_logs_testing_endpoint_snapshot_reset_legacy_subclass_and_htt
 @pytest.mark.asyncio
 @pytest.mark.spec("SCN-ITEST-061-4")
 async def test_builtin_vpn_ike_logs_pqc_and_classical_correlation_and_https_seam() -> None:
-    """PQC-active domains expose 5 `blade:"VPN"` IKE logs each, `blade:"IPsec VPN"` returns 0, and HTTPS seam works."""
+    """PQC-active domains expose 5 canonical R82.20 `blade:"VPN"` IKE logs each, `blade:"IPsec VPN"` returns 0."""
     mock = _make_mock(api_version="v2.2")
     total_vpn_ike = 0
+    domain_octets = {"Branch": 10, "Perimeter": 40, "DC_Pod": 70, "Partner_DMZ": 90}
+    legacy_keys = {"ike_methods", "ike_phase", "ike_version", "message"}
 
-    for dom in PQC_ACTIVE_DOMAINS:
+    for dom_idx, dom in enumerate(PQC_ACTIVE_DOMAINS, start=1):
         sid, _ = await mock.create_dedicated_session("mds", domain=dom)
         vpn_res = await mock.api_call(
             "mds",
@@ -701,58 +703,67 @@ async def test_builtin_vpn_ike_logs_pqc_and_classical_correlation_and_https_seam
         assert vpn_res.success and vpn_res.data["total"] == 5
         total_vpn_ike += vpn_res.data["total"]
 
-        # Correlate by (orig, cookiei)
+        expected_peer_ip = f"198.51.101.{10 + dom_idx}"
+        expected_peer_gw = f"Peer_{dom}_External_GW_01"
+        expected_ike_ids = f"<10.{domain_octets[dom]}.0.0/24><198.51.101.0/24>"
+
+        # Canonical R82.20 schema checks on every blade:"VPN" record
         by_tunnel: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in vpn_res.data["logs"]:
+            assert row["vpn_feature_name"] == "IKE"
+            assert row["action"] == "Key Install"
+            assert row["scheme"] == "IKEv2 [UDP (IPv4)]"
+            assert row["peer_gateway"] == expected_peer_ip
+            assert row["peer_gateway_attr"] == [{"isCHKPObject": "true", "resolved": expected_peer_gw}]
+            assert isinstance(row["methods"], list) and all(isinstance(m, str) for m in row["methods"])
+            assert legacy_keys.isdisjoint(row.keys())
             by_tunnel.setdefault((row["orig"], row["cookiei"]), []).append(row)
         assert len(by_tunnel) == 2
 
         pqc_group = next(rows for rows in by_tunnel.values() if len(rows) == 3)
         cls_group = next(rows for rows in by_tunnel.values() if len(rows) == 2)
 
-        pqc_by_phase = {r["ike_phase"]: r for r in pqc_group}
-        assert set(pqc_by_phase.keys()) == {"Initial", "Intermediate", "Auth"}
-        assert "AKE1: ML-KEM 1024." in pqc_by_phase["Intermediate"]["ike_methods"]
-        assert pqc_by_phase["Auth"]["srckeyid"].startswith("0x")
-        assert pqc_by_phase["Auth"]["dstkeyid"].startswith("0x")
-        assert pqc_by_phase["Auth"]["community"] == f"VPN_Meshed_{dom}_PQC"
-        assert pqc_by_phase["Auth"]["peer_gateway"] == f"Peer_{dom}_External_GW_01"
+        pqc_init = next(r for r in pqc_group if "IKE_SA_INIT" in r["description"])
+        pqc_inter = next(r for r in pqc_group if "IKE_INTERMEDIATE" in r["description"])
+        pqc_auth = next(r for r in pqc_group if "Auth exchange completed" in r["description"])
 
-        cls_by_phase = {r["ike_phase"]: r for r in cls_group}
-        assert set(cls_by_phase.keys()) == {"Initial", "Auth"}
-        assert cls_by_phase["Auth"]["srckeyid"].startswith("0x")
-        assert cls_by_phase["Auth"]["dstkeyid"].startswith("0x")
-        assert cls_by_phase["Auth"]["community"] == f"VPN_Star_{dom}_Hub"
-        assert cls_by_phase["Auth"]["peer_gateway"] == f"Peer_{dom}_External_GW_01"
+        assert "cookier" not in pqc_init and "ike_ids" not in pqc_init
+        assert pqc_init["methods"] == ["ENC: AES-256.", "INTEG: HMAC-SHA2-256.", "KE: Group 14 (2048 bit)."]
+        assert pqc_inter["cookier"] == pqc_auth["cookier"]
+        assert pqc_inter["methods"] == ["AKE1: ML-KEM 1024."]
+        assert pqc_auth["srckeyid"].startswith("0x") and pqc_auth["dstkeyid"].startswith("0x")
+        assert pqc_auth["ike_ids"] == expected_ike_ids
+        assert pqc_auth["community"] == f"VPN_Meshed_{dom}_PQC"
+        assert pqc_auth["methods"] == ["ENC: AES-256.", "INTEG: HMAC-SHA2-256."]
 
-        # Explicit field filters (cookiei, srckeyid) and free-text ("ML-KEM 1024")
-        cookie_res = await mock.api_call(
-            "mds",
-            "show-logs",
-            {"new-query": {"filter": f"cookiei:{pqc_by_phase['Initial']['cookiei']}", "time-frame": "all-time"}},
-            domain=dom,
-            sid=sid,
-        )
-        assert cookie_res.success and cookie_res.data["total"] == 3
+        cls_init = next(r for r in cls_group if "IKE_SA_INIT" in r["description"])
+        cls_auth = next(r for r in cls_group if "Auth exchange completed" in r["description"])
+        assert "cookier" not in cls_init and "ike_ids" not in cls_init
+        assert cls_init["methods"] == ["ENC: AES-256.", "INTEG: HMAC-SHA2-384.", "KE: Group 19 (256 bit ECP)."]
+        assert "cookier" in cls_auth and cls_auth["ike_ids"] == expected_ike_ids
+        assert cls_auth["srckeyid"].startswith("0x") and cls_auth["dstkeyid"].startswith("0x")
+        assert cls_auth["community"] == f"VPN_Star_{dom}_Hub"
+        assert cls_auth["methods"] == ["ENC: AES-256.", "INTEG: HMAC-SHA2-384."]
 
-        spi_res = await mock.api_call(
-            "mds",
-            "show-logs",
-            {"new-query": {"filter": f"srckeyid:{pqc_by_phase['Auth']['srckeyid']}", "time-frame": "all-time"}},
-            domain=dom,
-            sid=sid,
-        )
-        assert spi_res.success and spi_res.data["total"] == 1
-
-        ft_res = await mock.api_call(
-            "mds",
-            "show-logs",
-            {"new-query": {"filter": '"ML-KEM 1024"', "time-frame": "all-time"}},
-            domain=dom,
-            sid=sid,
-        )
-        assert ft_res.success and ft_res.data["total"] == 1
-        assert ft_res.data["logs"][0]["ike_phase"] == "Intermediate"
+        # Explicit field filters (cookiei, srckeyid, methods wildcard & exact, peer_gateway IP, peer_gateway_attr)
+        for flt, expected_total in (
+            (f"cookiei:{pqc_init['cookiei']}", 3),
+            (f"srckeyid:{pqc_auth['srckeyid']}", 1),
+            ('methods:"*ML-KEM*"', 1),
+            ('methods:"AKE1: ML-KEM 1024."', 1),
+            (f'peer_gateway_attr:"{expected_peer_gw}"', 5),
+            (f"peer_gateway:{expected_peer_ip}", 5),
+            ('"ML-KEM 1024"', 1),
+            (f'"{expected_peer_gw}"', 5),
+        ):
+            q_res = await mock.api_call(
+                "mds",
+                "show-logs",
+                {"new-query": {"filter": flt, "time-frame": "all-time"}},
+                domain=dom,
+                sid=sid,
+            )
+            assert q_res.success and q_res.data["total"] == expected_total, f"{dom} filter {flt!r} -> {q_res.data}"
 
         # blade:"IPsec VPN" returns 0; blade:"VPN-1 & FireWall-1" remains intact (2 Encrypt/Decrypt)
         ipsec_res = await mock.api_call(
@@ -775,6 +786,12 @@ async def test_builtin_vpn_ike_logs_pqc_and_classical_correlation_and_https_seam
         assert {e["action"] for e in fw_vpn_res.data["logs"]} == {"Encrypt", "Decrypt"}
 
     assert total_vpn_ike == 20
+
+    # Deeply nested Mapping fails closed without RecursionError
+    deep: Any = "needle"
+    for _ in range(25):
+        deep = {"k": deep}
+    assert not matches_log_filter({"peer_gateway_attr": deep}, compile_log_filter('peer_gateway_attr:"needle"'))
 
     # Non-PQC domain has 0 blade:"VPN" IKE records
     sid_reg, _ = await mock.create_dedicated_session("mds", domain="Regional")

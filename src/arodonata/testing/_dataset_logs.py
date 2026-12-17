@@ -1,4 +1,4 @@
-"""Deterministic built-in Check Point log fixtures (Dataset v1.5.2) with relative-age timestamps."""
+"""Deterministic built-in Check Point log fixtures (Dataset v1.5.3) with relative-age timestamps."""
 
 from __future__ import annotations
 
@@ -454,133 +454,115 @@ def _build_vpn_ike_logs(domain: str, gws: list[str], octet: int, dom_idx: int) -
     rule_name = f"{domain}_Rule_001"
     peer_ip = f"198.51.101.{10 + dom_idx}"
     peer_gw = f"Peer_{domain}_External_GW_01"
+    ike_ids = f"<10.{octet}.0.0/24><198.51.101.0/24>"
 
-    pqc_gw = gws[0]
-    pqc_src = f"10.{octet}.0.1"
-    pqc_cookiei = f"{dom_idx:02x}a1b2c3d4e5f601"
-    pqc_srckeyid = f"0x{dom_idx:02x}11aa01"
-    pqc_dstkeyid = f"0x{dom_idx:02x}22bb01"
-    pqc_comm = f"VPN_Meshed_{domain}_PQC"
+    pqc_gw, cls_gw = gws[0], gws[1 % len(gws)]
+    pqc_src, cls_src = f"10.{octet}.0.1", f"10.{octet}.0.2"
+    pqc_cookiei, pqc_cookier = f"{dom_idx:02x}a1b2c3d4e5f601", f"{dom_idx:02x}9e8d7c6b5a4f01"
+    cls_cookiei, cls_cookier = f"{dom_idx:02x}f0e1d2c3b4a502", f"{dom_idx:02x}1029384756ab02"
+    pqc_srckeyid, pqc_dstkeyid = f"0x{dom_idx:02x}11aa01", f"0x{dom_idx:02x}22bb01"
+    cls_srckeyid, cls_dstkeyid = f"0x{dom_idx:02x}33cc02", f"0x{dom_idx:02x}44dd02"
+    pqc_comm, cls_comm = f"VPN_Meshed_{domain}_PQC", f"VPN_Star_{domain}_Hub"
 
-    cls_gw = gws[1 % len(gws)]
-    cls_src = f"10.{octet}.0.2"
-    cls_cookiei = f"{dom_idx:02x}f0e1d2c3b4a502"
-    cls_srckeyid = f"0x{dom_idx:02x}33cc02"
-    cls_dstkeyid = f"0x{dom_idx:02x}44dd02"
-    cls_comm = f"VPN_Star_{domain}_Hub"
+    def _entry(
+        seq: str,
+        age: int,
+        orig: str,
+        src: str,
+        cookiei: str,
+        community: str,
+        description: str,
+        methods: list[str],
+        *,
+        cookier: str | None = None,
+        spis: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "id": f"log-{slug}-vpn-ike-{seq}",
+            "relative_age_seconds": age,
+            "orig": orig,
+            "blade": "VPN",
+            "vpn_feature_name": "IKE",
+            "type": "Log",
+            "action": "Key Install",
+            "scheme": "IKEv2 [UDP (IPv4)]",
+            "src": src,
+            "dst": peer_ip,
+            "service": "500",
+            "proto": "17",
+            "rule_uid": rule_uid,
+            "rule_name": rule_name,
+            "cookiei": cookiei,
+            "community": community,
+            "peer_gateway": peer_ip,
+            "peer_gateway_attr": [{"isCHKPObject": "true", "resolved": peer_gw}],
+            "description": description,
+            "methods": methods,
+        }
+        if cookier is not None:
+            row["cookier"] = cookier
+        if spis is not None:
+            row["srckeyid"], row["dstkeyid"], row["ike_ids"] = spis[0], spis[1], ike_ids
+        return row
 
     return [
         # Hybrid PQC tunnel: Initial -> Intermediate (AKE1: ML-KEM 1024.) -> Auth
-        {
-            "id": f"log-{slug}-vpn-ike-001",
-            "relative_age_seconds": 120,
-            "orig": pqc_gw,
-            "blade": "VPN",
-            "type": "Log",
-            "action": "Key Install",
-            "src": pqc_src,
-            "dst": peer_ip,
-            "service": "500",
-            "proto": "17",
-            "rule_uid": rule_uid,
-            "rule_name": rule_name,
-            "cookiei": pqc_cookiei,
-            "ike_version": "IKEv2",
-            "ike_phase": "Initial",
-            "ike_methods": "IKE: AES-256 + SHA256 + DH Group 14 (2048 bit)",
-            "community": pqc_comm,
-            "peer_gateway": peer_gw,
-            "message": "IKEv2 IKE_SA_INIT negotiation completed (DH Group 14)",
-        },
-        {
-            "id": f"log-{slug}-vpn-ike-002",
-            "relative_age_seconds": 115,
-            "orig": pqc_gw,
-            "blade": "VPN",
-            "type": "Log",
-            "action": "Key Install",
-            "src": pqc_src,
-            "dst": peer_ip,
-            "service": "500",
-            "proto": "17",
-            "rule_uid": rule_uid,
-            "rule_name": rule_name,
-            "cookiei": pqc_cookiei,
-            "ike_version": "IKEv2",
-            "ike_phase": "Intermediate",
-            "ike_methods": "AKE1: ML-KEM 1024.",
-            "community": pqc_comm,
-            "peer_gateway": peer_gw,
-            "message": "IKEv2 IKE_INTERMEDIATE additional key exchange completed. AKE1: ML-KEM 1024.",
-        },
-        {
-            "id": f"log-{slug}-vpn-ike-003",
-            "relative_age_seconds": 110,
-            "orig": pqc_gw,
-            "blade": "VPN",
-            "type": "Log",
-            "action": "Key Install",
-            "src": pqc_src,
-            "dst": peer_ip,
-            "service": "500",
-            "proto": "17",
-            "rule_uid": rule_uid,
-            "rule_name": rule_name,
-            "cookiei": pqc_cookiei,
-            "srckeyid": pqc_srckeyid,
-            "dstkeyid": pqc_dstkeyid,
-            "ike_version": "IKEv2",
-            "ike_phase": "Auth",
-            "ike_methods": "ESP: AES-256 + SHA256 + PFS (Group 14)",
-            "community": pqc_comm,
-            "peer_gateway": peer_gw,
-            "message": f"IKEv2 IKE_AUTH completed for {pqc_comm} (SPI {pqc_srckeyid}/{pqc_dstkeyid})",
-        },
+        _entry(
+            "001",
+            120,
+            pqc_gw,
+            pqc_src,
+            pqc_cookiei,
+            pqc_comm,
+            "IKEv2 IKE_SA_INIT negotiation completed",
+            ["ENC: AES-256.", "INTEG: HMAC-SHA2-256.", "KE: Group 14 (2048 bit)."],
+        ),
+        _entry(
+            "002",
+            115,
+            pqc_gw,
+            pqc_src,
+            pqc_cookiei,
+            pqc_comm,
+            "IKEv2 IKE_INTERMEDIATE additional key exchange completed",
+            ["AKE1: ML-KEM 1024."],
+            cookier=pqc_cookier,
+        ),
+        _entry(
+            "003",
+            110,
+            pqc_gw,
+            pqc_src,
+            pqc_cookiei,
+            pqc_comm,
+            f"IKEv2 Auth exchange completed ({pqc_comm})",
+            ["ENC: AES-256.", "INTEG: HMAC-SHA2-256."],
+            cookier=pqc_cookier,
+            spis=(pqc_srckeyid, pqc_dstkeyid),
+        ),
         # Classical IKEv2 tunnel: Initial -> Auth (no Intermediate)
-        {
-            "id": f"log-{slug}-vpn-ike-004",
-            "relative_age_seconds": 240,
-            "orig": cls_gw,
-            "blade": "VPN",
-            "type": "Log",
-            "action": "Key Install",
-            "src": cls_src,
-            "dst": peer_ip,
-            "service": "500",
-            "proto": "17",
-            "rule_uid": rule_uid,
-            "rule_name": rule_name,
-            "cookiei": cls_cookiei,
-            "ike_version": "IKEv2",
-            "ike_phase": "Initial",
-            "ike_methods": "IKE: AES-256 + SHA384 + DH Group 19 (256 bit ECP)",
-            "community": cls_comm,
-            "peer_gateway": peer_gw,
-            "message": "IKEv2 IKE_SA_INIT negotiation completed (DH Group 19 / ECP)",
-        },
-        {
-            "id": f"log-{slug}-vpn-ike-005",
-            "relative_age_seconds": 235,
-            "orig": cls_gw,
-            "blade": "VPN",
-            "type": "Log",
-            "action": "Key Install",
-            "src": cls_src,
-            "dst": peer_ip,
-            "service": "500",
-            "proto": "17",
-            "rule_uid": rule_uid,
-            "rule_name": rule_name,
-            "cookiei": cls_cookiei,
-            "srckeyid": cls_srckeyid,
-            "dstkeyid": cls_dstkeyid,
-            "ike_version": "IKEv2",
-            "ike_phase": "Auth",
-            "ike_methods": "ESP: AES-256 + SHA384",
-            "community": cls_comm,
-            "peer_gateway": peer_gw,
-            "message": f"IKEv2 IKE_AUTH completed for {cls_comm} (SPI {cls_srckeyid}/{cls_dstkeyid})",
-        },
+        _entry(
+            "004",
+            240,
+            cls_gw,
+            cls_src,
+            cls_cookiei,
+            cls_comm,
+            "IKEv2 IKE_SA_INIT negotiation completed",
+            ["ENC: AES-256.", "INTEG: HMAC-SHA2-384.", "KE: Group 19 (256 bit ECP)."],
+        ),
+        _entry(
+            "005",
+            235,
+            cls_gw,
+            cls_src,
+            cls_cookiei,
+            cls_comm,
+            f"IKEv2 Auth exchange completed ({cls_comm})",
+            ["ENC: AES-256.", "INTEG: HMAC-SHA2-384."],
+            cookier=cls_cookier,
+            spis=(cls_srckeyid, cls_dstkeyid),
+        ),
     ]
 
 

@@ -282,8 +282,10 @@
       "relative_age_seconds": 120,
       "orig": "partner-onearm-gw-01",
       "blade": "VPN",
+      "vpn_feature_name": "IKE",
       "type": "Log",
       "action": "Key Install",
+      "scheme": "IKEv2 [UDP (IPv4)]",
       "src": "10.90.0.1",
       "dst": "198.51.101.14",
       "service": "500",
@@ -291,20 +293,30 @@
       "rule_uid": "uid-arule-partner_dmz-0001",
       "rule_name": "Partner_DMZ_Rule_001",
       "cookiei": "04a1b2c3d4e5f601",
-      "ike_version": "IKEv2",
-      "ike_phase": "Initial",
-      "ike_methods": "IKE: AES-256 + SHA256 + DH Group 14 (2048 bit)",
       "community": "VPN_Meshed_Partner_DMZ_PQC",
-      "peer_gateway": "Peer_Partner_DMZ_External_GW_01",
-      "message": "IKEv2 IKE_SA_INIT negotiation completed (DH Group 14)"
+      "peer_gateway": "198.51.101.14",
+      "peer_gateway_attr": [
+        {
+          "isCHKPObject": "true",
+          "resolved": "Peer_Partner_DMZ_External_GW_01"
+        }
+      ],
+      "description": "IKEv2 IKE_SA_INIT negotiation completed",
+      "methods": [
+        "ENC: AES-256.",
+        "INTEG: HMAC-SHA2-256.",
+        "KE: Group 14 (2048 bit)."
+      ]
     },
     {
       "id": "log-partner_dmz-vpn-ike-002",
       "relative_age_seconds": 115,
       "orig": "partner-onearm-gw-01",
       "blade": "VPN",
+      "vpn_feature_name": "IKE",
       "type": "Log",
       "action": "Key Install",
+      "scheme": "IKEv2 [UDP (IPv4)]",
       "src": "10.90.0.1",
       "dst": "198.51.101.14",
       "service": "500",
@@ -312,20 +324,29 @@
       "rule_uid": "uid-arule-partner_dmz-0001",
       "rule_name": "Partner_DMZ_Rule_001",
       "cookiei": "04a1b2c3d4e5f601",
-      "ike_version": "IKEv2",
-      "ike_phase": "Intermediate",
-      "ike_methods": "AKE1: ML-KEM 1024.",
       "community": "VPN_Meshed_Partner_DMZ_PQC",
-      "peer_gateway": "Peer_Partner_DMZ_External_GW_01",
-      "message": "IKEv2 IKE_INTERMEDIATE additional key exchange completed. AKE1: ML-KEM 1024."
+      "peer_gateway": "198.51.101.14",
+      "peer_gateway_attr": [
+        {
+          "isCHKPObject": "true",
+          "resolved": "Peer_Partner_DMZ_External_GW_01"
+        }
+      ],
+      "description": "IKEv2 IKE_INTERMEDIATE additional key exchange completed",
+      "methods": [
+        "AKE1: ML-KEM 1024."
+      ],
+      "cookier": "049e8d7c6b5a4f01"
     },
     {
       "id": "log-partner_dmz-vpn-ike-003",
       "relative_age_seconds": 110,
       "orig": "partner-onearm-gw-01",
       "blade": "VPN",
+      "vpn_feature_name": "IKE",
       "type": "Log",
       "action": "Key Install",
+      "scheme": "IKEv2 [UDP (IPv4)]",
       "src": "10.90.0.1",
       "dst": "198.51.101.14",
       "service": "500",
@@ -333,22 +354,33 @@
       "rule_uid": "uid-arule-partner_dmz-0001",
       "rule_name": "Partner_DMZ_Rule_001",
       "cookiei": "04a1b2c3d4e5f601",
+      "community": "VPN_Meshed_Partner_DMZ_PQC",
+      "peer_gateway": "198.51.101.14",
+      "peer_gateway_attr": [
+        {
+          "isCHKPObject": "true",
+          "resolved": "Peer_Partner_DMZ_External_GW_01"
+        }
+      ],
+      "description": "IKEv2 Auth exchange completed (VPN_Meshed_Partner_DMZ_PQC)",
+      "methods": [
+        "ENC: AES-256.",
+        "INTEG: HMAC-SHA2-256."
+      ],
+      "cookier": "049e8d7c6b5a4f01",
       "srckeyid": "0x0411aa01",
       "dstkeyid": "0x0422bb01",
-      "ike_version": "IKEv2",
-      "ike_phase": "Auth",
-      "ike_methods": "ESP: AES-256 + SHA256 + PFS (Group 14)",
-      "community": "VPN_Meshed_Partner_DMZ_PQC",
-      "peer_gateway": "Peer_Partner_DMZ_External_GW_01",
-      "message": "IKEv2 IKE_AUTH completed for VPN_Meshed_Partner_DMZ_PQC (SPI 0x0411aa01/0x0422bb01)"
+      "ike_ids": "<10.90.0.0/24><198.51.101.0/24>"
     },
     {
       "id": "log-partner_dmz-vpn-ike-004",
       "relative_age_seconds": 240,
       "orig": "partner-onearm-gw-02",
       "blade": "VPN",
+      "vpn_feature_name": "IKE",
       "type": "Log",
       "action": "Key Install",
+      "scheme": "IKEv2 [UDP (IPv4)]",
       "src": "10.90.0.2",
       "dst": "198.51.101.14",
       "service": "500",
@@ -356,20 +388,30 @@
       "rule_uid": "uid-arule-partner_dmz-0001",
       "rule_name": "Partner_DMZ_Rule_001",
       "cookiei": "04f0e1d2c3b4a502",
-      "ike_version": "IKEv2",
-      "ike_phase": "Initial",
-      "ike_methods": "IKE: AES-256 + SHA384 + DH Group 19 (256 bit ECP)",
       "community": "VPN_Star_Partner_DMZ_Hub",
-      "peer_gateway": "Peer_Partner_DMZ_External_GW_01",
-      "message": "IKEv2 IKE_SA_INIT negotiation completed (DH Group 19 / ECP)"
+      "peer_gateway": "198.51.101.14",
+      "peer_gateway_attr": [
+        {
+          "isCHKPObject": "true",
+          "resolved": "Peer_Partner_DMZ_External_GW_01"
+        }
+      ],
+      "description": "IKEv2 IKE_SA_INIT negotiation completed",
+      "methods": [
+        "ENC: AES-256.",
+        "INTEG: HMAC-SHA2-384.",
+        "KE: Group 19 (256 bit ECP)."
+      ]
     },
     {
       "id": "log-partner_dmz-vpn-ike-005",
       "relative_age_seconds": 235,
       "orig": "partner-onearm-gw-02",
       "blade": "VPN",
+      "vpn_feature_name": "IKE",
       "type": "Log",
       "action": "Key Install",
+      "scheme": "IKEv2 [UDP (IPv4)]",
       "src": "10.90.0.2",
       "dst": "198.51.101.14",
       "service": "500",
@@ -377,14 +419,23 @@
       "rule_uid": "uid-arule-partner_dmz-0001",
       "rule_name": "Partner_DMZ_Rule_001",
       "cookiei": "04f0e1d2c3b4a502",
+      "community": "VPN_Star_Partner_DMZ_Hub",
+      "peer_gateway": "198.51.101.14",
+      "peer_gateway_attr": [
+        {
+          "isCHKPObject": "true",
+          "resolved": "Peer_Partner_DMZ_External_GW_01"
+        }
+      ],
+      "description": "IKEv2 Auth exchange completed (VPN_Star_Partner_DMZ_Hub)",
+      "methods": [
+        "ENC: AES-256.",
+        "INTEG: HMAC-SHA2-384."
+      ],
+      "cookier": "041029384756ab02",
       "srckeyid": "0x0433cc02",
       "dstkeyid": "0x0444dd02",
-      "ike_version": "IKEv2",
-      "ike_phase": "Auth",
-      "ike_methods": "ESP: AES-256 + SHA384",
-      "community": "VPN_Star_Partner_DMZ_Hub",
-      "peer_gateway": "Peer_Partner_DMZ_External_GW_01",
-      "message": "IKEv2 IKE_AUTH completed for VPN_Star_Partner_DMZ_Hub (SPI 0x0433cc02/0x0444dd02)"
+      "ike_ids": "<10.90.0.0/24><198.51.101.0/24>"
     },
     {
       "blade": "Firewall",
