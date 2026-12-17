@@ -76,6 +76,11 @@ def matches_pqc_filter(item: Mapping[str, Any], filter_needle: str) -> bool:
         val = item.get(field)
         if val is not None and filter_needle in str(val).lower():
             return True
+    enc = item.get("encryption")
+    if isinstance(enc, Mapping):
+        enc_method = enc.get("encryption-method")
+        if enc_method is not None and filter_needle in str(enc_method).lower():
+            return True
     tags = item.get("tags")
     if isinstance(tags, list):
         for tag in tags:
@@ -203,10 +208,15 @@ def iter_vpn_community_refs(
             refs: set[str] = set()
             for list_field in ("gateways", "center-gateways", "satellite-gateways", "user-groups"):
                 refs.update(extract_resolved_ref_uids(comm.get(list_field), ref_to_uid))
-            for phase_key in ("ike-phase-1", "ike-phase-2"):
-                phase = comm.get(phase_key)
-                if isinstance(phase, Mapping):
-                    refs.update(extract_resolved_ref_uids(phase.get("multiple-key-exchanges"), ref_to_uid))
+            phase_containers: list[Mapping[str, Any]] = [comm]
+            enc = comm.get("encryption")
+            if isinstance(enc, Mapping):
+                phase_containers.append(enc)
+            for container in phase_containers:
+                for phase_key in ("ike-phase-1", "ike-phase-2"):
+                    phase = container.get(phase_key)
+                    if isinstance(phase, Mapping) and phase.get("use-multiple-key-exchanges") is True:
+                        refs.update(extract_resolved_ref_uids(phase.get("multiple-key-exchanges"), ref_to_uid))
             if refs:
                 yield comm, refs
 

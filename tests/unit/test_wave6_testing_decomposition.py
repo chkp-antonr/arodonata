@@ -210,7 +210,7 @@ def test_dataset_generator_deterministic_parity(tmp_path: Path) -> None:
     fresh_dir = tmp_path / "enterprise_raw"
     manifest: dict[str, Any] = dataset_generator.generate_enterprise_raw_dataset(fresh_dir)
 
-    assert manifest["version"] == dataset_generator.DATASET_VERSION == "1.5.1"
+    assert manifest["version"] == dataset_generator.DATASET_VERSION == "1.5.2"
     assert manifest["seed"] == dataset_generator.DEFAULT_SEED
     counts: dict[str, int] = manifest["counts"]
     assert counts["total_domains"] == 10

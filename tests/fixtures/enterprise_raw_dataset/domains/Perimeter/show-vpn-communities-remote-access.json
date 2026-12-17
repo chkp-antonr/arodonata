@@ -28,8 +28,22 @@
           "type": "user-group"
         }
       ],
-      "encryption-method": "ikev2 only",
-      "encryption-suite": "custom",
+      "encryption": {
+        "encryption-method": "ikev2 only",
+        "ike-phase-1": {
+          "encryption-algorithm": "aes-256",
+          "data-integrity": "sha256",
+          "diffie-hellman-group": "group-14",
+          "use-multiple-key-exchanges": false
+        },
+        "ike-phase-2": {
+          "encryption-algorithm": "aes-256",
+          "data-integrity": "sha256",
+          "ike-p2-use-pfs": true,
+          "ike-p2-pfs-dh-grp": "group-14",
+          "use-multiple-key-exchanges": false
+        }
+      },
       "comments": "Remote access VPN community in Perimeter"
     }
   ],

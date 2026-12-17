@@ -74,3 +74,20 @@ Operational rules and field-proven edge cases for building Check Point automatio
 - **Idiomatic `arlogi` CLI Logging**:
   - Initialize logging once at CLI startup with `arlogi.setup_logging(level="INFO", json_file_name="logs/cli.jsonl", json_file_only=False)` so human-readable logs appear on stderr/stdout while structured JSONL records are written to disk, and obtain module loggers via `arlogi.get_logger(__name__)`.
   - Pass structured metadata via keyword arguments (`logger.info("sync completed", domain=domain, count=total)`) and **never** pass `sid`, `api_key`, `password`, or raw auth headers in log messages or `extra` kwargs.
+
+## 5. VPN CLI, Kernel Tables & SmartLog IKE Quirks (R82.10 / R82.20)
+
+- **SmartLog `blade:"VPN"` Is Canonical for IKEv2 Phase 1 DH & ML-KEM/Kyber (`EA-049`)**:
+  - Neither `vpn tu tlist` nor interactive `vpn tu` prints Phase 1 Diffie-Hellman groups or ML-KEM/Kyber additional key exchanges.
+  - Query SmartLog via Management API `show-logs` with `blade:"VPN"` (NOT `blade:"IPsec VPN"`, which returns `0` records). Hybrid PQC negotiations emit `AKE1: ML-KEM 1024.` on `Intermediate` (`IKE_INTERMEDIATE`) records identically regardless of `use_mlkem_over_kyber=0` or `1`; correlate `Initial`, `Intermediate`, and `Auth` records by `(orig, cookiei)` and match active tunnel SPIs via `srckeyid` / `dstkeyid`.
+- **`vpn shell` Removal & Interactive `vpn tu` EOF Loop**:
+  - `vpn shell` is removed on Gaia `R82+`.
+  - Interactive `vpn tu` loops indefinitely on EOF unless terminated with a blank `<Enter>` line (for example, `printf "1\n\n" | vpn tu`).
+- **`vpn tu tlist` Stale `Disconnected` Boxes & ClusterXL Standby Omissions**:
+  - `vpn tu tlist` retains stale `Disconnected` / `No outbound SPI` tunnel boxes for roughly `60s` after teardown (mislabeled as `IKEv1` on `R82.20`).
+  - ClusterXL Standby members omit `In Stat` / `Out Stat` lines on state-synced `Connected` tunnel boxes; do not treat missing stat lines on Standby as a parse error or broken tunnel.
+- **Case-Sensitive `cpstat vpn` Flavors**:
+  - `cpstat vpn` flavor names are strictly case-sensitive: use `-f IKE` (uppercase) for IKE stats and `-f ipsec` (lowercase), which is the only flavor exposing `IPsec Remote Access Licenses:`. Passing `-f remote_access` fails with `RC=1`.
+- **Kernel Table & `fw ctl` Quirks**:
+  - `fw tab -t ike2sas` fails silently with `RC=0` (empty/non-existent table); use the real kernel tables `ikev2_sas`, `IKE_SA_table`, and `userc_users`.
+  - `fw ctl get int ike_support_ike_fragmentation` fails with `RC=137` on R82.10/R82.20 gateways; do not rely on it in non-interactive probes.

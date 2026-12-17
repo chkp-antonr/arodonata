@@ -1,4 +1,4 @@
-"""Wave M3 tests: stateful `show-logs` emulator, dataset v1.5.1 log fixtures, overlays, and HTTPS seam."""
+"""Wave M3 tests: stateful `show-logs` emulator, dataset v1.5.2 log fixtures, overlays, and HTTPS seam."""
 
 from __future__ import annotations
 
@@ -184,7 +184,7 @@ async def test_show_logs_cursor_pagination_isolation_freezing_and_lru() -> None:
         sid=sid_br,
     )
     assert p1.success
-    assert p1.data["from"] == 1 and p1.data["to"] == 10 and p1.data["total"] == 22
+    assert p1.data["from"] == 1 and p1.data["to"] == 10 and p1.data["total"] == 27
     qid = p1.data["query-id"]
 
     # Seed a new log mid-pagination: frozen cursor MUST NOT see it
@@ -217,14 +217,14 @@ async def test_show_logs_cursor_pagination_isolation_freezing_and_lru() -> None:
     p2 = await mock.api_call("mds", "show-logs", {"query-id": qid}, domain="Branch", sid=sid_br)
     assert p2.success and p2.data["from"] == 11 and p2.data["to"] == 20
     p3 = await mock.api_call("mds", "show-logs", {"query-id": qid}, domain="Branch", sid=sid_br)
-    assert p3.success and p3.data["from"] == 21 and p3.data["to"] == 22 and p3.data["logs-count"] == 2
+    assert p3.success and p3.data["from"] == 21 and p3.data["to"] == 27 and p3.data["logs-count"] == 7
     p4 = await mock.api_call("mds", "show-logs", {"query-id": qid}, domain="Branch", sid=sid_br)
     assert p4.success and p4.data["from"] == 0 and p4.data["to"] == 0 and p4.data["logs"] == []
 
     all_ids = [row["id"] for page in (p1, p2, p3) for row in page.data["logs"]]
-    assert len(all_ids) == 22 and "log-mid-seed-001" not in all_ids
+    assert len(all_ids) == 27 and "log-mid-seed-001" not in all_ids
 
-    # System Data aggregates all user domains (156 total + 1 seeded = 157 with type="all")
+    # System Data aggregates all user domains (176 total + 1 seeded = 177 with type="all")
     sys_res = await mock.api_call(
         "mds",
         "show-logs",
@@ -232,7 +232,7 @@ async def test_show_logs_cursor_pagination_isolation_freezing_and_lru() -> None:
         domain="System Data",
         sid=sid_sys,
     )
-    assert sys_res.success and sys_res.data["total"] == 157
+    assert sys_res.success and sys_res.data["total"] == 177
 
     # Standalone SMS maps to backing_domain (Branch)
     sms_mock = _make_mock(profile=STANDALONE_SMS)
@@ -243,7 +243,7 @@ async def test_show_logs_cursor_pagination_isolation_freezing_and_lru() -> None:
         {"new-query": {"time-frame": "all-time"}},
         sid=sms_sid,
     )
-    assert sms_res.success and sms_res.data["total"] == 22
+    assert sms_res.success and sms_res.data["total"] == 27
 
     # LRU eviction beyond MAX_LOG_CURSORS (256)
     lru_mock = _make_mock(api_version="v2.2")
@@ -283,7 +283,7 @@ async def test_show_logs_top_aggregation_returned_fields_log_servers_and_type() 
         sid=sid,
     )
     assert top_res.success
-    assert top_res.data["total"] == 22
+    assert top_res.data["total"] == 27
     top_rows = top_res.data["top-results"]
     assert len(top_rows) == 3
     assert top_rows[0]["value"] == "HTTPS Inspection" and top_rows[0]["count"] == 12
@@ -323,14 +323,15 @@ async def test_show_logs_top_aggregation_returned_fields_log_servers_and_type() 
 
 @pytest.mark.spec("SCN-ITEST-061-1")
 def test_dataset_v150_log_counts_and_gateway_rule_cross_references() -> None:
-    """Dataset v1.5.1 preserves legacy + M2 counts and cross-references real policy gateways and rules."""
+    """Dataset v1.5.2 preserves legacy + M2 + HTTPS + Audit counts and adds 20 VPN IKE logs."""
     root = ensure_enterprise_raw_dataset()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == DATASET_VERSION == "1.5.1"
+    assert manifest["version"] == DATASET_VERSION == "1.5.2"
     counts = manifest["counts"]
-    assert counts["total_logs"] == 156
+    assert counts["total_logs"] == 176
     assert counts["total_https_inspection_logs"] == 48
     assert counts["total_audit_logs"] == 18
+    assert counts["total_vpn_ike_logs"] == 20
 
     for dom in USER_DOMAINS:
         gws_doc = json.loads((root / "domains" / dom / "show-gateways-and-servers.json").read_text(encoding="utf-8"))
@@ -573,7 +574,7 @@ async def test_seed_logs_testing_endpoint_snapshot_reset_legacy_subclass_and_htt
     restored_res = await mock.api_call(
         "mds", "show-logs", {"new-query": {"time-frame": "all-time"}}, domain="Branch", sid=sid2
     )
-    assert restored_res.success and restored_res.data["total"] == 22
+    assert restored_res.success and restored_res.data["total"] == 27
 
     # restore_state with legacy snapshot (log_state=None) resets cleanly
     snap.log_state = None
@@ -584,7 +585,7 @@ async def test_seed_logs_testing_endpoint_snapshot_reset_legacy_subclass_and_htt
     sid3, _ = await mock.create_dedicated_session("mds", domain="Branch")
     assert (
         await mock.api_call("mds", "show-logs", {"new-query": {"time-frame": "all-time"}}, domain="Branch", sid=sid3)
-    ).data["total"] == 22
+    ).data["total"] == 27
 
     # reset() reverts to clean baseline
     mock.seed_logs(
@@ -594,7 +595,7 @@ async def test_seed_logs_testing_endpoint_snapshot_reset_legacy_subclass_and_htt
     sid4, _ = await mock.create_dedicated_session("mds", domain="Branch")
     assert (
         await mock.api_call("mds", "show-logs", {"new-query": {"time-frame": "all-time"}}, domain="Branch", sid=sid4)
-    ).data["total"] == 22
+    ).data["total"] == 27
 
     # Real HTTPS seam through CheckPointReplayHttpServer
     token = "wave-m3-secret-token"
@@ -679,3 +680,141 @@ async def test_seed_logs_testing_endpoint_snapshot_reset_legacy_subclass_and_htt
                 assert r_p2.status == 200
                 p2_json = await r_p2.json()
                 assert p2_json["from"] == 6 and p2_json["to"] == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.spec("SCN-ITEST-061-4")
+async def test_builtin_vpn_ike_logs_pqc_and_classical_correlation_and_https_seam() -> None:
+    """PQC-active domains expose 5 `blade:"VPN"` IKE logs each, `blade:"IPsec VPN"` returns 0, and HTTPS seam works."""
+    mock = _make_mock(api_version="v2.2")
+    total_vpn_ike = 0
+
+    for dom in PQC_ACTIVE_DOMAINS:
+        sid, _ = await mock.create_dedicated_session("mds", domain=dom)
+        vpn_res = await mock.api_call(
+            "mds",
+            "show-logs",
+            {"new-query": {"filter": 'blade:"VPN"', "time-frame": "all-time"}},
+            domain=dom,
+            sid=sid,
+        )
+        assert vpn_res.success and vpn_res.data["total"] == 5
+        total_vpn_ike += vpn_res.data["total"]
+
+        # Correlate by (orig, cookiei)
+        by_tunnel: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in vpn_res.data["logs"]:
+            by_tunnel.setdefault((row["orig"], row["cookiei"]), []).append(row)
+        assert len(by_tunnel) == 2
+
+        pqc_group = next(rows for rows in by_tunnel.values() if len(rows) == 3)
+        cls_group = next(rows for rows in by_tunnel.values() if len(rows) == 2)
+
+        pqc_by_phase = {r["ike_phase"]: r for r in pqc_group}
+        assert set(pqc_by_phase.keys()) == {"Initial", "Intermediate", "Auth"}
+        assert "AKE1: ML-KEM 1024." in pqc_by_phase["Intermediate"]["ike_methods"]
+        assert pqc_by_phase["Auth"]["srckeyid"].startswith("0x")
+        assert pqc_by_phase["Auth"]["dstkeyid"].startswith("0x")
+        assert pqc_by_phase["Auth"]["community"] == f"VPN_Meshed_{dom}_PQC"
+        assert pqc_by_phase["Auth"]["peer_gateway"] == f"Peer_{dom}_External_GW_01"
+
+        cls_by_phase = {r["ike_phase"]: r for r in cls_group}
+        assert set(cls_by_phase.keys()) == {"Initial", "Auth"}
+        assert cls_by_phase["Auth"]["srckeyid"].startswith("0x")
+        assert cls_by_phase["Auth"]["dstkeyid"].startswith("0x")
+        assert cls_by_phase["Auth"]["community"] == f"VPN_Star_{dom}_Hub"
+        assert cls_by_phase["Auth"]["peer_gateway"] == f"Peer_{dom}_External_GW_01"
+
+        # Explicit field filters (cookiei, srckeyid) and free-text ("ML-KEM 1024")
+        cookie_res = await mock.api_call(
+            "mds",
+            "show-logs",
+            {"new-query": {"filter": f"cookiei:{pqc_by_phase['Initial']['cookiei']}", "time-frame": "all-time"}},
+            domain=dom,
+            sid=sid,
+        )
+        assert cookie_res.success and cookie_res.data["total"] == 3
+
+        spi_res = await mock.api_call(
+            "mds",
+            "show-logs",
+            {"new-query": {"filter": f"srckeyid:{pqc_by_phase['Auth']['srckeyid']}", "time-frame": "all-time"}},
+            domain=dom,
+            sid=sid,
+        )
+        assert spi_res.success and spi_res.data["total"] == 1
+
+        ft_res = await mock.api_call(
+            "mds",
+            "show-logs",
+            {"new-query": {"filter": '"ML-KEM 1024"', "time-frame": "all-time"}},
+            domain=dom,
+            sid=sid,
+        )
+        assert ft_res.success and ft_res.data["total"] == 1
+        assert ft_res.data["logs"][0]["ike_phase"] == "Intermediate"
+
+        # blade:"IPsec VPN" returns 0; blade:"VPN-1 & FireWall-1" remains intact (2 Encrypt/Decrypt)
+        ipsec_res = await mock.api_call(
+            "mds",
+            "show-logs",
+            {"new-query": {"filter": 'blade:"IPsec VPN"', "time-frame": "all-time"}},
+            domain=dom,
+            sid=sid,
+        )
+        assert ipsec_res.success and ipsec_res.data["total"] == 0
+
+        fw_vpn_res = await mock.api_call(
+            "mds",
+            "show-logs",
+            {"new-query": {"filter": 'blade:"VPN-1 & FireWall-1"', "time-frame": "all-time"}},
+            domain=dom,
+            sid=sid,
+        )
+        assert fw_vpn_res.success and fw_vpn_res.data["total"] == 2
+        assert {e["action"] for e in fw_vpn_res.data["logs"]} == {"Encrypt", "Decrypt"}
+
+    assert total_vpn_ike == 20
+
+    # Non-PQC domain has 0 blade:"VPN" IKE records
+    sid_reg, _ = await mock.create_dedicated_session("mds", domain="Regional")
+    reg_vpn = await mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"filter": 'blade:"VPN"', "time-frame": "all-time"}},
+        domain="Regional",
+        sid=sid_reg,
+    )
+    assert reg_vpn.success and reg_vpn.data["total"] == 0
+
+    # Real HTTPS seam verification
+    async with CheckPointReplayHttpServer(api_mock=_make_mock(api_version="v2.2")) as srv:
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_ctx)) as http:
+            async with http.post(f"{srv.base_url}/login", json={"api-key": "dummy-key", "domain": "Branch"}) as r_login:
+                assert r_login.status == 200
+                http_sid = (await r_login.json())["sid"]
+            api_headers = {"X-chkp-sid": http_sid}
+            async with http.post(
+                f"{srv.base_url}/show-logs",
+                headers=api_headers,
+                json={"new-query": {"filter": 'blade:"VPN"', "time-frame": "all-time"}},
+            ) as r_vpn:
+                assert r_vpn.status == 200
+                assert (await r_vpn.json())["total"] == 5
+            async with http.post(
+                f"{srv.base_url}/show-logs",
+                headers=api_headers,
+                json={"new-query": {"filter": 'blade:"IPsec VPN"', "time-frame": "all-time"}},
+            ) as r_ipsec:
+                assert r_ipsec.status == 200
+                assert (await r_ipsec.json())["total"] == 0
+            async with http.post(
+                f"{srv.base_url}/show-logs",
+                headers=api_headers,
+                json={"new-query": {"filter": '"ML-KEM 1024"', "time-frame": "all-time"}},
+            ) as r_ft:
+                assert r_ft.status == 200
+                assert (await r_ft.json())["total"] == 1

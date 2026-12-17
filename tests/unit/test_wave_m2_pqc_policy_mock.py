@@ -18,7 +18,7 @@ def test_dataset_v140_pqc_counts_and_non_collision_invariants() -> None:
     """Dataset v1.4.0 preserves all 9 legacy counts, adds PQC/HTTPS/VPN/CA counts, and avoids collisions."""
     root = ensure_enterprise_raw_dataset()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == DATASET_VERSION == "1.5.1"
+    assert manifest["version"] == DATASET_VERSION == "1.5.2"
     counts = manifest["counts"]
 
     assert counts["total_domains"] == 10
@@ -224,5 +224,106 @@ async def test_https_vpn_where_used_delete_blocking_seeding_and_https_seam(tmp_p
                 assert r.status == 200
                 data = await r.json()
                 assert data["total"] == 3
+    finally:
+        await server.stop()
+
+
+@pytest.mark.spec("SCN-ITEST-059-5")
+@pytest.mark.asyncio
+async def test_r8220_vpn_community_remote_access_nested_encryption_and_star_stale_mke() -> None:
+    """`vpn-community-remote-access` nests `"encryption"` and even-domain `vpn-community-star` keeps stale MKE."""
+    api = FileReplayApiMock(api_version="v2.2", enforce_api_contract=True)
+
+    # 1. vpn-community-remote-access nests encryption-method / ike-phase-1 / ike-phase-2 under "encryption"
+    sid_br, _ = await api.create_dedicated_session("mds", "Branch")
+    ra = await api.api_call(
+        "mds",
+        "show-vpn-community-remote-access",
+        {"name": "VPN_RemoteAccess_Branch", "details-level": "full"},
+        domain="Branch",
+        sid=sid_br,
+    )
+    assert ra.success
+    assert "encryption-method" not in ra.data
+    assert "encryption-suite" not in ra.data
+    enc = ra.data["encryption"]
+    assert enc["encryption-method"] == "ikev2 only"
+    assert enc["ike-phase-1"]["encryption-algorithm"] == "aes-256"
+    assert enc["ike-phase-1"]["diffie-hellman-group"] == "group-14"
+    assert enc["ike-phase-2"]["ike-p2-use-pfs"] is True
+
+    # Filter on nested encryption-method still matches
+    ra_filt = await api.api_call(
+        "mds",
+        "show-vpn-communities-remote-access",
+        {"filter": "ikev2", "details-level": "full"},
+        domain="Branch",
+        sid=sid_br,
+    )
+    assert ra_filt.success and ra_filt.data["total"] == 1
+
+    # 2. vpn-community-star on even domains (Perimeter, Partner_DMZ) has use-multiple-key-exchanges=False + populated MKE
+    for dom in ("Perimeter", "Partner_DMZ"):
+        sid, _ = await api.create_dedicated_session("mds", dom)
+        star = await api.api_call(
+            "mds",
+            "show-vpn-community-star",
+            {"name": f"VPN_Star_{dom}_Hub", "details-level": "full"},
+            domain=dom,
+            sid=sid,
+        )
+        assert star.success
+        p1 = star.data["ike-phase-1"]
+        assert p1["use-multiple-key-exchanges"] is False
+        assert p1["multiple-key-exchanges"]["uid"] == f"uid-mke-{dom.lower()}-pqc1024"
+
+        # where-used gates on use-multiple-key-exchanges is True, so stale MKE is not treated as actively referenced
+        wu = await api.api_call("mds", "where-used", {"uid": f"uid-mke-{dom.lower()}-pqc1024"}, domain=dom, sid=sid)
+        assert wu.success
+        assert wu.data["used-directly"]["objects"] == []
+
+    # 3. Odd domains (Branch, DC_Pod) have use-multiple-key-exchanges=True + populated MKE
+    for dom in ("Branch", "DC_Pod"):
+        sid, _ = await api.create_dedicated_session("mds", dom)
+        star = await api.api_call(
+            "mds",
+            "show-vpn-community-star",
+            {"name": f"VPN_Star_{dom}_Hub", "details-level": "full"},
+            domain=dom,
+            sid=sid,
+        )
+        assert star.success
+        p1 = star.data["ike-phase-1"]
+        assert p1["use-multiple-key-exchanges"] is True
+        assert p1["multiple-key-exchanges"]["uid"] == f"uid-mke-{dom.lower()}-pqc1024"
+
+    # 4. Real HTTPS seam verification
+    server = CheckPointReplayHttpServer(api_mock=FileReplayApiMock(api_version="v2.2", enforce_api_contract=True))
+    await server.start()
+    try:
+        base_url = f"https://{server.host}:{server.port}"
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as session:
+            async with session.post(
+                f"{base_url}/web_api/login", json={"user": "admin", "password": "pw", "domain": "Perimeter"}
+            ) as r:
+                http_sid = (await r.json())["sid"]
+            headers = {"X-chkp-sid": http_sid}
+            async with session.post(
+                f"{base_url}/web_api/show-vpn-community-remote-access",
+                json={"name": "VPN_RemoteAccess_Perimeter", "details-level": "full"},
+                headers=headers,
+            ) as r_ra:
+                assert r_ra.status == 200
+                ra_body = await r_ra.json()
+                assert ra_body["encryption"]["encryption-method"] == "ikev2 only"
+            async with session.post(
+                f"{base_url}/web_api/show-vpn-community-star",
+                json={"name": "VPN_Star_Perimeter_Hub", "details-level": "full"},
+                headers=headers,
+            ) as r_st:
+                assert r_st.status == 200
+                st_body = await r_st.json()
+                assert st_body["ike-phase-1"]["use-multiple-key-exchanges"] is False
+                assert st_body["ike-phase-1"]["multiple-key-exchanges"]["uid"] == "uid-mke-perimeter-pqc1024"
     finally:
         await server.stop()

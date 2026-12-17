@@ -37,6 +37,14 @@ FREE_TEXT_FIELDS: tuple[str, ...] = (
     "gateway_to_server_tls_version",
     "gateway_to_server_ciphers",
     "gateway_to_server_group",
+    "cookiei",
+    "srckeyid",
+    "dstkeyid",
+    "ike_version",
+    "ike_phase",
+    "ike_methods",
+    "community",
+    "peer_gateway",
 )
 
 
