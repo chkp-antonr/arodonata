@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **testing,logs,pqc** (`REQ-ITEST-059`, `REQ-ITEST-061`, `EA-049`): Aligned built-in `blade: "VPN"` IKE negotiation log fixtures (`src/arodonata/testing/_dataset_logs.py`) to the canonical R82.20 SmartLog schema (`vpn_feature_name`, `scheme`, `description`, `methods: list[str]`, IP-literal `peer_gateway`, nested `peer_gateway_attr`, `cookier`, `ike_ids`) removing synthetic flat keys (`ike_version`, `ike_phase`, `ike_methods`, `message`); added nested-`Mapping` recursion in `_replay_log_filter.py` while keeping exact scalar matching on `blade:"VPN"`; bumped `enterprise_raw_dataset` to `v1.5.3` preserving all manifest counts (`total_logs=176`, `total_vpn_ike_logs=20`); and updated `EA-049` plus Check Point API quirks and mock-server guides.
+
 ## v2.10.1 (2026-12-17)
 
 ### Feat

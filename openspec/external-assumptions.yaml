@@ -576,10 +576,10 @@
   refs: [REQ-ITEST-059]
 
 - id: EA-049
-  statement: 'On Check Point R82.10 / R82.20, SmartLog show-logs with blade:"VPN" (not blade:"IPsec VPN", which returns 0 records) is the canonical source for IKEv2 Phase 1 DH and ML-KEM/Kyber negotiation details (AKE1: ML-KEM 1024., identical for use_mlkem_over_kyber=0/1; correlate Initial/Intermediate/Auth records by (orig, cookiei) and match active SPIs via srckeyid/dstkeyid), and vpn-community-star may still populate multiple-key-exchanges when use-multiple-key-exchanges is false (callers must gate on use-multiple-key-exchanges is True).'
+  statement: 'On Check Point R82.10 / R82.20, SmartLog show-logs with blade:"VPN" (not blade:"IPsec VPN", which returns 0 records) is the canonical source for IKEv2 Phase 1 DH and ML-KEM/Kyber negotiation details, emitting vpn_feature_name:"IKE", action:"Key Install", scheme:"IKEv2 [UDP (IPv4)]", description, methods:list[str] (ENC:/INTEG:/KE: on Initial/Auth and ["AKE1: ML-KEM 1024."] on Intermediate, identical for use_mlkem_over_kyber=0/1), IP-literal peer_gateway, peer_gateway_attr:[{"isCHKPObject":"true","resolved":"<obj>"}], cookiei/cookier (cookier absent on Initial), srckeyid/dstkeyid and ike_ids on Auth; and vpn-community-star may still populate multiple-key-exchanges when use-multiple-key-exchanges is false (callers must gate on use-multiple-key-exchanges is True).'
   status: unverified
   evidence:
     none: true
-    note: "Manually observed on live R82.20 mds6 Lab_PQC_S2S; guarded offline by Dataset v1.5.2 blade:'VPN' IKE fixtures (REQ-ITEST-061) and vpn-community-star stale-reference fixtures (REQ-ITEST-059), pending an automated tests/integration/b1/ live-lab probe."
+    note: "Manually observed on live R82.20 mds6 Lab_PQC_S2S; guarded offline by Dataset v1.5.3 canonical blade:'VPN' IKE fixtures (REQ-ITEST-061) and vpn-community-star stale-reference fixtures (REQ-ITEST-059), pending an automated tests/integration/b1/ live-lab probe."
   quirks_doc: "5. VPN Communities, IKE SmartLog & HTTPS Inspection R82.20 Quirks"
   refs: [REQ-ITEST-059, REQ-ITEST-061]

@@ -38,13 +38,17 @@ FREE_TEXT_FIELDS: tuple[str, ...] = (
     "gateway_to_server_ciphers",
     "gateway_to_server_group",
     "cookiei",
+    "cookier",
     "srckeyid",
     "dstkeyid",
-    "ike_version",
-    "ike_phase",
-    "ike_methods",
+    "vpn_feature_name",
+    "scheme",
+    "description",
+    "methods",
+    "ike_ids",
     "community",
     "peer_gateway",
+    "peer_gateway_attr",
 )
 
 
@@ -295,12 +299,14 @@ def _wildcard_match(pattern: str, text: str) -> bool:
     return pi == pn
 
 
-def _match_value(pattern: str, candidate: Any, *, free_text: bool) -> bool:
+def _match_value(pattern: str, candidate: Any, *, free_text: bool, _depth: int = 0) -> bool:
     """Match `pattern` against scalar or nested string values."""
-    if candidate is None:
+    if candidate is None or _depth > MAX_FILTER_DEPTH:
         return False
     if isinstance(candidate, (list, tuple)):
-        return any(_match_value(pattern, item, free_text=free_text) for item in candidate)
+        return any(_match_value(pattern, item, free_text=free_text, _depth=_depth + 1) for item in candidate)
+    if isinstance(candidate, Mapping):
+        return any(_match_value(pattern, val, free_text=free_text, _depth=_depth + 1) for val in candidate.values())
     text = str(candidate)
     if "*" in pattern:
         return _wildcard_match(pattern, text)
