@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v2.10.1 (2026-12-17)
+
+### Feat
+
+- **testing**: document R82.20 VPN quirks and add blade:"VPN" IKE log fixtures (#176)
+
+### Fix
+
+- **testing**: align R82.20 HTTPS log fields and add plural gateway reads (#175)
+
 ## v2.10.0 (2026-12-16)
 
 ### Feat
