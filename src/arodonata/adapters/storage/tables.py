@@ -27,6 +27,10 @@ class SchemaVersionRecord(SQLModel, table=True):
         default_factory=utc_now,
         sa_column=Column(DateTime(timezone=False), nullable=False),
     )
+    legacy_shared_migrated_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=False), nullable=True),
+    )
 
 
 class DistributedLockRecord(SQLModel, table=True):

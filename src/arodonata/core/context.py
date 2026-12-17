@@ -793,7 +793,14 @@ def auth_context(
     api_key: str | None = None,
     user_id: str | None = None,
 ) -> Iterator[AuthContext]:
-    """Bind an `AuthContext` to the current `contextvars` scope."""
+    """Bind an `AuthContext` to the current `contextvars` scope.
+
+    Warning:
+        Never hold `with auth_context(...)` across a `yield` in an async generator (such as SSE streams):
+        Python's `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request credential
+        bleed) when resumed or closed in a different context. Scope `auth_context(...)` tightly around
+        individual non-yielding `await` calls instead.
+    """
     resolved = (
         auth
         if auth is not None
@@ -822,7 +829,14 @@ def user_context(
     client_id: str | None = None,
     extra: dict[str, Any] | None = None,
 ) -> Iterator[UserContext]:
-    """Bind a `UserContext` to the current `contextvars` scope."""
+    """Bind a `UserContext` to the current `contextvars` scope.
+
+    Warning:
+        Never hold `with user_context(...)` across a `yield` in an async generator (such as SSE streams):
+        Python's `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request context
+        bleed) when resumed or closed in a different context. Scope `user_context(...)` tightly around
+        individual non-yielding `await` calls instead.
+    """
     if user is not None:
         resolved = user
     else:

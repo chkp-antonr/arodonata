@@ -242,7 +242,14 @@ class ClientLifecycleMixin(ClientBase):
         api_key: str | None = None,
         user_id: str | None = None,
     ) -> Iterator[AuthContext]:
-        """Bind runtime administrator credentials (`AuthContext`) in `contextvars`."""
+        """Bind runtime administrator credentials (`AuthContext`) in `contextvars`.
+
+        Warning:
+            Never hold `with client.auth_context(...)` across a `yield` in an async generator (such as SSE
+            streams): Python's `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request
+            credential bleed) when resumed or closed in a different context. Scope `auth_context(...)` tightly
+            around individual non-yielding `await` calls instead.
+        """
         with _ctx_auth_context(
             auth,
             username=username,
@@ -264,7 +271,14 @@ class ClientLifecycleMixin(ClientBase):
         client_id: str | None = None,
         extra: dict[str, Any] | None = None,
     ) -> Iterator[UserContext]:
-        """Bind operator attribution metadata (`UserContext`) in `contextvars`."""
+        """Bind operator attribution metadata (`UserContext`) in `contextvars`.
+
+        Warning:
+            Never hold `with client.user_context(...)` across a `yield` in an async generator (such as SSE
+            streams): Python's `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request
+            context bleed) when resumed or closed in a different context. Scope `user_context(...)` tightly
+            around individual non-yielding `await` calls instead.
+        """
         with _ctx_user_context(
             user,
             user_id=user_id,
