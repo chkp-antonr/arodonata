@@ -1,4 +1,4 @@
-"""Deterministic built-in Check Point log fixtures (Dataset v1.5.0) with relative-age timestamps."""
+"""Deterministic built-in Check Point log fixtures (Dataset v1.5.2) with relative-age timestamps."""
 
 from __future__ import annotations
 
@@ -447,11 +447,150 @@ def _build_core_blade_logs(domain: str, gws: list[str], octet: int) -> list[dict
     return entries
 
 
+def _build_vpn_ike_logs(domain: str, gws: list[str], octet: int, dom_idx: int) -> list[dict[str, Any]]:
+    """Build 5 deterministic R82.20 `blade: "VPN"` IKE negotiation logs for a PQC-active domain."""
+    slug = domain.lower()
+    rule_uid = f"uid-arule-{slug}-0001"
+    rule_name = f"{domain}_Rule_001"
+    peer_ip = f"198.51.101.{10 + dom_idx}"
+    peer_gw = f"Peer_{domain}_External_GW_01"
+
+    pqc_gw = gws[0]
+    pqc_src = f"10.{octet}.0.1"
+    pqc_cookiei = f"{dom_idx:02x}a1b2c3d4e5f601"
+    pqc_srckeyid = f"0x{dom_idx:02x}11aa01"
+    pqc_dstkeyid = f"0x{dom_idx:02x}22bb01"
+    pqc_comm = f"VPN_Meshed_{domain}_PQC"
+
+    cls_gw = gws[1 % len(gws)]
+    cls_src = f"10.{octet}.0.2"
+    cls_cookiei = f"{dom_idx:02x}f0e1d2c3b4a502"
+    cls_srckeyid = f"0x{dom_idx:02x}33cc02"
+    cls_dstkeyid = f"0x{dom_idx:02x}44dd02"
+    cls_comm = f"VPN_Star_{domain}_Hub"
+
+    return [
+        # Hybrid PQC tunnel: Initial -> Intermediate (AKE1: ML-KEM 1024.) -> Auth
+        {
+            "id": f"log-{slug}-vpn-ike-001",
+            "relative_age_seconds": 120,
+            "orig": pqc_gw,
+            "blade": "VPN",
+            "type": "Log",
+            "action": "Key Install",
+            "src": pqc_src,
+            "dst": peer_ip,
+            "service": "500",
+            "proto": "17",
+            "rule_uid": rule_uid,
+            "rule_name": rule_name,
+            "cookiei": pqc_cookiei,
+            "ike_version": "IKEv2",
+            "ike_phase": "Initial",
+            "ike_methods": "IKE: AES-256 + SHA256 + DH Group 14 (2048 bit)",
+            "community": pqc_comm,
+            "peer_gateway": peer_gw,
+            "message": "IKEv2 IKE_SA_INIT negotiation completed (DH Group 14)",
+        },
+        {
+            "id": f"log-{slug}-vpn-ike-002",
+            "relative_age_seconds": 115,
+            "orig": pqc_gw,
+            "blade": "VPN",
+            "type": "Log",
+            "action": "Key Install",
+            "src": pqc_src,
+            "dst": peer_ip,
+            "service": "500",
+            "proto": "17",
+            "rule_uid": rule_uid,
+            "rule_name": rule_name,
+            "cookiei": pqc_cookiei,
+            "ike_version": "IKEv2",
+            "ike_phase": "Intermediate",
+            "ike_methods": "AKE1: ML-KEM 1024.",
+            "community": pqc_comm,
+            "peer_gateway": peer_gw,
+            "message": "IKEv2 IKE_INTERMEDIATE additional key exchange completed. AKE1: ML-KEM 1024.",
+        },
+        {
+            "id": f"log-{slug}-vpn-ike-003",
+            "relative_age_seconds": 110,
+            "orig": pqc_gw,
+            "blade": "VPN",
+            "type": "Log",
+            "action": "Key Install",
+            "src": pqc_src,
+            "dst": peer_ip,
+            "service": "500",
+            "proto": "17",
+            "rule_uid": rule_uid,
+            "rule_name": rule_name,
+            "cookiei": pqc_cookiei,
+            "srckeyid": pqc_srckeyid,
+            "dstkeyid": pqc_dstkeyid,
+            "ike_version": "IKEv2",
+            "ike_phase": "Auth",
+            "ike_methods": "ESP: AES-256 + SHA256 + PFS (Group 14)",
+            "community": pqc_comm,
+            "peer_gateway": peer_gw,
+            "message": f"IKEv2 IKE_AUTH completed for {pqc_comm} (SPI {pqc_srckeyid}/{pqc_dstkeyid})",
+        },
+        # Classical IKEv2 tunnel: Initial -> Auth (no Intermediate)
+        {
+            "id": f"log-{slug}-vpn-ike-004",
+            "relative_age_seconds": 240,
+            "orig": cls_gw,
+            "blade": "VPN",
+            "type": "Log",
+            "action": "Key Install",
+            "src": cls_src,
+            "dst": peer_ip,
+            "service": "500",
+            "proto": "17",
+            "rule_uid": rule_uid,
+            "rule_name": rule_name,
+            "cookiei": cls_cookiei,
+            "ike_version": "IKEv2",
+            "ike_phase": "Initial",
+            "ike_methods": "IKE: AES-256 + SHA384 + DH Group 19 (256 bit ECP)",
+            "community": cls_comm,
+            "peer_gateway": peer_gw,
+            "message": "IKEv2 IKE_SA_INIT negotiation completed (DH Group 19 / ECP)",
+        },
+        {
+            "id": f"log-{slug}-vpn-ike-005",
+            "relative_age_seconds": 235,
+            "orig": cls_gw,
+            "blade": "VPN",
+            "type": "Log",
+            "action": "Key Install",
+            "src": cls_src,
+            "dst": peer_ip,
+            "service": "500",
+            "proto": "17",
+            "rule_uid": rule_uid,
+            "rule_name": rule_name,
+            "cookiei": cls_cookiei,
+            "srckeyid": cls_srckeyid,
+            "dstkeyid": cls_dstkeyid,
+            "ike_version": "IKEv2",
+            "ike_phase": "Auth",
+            "ike_methods": "ESP: AES-256 + SHA384",
+            "community": cls_comm,
+            "peer_gateway": peer_gw,
+            "message": f"IKEv2 IKE_AUTH completed for {cls_comm} (SPI {cls_srckeyid}/{cls_dstkeyid})",
+        },
+    ]
+
+
 def populate_logs_dataset(ctx: DatasetBuildContext) -> dict[str, int]:
     """Populate deterministic per-domain log fixtures and return additive manifest log counts."""
     total_logs = 0
     total_https_inspection_logs = 0
     total_audit_logs = 0
+    total_vpn_ike_logs = 0
+    pqc_dom_idx = {d: i for i, d in enumerate(PQC_ACTIVE_DOMAINS, start=1)}
 
     for dom in USER_DOMAINS:
         gws = _policy_gateway_names(ctx, dom)
@@ -461,6 +600,9 @@ def populate_logs_dataset(ctx: DatasetBuildContext) -> dict[str, int]:
             https_logs = _build_https_inspection_logs(dom, gws, octet)
             dom_logs.extend(https_logs)
             total_https_inspection_logs += len(https_logs)
+            vpn_ike_logs = _build_vpn_ike_logs(dom, gws, octet, pqc_dom_idx[dom])
+            dom_logs.extend(vpn_ike_logs)
+            total_vpn_ike_logs += len(vpn_ike_logs)
         core_logs = _build_core_blade_logs(dom, gws, octet)
         dom_logs.extend(core_logs)
         total_audit_logs += sum(1 for item in dom_logs if item.get("type") == "Audit")
@@ -471,4 +613,5 @@ def populate_logs_dataset(ctx: DatasetBuildContext) -> dict[str, int]:
         "total_logs": total_logs,
         "total_https_inspection_logs": total_https_inspection_logs,
         "total_audit_logs": total_audit_logs,
+        "total_vpn_ike_logs": total_vpn_ike_logs,
     }

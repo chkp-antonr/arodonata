@@ -1,5 +1,5 @@
 {
-  "version": "1.5.1",
+  "version": "1.5.2",
   "seed": 20261108,
   "domains": [
     "Global",
@@ -44,9 +44,10 @@
     "total_external_trusted_cas": 4,
     "total_opsec_trusted_cas": 4,
     "total_interoperable_devices": 4,
-    "total_logs": 156,
+    "total_logs": 176,
     "total_https_inspection_logs": 48,
-    "total_audit_logs": 18
+    "total_audit_logs": 18,
+    "total_vpn_ike_logs": 20
   },
   "cprid_fallback_gateways": [
     "br-reg-gw-138",

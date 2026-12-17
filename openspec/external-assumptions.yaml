@@ -531,7 +531,7 @@
   status: unverified
   evidence:
     none: true
-    note: "Offline Wave M3 show-logs emulator and HTTPS Inspection PQC dual-leg log fixture model (REQ-ITEST-060, REQ-ITEST-061, REQ-ITEST-062); manual R82.20 mds6 SmartLog observation confirmed client_to_gateway_ciphers/group, gateway_to_server_ciphers/group, and Connection/Session/Control types, pending automated tests/integration/b1/ live-lab probe."
+    note: "Offline Wave M3 show-logs emulator and HTTPS Inspection PQC dual-leg log fixture model (REQ-ITEST-060, REQ-ITEST-061, REQ-ITEST-062); manual R82.20 mds6 SmartLog observation confirmed client_to_gateway_ciphers/group, gateway_to_server_ciphers/group, Connection/Session/Control types, and metadata-empty type='Session' summary records emitted alongside TLS-bearing type='Connection' records for Inspect flows (documented in checkpoint-api-quirks.md; not added to offline fixtures), pending automated tests/integration/b1/ live-lab probe."
   refs: [REQ-ITEST-060, REQ-ITEST-061, REQ-ITEST-062]
 
 - id: EA-045
@@ -563,3 +563,23 @@
       present_fields: [filter, limit, offset, order, details-level]
       versions: [v1.9, v2, v2.1, v2.2]
   refs: [REQ-ITEST-063]
+
+- id: EA-048
+  statement: Check Point Management API v2.2 set-vpn-community-remote-access nests encryption-method, ike-phase-1, and ike-phase-2 under the top-level encryption object (VpnRAEncryptionRequestEdit) rather than flat top-level encryption-method or encryption-suite keys.
+  status: schema-verified
+  evidence:
+    schema:
+      command: set-vpn-community-remote-access
+      present_fields: [encryption]
+      versions: [v2.2]
+  quirks_doc: "5. VPN Communities, IKE SmartLog & HTTPS Inspection R82.20 Quirks"
+  refs: [REQ-ITEST-059]
+
+- id: EA-049
+  statement: 'On Check Point R82.10 / R82.20, SmartLog show-logs with blade:"VPN" (not blade:"IPsec VPN", which returns 0 records) is the canonical source for IKEv2 Phase 1 DH and ML-KEM/Kyber negotiation details (AKE1: ML-KEM 1024., identical for use_mlkem_over_kyber=0/1; correlate Initial/Intermediate/Auth records by (orig, cookiei) and match active SPIs via srckeyid/dstkeyid), and vpn-community-star may still populate multiple-key-exchanges when use-multiple-key-exchanges is false (callers must gate on use-multiple-key-exchanges is True).'
+  status: unverified
+  evidence:
+    none: true
+    note: "Manually observed on live R82.20 mds6 Lab_PQC_S2S; guarded offline by Dataset v1.5.2 blade:'VPN' IKE fixtures (REQ-ITEST-061) and vpn-community-star stale-reference fixtures (REQ-ITEST-059), pending an automated tests/integration/b1/ live-lab probe."
+  quirks_doc: "5. VPN Communities, IKE SmartLog & HTTPS Inspection R82.20 Quirks"
+  refs: [REQ-ITEST-059, REQ-ITEST-061]

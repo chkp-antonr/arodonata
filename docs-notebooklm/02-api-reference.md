@@ -12280,7 +12280,7 @@ Populate the +57 heterogeneous gateway/cluster/VSX/cross-domain VS assets and re
 
 ### `arodonata/testing/_dataset_logs.py`
 
-Deterministic built-in Check Point log fixtures (Dataset v1.5.0) with relative-age timestamps.
+Deterministic built-in Check Point log fixtures (Dataset v1.5.2) with relative-age timestamps.
 
 #### Module-Level Functions
 

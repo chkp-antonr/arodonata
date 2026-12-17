@@ -219,7 +219,7 @@ def populate_pqc_and_https_policy(ctx: DatasetBuildContext) -> dict[str, int]:
                 "data-integrity": "sha384",
                 "diffie-hellman-group": "group-19",
                 "use-multiple-key-exchanges": (dom_idx % 2 == 1),
-                **({"multiple-key-exchanges": mke_1024_ref} if dom_idx % 2 == 1 else {}),
+                "multiple-key-exchanges": mke_1024_ref,
             },
             "comments": f"Star VPN community for {dom} ({'hybrid PQC' if dom_idx % 2 == 1 else 'classical IKEv2'})",
         }
@@ -233,8 +233,22 @@ def populate_pqc_and_https_policy(ctx: DatasetBuildContext) -> dict[str, int]:
             "domain": dom_meta,
             "gateways": gw_refs[:1],
             "user-groups": [{"uid": f"uid-ugrp-{d_slug}-remote", "name": f"All_{dom}_Users", "type": "user-group"}],
-            "encryption-method": "ikev2 only",
-            "encryption-suite": "custom",
+            "encryption": {
+                "encryption-method": "ikev2 only",
+                "ike-phase-1": {
+                    "encryption-algorithm": "aes-256",
+                    "data-integrity": "sha256",
+                    "diffie-hellman-group": "group-14",
+                    "use-multiple-key-exchanges": False,
+                },
+                "ike-phase-2": {
+                    "encryption-algorithm": "aes-256",
+                    "data-integrity": "sha256",
+                    "ike-p2-use-pfs": True,
+                    "ike-p2-pfs-dh-grp": "group-14",
+                    "use-multiple-key-exchanges": False,
+                },
+            },
             "comments": f"Remote access VPN community in {dom}",
         }
         ctx.vpn_remote_access_by_domain[dom].append(ra_comm)
