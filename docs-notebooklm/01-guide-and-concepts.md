@@ -697,9 +697,9 @@ Arodonata v2 is engineered to share a single database and `SQLModel.metadata` re
    - `DatabaseManager` computes a deterministic SHA-256 digest (`compute_schema_hash()`) over the table names, column names, SQL types, primary keys, nullability, and indexes of all 22 `arodonata_*` tables.
    - If the current `schema_hash` is already recorded in `arodonata_schema_version` and all 22 tables exist, startup skips column inspection and completes rapidly.
    - When the schema evolves, `_is_table_schema_incompatible()` checks for breaking structural drift: primary key mismatch, orphaned `NOT NULL` columns lacking defaults, legacy timezone-aware `TIMESTAMPTZ` columns, coarse column type family changes, or tightened/newly added `NOT NULL` columns without defaults. Compatible additions use savepoint-protected (`begin_nested()`) `ALTER TABLE` statements; incompatible cache tables are dropped and recreated before recording the new `schema_hash`.
-3. **Cross-Worker Migration Serialization & Non-Rolling Deduplication Upgrade**:
-   - Multi-worker Uvicorn/Gunicorn startups are serialized using `SELECT pg_advisory_xact_lock(...)` on PostgreSQL and `BEGIN IMMEDIATE` on SQLite, with a double-check of `arodonata_schema_version` after acquiring the lock.
-   - When upgrading an existing pre-deduplication database (upgrading to `22` tables), `DatabaseManager` runs an idempotent single-transaction two-pass keyset (`LIMIT 5000`) migration to move existing `Global` and `data domain` rows into the shared/ref tables without dropping tables or clearing `arodonata_domain_sync_state`. Stop prior-release writers before starting upgraded workers (non-rolling upgrade across the schema boundary); multi-million-row migrations typically complete in seconds to a few minutes depending on DB IOPS while sibling workers wait on the migration lock.
+3. **Cross-Worker Migration Serialization & Resumable SQL-Pushed Deduplication Upgrade (`ADR-018`)**:
+   - Multi-worker Uvicorn/Gunicorn startups are serialized using session-level `SELECT pg_advisory_lock(...)` (with `shielded_best_effort` rollback-before-unlock and fail-closed `conn.invalidate()` on unlock failure/timeout) on PostgreSQL and per-batch `BEGIN IMMEDIATE` on SQLite, with a double-check of `arodonata_schema_version` after acquiring the lock. PostgreSQL deployments behind PgBouncer/pgpool must run `DatabaseManager.initialize()` over a direct or session-mode connection (not transaction-mode pooling).
+   - When upgrading an existing pre-deduplication database (upgrading to `22` tables), `DatabaseManager` runs a 3-phase resumable migration (Phase 1 DDL commit -> Phase 2 per-batch committed two-pass SQL-pushed keyset `LIMIT 5000` migration -> Phase 3 `arodonata_schema_version` commit) without dropping tables or clearing `arodonata_domain_sync_state`. Once `legacy_shared_migrated_at` is stamped on `arodonata_schema_version`, future `schema_hash` changes skip legacy shared-cache scanning in O(1). Stop prior-release writers before starting upgraded workers (non-rolling upgrade across the schema boundary).
 4. **Legacy v1 Table Fingerprint Cleanup**:
    - If upgrading an existing database from Arodonata v1, `DatabaseManager` drops legacy unprefixed `domains` or `sid_cache` tables **only** if they contain positive v1 column fingerprints (`mdm_dmn` or `mgmt_dmn_key`), guaranteeing zero risk to unprefixed host tables.
 5. **Naive UTC Timestamp Uniformity (`DateTime(timezone=False)`)**:
@@ -722,6 +722,7 @@ erDiagram
     arodonata_schema_version {
         string schema_hash PK
         datetime applied_at
+        datetime legacy_shared_migrated_at
     }
     arodonata_distributed_locks {
         string lock_key PK
@@ -1029,6 +1030,7 @@ Tracks applied SQLModel metadata SHA-256 hashes so workers skip redundant table 
 | --- | --- | --- | --- |
 | `schema_hash` | `str` | `PK` | 64-char SHA-256 hex digest of the 22 `arodonata_*` table schemas |
 | `applied_at` | `datetime` | `NOT NULL` | Naive UTC timestamp when the schema version was applied |
+| `legacy_shared_migrated_at` | `datetime \| None` | — | Nullable naive UTC timestamp stamped once `ADR-013` legacy shared-cache migration completes so future `schema_hash` bumps skip legacy scanning in O(1) (`ADR-018`) |
 
 #### 2. `arodonata_distributed_locks` (`DistributedLockRecord`)
 
@@ -3490,6 +3492,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **storage,cache,contracts,adr,testing** (`REQ-CACHE-001`, `REQ-CACHE-038`, `ADR-018`): Made legacy shared-cache migration in `DatabaseManager.initialize()` resumable and SQL-pushed via `src/arodonata/adapters/storage/_legacy_migration.py` (PostgreSQL `(raw_data -> 'domain') ->> 'domain-type'` and SQLite `json_valid()`-guarded `json_extract()` with Python defense-in-depth), 3-phase per-batch commits under session-level `pg_advisory_lock` (with `shielded_best_effort` rollback-before-unlock and fail-closed `conn.invalidate()`), and nullable `legacy_shared_migrated_at` on `arodonata_schema_version` for O(1) future `schema_hash` skips; documented async-generator (`yield` / SSE) `ContextVar.reset()` warnings in `auth_context()`/`user_context()` and `sdk-quickref.md`; and accepted `ADR-018`.
 - **testing,logs,pqc** (`REQ-ITEST-059`, `REQ-ITEST-061`, `EA-049`): Aligned built-in `blade: "VPN"` IKE negotiation log fixtures (`src/arodonata/testing/_dataset_logs.py`) to the canonical R82.20 SmartLog schema (`vpn_feature_name`, `scheme`, `description`, `methods: list[str]`, IP-literal `peer_gateway`, nested `peer_gateway_attr`, `cookier`, `ike_ids`) removing synthetic flat keys (`ike_version`, `ike_phase`, `ike_methods`, `message`); added nested-`Mapping` recursion in `_replay_log_filter.py` while keeping exact scalar matching on `blade:"VPN"`; bumped `enterprise_raw_dataset` to `v1.5.3` preserving all manifest counts (`total_logs=176`, `total_vpn_ike_logs=20`); and updated `EA-049` plus Check Point API quirks and mock-server guides.
 
 ## v2.10.1 (2026-12-17)

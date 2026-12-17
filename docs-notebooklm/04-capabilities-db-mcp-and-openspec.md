@@ -163,9 +163,9 @@ Arodonata v2 is engineered to share a single database and `SQLModel.metadata` re
    - `DatabaseManager` computes a deterministic SHA-256 digest (`compute_schema_hash()`) over the table names, column names, SQL types, primary keys, nullability, and indexes of all 22 `arodonata_*` tables.
    - If the current `schema_hash` is already recorded in `arodonata_schema_version` and all 22 tables exist, startup skips column inspection and completes rapidly.
    - When the schema evolves, `_is_table_schema_incompatible()` checks for breaking structural drift: primary key mismatch, orphaned `NOT NULL` columns lacking defaults, legacy timezone-aware `TIMESTAMPTZ` columns, coarse column type family changes, or tightened/newly added `NOT NULL` columns without defaults. Compatible additions use savepoint-protected (`begin_nested()`) `ALTER TABLE` statements; incompatible cache tables are dropped and recreated before recording the new `schema_hash`.
-3. **Cross-Worker Migration Serialization & Non-Rolling Deduplication Upgrade**:
-   - Multi-worker Uvicorn/Gunicorn startups are serialized using `SELECT pg_advisory_xact_lock(...)` on PostgreSQL and `BEGIN IMMEDIATE` on SQLite, with a double-check of `arodonata_schema_version` after acquiring the lock.
-   - When upgrading an existing pre-deduplication database (upgrading to `22` tables), `DatabaseManager` runs an idempotent single-transaction two-pass keyset (`LIMIT 5000`) migration to move existing `Global` and `data domain` rows into the shared/ref tables without dropping tables or clearing `arodonata_domain_sync_state`. Stop prior-release writers before starting upgraded workers (non-rolling upgrade across the schema boundary); multi-million-row migrations typically complete in seconds to a few minutes depending on DB IOPS while sibling workers wait on the migration lock.
+3. **Cross-Worker Migration Serialization & Resumable SQL-Pushed Deduplication Upgrade (`ADR-018`)**:
+   - Multi-worker Uvicorn/Gunicorn startups are serialized using session-level `SELECT pg_advisory_lock(...)` (with `shielded_best_effort` rollback-before-unlock and fail-closed `conn.invalidate()` on unlock failure/timeout) on PostgreSQL and per-batch `BEGIN IMMEDIATE` on SQLite, with a double-check of `arodonata_schema_version` after acquiring the lock. PostgreSQL deployments behind PgBouncer/pgpool must run `DatabaseManager.initialize()` over a direct or session-mode connection (not transaction-mode pooling).
+   - When upgrading an existing pre-deduplication database (upgrading to `22` tables), `DatabaseManager` runs a 3-phase resumable migration (Phase 1 DDL commit -> Phase 2 per-batch committed two-pass SQL-pushed keyset `LIMIT 5000` migration -> Phase 3 `arodonata_schema_version` commit) without dropping tables or clearing `arodonata_domain_sync_state`. Once `legacy_shared_migrated_at` is stamped on `arodonata_schema_version`, future `schema_hash` changes skip legacy shared-cache scanning in O(1). Stop prior-release writers before starting upgraded workers (non-rolling upgrade across the schema boundary).
 4. **Legacy v1 Table Fingerprint Cleanup**:
    - If upgrading an existing database from Arodonata v1, `DatabaseManager` drops legacy unprefixed `domains` or `sid_cache` tables **only** if they contain positive v1 column fingerprints (`mdm_dmn` or `mgmt_dmn_key`), guaranteeing zero risk to unprefixed host tables.
 5. **Naive UTC Timestamp Uniformity (`DateTime(timezone=False)`)**:
@@ -188,6 +188,7 @@ erDiagram
     arodonata_schema_version {
         string schema_hash PK
         datetime applied_at
+        datetime legacy_shared_migrated_at
     }
     arodonata_distributed_locks {
         string lock_key PK
@@ -495,6 +496,7 @@ Tracks applied SQLModel metadata SHA-256 hashes so workers skip redundant table 
 | --- | --- | --- | --- |
 | `schema_hash` | `str` | `PK` | 64-char SHA-256 hex digest of the 22 `arodonata_*` table schemas |
 | `applied_at` | `datetime` | `NOT NULL` | Naive UTC timestamp when the schema version was applied |
+| `legacy_shared_migrated_at` | `datetime \| None` | — | Nullable naive UTC timestamp stamped once `ADR-013` legacy shared-cache migration completes so future `schema_hash` bumps skip legacy scanning in O(1) (`ADR-018`) |
 
 #### 2. `arodonata_distributed_locks` (`DistributedLockRecord`)
 
@@ -821,6 +823,10 @@ class SchemaVersionRecord(SQLModel, table=True):
     applied_at: datetime = Field(
         default_factory=utc_now,
         sa_column=Column(DateTime(timezone=False), nullable=False),
+    )
+    legacy_shared_migrated_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=False), nullable=True),
     )
 
 
@@ -2091,11 +2097,11 @@ Defines the database-backed cache and distributed locking layer (`CachePort`, `L
 **Intent**: Initialize and evolve Arodonata SQL tables safely across concurrent workers sharing a host PostgreSQL or SQLite database.\
 **Non-goals**: Cache synchronization policies (`REQ-CACHE-004`, `REQ-CACHE-005`) or distributed work locks (`REQ-CACHE-003`).
 
-The SQL persistence layer SHALL support PostgreSQL (`asyncpg`) and SQLite (`aiosqlite`), prefix all Arodonata tables with `arodonata_` (`ARODONATA_TABLE_NAMES`), serialize migration across workers (`pg_advisory_xact_lock` / `BEGIN IMMEDIATE`) with double-checked `schema_hash` and table verification, and drop legacy unprefixed v1 tables ONLY when a positive v1 column fingerprint (`mdm_dmn` or `mgmt_dmn_key`) exists.
+The SQL persistence layer SHALL support PostgreSQL (`asyncpg`) and SQLite (`aiosqlite`), prefix all Arodonata tables with `arodonata_` (`ARODONATA_TABLE_NAMES`), serialize migration across workers (session-level `pg_advisory_lock` with fail-closed `pg_advisory_unlock` and connection invalidation on PostgreSQL, or `BEGIN IMMEDIATE` on SQLite) with double-checked `schema_hash` and table verification, and drop legacy v1 tables ONLY on positive column fingerprints (`mdm_dmn` or `mgmt_dmn_key`).
 
 #### Scenario: SCN-CACHE-001-1 — Unchanged schema hash skips table inspection
 
-- **GIVEN** the cross-worker initialization lock (`pg_advisory_xact_lock` or `BEGIN IMMEDIATE`) is acquired
+- **GIVEN** the cross-worker initialization lock (`pg_advisory_lock` or `BEGIN IMMEDIATE`) is acquired
 - **WHEN** `arodonata_schema_version` already contains the current `schema_hash` and all tables in `ARODONATA_TABLE_NAMES` exist
 - **THEN** schema initialization SHALL skip per-table column/index migration inspection and mark the cache initialized immediately
 - **AND** if any table in `ARODONATA_TABLE_NAMES` was dropped out-of-band, it SHALL re-run table creation even when `schema_hash` matched
@@ -2119,6 +2125,13 @@ The SQL persistence layer SHALL support PostgreSQL (`asyncpg`) and SQLite (`aios
 
 - **WHEN** `DatabaseManager` initializes a file-backed local SQLite cache database (`sqlite+aiosqlite:///...`, non-memory)
 - **THEN** its parent directory SHALL be created with mode `0700` and the database file SHALL enforce owner-only read/write permissions (`0600`) to protect cached `arodonata_sid_cache` rows at rest
+
+#### Scenario: SCN-CACHE-001-5 — PostgreSQL migration advisory lock releases cleanly and invalidates pooled connection fail-closed
+
+- **GIVEN** `DatabaseManager.initialize()` executing on PostgreSQL across Phase 1 DDL, Phase 2 per-batch legacy migration, and Phase 3 `arodonata_schema_version` finalization
+- **WHEN** initialization completes normally, raises a mid-migration exception or `asyncio.CancelledError`, or encounters `pg_advisory_unlock` returning `False` or raising
+- **THEN** it SHALL acquire session-level `pg_advisory_lock` before Phase 1 and release `pg_advisory_unlock` + `commit()` in `finally:` under `shielded_best_effort`, rolling back any active transaction before unlock
+- **AND** it SHALL call `conn.invalidate()` fail-closed whenever rollback/unlock raises, times out, or returns `False` while acquired so no pooled connection returns holding the lock
 
 ### Requirement: Human-Readable Composite Identifiers Across Cached Entities
 
@@ -2996,10 +3009,10 @@ When operating on a caller-supplied external SQLite WAL `AsyncEngine` with forei
 ### Requirement: Shared-Cache Authority, Mutual Exclusion, Orphan GC, and In-Place Legacy Migration
 
 **ID**: REQ-CACHE-038\
-**Intent**: Keep canonical shared payloads authoritative, prevent CMA syncs from polluting `"Global"` state or leaking orphaned rows, and upgrade existing legacy databases without data loss.\
+**Intent**: Keep canonical shared payloads authoritative, prevent CMA syncs from polluting `"Global"` state or leaking orphaned rows, and upgrade existing legacy databases without data loss or timeout loops.\
 **Non-goals**: Resetting `arodonata_domain_sync_state` or forcing cold re-syncs during schema upgrades (`REQ-CACHE-001`).
 
-Authoritative `"Global"` syncs SHALL take precedence over CMA-inferred shared rows, and CMA syncs with `include_global=False` SHALL NOT pollute `"Global"` presence or offline `"Global"` queries. All write paths MUST maintain atomic local-vs-reference mutual exclusion and delete orphaned shared rows, and schema initialization SHALL migrate legacy duplicated rows in `5000`-row batches without dropping tables or resetting `arodonata_domain_sync_state`.
+Authoritative `"Global"` syncs SHALL take precedence over CMA-inferred shared rows, and CMA syncs with `include_global=False` SHALL NOT pollute `"Global"` presence or offline `"Global"` queries. All write paths MUST maintain atomic local-vs-reference mutual exclusion and orphan GC, and schema initialization SHALL migrate legacy shared rows via SQL-pushed filtering in resumable committed `5000`-row batches while stamping `legacy_shared_migrated_at` for O(1) future skips.
 
 #### Scenario: SCN-CACHE-038-1 — CMA sync with include_global=False auto-seeds cma_inferred shared rows without polluting Global presence or overwriting global_authoritative rows
 
@@ -3018,10 +3031,24 @@ Authoritative `"Global"` syncs SHALL take precedence over CMA-inferred shared ro
 
 #### Scenario: SCN-CACHE-038-3 — Upgrading a pre-populated legacy SQLite database migrates duplicated rows in 5000-row batches without dropping tables or resetting sync state
 
-- **GIVEN** a pre-existing legacy SQLite cache database containing duplicated `"Global"`, `"Check Point Data"`/`"IPS Data"` (`data domain`), and CMA inherited rows in `arodonata_objects` / `arodonata_services` alongside populated `arodonata_domain_sync_state`
-- **WHEN** `DatabaseManager.initialize()` runs on the legacy database
-- **THEN** all legacy shared rows matching the shared routing predicate SHALL be migrated in two-pass keyset-paginated `5000`-row batches (`id > :last_id`) into the shared and reference tables (preserving `"Global"` rows as `global_authoritative` ahead of deterministic `(updated_at, id)` `cma_inferred` CMA rows) and removed from the base tables
+- **GIVEN** a pre-existing legacy database containing duplicated `"Global"`, `"Check Point Data"`/`"IPS Data"` (`data domain`), and CMA inherited rows alongside local CMA rows (including malformed JSON strings, JSON arrays, `null`, or non-object `domain` payloads) and populated `arodonata_domain_sync_state`
+- **WHEN** `DatabaseManager.initialize()` runs on SQLite or compiles the candidate predicate for PostgreSQL
+- **THEN** local CMA rows SHALL be filtered out in SQL (`(raw_data -> 'domain') ->> 'domain-type'` without `CAST(... AS JSONB)` on PostgreSQL; `json_valid()`-guarded `json_extract()` on SQLite) without raising on malformed JSON, and shared rows SHALL migrate in two-pass keyset-paginated `5000`-row committed batches preserving `global_authoritative` precedence and `(updated_at, id)` tie-breaking
 - **AND** existing `arodonata_domain_sync_state` entries SHALL remain intact and subsequent cache queries SHALL return identical hydrated objects and services without re-syncing
+
+#### Scenario: SCN-CACHE-038-4 — Interrupted multi-batch legacy migration preserves committed batches and resumes cleanly
+
+- **GIVEN** a pre-existing legacy database whose shared rows span multiple migration batches
+- **WHEN** `DatabaseManager.initialize()` fails after committing batch 1 and is subsequently retried
+- **THEN** batch 1 rows SHALL already be committed in shared/reference tables and removed from the local table while `arodonata_schema_version` does not yet record the new `schema_hash`
+- **AND** the retry `initialize()` SHALL complete all remaining batches with exact `ADR-013` parity, untouched `arodonata_domain_sync_state`, and final `schema_hash` + `legacy_shared_migrated_at` stamping
+
+#### Scenario: SCN-CACHE-038-5 — Pre-v2.10.2 schema version upgrades add legacy_shared_migrated_at and skip future legacy scans in O(1)
+
+- **GIVEN** a pre-`v2.10.2` database whose `arodonata_schema_version` table has only `(schema_hash, applied_at)` or a migrated database where any `arodonata_schema_version` row has `legacy_shared_migrated_at IS NOT NULL` (even alongside marker-less rows)
+- **WHEN** `DatabaseManager.initialize()` runs during upgrade or on a subsequent `schema_hash` change
+- **THEN** pre-`v2.10.2` upgrades SHALL add nullable `legacy_shared_migrated_at` via savepoint-guarded `ALTER TABLE` before querying `SchemaVersionRecord`, preserve existing `schema_hash` rows, and stamp `legacy_shared_migrated_at` upon completion
+- **AND** subsequent `schema_hash` changes SHALL evaluate `EXISTS(SELECT 1 FROM arodonata_schema_version WHERE legacy_shared_migrated_at IS NOT NULL)` and skip legacy shared-cache scanning in O(1) with zero queries against `arodonata_objects` or `arodonata_services`
 
 ### Requirement: Zero-Listener External SQLite Lazy Connection Initialization
 
@@ -11332,6 +11359,46 @@ Adopt Option 3 – standalone ergonomics inside `arodonata_v2` behind a strict e
 
 ---
 
+### `ADR-018-resumable-sql-pushed-legacy-shared-cache-migration.md`
+
+# ADR-018: Resumable SQL-Pushed Legacy Shared-Cache Migration
+
+**Status:** Accepted · **Date:** 2026-12-17 · **Related:** REQ-CACHE-001, REQ-CACHE-038, ADR-013, ADR-016
+
+## Context
+
+In production multi-domain Check Point MDSM deployments backed by PostgreSQL, upgrading an existing pre-`ADR-013` database with `DatabaseManager.initialize()` previously executed `_migrate_legacy_shared_caches_sync()` inside a single long-running transaction guarded by `pg_advisory_xact_lock`, fetching every `5,000`-row batch of `arodonata_objects` and `arodonata_services` (including multi-kilobyte local CMA `raw_data` JSON blobs) into Python memory before filtering via `is_shared_row_dict()`. On large databases (`~1.6M+` rows), this caused statement/startup timeouts that rolled back the entire migration transaction and trapped workers in a repeated rollback loop, and future `schema_hash` changes unnecessarily re-scanned local tables.
+
+## Decision
+
+Adopt a 3-phase resumable, SQL-pushed legacy migration architecture in `DatabaseManager.initialize()` and `src/arodonata/adapters/storage/_legacy_migration.py`:
+
+- **SQL-Pushed Shared Candidate Predicate (`build_legacy_shared_candidate_where`)**: Push the `ADR-013` shared routing predicate into SQL so local CMA `raw_data` blobs are never transferred to Python during migration. Pass 1 selects `domain_name = 'Global'`; Pass 2 selects `domain_name != 'Global'` matching either a non-blank `original_domain != domain_name` or a dialect-safe JSON `domain.domain-type` in `('global domain', 'data domain')` – using native PostgreSQL `(raw_data -> 'domain') ->> 'domain-type'` (compatible with both `JSON` and `JSONB` without `CAST(... AS JSONB)`) and `json_valid(raw_data) = 1`-guarded `json_extract(raw_data, '$.domain."domain-type"')` on SQLite (preventing `OperationalError: malformed JSON` on corrupted legacy text). Retain Python-side `is_shared_row_dict()` as defense-in-depth on fetched candidates.
+- **3-Phase Resumable Commit Flow**:
+  - **Phase 1 (Fast-path + DDL):** Ensure `arodonata_schema_version` exists (adding nullable `legacy_shared_migrated_at` via savepoint-guarded `ALTER TABLE` on pre-`v2.10.2` databases before any `SELECT`), check `schema_hash` + table existence fast-path, apply DDL evolution (`_apply_ddl_evolution_sync`), check `legacy_shared_migrated_at` and non-empty legacy tables, and commit Phase 1 without writing `schema_hash`.
+  - **Phase 2 (Per-Batch Committed Migration):** Only when `legacy_shared_migrated_at` is absent across `arodonata_schema_version`, migrate Pass 1 (`global_authoritative`) then Pass 2 (`cma_inferred`) in `<= _LEGACY_MIGRATION_BATCH_SIZE` (`5,000`) keyset-paginated (`id > :last_id`) committed transactions, preserving exact `ADR-013` `(updated_at, id)` tie-breaking and `arodonata_domain_sync_state`.
+  - **Phase 3 (Finalize `arodonata_schema_version`):** Only after Phase 2 completes, stamp `schema_hash`, `applied_at`, and `legacy_shared_migrated_at` in `arodonata_schema_version` and commit.
+- **Fail-Closed PostgreSQL Session-Level `pg_advisory_lock`**: Acquire `pg_advisory_lock(PG_ADVISORY_MIGRATION_LOCK_KEY)` before Phase 1 so cross-worker serialization spans all 3 phases. In `finally:`, run `shielded_best_effort` cleanup that rolls back any failed transaction first (preventing PostgreSQL `25P02 InFailedSQLTransactionError`), executes `pg_advisory_unlock(...)` + `commit()`, and calls `conn.invalidate()` fail-closed whenever rollback/unlock raises, times out, or returns `False` while acquired – guaranteeing no pooled connection ever returns holding the advisory lock.
+- **O(1) Future `schema_hash` Skip**: Add nullable `legacy_shared_migrated_at: datetime | None` to `SchemaVersionRecord` (`arodonata_schema_version`) without adding a 23rd table (`len(ARODONATA_TABLE_NAMES) == 22`) or sentinel rows, so subsequent `schema_hash` bumps skip legacy table scanning in O(1).
+
+## Rejected Alternatives
+
+- **Keeping single-transaction migration under `pg_advisory_xact_lock`**: Any timeout, OOM, or pod restart discards all prior progress and traps startup in an infinite rollback loop.
+- **Python-side full table scan of `arodonata_objects` / `arodonata_services`**: Pulls gigabytes of local CMA `raw_data` blobs over the network only to discard them in Python.
+- **Adding a 23rd migration-state table or sentinel row in `arodonata_schema_version`**: Breaks `len(ARODONATA_TABLE_NAMES) == 22` and existing single-row `SchemaVersionRecord` invariants.
+- **Using `CAST(raw_data AS JSONB)` on PostgreSQL**: Forces full JSONB parsing/allocation per row on `JSON` columns, whereas `(raw_data -> 'domain') ->> 'domain-type'` works natively on both `JSON` and `JSONB` and returns `NULL` safely on non-object values.
+- **Per-batch `pg_advisory_xact_lock` on PostgreSQL**: Releasing the migration lock between DDL and batches would allow a second upgrading PostgreSQL worker to observe half-migrated tables or race Pass 1/Pass 2; session-level `pg_advisory_lock` serializes all three phases cleanly on direct/session-mode PostgreSQL connections.
+
+## Consequences
+
+- Large PostgreSQL upgrades avoid transferring local CMA `raw_data` payloads and make durable forward progress per `5,000`-row batch, resuming cleanly after interruption without losing completed batches or resetting `arodonata_domain_sync_state`.
+- Subsequent `schema_hash` upgrades skip legacy shared-cache scanning in O(1) with zero queries against `arodonata_objects` or `arodonata_services`.
+- **Operational & Evolution Constraints**: Session-level `pg_advisory_lock` requires PostgreSQL `DatabaseManager.initialize()` to run over a direct or session-mode connection (not PgBouncer/pgpool transaction-mode pooling). Because `_cp_object_to_row()` / `_cp_service_to_row()` always persist JSON objects (`dict[str, Any]`) with canonical ASCII `domain-type` values, the SQL predicate matches all Arodonata-persisted shared rows; if a future release ever widens the `ADR-013` shared routing predicate, it must clear or version `legacy_shared_migrated_at` to trigger a re-scan.
+- Enforced by `SCN-CACHE-001-5`, `SCN-CACHE-038-3`, `SCN-CACHE-038-4`, and `SCN-CACHE-038-5` regression and barrier tests covering resumable SQLite crash recovery, SQL pushdown + malformed JSON safety, PostgreSQL SQL compilation, O(1) skip, pre-`v2.10.2` schema version upgrade, and PostgreSQL `pg_advisory_lock` / `CancelledError` / `conn.invalidate()` cleanup.
+
+
+---
+
 ## Part 6: Class Contracts (`openspec/contracts/`)
 
 
@@ -11734,7 +11801,7 @@ assumptions: [EA-016, EA-024, EA-P1, EA-028, EA-029, EA-030, EA-031, EA-035, EA-
 component: InventoryCacheMixin
 symbol: arodonata.adapters.storage.cache.inventory.InventoryCacheMixin
 intent: Dialect-isolated SQLite and PostgreSQL cache query compilation and execution for cached network objects and services.
-adr: [ADR-004, ADR-012, ADR-013, ADR-016]
+adr: [ADR-004, ADR-012, ADR-013, ADR-016, ADR-018]
 boundaries:
   forbidden_imports:
     - aiohttp

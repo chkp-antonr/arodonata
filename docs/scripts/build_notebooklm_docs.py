@@ -747,6 +747,8 @@ def build_sdk_quickref() -> str:
         "",
         _code_block("\n".join([*client_init, *client_lifecycle]), "python"),
         "",
+        "- **Async generators (`yield` / SSE):** Never hold `with client.auth_context(...)` or `with client.user_context(...)` across a `yield` in an async generator – Python `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request credential/context bleed) when resumed or closed in another context. Scope `auth_context(...)` / `user_context(...)` tightly around individual non-yielding `await` calls instead.",
+        "",
         "### Inventory, Cache, Search & CRUD",
         "",
         _code_block("\n".join(client_inventory), "python"),

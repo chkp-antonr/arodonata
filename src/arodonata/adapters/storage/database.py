@@ -7,17 +7,14 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager
-from datetime import datetime
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from urllib.parse import unquote
 
 from arlogi import get_logger
-from sqlalchemy import Connection, DateTime, MetaData, Table, and_, delete, event, inspect, select, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy import Connection, DateTime, MetaData, Table, event, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DatabaseError, IntegrityError
 from sqlalchemy.ext.asyncio import (
@@ -30,6 +27,11 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel
 
 from arodonata.adapters.storage import tables as _tables  # noqa: F401
+from arodonata.adapters.storage._legacy_migration import (
+    build_dialect_upsert_stmt,
+    chunked_sequence,
+    migrate_legacy_shared_table_batch_sync,
+)
 from arodonata.adapters.storage.tables import (
     ARODONATA_TABLE_NAMES,
     CPObjectRecord,
@@ -40,8 +42,8 @@ from arodonata.adapters.storage.tables import (
     SharedObjectRecord,
     SharedServiceRecord,
     TopologyNetworkExclusionRecord,
-    _ensure_utc,
 )
+from arodonata.core.context import shielded_best_effort
 from arodonata.core.errors import CacheError
 from arodonata.core.models.common import utc_now
 from arodonata.core.models.topology import build_default_topology_network_exclusions
@@ -53,75 +55,47 @@ logger = get_logger(__name__)
 DEFAULT_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
 PG_ADVISORY_MIGRATION_LOCK_KEY = 7281940251839201
 _LEGACY_MIGRATION_BATCH_SIZE = 5000
-_SQL_BIND_CHUNK_SIZE = 500
 
 LEGACY_V1_TABLE_FINGERPRINTS: dict[str, frozenset[str]] = {
     "domains": frozenset({"mdm_dmn"}),
     "sid_cache": frozenset({"mgmt_dmn_key"}),
 }
 
-
-def chunked_sequence[T](items: Sequence[T], size: int = _SQL_BIND_CHUNK_SIZE) -> Iterator[Sequence[T]]:
-    """Yield contiguous slices of `items` bounded by `size` to stay below SQLite's bind-parameter ceiling."""
-    step = max(1, int(size))
-    for start in range(0, len(items), step):
-        yield items[start : start + step]
-
-
-def build_dialect_upsert_stmt(
-    table: Table,
-    batch: Sequence[dict[str, Any]],
-    *,
-    dialect_name: str,
-    where_factory: Callable[[Any], Any] | None = None,
-) -> Any:
-    """Build a SQLite or PostgreSQL `INSERT ... ON CONFLICT (pk) DO UPDATE` statement with optional `WHERE`."""
-    insert_fn = pg_insert if dialect_name == "postgresql" else sqlite_insert
-    pk_cols = [c.name for c in table.primary_key.columns]
-    non_pk_cols = [c.name for c in table.columns if c.name not in pk_cols]
-    stmt: Any = insert_fn(table).values(list(batch))
-    update_map = {col_name: getattr(stmt.excluded, col_name) for col_name in non_pk_cols}
-    where_clause = where_factory(stmt.excluded) if where_factory is not None else None
-    return stmt.on_conflict_do_update(
-        index_elements=pk_cols,
-        set_=update_map,
-        where=where_clause,
-    )
+__all__ = [
+    "DEFAULT_MEMORY_SQLITE_URL",
+    "LEGACY_V1_TABLE_FINGERPRINTS",
+    "PG_ADVISORY_MIGRATION_LOCK_KEY",
+    "DatabaseManager",
+    "build_dialect_upsert_stmt",
+    "chunked_sequence",
+    "compute_schema_hash",
+]
 
 
-def _legacy_row_to_shared_and_ref(
-    row: Mapping[str, Any],
-    *,
-    shared_col_names: frozenset[str],
-    source_authority: str,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Project a legacy `arodonata_objects` or `arodonata_services` row into canonical shared + ref dicts."""
-    mgmt_name = str(row["mgmt_name"])
-    domain_name = str(row["domain_name"])
-    uid = str(row["uid"])
-    updated_at = _ensure_utc(row.get("updated_at")) or utc_now()
-
-    shared_row: dict[str, Any] = {}
-    for col_name in shared_col_names:
-        if col_name == "id":
-            shared_row["id"] = f"{mgmt_name}:{uid}"
-        elif col_name == "source_authority":
-            shared_row["source_authority"] = source_authority
-        elif col_name == "updated_at":
-            shared_row["updated_at"] = updated_at
+@asynccontextmanager
+async def _phase_transaction(conn: Any, dialect_name: str) -> AsyncIterator[None]:
+    """Wrap one initialization phase or migration batch in an explicit dialect-appropriate transaction."""
+    if dialect_name == "sqlite":
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            with suppress(Exception):
+                await conn.exec_driver_sql("ROLLBACK")
+            raise
         else:
-            shared_row[col_name] = row.get(col_name)
-
-    ref_row = {
-        "id": str(row["id"]),
-        "mgmt_name": mgmt_name,
-        "domain_name": domain_name,
-        "uid": uid,
-        "type": str(row["type"]),
-        "original_domain": row.get("original_domain"),
-        "updated_at": updated_at,
-    }
-    return shared_row, ref_row
+            await conn.exec_driver_sql("COMMIT")
+    else:
+        await conn.begin()
+        try:
+            yield
+        except BaseException:
+            if conn.in_transaction():
+                with suppress(Exception):
+                    await conn.rollback()
+            raise
+        else:
+            await conn.commit()
 
 
 def _resolve_sqlite_file_path(raw_db_path: str | None) -> Path | None:
@@ -510,9 +484,10 @@ class DatabaseManager:
     async def initialize(self) -> str:
         """Initialize schema and apply missing tables/columns/indexes when `schema_hash` changes.
 
-        Serializes schema inspection and DDL across workers (`pg_advisory_xact_lock` on PostgreSQL,
-        `BEGIN IMMEDIATE` + in-process lock on SQLite) and verifies both `arodonata_schema_version`
-        and the existence of all managed tables before skipping migration.
+        Executes a 3-phase resumable flow (Phase 1 DDL -> Phase 2 per-batch SQL-pushed legacy shared
+        migration -> Phase 3 `arodonata_schema_version` finalization) serialized across workers via
+        session-level `pg_advisory_lock` (with fail-closed `pg_advisory_unlock` and `conn.invalidate()`)
+        on PostgreSQL and per-batch `BEGIN IMMEDIATE` + in-process lock on SQLite.
         """
         schema_hash = compute_schema_hash(self._metadata)
         dialect_name = self._engine.dialect.name
@@ -524,67 +499,146 @@ class DatabaseManager:
             async with self._engine.connect() as conn:
                 if dialect_name == "sqlite" and not self._owns_engine:
                     await conn.run_sync(self._ensure_sqlite_connection_ready_sync)
-                if dialect_name == "sqlite":
-                    await conn.exec_driver_sql("BEGIN IMMEDIATE")
-                    in_explicit_tx = True
-                else:
-                    in_explicit_tx = False
 
+                pg_lock_attempted = False
+                pg_lock_acquired = False
                 try:
-                    if not in_explicit_tx:
-                        await conn.begin()
                     if dialect_name == "postgresql":
-                        await conn.execute(text(f"SELECT pg_advisory_xact_lock({PG_ADVISORY_MIGRATION_LOCK_KEY})"))
-
-                    # 1. Ensure arodonata_schema_version table exists and matches v2 schema
-                    await conn.run_sync(self._ensure_schema_version_table_sync)
-
-                    # 2. Check if current schema_hash is already recorded AND all managed tables exist (I2)
-                    existing = await conn.execute(
-                        select(SchemaVersionRecord).where(
-                            SchemaVersionRecord.schema_hash == schema_hash  # type: ignore[arg-type]
-                        )
-                    )
-                    hash_recorded = existing.scalar_one_or_none() is not None
-                    if hash_recorded:
-                        all_tables_exist = await conn.run_sync(self._all_managed_tables_exist_sync)
-                        if all_tables_exist:
-                            if in_explicit_tx:
-                                await conn.exec_driver_sql("COMMIT")
-                            else:
-                                await conn.commit()
-                            self._initialized = True
-                            self._last_schema_hash = schema_hash
-                            span_attrs(schema_migrated=False)
-                            return schema_hash
-
-                    # 3. Apply new tables, drop positively fingerprinted v1 tables, and add missing columns/indexes
-                    await conn.run_sync(self._apply_schema_evolution_sync)
-                    self._migration_inspection_count += 1
-
-                    # 4. Record the new schema_hash inside a savepoint to tolerate concurrent worker inserts
-                    if not hash_recorded:
-                        try:
-                            async with conn.begin_nested():
-                                await conn.execute(
-                                    SchemaVersionRecord.__table__.insert().values(  # type: ignore[attr-defined]
-                                        schema_hash=schema_hash,
-                                        applied_at=utc_now(),
-                                    )
-                                )
-                        except IntegrityError:
-                            pass
-
-                    if in_explicit_tx:
-                        await conn.exec_driver_sql("COMMIT")
-                    else:
+                        pg_lock_attempted = True
+                        await conn.execute(text(f"SELECT pg_advisory_lock({PG_ADVISORY_MIGRATION_LOCK_KEY})"))
                         await conn.commit()
-                except BaseException:
-                    if in_explicit_tx:
-                        await conn.exec_driver_sql("ROLLBACK")
-                    else:
-                        await conn.rollback()
-                    raise
+                        pg_lock_acquired = True
+
+                    # Phase 1: Fast-path check + DDL evolution (committed before Phase 2; schema_hash not written yet)
+                    async with _phase_transaction(conn, dialect_name):
+                        await conn.run_sync(self._ensure_schema_version_table_sync)
+
+                        existing = await conn.execute(
+                            select(SchemaVersionRecord).where(
+                                SchemaVersionRecord.schema_hash == schema_hash  # type: ignore[arg-type]
+                            )
+                        )
+                        hash_recorded = existing.scalar_one_or_none() is not None
+                        if hash_recorded:
+                            all_tables_exist = await conn.run_sync(self._all_managed_tables_exist_sync)
+                            if all_tables_exist:
+                                self._initialized = True
+                                self._last_schema_hash = schema_hash
+                                span_attrs(schema_migrated=False)
+                                return schema_hash
+
+                        await conn.run_sync(self._apply_ddl_evolution_sync)
+                        self._migration_inspection_count += 1
+
+                        sv_table: Table = SchemaVersionRecord.__table__  # type: ignore[attr-defined]
+                        marker_res = await conn.execute(
+                            select(sv_table.c.schema_hash)
+                            .where(sv_table.c.legacy_shared_migrated_at.is_not(None))
+                            .limit(1)
+                        )
+                        legacy_already_migrated = marker_res.first() is not None
+                        pending_legacy_tables = (
+                            []
+                            if legacy_already_migrated
+                            else await conn.run_sync(self._non_empty_legacy_shared_table_specs_sync)
+                        )
+
+                    # Phase 2: Resumable per-batch SQL-pushed legacy shared migration
+                    if not legacy_already_migrated and pending_legacy_tables:
+                        for local_table, shared_table, ref_table in pending_legacy_tables:
+                            global_migrated = await self._run_legacy_migration_pass(
+                                conn,
+                                dialect_name=dialect_name,
+                                local_table=local_table,
+                                shared_table=shared_table,
+                                ref_table=ref_table,
+                                global_pass=True,
+                            )
+                            cma_migrated = await self._run_legacy_migration_pass(
+                                conn,
+                                dialect_name=dialect_name,
+                                local_table=local_table,
+                                shared_table=shared_table,
+                                ref_table=ref_table,
+                                global_pass=False,
+                            )
+                            if global_migrated or cma_migrated:
+                                logger.info(
+                                    f"legacy_shared_cache_migrated table={local_table.name} "
+                                    f"global_rows={global_migrated} cma_shared_rows={cma_migrated}"
+                                )
+
+                    # Phase 3: Finalize arodonata_schema_version (savepoint-guarded insert + fallback marker update)
+                    async with _phase_transaction(conn, dialect_name):
+                        now = utc_now()
+                        inserted = False
+                        if not hash_recorded:
+                            try:
+                                async with conn.begin_nested():
+                                    await conn.execute(
+                                        sv_table.insert().values(
+                                            schema_hash=schema_hash,
+                                            applied_at=now,
+                                            legacy_shared_migrated_at=now,
+                                        )
+                                    )
+                                inserted = True
+                            except IntegrityError:
+                                pass
+                        if not inserted and not legacy_already_migrated:
+                            await conn.execute(
+                                sv_table.update()
+                                .where(
+                                    sv_table.c.schema_hash == schema_hash,
+                                    sv_table.c.legacy_shared_migrated_at.is_(None),
+                                )
+                                .values(legacy_shared_migrated_at=now)
+                            )
+                finally:
+                    if dialect_name == "postgresql" and pg_lock_attempted:
+                        lock_released_cleanly = False
+                        conn_invalidated = False
+
+                        async def _release_pg_advisory_lock() -> None:
+                            nonlocal lock_released_cleanly, conn_invalidated
+                            try:
+                                if conn.in_transaction():
+                                    await conn.rollback()
+                                unlock_res = await conn.execute(
+                                    text(f"SELECT pg_advisory_unlock({PG_ADVISORY_MIGRATION_LOCK_KEY})")
+                                )
+                                unlocked = bool(unlock_res.scalar())
+                                await conn.commit()
+                                if pg_lock_acquired and not unlocked:
+                                    logger.warning(
+                                        "PostgreSQL advisory migration lock unlock returned False; "
+                                        "invalidating pooled connection.",
+                                        lock_key=PG_ADVISORY_MIGRATION_LOCK_KEY,
+                                    )
+                                    await conn.invalidate()
+                                    conn_invalidated = True
+                                    return
+                                lock_released_cleanly = True
+                            except Exception as unlock_exc:
+                                logger.warning(
+                                    f"PostgreSQL advisory migration lock cleanup failed "
+                                    f"({type(unlock_exc).__name__}); invalidating pooled connection.",
+                                    lock_key=PG_ADVISORY_MIGRATION_LOCK_KEY,
+                                )
+                                await conn.invalidate()
+                                conn_invalidated = True
+
+                        try:
+                            await shielded_best_effort(
+                                _release_pg_advisory_lock(),
+                                label="database.pg_advisory_unlock",
+                            )
+                        finally:
+                            if not lock_released_cleanly and not conn_invalidated:
+                                await shielded_best_effort(
+                                    conn.invalidate(),
+                                    label="database.pg_conn_invalidate",
+                                )
 
         self._initialized = True
         self._last_schema_hash = schema_hash
@@ -604,7 +658,7 @@ class DatabaseManager:
 
     @staticmethod
     def _ensure_schema_version_table_sync(sync_conn: Connection) -> None:
-        """Create `arodonata_schema_version` or recreate it if upgrading from an incompatible v1 schema."""
+        """Create `arodonata_schema_version`, evolve missing nullable columns, or recreate if v1-incompatible."""
         sv_table: Table = SchemaVersionRecord.__table__  # type: ignore[attr-defined]
         inspector = inspect(sync_conn)
         if sv_table.name in set(inspector.get_table_names()):
@@ -612,6 +666,24 @@ class DatabaseManager:
                 with sync_conn.begin_nested():
                     sv_table.drop(sync_conn, checkfirst=True)
                     sv_table.create(sync_conn, checkfirst=True)
+                return
+
+            dialect = sync_conn.dialect
+            preparer = dialect.identifier_preparer
+            existing_col_names = {col["name"] for col in inspector.get_columns(sv_table.name)}
+            for col in sv_table.columns:
+                if col.name not in existing_col_names and col.nullable:
+                    col_type_sql = col.type.compile(dialect=dialect)
+                    quoted_table = preparer.quote(sv_table.name)
+                    quoted_col = preparer.quote(col.name)
+                    try:
+                        with sync_conn.begin_nested():
+                            sync_conn.execute(
+                                text(f"ALTER TABLE {quoted_table} ADD COLUMN {quoted_col} {col_type_sql} NULL")
+                            )
+                    except DatabaseError as exc:
+                        if not _is_benign_concurrent_ddl_error(exc):
+                            raise
             return
 
         try:
@@ -621,7 +693,7 @@ class DatabaseManager:
             if not _is_benign_concurrent_ddl_error(exc):
                 raise
 
-    def _apply_schema_evolution_sync(self, sync_conn: Connection) -> None:
+    def _apply_ddl_evolution_sync(self, sync_conn: Connection) -> None:
         """Create missing tables, drop positively fingerprinted legacy v1 tables, and add columns/indexes safely."""
         managed = _managed_tables(self._metadata)
         inspector = inspect(sync_conn)
@@ -690,139 +762,60 @@ class DatabaseManager:
                         if not _is_benign_concurrent_ddl_error(exc):
                             raise
 
-        self._migrate_legacy_shared_caches_sync(sync_conn)
-
-    def _migrate_legacy_shared_caches_sync(self, sync_conn: Connection) -> None:
-        """Migrate legacy duplicated `Global`/`data domain` rows into additive shared/ref tables in-place."""
+    def _non_empty_legacy_shared_table_specs_sync(self, sync_conn: Connection) -> list[tuple[Table, Table, Table]]:
+        """Return `(local, shared, ref)` table triples present in metadata whose local table has at least one row."""
         table_map = self._metadata.tables
-        if {
-            CPObjectRecord.__tablename__,
-            SharedObjectRecord.__tablename__,
-            ObjectRefRecord.__tablename__,
-        } <= table_map.keys():
-            self._migrate_legacy_shared_table_sync(
-                sync_conn,
-                local_table=table_map[CPObjectRecord.__tablename__],
-                shared_table=table_map[SharedObjectRecord.__tablename__],
-                ref_table=table_map[ObjectRefRecord.__tablename__],
-            )
-        if {
-            CPServiceRecord.__tablename__,
-            SharedServiceRecord.__tablename__,
-            ServiceRefRecord.__tablename__,
-        } <= table_map.keys():
-            self._migrate_legacy_shared_table_sync(
-                sync_conn,
-                local_table=table_map[CPServiceRecord.__tablename__],
-                shared_table=table_map[SharedServiceRecord.__tablename__],
-                ref_table=table_map[ServiceRefRecord.__tablename__],
-            )
+        specs: list[tuple[Table, Table, Table]] = []
+        for local_name, shared_name, ref_name in (
+            (CPObjectRecord.__tablename__, SharedObjectRecord.__tablename__, ObjectRefRecord.__tablename__),
+            (CPServiceRecord.__tablename__, SharedServiceRecord.__tablename__, ServiceRefRecord.__tablename__),
+        ):
+            if {local_name, shared_name, ref_name} <= table_map.keys():
+                local_table = table_map[local_name]
+                if sync_conn.execute(select(local_table.c.id).limit(1)).first() is not None:
+                    specs.append((local_table, table_map[shared_name], table_map[ref_name]))
+        return specs
 
     @staticmethod
-    def _migrate_legacy_shared_table_sync(
-        sync_conn: Connection,
+    async def _run_legacy_migration_pass(
+        conn: Any,
         *,
+        dialect_name: str,
         local_table: Table,
         shared_table: Table,
         ref_table: Table,
-    ) -> None:
-        """Execute O(N) two-pass keyset (`id > :last_id LIMIT 5000`) migration without resetting sync state."""
-        if sync_conn.execute(select(local_table.c.id).limit(1)).first() is None:
-            return
+        global_pass: bool,
+    ) -> int:
+        """Execute one keyset-paginated migration pass (`Global` or CMA), committing each batch independently."""
+        last_id: str | None = None
+        total_migrated = 0
+        batch_num = 0
+        pass_label = "global" if global_pass else "cma"
+        batch_size = _LEGACY_MIGRATION_BATCH_SIZE
 
-        from arodonata.adapters.storage.cache.mappers import is_shared_row_dict
-
-        dialect_name = sync_conn.dialect.name
-        shared_col_names = frozenset(col.name for col in shared_table.columns)
-
-        def _migrate_pass(*, global_pass: bool) -> int:
-            last_id: str | None = None
-            migrated_count = 0
-            source_authority = "global_authoritative" if global_pass else "cma_inferred"
-
-            while True:
-                stmt = select(local_table).where(
-                    local_table.c.domain_name == "Global" if global_pass else local_table.c.domain_name != "Global"
+        while True:
+            async with _phase_transaction(conn, dialect_name):
+                migrated_in_batch, next_last_id = await conn.run_sync(
+                    migrate_legacy_shared_table_batch_sync,
+                    local_table=local_table,
+                    shared_table=shared_table,
+                    ref_table=ref_table,
+                    global_pass=global_pass,
+                    last_id=last_id,
+                    batch_size=batch_size,
                 )
-                if last_id is not None:
-                    stmt = stmt.where(local_table.c.id > last_id)
-                stmt = stmt.order_by(local_table.c.id.asc()).limit(_LEGACY_MIGRATION_BATCH_SIZE)
-                batch_rows = sync_conn.execute(stmt).mappings().all()
-                if not batch_rows:
-                    break
-                last_id = str(batch_rows[-1]["id"])
-
-                candidates = (
-                    batch_rows
-                    if global_pass
-                    else [row for row in batch_rows if is_shared_row_dict(cast(Mapping[str, Any], row))]
+            total_migrated += int(migrated_in_batch)
+            if migrated_in_batch:
+                batch_num += 1
+                logger.info(
+                    f"legacy_shared_cache_batch_migrated table={local_table.name} pass={pass_label} "
+                    f"batch={batch_num} rows={migrated_in_batch} total={total_migrated}"
                 )
-                if not candidates:
-                    continue
+            if next_last_id is None:
+                break
+            last_id = next_last_id
 
-                shared_winners: dict[str, tuple[tuple[datetime, str], dict[str, Any]]] = {}
-                ref_rows: list[dict[str, Any]] = []
-                migrated_ids: list[str] = []
-
-                for row in candidates:
-                    shared_row, ref_row = _legacy_row_to_shared_and_ref(
-                        cast(Mapping[str, Any], row),
-                        shared_col_names=shared_col_names,
-                        source_authority=source_authority,
-                    )
-                    sort_key = (_ensure_utc(row.get("updated_at")) or datetime.min, str(row["id"]))
-                    shared_pk = str(shared_row["id"])
-                    prev = shared_winners.get(shared_pk)
-                    if prev is None or sort_key >= prev[0]:
-                        shared_winners[shared_pk] = (sort_key, shared_row)
-                    ref_rows.append(ref_row)
-                    migrated_ids.append(str(row["id"]))
-
-                ordered_shared = [
-                    pair[1] for pair in sorted(shared_winners.values(), key=lambda entry: str(entry[1]["id"]))
-                ]
-                ordered_refs = sorted(ref_rows, key=lambda r: str(r["id"]))
-
-                where_factory = (
-                    None
-                    if global_pass
-                    else lambda excluded: and_(
-                        shared_table.c.source_authority != "global_authoritative",
-                        shared_table.c.updated_at <= excluded.updated_at,
-                    )
-                )
-
-                for chunk in chunked_sequence(ordered_shared, _SQL_BIND_CHUNK_SIZE):
-                    sync_conn.execute(
-                        build_dialect_upsert_stmt(
-                            shared_table,
-                            chunk,
-                            dialect_name=dialect_name,
-                            where_factory=where_factory,
-                        )
-                    )
-                for chunk in chunked_sequence(ordered_refs, _SQL_BIND_CHUNK_SIZE):
-                    sync_conn.execute(
-                        build_dialect_upsert_stmt(
-                            ref_table,
-                            chunk,
-                            dialect_name=dialect_name,
-                        )
-                    )
-                for id_chunk in chunked_sequence(migrated_ids, _SQL_BIND_CHUNK_SIZE):
-                    sync_conn.execute(delete(local_table).where(local_table.c.id.in_(list(id_chunk))))
-
-                migrated_count += len(migrated_ids)
-
-            return migrated_count
-
-        global_migrated = _migrate_pass(global_pass=True)
-        cma_migrated = _migrate_pass(global_pass=False)
-        if global_migrated or cma_migrated:
-            logger.info(
-                f"legacy_shared_cache_migrated table={local_table.name} "
-                f"global_rows={global_migrated} cma_shared_rows={cma_migrated}"
-            )
+        return total_migrated
 
     @staticmethod
     def _seed_default_network_exclusions_sync(sync_conn: Connection, table: Table) -> None:

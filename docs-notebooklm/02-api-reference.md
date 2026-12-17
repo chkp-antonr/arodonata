@@ -6,7 +6,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
 - **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 82 module(s)
-- **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 35 module(s)
+- **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 36 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 9 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 26 module(s)
 - **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 15 module(s)
@@ -324,6 +324,12 @@ Return the active `AuthContext` bound in the current execution context, if any.
 ```
 Bind an `AuthContext` to the current `contextvars` scope.
 
+Warning:
+    Never hold `with auth_context(...)` across a `yield` in an async generator (such as SSE streams):
+    Python's `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request credential
+    bleed) when resumed or closed in a different context. Scope `auth_context(...)` tightly around
+    individual non-yielding `await` calls instead.
+
 ##### `def get_user_context() -> UserContext | None`
 
 Return the active `UserContext` bound in the current execution context, if any.
@@ -334,6 +340,12 @@ Return the active `UserContext` bound in the current execution context, if any.
 @contextmanager
 ```
 Bind a `UserContext` to the current `contextvars` scope.
+
+Warning:
+    Never hold `with user_context(...)` across a `yield` in an async generator (such as SSE streams):
+    Python's `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request context
+    bleed) when resumed or closed in a different context. Scope `user_context(...)` tightly around
+    individual non-yielding `await` calls instead.
 
 ##### `def get_write_session(mgmt_name: str | None = None, domain_name: str | None = None) -> WriteSession | None`
 
@@ -6862,6 +6874,30 @@ SQL storage adapters (`DatabaseManager`, `SqlCacheAdapter`, `SqlLockAdapter`, an
 
 _No public classes or functions in this module._
 
+### `arodonata/adapters/storage/_legacy_migration.py`
+
+SQL-pushed, keyset-paginated legacy shared-cache migration helpers (`ADR-013`, `ADR-018`).
+
+#### Module-Level Functions
+
+##### `def chunked_sequence(items: Sequence[T], size: int = _SQL_BIND_CHUNK_SIZE) -> Iterator[Sequence[T]]`
+
+Yield contiguous slices of `items` bounded by `size` to stay below SQLite's bind-parameter ceiling.
+
+##### `def build_dialect_upsert_stmt(table: Table, batch: Sequence[dict[str, Any]], *, dialect_name: str, where_factory: Callable[[Any], Any] | None = None) -> Any`
+
+Build a SQLite or PostgreSQL `INSERT ... ON CONFLICT (pk) DO UPDATE` statement with optional `WHERE`.
+
+##### `def build_legacy_shared_candidate_where(local_table: Table, *, dialect_name: str, global_pass: bool) -> ColumnElement[bool]`
+
+Build a dialect-safe SQL `WHERE` clause selecting legacy shared candidate rows without fetching local CMA blobs.
+
+##### `def migrate_legacy_shared_table_batch_sync(sync_conn: Connection, *, local_table: Table, shared_table: Table, ref_table: Table, global_pass: bool, last_id: str | None, batch_size: int) -> tuple[int, str | None]`
+
+Migrate a single keyset-paginated batch (`<= batch_size`) of legacy shared rows.
+
+Returns `(migrated_in_batch, next_last_id)` where `next_last_id` is `None` once the pass is exhausted.
+
 ### `arodonata/adapters/storage/cache/__init__.py`
 
 SQL cache adapter package (`SqlCacheAdapter`) implementing `CachePort` over SQLite and PostgreSQL.
@@ -7332,14 +7368,6 @@ Database lifecycle manager and SHA-256 schema hash auto-migration (`DatabaseMana
 
 #### Module-Level Functions
 
-##### `def chunked_sequence(items: Sequence[T], size: int = _SQL_BIND_CHUNK_SIZE) -> Iterator[Sequence[T]]`
-
-Yield contiguous slices of `items` bounded by `size` to stay below SQLite's bind-parameter ceiling.
-
-##### `def build_dialect_upsert_stmt(table: Table, batch: Sequence[dict[str, Any]], *, dialect_name: str, where_factory: Callable[[Any], Any] | None = None) -> Any`
-
-Build a SQLite or PostgreSQL `INSERT ... ON CONFLICT (pk) DO UPDATE` statement with optional `WHERE`.
-
 ##### `def compute_schema_hash(metadata: MetaData | None = None) -> str`
 
 Compute a deterministic SHA-256 hex digest over managed SQLModel tables, columns, and indexes.
@@ -7396,9 +7424,10 @@ Number of times full per-table column/index migration inspection ran.
 ```
 Initialize schema and apply missing tables/columns/indexes when `schema_hash` changes.
 
-Serializes schema inspection and DDL across workers (`pg_advisory_xact_lock` on PostgreSQL,
-`BEGIN IMMEDIATE` + in-process lock on SQLite) and verifies both `arodonata_schema_version`
-and the existence of all managed tables before skipping migration.
+Executes a 3-phase resumable flow (Phase 1 DDL -> Phase 2 per-batch SQL-pushed legacy shared
+migration -> Phase 3 `arodonata_schema_version` finalization) serialized across workers via
+session-level `pg_advisory_lock` (with fail-closed `pg_advisory_unlock` and `conn.invalidate()`)
+on PostgreSQL and per-batch `BEGIN IMMEDIATE` + in-process lock on SQLite.
 
 ###### `async def session(self) -> AsyncIterator[AsyncSession]`
 
@@ -7476,6 +7505,7 @@ Tracks applied SQLModel metadata SHA-256 hashes to skip redundant migration chec
 ```python
 schema_hash: str = Field(primary_key=True)
 applied_at: datetime = Field(default_factory=utc_now, sa_column=Column(DateTime(timezone=False), nullable=False))
+legacy_shared_migrated_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=False), nullable=True))
 ```
 #### class `DistributedLockRecord(SQLModel)`
 
@@ -11421,12 +11451,24 @@ Log out a specific session identifier.
 ```
 Bind runtime administrator credentials (`AuthContext`) in `contextvars`.
 
+Warning:
+    Never hold `with client.auth_context(...)` across a `yield` in an async generator (such as SSE
+    streams): Python's `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request
+    credential bleed) when resumed or closed in a different context. Scope `auth_context(...)` tightly
+    around individual non-yielding `await` calls instead.
+
 ###### `def user_context(self, user: UserContext | None = None, *, user_id: str | None = None, username: str | None = None, session_name: str | None = None, session_description: str | None = None, client_id: str | None = None, extra: dict[str, Any] | None = None) -> Iterator[UserContext]`
 
 ```python
 @contextmanager
 ```
 Bind operator attribution metadata (`UserContext`) in `contextvars`.
+
+Warning:
+    Never hold `with client.user_context(...)` across a `yield` in an async generator (such as SSE
+    streams): Python's `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request
+    context bleed) when resumed or closed in a different context. Scope `user_context(...)` tightly
+    around individual non-yielding `await` calls instead.
 
 ###### `async def write_session(self, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, publish_on_exit: bool = True, discard_on_exit: bool = True) -> AsyncIterator[WriteSession]`
 
