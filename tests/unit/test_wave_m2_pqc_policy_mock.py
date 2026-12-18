@@ -18,7 +18,7 @@ def test_dataset_v140_pqc_counts_and_non_collision_invariants() -> None:
     """Dataset v1.4.0 preserves all 9 legacy counts, adds PQC/HTTPS/VPN/CA counts, and avoids collisions."""
     root = ensure_enterprise_raw_dataset()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == DATASET_VERSION == "1.5.4"
+    assert manifest["version"] == DATASET_VERSION == "1.5.5"
     counts = manifest["counts"]
 
     assert counts["total_domains"] == 10
@@ -277,10 +277,13 @@ async def test_r8220_vpn_community_remote_access_nested_encryption_and_star_stal
         assert p1["use-multiple-key-exchanges"] is False
         assert p1["multiple-key-exchanges"]["uid"] == f"uid-mke-{dom.lower()}-pqc1024"
 
-        # where-used gates on use-multiple-key-exchanges is True, so stale MKE is not treated as actively referenced
+        # where-used gates on use-multiple-key-exchanges is True: the additive meshed PQC_Ready community
+        # references uid-mke-<dom>-pqc1024 actively, while the star hub keeps it stale (not referenced).
         wu = await api.api_call("mds", "where-used", {"uid": f"uid-mke-{dom.lower()}-pqc1024"}, domain=dom, sid=sid)
         assert wu.success
-        assert wu.data["used-directly"]["objects"] == []
+        used_uids = {o["uid"] for o in wu.data["used-directly"]["objects"]}
+        assert f"uid-vpn-star-{dom.lower()}-hub" not in used_uids
+        assert f"uid-vpn-meshed-{dom.lower()}-pqc-ready" in used_uids
 
     # 3. Odd domains (Branch, DC_Pod) have use-multiple-key-exchanges=True + populated MKE
     for dom in ("Branch", "DC_Pod"):
@@ -327,3 +330,214 @@ async def test_r8220_vpn_community_remote_access_nested_encryption_and_star_stal
                 assert st_body["ike-phase-1"]["multiple-key-exchanges"]["uid"] == "uid-mke-perimeter-pqc1024"
     finally:
         await server.stop()
+
+
+@pytest.mark.spec("SCN-ITEST-059-6")
+@pytest.mark.asyncio
+async def test_pqc_vpn_classification_spectrum_additive_communities() -> None:
+    """Dataset v1.5.5 adds 7 additive VPN communities covering the full PQC classification spectrum."""
+    root = ensure_enterprise_raw_dataset()
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == DATASET_VERSION == "1.5.5"
+    counts = manifest["counts"]
+
+    # 1. Manifest totals: 9 meshed (4 original + 4 PQC_Ready + 1 unused legacy), 6 star, 4 remote access.
+    assert counts["total_vpn_communities_meshed"] == 9
+    assert counts["total_vpn_communities_star"] == 6
+    assert counts["total_vpn_communities_remote_access"] == 4
+
+    # Fixture ground truth for the 7 additive communities.
+    meshed_ready_specs = (
+        (
+            "Branch",
+            "uid-vpn-meshed-branch-pqc-ready",
+            "VPN_Meshed_Branch_PQC_Ready",
+            ["uid-branch-gw-004", "uid-branch-gw-006"],
+            "uid-mke-branch-pqc1024",
+        ),
+        (
+            "Perimeter",
+            "uid-vpn-meshed-perimeter-pqc-ready",
+            "VPN_Meshed_Perimeter_PQC_Ready",
+            ["uid-perim-dmz-02", "uid-perim-dmz-04"],
+            "uid-mke-perimeter-pqc1024",
+        ),
+        (
+            "DC_Pod",
+            "uid-vpn-meshed-dc_pod-pqc-ready",
+            "VPN_Meshed_DC_Pod_PQC_Ready",
+            ["uid-dc-pod-vm-gw-03", "uid-dc-pod-maestro-sg-04"],
+            "uid-mke-dc_pod-pqc1024",
+        ),
+        (
+            "Partner_DMZ",
+            "uid-vpn-meshed-partner_dmz-pqc-ready",
+            "VPN_Meshed_Partner_DMZ_PQC_Ready",
+            ["uid-part-onearm-03", "uid-part-onearm-04"],
+            "uid-mke-partner_dmz-pqc1024",
+        ),
+    )
+    meshed_fixture: dict[str, dict[str, dict]] = {}
+    star_fixture: dict[str, dict[str, dict]] = {}
+    for dom in ("Branch", "Perimeter", "DC_Pod", "Partner_DMZ"):
+        meshed_payload = json.loads(
+            (root / "domains" / dom / "show-vpn-communities-meshed.json").read_text(encoding="utf-8")
+        )
+        star_payload = json.loads(
+            (root / "domains" / dom / "show-vpn-communities-star.json").read_text(encoding="utf-8")
+        )
+        meshed_fixture[dom] = {o["uid"]: o for o in meshed_payload["objects"]}
+        star_fixture[dom] = {o["uid"]: o for o in star_payload["objects"]}
+
+    # 2. Exact fixture shapes on disk for the 4 PQC_Ready meshed communities.
+    for dom, uid, name, gw_uids, mke_uid in meshed_ready_specs:
+        comm = meshed_fixture[dom][uid]
+        assert comm["name"] == name
+        assert comm["type"] == "vpn-community-meshed"
+        assert [g["uid"] for g in comm["gateways"]] == gw_uids
+        assert all(g["type"] != "interoperable-device" for g in comm["gateways"])
+        p1 = comm["ike-phase-1"]
+        assert p1["encryption-algorithm"] == "aes-256"
+        assert p1["data-integrity"] == "sha384"
+        assert p1["diffie-hellman-group"] == "group-20"
+        assert p1["use-multiple-key-exchanges"] is True
+        assert p1["multiple-key-exchanges"]["uid"] == mke_uid
+        p2 = comm["ike-phase-2"]
+        assert p2["use-multiple-key-exchanges"] is True
+        assert p2["multiple-key-exchanges"]["uid"] == mke_uid
+        assert comm["tunnel-granularity"] == "per-subnet"
+
+    # 3. QSKE-disabled star: use-multiple-key-exchanges False and multiple-key-exchanges key absent.
+    qske = star_fixture["Perimeter"]["uid-vpn-star-perimeter-qske-off"]
+    assert qske["name"] == "VPN_Star_Perimeter_QSKE_Off"
+    assert [g["uid"] for g in qske["center-gateways"]] == ["uid-perim-dmz-05"]
+    assert [g["uid"] for g in qske["satellite-gateways"]] == ["uid-perim-dmz-04"]
+    qske_p1 = qske["ike-phase-1"]
+    assert qske_p1["encryption-algorithm"] == "aes-256"
+    assert qske_p1["data-integrity"] == "sha384"
+    assert qske_p1["diffie-hellman-group"] == "group-19"
+    assert qske_p1["use-multiple-key-exchanges"] is False
+    assert "multiple-key-exchanges" not in qske_p1
+
+    # 4. R82 Kyber-draft star: both MKE keys absent, group-19, no MKE configured.
+    kyber = star_fixture["Branch"]["uid-vpn-star-branch-kyber-draft"]
+    assert kyber["name"] == "VPN_Star_Branch_Kyber_Draft"
+    assert [g["uid"] for g in kyber["center-gateways"]] == ["uid-branch-gw-002"]
+    assert [g["uid"] for g in kyber["satellite-gateways"]] == ["uid-branch-gw-003"]
+    kyber_p1 = kyber["ike-phase-1"]
+    assert kyber_p1["encryption-algorithm"] == "aes-256"
+    assert kyber_p1["data-integrity"] == "sha256"
+    assert kyber_p1["diffie-hellman-group"] == "group-19"
+    assert "use-multiple-key-exchanges" not in kyber_p1
+    assert "multiple-key-exchanges" not in kyber_p1
+
+    # 5. Unused legacy meshed: explicit empty gateways list + 3DES/SHA1/group-2 + IKEv1 hygiene blockers.
+    legacy = meshed_fixture["DC_Pod"]["uid-vpn-meshed-dc_pod-unused-legacy"]
+    assert legacy["name"] == "VPN_Meshed_DC_Pod_Unused_Legacy"
+    assert legacy["gateways"] == []
+    assert legacy["encryption-method"] == "prefer ikev2 but support ikev1"
+    legacy_p1 = legacy["ike-phase-1"]
+    assert legacy_p1["encryption-algorithm"] == "3des"
+    assert legacy_p1["data-integrity"] == "sha1"
+    assert legacy_p1["diffie-hellman-group"] == "group-2"
+    assert legacy["tunnel-granularity"] == "per-subnet"
+
+    # 6. All 12 original communities remain unmodified (byte-for-byte shape stability).
+    original_meshed = {
+        "Branch": "VPN_Meshed_Branch_PQC",
+        "Perimeter": "VPN_Meshed_Perimeter_PQC",
+        "DC_Pod": "VPN_Meshed_DC_Pod_PQC",
+        "Partner_DMZ": "VPN_Meshed_Partner_DMZ_PQC",
+    }
+    original_star = {
+        "Branch": "VPN_Star_Branch_Hub",
+        "Perimeter": "VPN_Star_Perimeter_Hub",
+        "DC_Pod": "VPN_Star_DC_Pod_Hub",
+        "Partner_DMZ": "VPN_Star_Partner_DMZ_Hub",
+    }
+    for dom in ("Branch", "Perimeter", "DC_Pod", "Partner_DMZ"):
+        assert meshed_fixture[dom]["uid-vpn-meshed-" + dom.lower() + "-pqc"]["name"] == original_meshed[dom]
+        assert star_fixture[dom]["uid-vpn-star-" + dom.lower() + "-hub"]["name"] == original_star[dom]
+        p1 = meshed_fixture[dom]["uid-vpn-meshed-" + dom.lower() + "-pqc"]["ike-phase-1"]
+        assert p1["diffie-hellman-group"] == "group-14"
+        assert p1["multiple-key-exchanges"]["uid"] == f"uid-mke-{dom.lower()}-pqc768"
+
+    # 7. Singular lookups under contract enforcement on v2.2 for all 7 new communities.
+    api = FileReplayApiMock(api_version="v2.2", enforce_api_contract=True)
+    for dom, uid, name, _gw_uids, _mke_uid in meshed_ready_specs:
+        sid, _ = await api.create_dedicated_session("mds", dom)
+        hit = await api.api_call(
+            "mds", "show-vpn-community-meshed", {"name": name, "details-level": "full"}, domain=dom, sid=sid
+        )
+        assert hit.success, f"{name} lookup failed: {hit.error_message}"
+        assert hit.data["uid"] == uid
+        by_uid = await api.api_call("mds", "show-vpn-community-meshed", {"uid": uid}, domain=dom, sid=sid)
+        assert by_uid.success and by_uid.data["name"] == name
+
+    sid_br, _ = await api.create_dedicated_session("mds", "Branch")
+    hit = await api.api_call(
+        "mds",
+        "show-vpn-community-star",
+        {"name": "VPN_Star_Branch_Kyber_Draft", "details-level": "full"},
+        domain="Branch",
+        sid=sid_br,
+    )
+    assert hit.success and hit.data["uid"] == "uid-vpn-star-branch-kyber-draft"
+    assert "multiple-key-exchanges" not in hit.data["ike-phase-1"]
+
+    sid_per, _ = await api.create_dedicated_session("mds", "Perimeter")
+    hit = await api.api_call(
+        "mds",
+        "show-vpn-community-star",
+        {"name": "VPN_Star_Perimeter_QSKE_Off", "details-level": "full"},
+        domain="Perimeter",
+        sid=sid_per,
+    )
+    assert hit.success and hit.data["uid"] == "uid-vpn-star-perimeter-qske-off"
+    assert hit.data["ike-phase-1"]["use-multiple-key-exchanges"] is False
+    assert "multiple-key-exchanges" not in hit.data["ike-phase-1"]
+
+    sid_dc, _ = await api.create_dedicated_session("mds", "DC_Pod")
+    hit = await api.api_call(
+        "mds",
+        "show-vpn-community-meshed",
+        {"name": "VPN_Meshed_DC_Pod_Unused_Legacy", "details-level": "full"},
+        domain="DC_Pod",
+        sid=sid_dc,
+    )
+    assert hit.success and hit.data["uid"] == "uid-vpn-meshed-dc_pod-unused-legacy"
+    assert hit.data["gateways"] == []
+
+    # 8. where-used: new communities appear for member gateways and MKE objects; unused legacy stays safe.
+    sid_br2, _ = await api.create_dedicated_session("mds", "Branch")
+    wu_gw = await api.api_call("mds", "where-used", {"uid": "uid-branch-gw-004"}, domain="Branch", sid=sid_br2)
+    assert wu_gw.success
+    assert "uid-vpn-meshed-branch-pqc-ready" in {o["uid"] for o in wu_gw.data["used-directly"]["objects"]}
+
+    wu_mke = await api.api_call("mds", "where-used", {"uid": "uid-mke-branch-pqc1024"}, domain="Branch", sid=sid_br2)
+    assert wu_mke.success
+    assert "uid-vpn-meshed-branch-pqc-ready" in {o["uid"] for o in wu_mke.data["used-directly"]["objects"]}
+    assert "uid-vpn-star-branch-hub" in {o["uid"] for o in wu_mke.data["used-directly"]["objects"]}
+
+    # Even-domain star hubs keep their MKE stale while the new meshed community references it actively.
+    for dom in ("Perimeter", "Partner_DMZ"):
+        sid, _ = await api.create_dedicated_session("mds", dom)
+        wu = await api.api_call("mds", "where-used", {"uid": f"uid-mke-{dom.lower()}-pqc1024"}, domain=dom, sid=sid)
+        assert wu.success
+        used_uids = {o["uid"] for o in wu.data["used-directly"]["objects"]}
+        assert f"uid-vpn-star-{dom.lower()}-hub" not in used_uids
+        assert f"uid-vpn-meshed-{dom.lower()}-pqc-ready" in used_uids
+
+    # Empty-gateways unused legacy references nothing: member gateway and MKE lookups stay clean.
+    wu_legacy_gw = await api.api_call("mds", "where-used", {"uid": "uid-dc-pod-vm-gw-03"}, domain="DC_Pod", sid=sid_dc)
+    assert wu_legacy_gw.success
+    assert "uid-vpn-meshed-dc_pod-unused-legacy" not in {
+        o["uid"] for o in wu_legacy_gw.data["used-directly"]["objects"]
+    }
+    wu_legacy_mke = await api.api_call(
+        "mds", "where-used", {"uid": "uid-mke-dc_pod-pqc1024"}, domain="DC_Pod", sid=sid_dc
+    )
+    assert wu_legacy_mke.success
+    used_uids = {o["uid"] for o in wu_legacy_mke.data["used-directly"]["objects"]}
+    assert "uid-vpn-meshed-dc_pod-pqc-ready" in used_uids
+    assert "uid-vpn-meshed-dc_pod-unused-legacy" not in used_uids

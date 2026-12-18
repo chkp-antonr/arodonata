@@ -1,5 +1,5 @@
 {
-  "version": "1.5.4",
+  "version": "1.5.5",
   "seed": 20261108,
   "domains": [
     "Global",
@@ -37,8 +37,8 @@
     "total_https_layers": 4,
     "total_https_rules": 8,
     "total_multiple_key_exchanges": 12,
-    "total_vpn_communities_meshed": 4,
-    "total_vpn_communities_star": 4,
+    "total_vpn_communities_meshed": 9,
+    "total_vpn_communities_star": 6,
     "total_vpn_communities_remote_access": 4,
     "total_trusted_cas": 8,
     "total_external_trusted_cas": 4,

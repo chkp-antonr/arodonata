@@ -76,9 +76,96 @@
       },
       "tunnel-granularity": "per-subnet",
       "comments": "Hybrid PQC meshed VPN community in DC_Pod"
+    },
+    {
+      "uid": "uid-vpn-meshed-dc_pod-pqc-ready",
+      "name": "VPN_Meshed_DC_Pod_PQC_Ready",
+      "type": "vpn-community-meshed",
+      "domain": {
+        "uid": "uid-dom-dc_pod",
+        "name": "DC_Pod",
+        "domain-type": "domain"
+      },
+      "gateways": [
+        {
+          "uid": "uid-dc-pod-vm-gw-03",
+          "name": "dc-pod-vm-gw-03",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        },
+        {
+          "uid": "uid-dc-pod-maestro-sg-04",
+          "name": "dc-pod-maestro-sg-04",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "ike-phase-1": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha384",
+        "diffie-hellman-group": "group-20",
+        "use-multiple-key-exchanges": true,
+        "multiple-key-exchanges": {
+          "uid": "uid-mke-dc_pod-pqc1024",
+          "name": "MKE_DC_Pod_Hybrid_ECP256_MLKEM1024",
+          "type": "multiple-key-exchanges",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        }
+      },
+      "ike-phase-2": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha384",
+        "use-multiple-key-exchanges": true,
+        "multiple-key-exchanges": {
+          "uid": "uid-mke-dc_pod-pqc1024",
+          "name": "MKE_DC_Pod_Hybrid_ECP256_MLKEM1024",
+          "type": "multiple-key-exchanges",
+          "domain": {
+            "uid": "uid-dom-dc_pod",
+            "name": "DC_Pod",
+            "domain-type": "domain"
+          }
+        }
+      },
+      "tunnel-granularity": "per-subnet",
+      "comments": "Hybrid PQC meshed \u2013 ML-KEM ready members, no external peers (quantum-safe)"
+    },
+    {
+      "uid": "uid-vpn-meshed-dc_pod-unused-legacy",
+      "name": "VPN_Meshed_DC_Pod_Unused_Legacy",
+      "type": "vpn-community-meshed",
+      "domain": {
+        "uid": "uid-dom-dc_pod",
+        "name": "DC_Pod",
+        "domain-type": "domain"
+      },
+      "gateways": [],
+      "encryption-method": "prefer ikev2 but support ikev1",
+      "encryption-suite": "custom",
+      "ike-phase-1": {
+        "encryption-algorithm": "3des",
+        "data-integrity": "sha1",
+        "diffie-hellman-group": "group-2"
+      },
+      "tunnel-granularity": "per-subnet",
+      "comments": "Unused legacy meshed VPN \u2013 empty gateways retaining 3DES/SHA1/DH-group-2 and IKEv1 hygiene blockers"
     }
   ],
   "from": 1,
-  "to": 1,
-  "total": 1
+  "to": 3,
+  "total": 3
 }
