@@ -1506,13 +1506,13 @@ Every library model that carries a secret, identified by secret field markers or
 **Intent**: Emulate PQC, HTTPS, VPN, CA, and interoperable Management APIs on the enterprise raw dataset with R82.20 payload fidelity.\
 **Non-goals**: Altering the 9 legacy manifest counts or modifying production SDK transport/cache/adapter modules.
 
-Dataset `v1.5.3` SHALL provide deterministic HTTPS, Multiple Key Exchanges, VPN, CA, and interoperable fixtures without changing the 9 legacy counts. `FileReplayApiMock` SHALL serve all 11 plural/rulebase and 7 singular commands under `enforce_api_contract=True` with pagination, `details-level`, `filter`, HTTP 404 misses, version gating, `where-used`, delete blocking, overlays, reset isolation, nested `vpn-community-remote-access` `"encryption"`, and R82.20 `vpn-community-star` MKE fields.
+Dataset `v1.5.4` SHALL provide deterministic HTTPS, Multiple Key Exchanges, VPN, CA, and interoperable fixtures without changing the 9 legacy counts. `FileReplayApiMock` SHALL serve all 11 plural/rulebase and 7 singular commands under `enforce_api_contract=True` with pagination, `details-level`, `filter`, HTTP 404 misses, version gating, `where-used`, delete blocking, overlays, reset isolation, nested `vpn-community-remote-access` `"encryption"`, and R82.20 `vpn-community-star` MKE fields.
 
 #### Scenario: SCN-ITEST-059-1 — Dataset v1.4.0 generates deterministic PQC, HTTPS, VPN, CA, and interoperable fixtures while preserving all 9 legacy manifest counts
 
 - **GIVEN** `generate_enterprise_raw_dataset()` running with `DEFAULT_SEED`
 - **WHEN** the dataset is generated into a fresh directory and compared against `tests/fixtures/enterprise_raw_dataset/`
-- **THEN** `manifest["version"]` SHALL equal `DATASET_VERSION` (`"1.5.3"`), all 9 legacy manifest counts (`10`, `9`, `346`, `317`, `2951`, `210`, `1050`, `120`, `327`) SHALL remain unchanged, and additive PQC/HTTPS/VPN/CA counts SHALL be populated with byte-for-byte deterministic parity
+- **THEN** `manifest["version"]` SHALL equal `DATASET_VERSION` (`"1.5.4"`), all 9 legacy manifest counts (`10`, `9`, `346`, `317`, `2951`, `210`, `1050`, `120`, `327`) SHALL remain unchanged, and additive PQC/HTTPS/VPN/CA counts SHALL be populated with byte-for-byte deterministic parity
 - **AND** HTTPS layers SHALL avoid colliding with `"Branch_HTTPS"` and HTTPS rules SHALL not reference `uid-perimeter-bulk-host-001` or objects expected to remain unused
 
 #### Scenario: SCN-ITEST-059-2 — Plural and singular PQC, HTTPS, VPN, CA, and interoperable commands support pagination, details-level, filter, and HTTP 404 on miss
@@ -1537,7 +1537,7 @@ Dataset `v1.5.3` SHALL provide deterministic HTTPS, Multiple Key Exchanges, VPN,
 
 #### Scenario: SCN-ITEST-059-5 — R82.20 vpn-community-remote-access nested encryption and vpn-community-star stale multiple-key-exchanges fixture fidelity
 
-- **GIVEN** the generated `v1.5.3` dataset loaded into `FileReplayApiMock` and `CheckPointReplayHttpServer` with `enforce_api_contract=True` on `v2.2`
+- **GIVEN** the generated `v1.5.4` dataset loaded into `FileReplayApiMock` and `CheckPointReplayHttpServer` with `enforce_api_contract=True` on `v2.2`
 - **WHEN** callers query `show-vpn-community-remote-access` / `show-vpn-communities-remote-access` and `show-vpn-community-star` / `show-vpn-communities-star` across PQC-active domains
 - **THEN** `vpn-community-remote-access` SHALL nest `encryption-method`, `ike-phase-1`, and `ike-phase-2` under `"encryption"` (without flat top-level `"encryption-method"` or `"encryption-suite"`), while substring `filter` and `where-used` continue to resolve nested `"encryption"` fields
 - **AND** `vpn-community-star` on even PQC-active domains (`Perimeter`, `Partner_DMZ`) SHALL set `use-multiple-key-exchanges` to `false` while still populating `"multiple-key-exchanges"` (so callers must gate on `use-multiple-key-exchanges is True`), whereas odd PQC-active domains (`Branch`, `DC_Pod`) SHALL set `use-multiple-key-exchanges` to `true` with `"multiple-key-exchanges"` populated
@@ -1578,24 +1578,24 @@ Dataset `v1.5.3` SHALL provide deterministic HTTPS, Multiple Key Exchanges, VPN,
 - **THEN** `top` queries SHALL return deterministic `{"top-results": [...], "total": ...}` counts sorted by descending count and value tie-breaker
 - **AND** `returned-fields` SHALL project requested keys while preserving `id`, `log-servers` SHALL filter matching origins/domains (unless `["all"]`), and `type` SHALL partition `logs` (including `Control`), `audit`, and `all` accurately
 
-### Requirement: Deterministic Dataset v1.5.3 Built-In Log Fixtures and Rolling-Window Materialization
+### Requirement: Deterministic Dataset v1.5.4 Built-In Log Fixtures and Rolling-Window Materialization
 
 **ID**: REQ-ITEST-061\
 **Intent**: Provide deterministic, gateway- and rule-referenced HTTPS Inspection PQC dual-leg, canonical R82.20 `blade: "VPN"` IKE negotiation, and Firewall/VPN/IPS/Application Control/Audit log fixtures whose rolling windows stay non-empty on any date, aligned to R82.20 SmartLog field names.\
 **Non-goals**: Altering any of the 9 legacy manifest counts, 10 Wave M2 PQC/HTTPS/VPN/CA counts, `total_https_inspection_logs` (`48`), `total_audit_logs` (`18`), `total_vpn_ike_logs` (`20`), or adding metadata-empty `Session` rows to HTTPS Inspection fixtures.
 
-Dataset `v1.5.3` SHALL generate deterministic per-domain log fixtures (`logs/<domain>.json`) using `relative_age_seconds` offsets covering HTTPS Inspection PQC postures, Bypass, TLS failure, `Control`, canonical R82.20 `blade: "VPN"` IKE negotiation records (hybrid PQC and classical), Firewall, `VPN-1 & FireWall-1`, IPS, Application Control, and Audit logs (`total_logs=176`, `total_https_inspection_logs=48`, `total_audit_logs=18`, `total_vpn_ike_logs=20`).
+Dataset `v1.5.4` SHALL generate deterministic per-domain log fixtures (`logs/<domain>.json`) using `relative_age_seconds` offsets covering HTTPS Inspection PQC postures, Bypass, TLS failure, `Control`, canonical R82.20 `blade: "VPN"` IKE negotiation records (hybrid PQC and classical), Firewall, `VPN-1 & FireWall-1`, IPS, Application Control, and Audit logs (`total_logs=176`, `total_https_inspection_logs=48`, `total_audit_logs=18`, `total_vpn_ike_logs=20`).
 
 #### Scenario: SCN-ITEST-061-1 — Dataset v1.5.2 preserves all 9 legacy, 10 Wave M2, HTTPS, and Audit counts while adding deterministic cross-referenced VPN IKE log fixtures
 
 - **GIVEN** `generate_enterprise_raw_dataset()` running with `DEFAULT_SEED`
 - **WHEN** the dataset is generated into a fresh directory and compared against `tests/fixtures/enterprise_raw_dataset/`
-- **THEN** `manifest["version"]` SHALL equal `"1.5.3"`, all 9 legacy counts (`10`, `9`, `346`, `317`, `2951`, `210`, `1050`, `120`, `327`), all 10 Wave M2 PQC/HTTPS/VPN/CA counts, `total_https_inspection_logs` (`48`), and `total_audit_logs` (`18`) SHALL remain unchanged, while `total_logs` SHALL equal `176` and `total_vpn_ike_logs` SHALL equal `20` with byte-for-byte deterministic parity
+- **THEN** `manifest["version"]` SHALL equal `"1.5.4"`, all 9 legacy counts (`10`, `9`, `346`, `317`, `2951`, `210`, `1050`, `120`, `327`), all 10 Wave M2 PQC/HTTPS/VPN/CA counts, `total_https_inspection_logs` (`48`), and `total_audit_logs` (`18`) SHALL remain unchanged, while `total_logs` SHALL equal `176` and `total_vpn_ike_logs` SHALL equal `20` with byte-for-byte deterministic parity
 - **AND** every generated log entry SHALL store `relative_age_seconds` (no wall-clock timestamps on disk) and reference only real policy-enforcing gateways (never L2 Virtual Switches such as `dc-pod-vsw207`) and exact dataset HTTPS/access rule UIDs and names
 
 #### Scenario: SCN-ITEST-061-2 — Built-in HTTPS Inspection logs cover all four PQC dual-leg postures, Bypass, TLS failure, and Control filtering
 
-- **GIVEN** the generated dataset `v1.5.3` loaded into `FileReplayApiMock`
+- **GIVEN** the generated dataset `v1.5.4` loaded into `FileReplayApiMock`
 - **WHEN** `show-logs` queries `Branch`, `Perimeter`, `DC_Pod`, and `Partner_DMZ` with `blade:"HTTPS Inspection"` and `blade:"HTTPS Inspection" AND NOT type:Control`
 - **THEN** each PQC-active domain SHALL expose `Inspect` logs (`type: "Connection"`) using `client_to_gateway_ciphers`, `client_to_gateway_group`, `gateway_to_server_ciphers`, and `gateway_to_server_group` covering `both_legs_pqc`, `gw_upgrades_to_pqc`, `gw_downgrades_from_pqc`, and `both_legs_classical` (TLSv1.3 and legacy TLSv1.2), plus `Bypass` logs (`type: "Session"`, `HTTPS_inspection_rule_name`, `bypass_reason`, `resource`, `proxied_server_ip`) and TLS failure alerts (`type: "Connection"`, `failure_details`)
 - **AND** `blade:"HTTPS Inspection" AND NOT type:Control` SHALL exclude the `type: "Control"` records while retaining all 11 `Inspect`, `Bypass`, and TLS failure entries per PQC-active domain
@@ -1609,7 +1609,7 @@ Dataset `v1.5.3` SHALL generate deterministic per-domain log fixtures (`logs/<do
 
 #### Scenario: SCN-ITEST-061-4 — Built-in blade:"VPN" IKE negotiation logs model hybrid PQC and classical correlation while blade:"IPsec VPN" returns 0
 
-- **GIVEN** the generated dataset `v1.5.3` loaded into `FileReplayApiMock` and `CheckPointReplayHttpServer`
+- **GIVEN** the generated dataset `v1.5.4` loaded into `FileReplayApiMock` and `CheckPointReplayHttpServer`
 - **WHEN** `show-logs` queries PQC-active domains (`Branch`, `Perimeter`, `DC_Pod`, `Partner_DMZ`) with `blade:"VPN"`, `blade:"IPsec VPN"`, `blade:"VPN-1 & FireWall-1"`, `cookiei:...`, `srckeyid:...`, `methods:"*ML-KEM*"`, `methods:"AKE1: ML-KEM 1024."`, `peer_gateway:<ip>`, `peer_gateway_attr:"Peer_<domain>_External_GW_01"`, and free-text `"ML-KEM 1024"` / `"Peer_<domain>_External_GW_01"`
 - **THEN** each PQC-active domain SHALL return 5 `blade: "VPN"` records (20 total) carrying `vpn_feature_name: "IKE"`, `action: "Key Install"`, `scheme: "IKEv2 [UDP (IPv4)]"`, `description`, `methods: list[str]`, IP-literal `peer_gateway` (`198.51.101.{10 + dom_idx}`), and `peer_gateway_attr: [{"isCHKPObject": "true", "resolved": "Peer_<domain>_External_GW_01"}]` without legacy synthetic keys (`ike_version`, `ike_phase`, `ike_methods`, `message`): a 3-record hybrid PQC tunnel sharing `(orig, cookiei)` (Initial without `cookier`, Intermediate with `cookier` and `methods: ["AKE1: ML-KEM 1024."]`, and Auth with `cookier`, `srckeyid`, `dstkeyid`, `ike_ids`, and `community: "VPN_Meshed_<domain>_PQC"`) and a 2-record classical IKEv2 tunnel sharing `(orig, cookiei)` with no Intermediate (Initial without `cookier` and Auth with `cookier`, `srckeyid`, `dstkeyid`, `ike_ids`, and `community: "VPN_Star_<domain>_Hub"`)
 - **AND** `_replay_log_filter.py` SHALL match `list[str]` (`methods`) and nested `Mapping` (`peer_gateway_attr`) values for field and free-text queries while `blade:"VPN"` remains strict exact scalar match, `blade:"IPsec VPN"` returns `0` records, and `blade:"VPN-1 & FireWall-1"` Encrypt/Decrypt records remain intact
@@ -1663,3 +1663,39 @@ Dataset `v1.5.3` SHALL generate deterministic per-domain log fixtures (`logs/<do
 - **GIVEN** a `CheckPointReplayHttpServer` backed by `FileReplayApiMock` with `overlay_dirs`, `seed_domain_object`, and `patch_gateway_attributes`
 - **WHEN** `show-simple-gateways` and `show-simple-clusters` are invoked over the HTTPS transport seam
 - **THEN** responses SHALL include seeded, overlaid, and patched objects deduplicated by `uid` with updated attributes reflected immediately
+
+### Requirement: Canonical Collection-Key Resolution, Split-Brain Prevention, and Empty-Domain Fallbacks
+
+**ID**: REQ-ITEST-064\
+**Intent**: Align `FileReplayApiMock` collection-key resolution with real Check Point Management API semantics by prioritizing domain-specific keys over generic `"objects"`, preventing split-brain duplicate keys, and providing canonical empty-collection fallbacks for brand-new overlay domains.\
+**Non-goals**: Modifying production SDK response models, `pager.py`, or `rulebase/collector.py` (canonical keys already consumed there).
+
+`FileReplayApiMock` SHALL resolve collection keys with domain-specific keys (`"packages"`, `"access-layers"`, `"https-layers"`, `"threat-layers"`) preceding `"objects"`, provide empty-collection fallbacks for `show-packages` / `show-access-layers`, and eliminate redundant `"objects"` duplication from generated fixtures while remaining 100% backward-compatible with legacy dual-key or `"objects"`-only datasets.
+
+#### Scenario: SCN-ITEST-064-1 — Canonical key priority serves "packages" and "access-layers" with empty-domain fallbacks
+
+- **GIVEN** a `FileReplayApiMock` loaded with the `v1.5.4` dataset and an overlay domain lacking `show-packages.json` / `show-access-layers.json`
+- **WHEN** `api_call("show-packages")` and `api_call("show-access-layers")` execute on both a normal domain and the overlay domain
+- **THEN** responses SHALL use `"packages"` and `"access-layers"` as collection keys (never `"objects"`), matching the generated `v1.5.4` fixture shape
+- **AND** the overlay domain SHALL return `{"packages": [], "from": 0, "to": 0, "total": 0}` and `{"access-layers": [], "from": 0, "to": 0, "total": 0}` respectively instead of HTTP 400
+
+#### Scenario: SCN-ITEST-064-2 — seed_domain_object on canonical collections is immediately visible and eliminates split-brain
+
+- **GIVEN** a `FileReplayApiMock` with a domain whose `show-packages.json` bucket contains legacy dual-key (`"packages"` + stale `"objects"`) or `"objects"`-only data
+- **WHEN** `mock.seed_domain_object("Branch", "show-packages", {...})` or `mock.seed_domain_object("Branch", "show-access-layers", {...})` executes and `api_call("show-packages")` / `api_call("show-access-layers")` follows
+- **THEN** the seeded object SHALL be immediately visible in the response under `"packages"` / `"access-layers"`
+- **AND** the `"objects"` key SHALL be removed from the bucket and existing items preserved without loss
+
+#### Scenario: SCN-ITEST-064-3 — Declarative overlays cross-merge canonical and legacy datasets without split-brain
+
+- **GIVEN** an `overlay_dirs` entry containing `domains/Branch/show-packages.json` (`{"packages": [...]}`) or `show-access-layers.json` (`{"access-layers": [...]}`) and a base dataset with either canonical or legacy `"objects"`-only or dual-key shape for the same command
+- **WHEN** `FileReplayApiMock(overlay_dirs=...)` initializes and serves `show-packages` / `show-access-layers`
+- **THEN** overlay items SHALL upsert/delete cleanly against base items under the canonical key with recomputed `from`/`to`/`total`
+- **AND** the merged result SHALL contain zero leftover `"objects"` key when the canonical key is active
+
+#### Scenario: SCN-ITEST-064-4 — Legacy dual-key and "objects"-only datasets remain backward-compatible
+
+- **GIVEN** a legacy third-party dataset where `show-packages.json` contains BOTH `"packages"` and a stale/divergent `"objects"` key (and similarly for `show-access-layers.json`), or contains only `"objects"`
+- **WHEN** `FileReplayApiMock` loads and serves `show-packages` / `show-access-layers` from that dataset
+- **THEN** the canonical key (`"packages"` / `"access-layers"`) SHALL always take priority over `"objects"` when both are present
+- **AND** `"objects"`-only datasets SHALL still serve cleanly with `"objects"` as the collection key (no regression for `arodonata-pro` or `FPCR_v2`)

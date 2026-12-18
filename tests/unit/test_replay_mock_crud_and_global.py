@@ -1037,7 +1037,7 @@ async def test_scn_itest_022_1_rbac_reset_group_locks_drop_uid_and_shared_ref_co
     # 3. DROP_UID default track resolves to None track + shared ACCESS_CELL_LIST_FIELDS finds Access content refs
     await api.api_call("mds", "discard", {}, domain="Branch", sid=sid_b_locked)
     lyr_res = await api.api_call("mds", "show-access-layers", {}, domain="Branch", sid=sid_a)
-    layer_name = lyr_res.data["objects"][0]["name"]
+    layer_name = lyr_res.data["access-layers"][0]["name"]
     drop_rule = await api.api_call(
         "mds",
         "add-access-rule",

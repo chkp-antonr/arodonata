@@ -1017,7 +1017,7 @@ async def test_scn_itest_022_2_http_400_on_malformed_cmd_and_verify_install_poli
     other_sid, _ = await api.create_dedicated_session("mds", "Regional")
 
     pkg_res = await api.api_call("mds", "show-packages", {}, domain="Branch", sid=rw_sid)
-    pkg_name = pkg_res.data["objects"][0]["name"]
+    pkg_name = pkg_res.data["packages"][0]["name"]
 
     for cmd, extra in (("verify-policy", {}), ("install-policy", {"targets": ["all"]})):
         ro_res = await api.api_call("mds", cmd, {"policy-package": pkg_name, **extra}, domain="Branch", sid=ro_sid)

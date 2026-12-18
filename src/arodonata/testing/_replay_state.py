@@ -610,9 +610,10 @@ def seed_domain_object(
     if not isinstance(bucket, dict):
         bucket = {col_key: [], "from": 0, "to": 0, "total": 0}
         dom_files[clean_cmd] = bucket
+    legacy_objs = bucket.pop("objects", None) if col_key != "objects" else None
     items = bucket.get(col_key)
     if not isinstance(items, list):
-        items = []
+        items = legacy_objs if isinstance(legacy_objs, list) else []
         bucket[col_key] = items
 
     stored = copy.deepcopy(dict(obj))

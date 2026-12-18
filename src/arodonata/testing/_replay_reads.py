@@ -339,13 +339,13 @@ def handle_domain_read_command(
         file_payload = dom_files[clean_cmd]
         col_key: str | None = None
         for candidate_key in (
-            "objects",
             "packages",
             "access-layers",
             "https-layers",
             "threat-layers",
             "nat-rules",
             "sessions",
+            "objects",
         ):
             if isinstance(file_payload.get(candidate_key), list):
                 col_key = candidate_key
@@ -365,6 +365,10 @@ def handle_domain_read_command(
             )
         return cp_ok(copy.deepcopy(file_payload))
 
+    if clean_cmd == "show-packages":
+        return cp_ok({"packages": [], "from": 0, "to": 0, "total": 0})
+    if clean_cmd == "show-access-layers":
+        return cp_ok({"access-layers": [], "from": 0, "to": 0, "total": 0})
     if clean_cmd == "show-https-layers":
         return cp_ok({"https-layers": [], "from": 0, "to": 0, "total": 0})
     if clean_cmd == "show-threat-layers":
