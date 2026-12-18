@@ -200,6 +200,7 @@ class NamingPrefixes(BaseModel):
             ("group-suffix", "group_suffix"),
             ("app-site", "app_site"),
             ("app-site-wildcard-marker", "app_site_wildcard_marker"),
+            ("global-object-prefix", "global_object_prefix"),
             ("service_tcp", "tcp"),
             ("service-tcp", "tcp"),
             ("service_udp", "udp"),

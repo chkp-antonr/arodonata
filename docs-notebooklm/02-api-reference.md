@@ -133,6 +133,7 @@ icmp: str = 'ICMP_'
 icmp6: str = 'ICMP6_'
 app_site: str = 'Site_'
 app_site_wildcard_marker: str = '_'
+global_object_prefix: str | None = None
 ```
 ##### Methods
 
@@ -182,6 +183,10 @@ Generate convention-compliant ICMPv6 service name (`ICMP6_<type>` or `ICMP6_<typ
 ###### `def format_app_site(self, domain: str, *, is_wildcard: bool = False) -> str`
 
 Generate Check Point-safe application-site name (replacing wildcard `*` with marker).
+
+###### `def apply_global_prefix(self, name: str) -> str`
+
+Prepend global_object_prefix when set, return name unchanged when None.
 
 #### class `ArodonataSettings(BaseSettings)`
 

@@ -258,6 +258,12 @@
         },
         "app-site-wildcard-marker": {
           "type": "string"
+        },
+        "global_object_prefix": {
+          "type": ["string", "null"]
+        },
+        "global-object-prefix": {
+          "type": ["string", "null"]
         }
       }
     },

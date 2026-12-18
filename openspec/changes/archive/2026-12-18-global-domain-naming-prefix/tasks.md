@@ -41,13 +41,13 @@
 
 ## 7. Quality gates and validation
 
-- [ ] 7.1 Run `uv run ruff check .` and `uv run ruff format --check .`
-- [ ] 7.2 Run `uv run mypy src`
-- [ ] 7.3 Run `uv run pytest` with full test suite
-- [ ] 7.4 Run `openspec validate --specs --strict --no-interactive`
-- [ ] 7.5 Run `uv run python scripts/check_spec_traceability.py`
-- [ ] 7.6 Run `uv run python scripts/check_external_assumptions.py`
-- [ ] 7.7 Run `npx markdownlint-cli "**/*.md" --ignore node_modules --ignore .venv --fix`
+- [x] 7.1 Run `uv run ruff check .` and `uv run ruff format --check .`
+- [x] 7.2 Run `uv run mypy src`
+- [x] 7.3 Run `uv run pytest` with full test suite
+- [x] 7.4 Run `openspec validate --specs --strict --no-interactive`
+- [x] 7.5 Run `uv run python scripts/check_spec_traceability.py`
+- [x] 7.6 Run `uv run python scripts/check_external_assumptions.py`
+- [x] 7.7 Run `npx markdownlint-cli "**/*.md" --ignore node_modules --ignore .venv --fix`
 
 ## Workflow follow-up
 

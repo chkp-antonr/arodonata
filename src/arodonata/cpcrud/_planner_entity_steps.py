@@ -6,8 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from arodonata.core.context import normalize_domain_key
-from arodonata.core.domain_target import classify_domain_key
+from arodonata.core.domain_target import GlobalDomain, classify_domain_key
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
 from arodonata.cpcrud._planner_diff import (
@@ -324,14 +323,13 @@ async def plan_object_step(
             reader=reader,
         )
         auto_name = val_res.auto_name
-        
+
         # Apply global prefix when targeting Global domain and prefix is configured
-        if auto_name and prefixes.global_object_prefix:
-            domain_class = classify_domain_key(domain_name, None)
-            if domain_class.__class__.__name__ == "GlobalDomain":
-                auto_name = prefixes.apply_global_prefix(auto_name)
-        
-        target_create_name = req_name
+        is_global_domain = isinstance(classify_domain_key(domain_name, None), GlobalDomain)
+        if auto_name and prefixes.global_object_prefix and is_global_domain:
+            auto_name = prefixes.apply_global_prefix(auto_name)
+
+        target_create_name = req_name or auto_name or ""
         extra_create_flags: dict[str, Any] = {}
         has_any_match = bool(val_res.v4_matches or val_res.v6_matches or val_res.other_matches)
         if has_any_match:
@@ -353,24 +351,24 @@ async def plan_object_step(
             if policy.on_ip_conflict == "create_new" and (auto_name or obj_type == "application-site"):
                 target_create_name = auto_name or req_name
                 extra_create_flags["ignore-warnings"] = True
-                if auto_name:
-                    existing_auto = await reader.get_object_by_name(mgmt_name, domain_name, obj_type, auto_name)
-                    if existing_auto is not None:
+                if not req_uid and existing is None and auto_name:
+                    existing_by_auto = await reader.get_object_by_name(mgmt_name, domain_name, obj_type, auto_name)
+                    if existing_by_auto is not None:
                         act_auto = _plan_existing_object_diff(
                             action_id=action_id,
                             mgmt_name=mgmt_name,
                             domain_name=domain_name,
                             verb=verb,
                             obj_type=obj_type,
-                            display_name=req_name,
+                            display_name=req_name or auto_name,
                             spec=spec,
-                            existing=existing_auto,
+                            existing=existing_by_auto,
                             policy=policy,
                             reader=reader,
                             res_map=res_map,
                         )
                         if act_auto.outcome != Outcome.ERROR:
-                            res_map[req_name] = act_auto.resolved_name or existing_auto.name
+                            res_map[req_name] = act_auto.resolved_name or existing_by_auto.name
                         return act_auto
 
         if obj_type == "application-site":
@@ -504,12 +502,11 @@ async def plan_service_step(
                 )
 
         # Apply global prefix when targeting Global domain and prefix is configured
-        if auto_name and prefixes.global_object_prefix:
-            domain_class = classify_domain_key(domain_name, None)
-            if domain_class.__class__.__name__ == "GlobalDomain":
-                auto_name = prefixes.apply_global_prefix(auto_name)
+        is_global_domain = isinstance(classify_domain_key(domain_name, None), GlobalDomain)
+        if auto_name and prefixes.global_object_prefix and is_global_domain:
+            auto_name = prefixes.apply_global_prefix(auto_name)
 
-        target_create_name = req_name
+        target_create_name = req_name or auto_name or ""
         extra_flags: dict[str, Any] = {}
         if port_matches:
             conflict_act = _plan_value_conflict_action(
@@ -530,24 +527,25 @@ async def plan_service_step(
             if policy.on_ip_conflict == "create_new" and auto_name:
                 target_create_name = auto_name
                 extra_flags["ignore-warnings"] = True
-                existing_auto = await reader.get_service_by_name(mgmt_name, domain_name, svc_type, auto_name)
-                if existing_auto is not None:
-                    act_auto = _plan_existing_service_diff(
-                        action_id=action_id,
-                        mgmt_name=mgmt_name,
-                        domain_name=domain_name,
-                        verb=verb,
-                        svc_type=svc_type,
-                        display_name=req_name,
-                        spec=spec,
-                        existing=existing_auto,
-                        policy=policy,
-                        reader=reader,
-                        res_map=res_map,
-                    )
-                    if act_auto.outcome != Outcome.ERROR:
-                        res_map[req_name] = act_auto.resolved_name or existing_auto.name
-                    return act_auto
+                if not req_uid and existing is None and auto_name:
+                    existing_by_auto = await reader.get_service_by_name(mgmt_name, domain_name, svc_type, auto_name)
+                    if existing_by_auto is not None:
+                        act_auto = _plan_existing_service_diff(
+                            action_id=action_id,
+                            mgmt_name=mgmt_name,
+                            domain_name=domain_name,
+                            verb=verb,
+                            svc_type=svc_type,
+                            display_name=req_name or auto_name,
+                            spec=spec,
+                            existing=existing_by_auto,
+                            policy=policy,
+                            reader=reader,
+                            res_map=res_map,
+                        )
+                        if act_auto.outcome != Outcome.ERROR:
+                            res_map[req_name] = act_auto.resolved_name or existing_by_auto.name
+                        return act_auto
 
         add_payload = _build_add_service_payload(svc_type, target_create_name, spec, name_resolutions=res_map)
         add_payload.update(extra_flags)

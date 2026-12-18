@@ -31,12 +31,13 @@ When `CPCRUDService.plan()` auto-names a newly created object or service in the 
 - **THEN** the system SHALL use default naming (e.g., `Host_1.1.1.1`, `Net_10.1.1.0_24`)
 - **AND** existing templates and configurations SHALL continue to work without modification
 
-#### Scenario: SCN-CPCRUD-038-4 — Prefix applies to all object types (networks, ranges, groups, services)
+#### Scenario: SCN-CPCRUD-038-4 — Prefix applies to all auto-named entity types (networks, ranges, services)
 
-- **GIVEN** a CPCRUD template targeting the `Global` domain with `network`, `address-range`, `group`, and `service-tcp` operations and `naming_prefixes` configured with `global_object_prefix="g_"`
+- **GIVEN** a CPCRUD template targeting the `Global` domain with `network`, `address-range`, and `service-tcp` operations (no explicit `name`) and `naming_prefixes` configured with `global_object_prefix="g_"`
 - **WHEN** `CPCRUDService.plan()` runs and auto-naming is required for all operations
 - **THEN** all planned actions SHALL have the prefix prepended to their auto-generated names
-- **AND** examples: `g_Net_10.1.1.0_24`, `g_IPR_10.1.1.1-10.1.1.9`, `g_grpMyGroup`, `g_TCP_443`
+- **AND** examples: `g_Net_10.1.1.0_24`, `g_IPR_10.1.1.1-10.1.1.9`, `g_TCP_443`
+- **AND** `NamingPrefixes(global_object_prefix="g_").apply_global_prefix("grpMyGroup")` SHALL equal `"g_grpMyGroup"` for group shorthand names
 
 #### Scenario: SCN-CPCRUD-038-5 — Prefix does not apply to explicitly named objects
 
