@@ -326,7 +326,7 @@ def test_dataset_v150_log_counts_and_gateway_rule_cross_references() -> None:
     """Dataset v1.5.3 preserves legacy + M2 + HTTPS + Audit counts and adds 20 canonical VPN IKE logs."""
     root = ensure_enterprise_raw_dataset()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == DATASET_VERSION == "1.5.3"
+    assert manifest["version"] == DATASET_VERSION == "1.5.4"
     counts = manifest["counts"]
     assert counts["total_logs"] == 176
     assert counts["total_https_inspection_logs"] == 48

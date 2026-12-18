@@ -196,7 +196,6 @@ def write_dataset_and_manifest(
             dom_dir / "show-packages.json",
             {
                 "packages": pkgs,
-                "objects": pkgs,
                 "from": 1 if pkgs else 0,
                 "to": len(pkgs),
                 "total": len(pkgs),
@@ -207,7 +206,6 @@ def write_dataset_and_manifest(
             dom_dir / "show-access-layers.json",
             {
                 "access-layers": layers,
-                "objects": layers,
                 "from": 1 if layers else 0,
                 "to": len(layers),
                 "total": len(layers),

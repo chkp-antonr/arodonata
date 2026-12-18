@@ -12,13 +12,13 @@ from typing import Any, Final
 SAFE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 
 COLLECTION_KEYS: Final[tuple[str, ...]] = (
-    "objects",
     "packages",
     "access-layers",
     "https-layers",
     "threat-layers",
     "nat-rules",
     "sessions",
+    "objects",
 )
 
 DETAIL_MAP_FILES: Final[frozenset[str]] = frozenset(
@@ -182,8 +182,14 @@ def merge_collection_payload(
     for key, val in overlay.items():
         if key not in (collection_key, "from", "to", "total", "__replace__", "__delete__"):
             out[key] = _strip_control_keys(val)
+    if collection_key != "objects":
+        out.pop("objects", None)
     raw_base = base.get(collection_key)
     raw_overlay = overlay.get(collection_key)
+    if not isinstance(raw_base, list) and collection_key != "objects":
+        raw_base = base.get("objects")
+    if not isinstance(raw_overlay, list) and collection_key != "objects":
+        raw_overlay = overlay.get("objects")
     base_items: list[Any] = raw_base if isinstance(raw_base, list) else []
     overlay_items: list[Any] = raw_overlay if isinstance(raw_overlay, list) else []
     merged_items = _upsert_item_list(base_items, overlay_items)
