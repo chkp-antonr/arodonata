@@ -24,7 +24,7 @@ None - this extends existing capabilities.
 
 ## Impact
 
-- **Affected code**: 
+- **Affected code**:
   - `src/arodonata/core/config.py` (NamingPrefixes class)
   - `src/arodonata/cpcrud/_planner_entity_steps.py` (plan_object_step, plan_service_step)
   - `src/arodonata/cpcrud/_planner_object_matching.py` (_find_object_value_matches)

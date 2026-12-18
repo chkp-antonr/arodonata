@@ -42,7 +42,7 @@ prefixes = NamingPrefixes(global_object_prefix="g_")
 # Example: Planning objects in Global domain
 template = {
     "domain": "Global",
-    "steps": [
+    "objects": [
         {
             "type": "host",
             "ipv4-address": "1.1.1.1"
@@ -61,7 +61,7 @@ plan = client.cpcrud.plan(template)
 # Same template, but global_object_prefix=None (default)
 template = {
     "domain": "Global",
-    "steps": [
+    "objects": [
         {
             "type": "host",
             "ipv4-address": "1.1.1.1"
@@ -83,7 +83,7 @@ The global prefix **only applies** to auto-generated names. Explicitly named obj
 # This will NOT get the prefix (explicit name)
 template = {
     "domain": "Global",
-    "steps": [
+    "objects": [
         {
             "type": "host",
             "name": "MyCustomHost",  # Explicit name
@@ -96,7 +96,7 @@ template = {
 # This WILL get the prefix (auto-generated name)
 template = {
     "domain": "Global",
-    "steps": [
+    "objects": [
         {
             "type": "host",
             "ipv4-address": "1.1.1.1"
@@ -184,6 +184,7 @@ If you have existing Global domain objects without the prefix and want to add it
 **Problem**: Objects in Global domain are not getting the prefix.
 
 **Solution**:
+
 1. Verify `ARODONATA_CPCRUD_GLOBAL_OBJECT_PREFIX` is set in your environment
 2. Check that `global_object_prefix` is not `None` in your `NamingPrefixes` configuration
 3. Ensure the object is being auto-generated (no explicit `name` field)
@@ -194,6 +195,7 @@ If you have existing Global domain objects without the prefix and want to add it
 **Problem**: Prefix is being applied to objects it shouldn't.
 
 **Solution**:
+
 1. Check that you're targeting the `Global` domain (not a local domain)
 2. Verify the object doesn't have an explicit `name` field
 3. Review your template configuration

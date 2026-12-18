@@ -8,7 +8,7 @@
 **Intent**: Allow operators to standardize CPCRUD auto-naming prefixes and suffixes via environment variables without passing overrides on every call, including domain-specific overrides for the `Global` domain.\
 **Non-goals**: Shorthand parsing and conflict resolution logic (`REQ-CPCRUD-002`, `REQ-CPCRUD-003`).
 
-`ArodonataSettings` SHALL resolve a default `cpcrud_naming_prefixes` profile from explicit constructor arguments and `ARODONATA_CPCRUD_*` (falling back to `CPCRUD_*`) environment variables without loading `.env` files implicitly, covering host, network, range, group, service, and application-site formatting options. The system SHALL support optional `ARODONATA_CPCRUD_GLOBAL_OBJECT_PREFIX` environment variable that, when set, prepends the prefix to all auto-generated object names in the `Global` domain.
+`ArodonataSettings` SHALL resolve a default `cpcrud_naming_prefixes` profile from constructor arguments and `ARODONATA_CPCRUD_*` (falling back to `CPCRUD_*`) environment variables without loading `.env` files, covering host, network, range, group, service, and application-site formatting. The system SHALL support optional `ARODONATA_CPCRUD_GLOBAL_OBJECT_PREFIX` that, when set, prepends the prefix to all auto-generated object names in the `Global` domain.
 
 #### Scenario: SCN-CONFIG-006-1 — Environment variables populate CPCRUD naming profile defaults
 
