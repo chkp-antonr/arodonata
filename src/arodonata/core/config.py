@@ -184,6 +184,7 @@ class NamingPrefixes(BaseModel):
     icmp6: str = "ICMP6_"
     app_site: str = "Site_"
     app_site_wildcard_marker: str = "_"
+    global_object_prefix: str | None = None
 
     def model_post_init(self, __context: Any) -> None:
         # Support optional alias keys passed via model_validate
@@ -300,6 +301,12 @@ class NamingPrefixes(BaseModel):
         marker = self.app_site_wildcard_marker if eff_wild else ""
         return f"{self.app_site}{marker}{clean}"
 
+    def apply_global_prefix(self, name: str) -> str:
+        """Prepend global_object_prefix when set, return name unchanged when None."""
+        if self.global_object_prefix:
+            return f"{self.global_object_prefix}{name}"
+        return name
+
 
 _CPCRUD_NAMING_STRING_ENV_VARS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
@@ -400,6 +407,7 @@ _CPCRUD_NAMING_STRING_ENV_VARS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     ("app_site_wildcard_marker", ("ARODONATA_CPCRUD_APP_SITE_WILDCARD_MARKER", "CPCRUD_APP_SITE_WILDCARD_MARKER")),
+    ("global_object_prefix", ("ARODONATA_CPCRUD_GLOBAL_OBJECT_PREFIX", "CPCRUD_GLOBAL_OBJECT_PREFIX")),
 )
 
 _CPCRUD_NAMING_BOOL_ENV_VARS: tuple[tuple[str, tuple[str, ...]], ...] = (

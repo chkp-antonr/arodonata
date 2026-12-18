@@ -38,3 +38,6 @@ examples/_tmp/
 .agents/
 .claude/
 CLAUDE.md
+
+# DSH local config
+.dsh/

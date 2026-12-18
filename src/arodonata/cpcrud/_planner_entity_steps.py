@@ -6,6 +6,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from arodonata.core.context import normalize_domain_key
+from arodonata.core.domain_target import classify_domain_key
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
 from arodonata.cpcrud._planner_diff import (
@@ -322,6 +324,13 @@ async def plan_object_step(
             reader=reader,
         )
         auto_name = val_res.auto_name
+        
+        # Apply global prefix when targeting Global domain and prefix is configured
+        if auto_name and prefixes.global_object_prefix:
+            domain_class = classify_domain_key(domain_name, None)
+            if domain_class.__class__.__name__ == "GlobalDomain":
+                auto_name = prefixes.apply_global_prefix(auto_name)
+        
         target_create_name = req_name
         extra_create_flags: dict[str, Any] = {}
         has_any_match = bool(val_res.v4_matches or val_res.v6_matches or val_res.other_matches)
@@ -493,6 +502,12 @@ async def plan_service_step(
                     if svc_type == "service-icmp6"
                     else prefixes.format_icmp(icmp_t, icmp_c)
                 )
+
+        # Apply global prefix when targeting Global domain and prefix is configured
+        if auto_name and prefixes.global_object_prefix:
+            domain_class = classify_domain_key(domain_name, None)
+            if domain_class.__class__.__name__ == "GlobalDomain":
+                auto_name = prefixes.apply_global_prefix(auto_name)
 
         target_create_name = req_name
         extra_flags: dict[str, Any] = {}
