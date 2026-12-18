@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v2.11.0 (2026-12-18)
+
+### Feat
+
+- **testing**: add PQC VPN classification spectrum to enterprise dataset (#184)
+- **cpcrud**: add global domain object prefix for MDSM Global domain (#182)
+
+### Fix
+
+- **cpcrud**: repair global_object_prefix in planner entity steps (#183)
+- **testing**: canonical collection-key resolution and split-brain prevention (#181)
+
 ## v2.10.2 (2026-12-17)
 
 ### Fix
