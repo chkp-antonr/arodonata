@@ -41,6 +41,22 @@ def _summary_ref(obj: dict[str, Any], dom: str) -> dict[str, Any]:
     }
 
 
+def _find_domain_gateway(ctx: DatasetBuildContext, dom: str, uid: str) -> dict[str, Any]:
+    """Return the domain gateway registered under `uid`, failing closed with `KeyError` when missing."""
+    for gw in ctx.gateways_by_domain[dom]:
+        if str(gw.get("uid") or "") == uid:
+            return gw
+    raise KeyError(f"gateway uid {uid!r} not found in domain {dom!r}")
+
+
+def _find_domain_mke(ctx: DatasetBuildContext, dom: str, uid: str) -> dict[str, Any]:
+    """Return the domain Multiple Key Exchanges object registered under `uid`, failing closed with `KeyError`."""
+    for mke in ctx.multiple_key_exchanges_by_domain[dom]:
+        if str(mke.get("uid") or "") == uid:
+            return mke
+    raise KeyError(f"multiple-key-exchanges uid {uid!r} not found in domain {dom!r}")
+
+
 def populate_pqc_and_https_policy(ctx: DatasetBuildContext) -> dict[str, int]:
     """Populate deterministic HTTPS, Multiple Key Exchanges, VPN, CA, and Interoperable fixtures."""
     totals: dict[str, int] = {
@@ -360,6 +376,113 @@ def populate_pqc_and_https_policy(ctx: DatasetBuildContext) -> dict[str, int]:
             "to": len(https_rules),
             "total": len(https_rules),
         }
+
+    # 6. Additive PQC VPN classification spectrum (7 communities; strictly additive – the 12 existing
+    #    communities above stay byte-for-byte identical). Covers quantum-safe ready, QSKE-disabled,
+    #    R82 Kyber-draft, and unused-legacy postures for downstream consumer classification testing.
+    pqc_ready_specs: tuple[tuple[str, tuple[str, str], str], ...] = (
+        ("Branch", ("uid-branch-gw-004", "uid-branch-gw-006"), "uid-mke-branch-pqc1024"),
+        ("Perimeter", ("uid-perim-dmz-02", "uid-perim-dmz-04"), "uid-mke-perimeter-pqc1024"),
+        ("DC_Pod", ("uid-dc-pod-vm-gw-03", "uid-dc-pod-maestro-sg-04"), "uid-mke-dc_pod-pqc1024"),
+        (
+            "Partner_DMZ",
+            ("uid-part-onearm-03", "uid-part-onearm-04"),
+            "uid-mke-partner_dmz-pqc1024",
+        ),
+    )
+    for dom, gw_uids, mke_uid in pqc_ready_specs:
+        d_slug = dom.lower()
+        gw_refs_pqc = [_summary_ref(_find_domain_gateway(ctx, dom, u), dom) for u in gw_uids]
+        mke_ref = _summary_ref(_find_domain_mke(ctx, dom, mke_uid), dom)
+        meshed_ready = {
+            "uid": f"uid-vpn-meshed-{d_slug}-pqc-ready",
+            "name": f"VPN_Meshed_{dom}_PQC_Ready",
+            "type": "vpn-community-meshed",
+            "domain": _domain_meta(dom),
+            "gateways": gw_refs_pqc,
+            "encryption-method": "ikev2 only",
+            "encryption-suite": "custom",
+            "ike-phase-1": {
+                "encryption-algorithm": "aes-256",
+                "data-integrity": "sha384",
+                "diffie-hellman-group": "group-20",
+                "use-multiple-key-exchanges": True,
+                "multiple-key-exchanges": mke_ref,
+            },
+            "ike-phase-2": {
+                "encryption-algorithm": "aes-256",
+                "data-integrity": "sha384",
+                "use-multiple-key-exchanges": True,
+                "multiple-key-exchanges": mke_ref,
+            },
+            "tunnel-granularity": "per-subnet",
+            "comments": "Hybrid PQC meshed – ML-KEM ready members, no external peers (quantum-safe)",
+        }
+        ctx.vpn_meshed_by_domain[dom].append(meshed_ready)
+        totals["total_vpn_communities_meshed"] += 1
+
+    qske_center = _summary_ref(_find_domain_gateway(ctx, "Perimeter", "uid-perim-dmz-05"), "Perimeter")
+    qske_sat = [_summary_ref(_find_domain_gateway(ctx, "Perimeter", "uid-perim-dmz-04"), "Perimeter")]
+    star_qske_off = {
+        "uid": "uid-vpn-star-perimeter-qske-off",
+        "name": "VPN_Star_Perimeter_QSKE_Off",
+        "type": "vpn-community-star",
+        "domain": _domain_meta("Perimeter"),
+        "center-gateways": [qske_center],
+        "satellite-gateways": qske_sat,
+        "encryption-method": "ikev2 only",
+        "encryption-suite": "custom",
+        "ike-phase-1": {
+            "encryption-algorithm": "aes-256",
+            "data-integrity": "sha384",
+            "diffie-hellman-group": "group-19",
+            "use-multiple-key-exchanges": False,
+        },
+        "comments": "Classical star – ML-KEM ready members with QSKE explicitly disabled",
+    }
+    ctx.vpn_star_by_domain["Perimeter"].append(star_qske_off)
+    totals["total_vpn_communities_star"] += 1
+
+    kyber_center = _summary_ref(_find_domain_gateway(ctx, "Branch", "uid-branch-gw-002"), "Branch")
+    kyber_sat = [_summary_ref(_find_domain_gateway(ctx, "Branch", "uid-branch-gw-003"), "Branch")]
+    star_kyber_draft = {
+        "uid": "uid-vpn-star-branch-kyber-draft",
+        "name": "VPN_Star_Branch_Kyber_Draft",
+        "type": "vpn-community-star",
+        "domain": _domain_meta("Branch"),
+        "center-gateways": [kyber_center],
+        "satellite-gateways": kyber_sat,
+        "encryption-method": "ikev2 only",
+        "encryption-suite": "custom",
+        "ike-phase-1": {
+            "encryption-algorithm": "aes-256",
+            "data-integrity": "sha256",
+            "diffie-hellman-group": "group-19",
+        },
+        "comments": "Star VPN – R82 Kyber-768 draft members, no MKE configured",
+    }
+    ctx.vpn_star_by_domain["Branch"].append(star_kyber_draft)
+    totals["total_vpn_communities_star"] += 1
+
+    meshed_unused_legacy = {
+        "uid": "uid-vpn-meshed-dc_pod-unused-legacy",
+        "name": "VPN_Meshed_DC_Pod_Unused_Legacy",
+        "type": "vpn-community-meshed",
+        "domain": _domain_meta("DC_Pod"),
+        "gateways": [],
+        "encryption-method": "prefer ikev2 but support ikev1",
+        "encryption-suite": "custom",
+        "ike-phase-1": {
+            "encryption-algorithm": "3des",
+            "data-integrity": "sha1",
+            "diffie-hellman-group": "group-2",
+        },
+        "tunnel-granularity": "per-subnet",
+        "comments": "Unused legacy meshed VPN – empty gateways retaining 3DES/SHA1/DH-group-2 "
+        "and IKEv1 hygiene blockers",
+    }
+    ctx.vpn_meshed_by_domain["DC_Pod"].append(meshed_unused_legacy)
+    totals["total_vpn_communities_meshed"] += 1
 
     # Ensure every domain key exists in all accumulators
     for dom in ALL_DOMAINS:

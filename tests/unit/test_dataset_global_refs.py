@@ -24,7 +24,7 @@ def test_dataset_v120_global_refs_and_assignments() -> None:
     assert root == Path(DEFAULT_DATASET_DIR)
 
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == DATASET_VERSION == "1.5.4"
+    assert manifest["version"] == DATASET_VERSION == "1.5.5"
     assert manifest["counts"]["total_domains"] == 10
     assert manifest["counts"]["total_assets"] == 346
     assert manifest["counts"]["policy_enforcing_gateways"] == 317

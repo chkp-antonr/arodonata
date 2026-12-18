@@ -8,7 +8,7 @@ This allows downstream applications such as **MMP** and **FPCR** to point `Arodo
 
 ## 1. Enterprise Dataset Overview (`tests/fixtures/enterprise_raw_dataset/`)
 
-Generated deterministically with `DEFAULT_SEED = 20261108` (`DATASET_VERSION = "1.5.4"`) via `ensure_enterprise_raw_dataset()`:
+Generated deterministically with `DEFAULT_SEED = 20261108` (`DATASET_VERSION = "1.5.5"`) via `ensure_enterprise_raw_dataset()`:
 
 - **Domains (10 total)**: 9 user domains (`Branch`, `Regional`, `WAN_Core`, `Perimeter`, `Transit`, `DC_Spine`, `DC_Pod`, `DB_Seg`, `Partner_DMZ`) plus `Global`.
 - **Gateways & Assets (341 total assets / 315 policy-enforcing gateways, 325 CLI routing targets)**:
@@ -22,8 +22,9 @@ Generated deterministically with `DEFAULT_SEED = 20261108` (`DATASET_VERSION = "
   - `vsx stat -l`, `ip -4 route show`, and `clish -c "show route"` covering `kernel`/`C`, `static`/`S`, `bgp`/`B`, `ospf`/`O`, `routed`/`R`, `I` IS-IS, ECMP, and cluster member drift.
   - Base64-encoded `run-script` / `show-task` payloads (`tasks/<node>__vs_<vsid>.json`) for `cprid` fallback testing.
   - Unified 6-tier SSH/CPRID command resolution (`resolve_cli_command_output` in `_cli_hooks.py`): runtime `cli-override` > LIFO CLI hooks > legacy memory overrides > M2 command-keyed disk fixtures > built-in standard Check Point CLI responder (`fw ver`, `cpinfo -y all`, `cpstat os -f all`, `cphaprob state`, `asg stat`, `clish -c "show asset all"`, `clish -c "show version all"`, `clish -c "show configuration"` with R81.20 vs R82/R82.20 syntax, SHA-256 hardware identity, multi-SGM `[1_01]`/`[1_02]`, and VSX `vsenv` blocks) > legacy disk/`tasks/` fixtures.
-- **PQC, HTTPS Inspection, VPN Communities, and PKI Fixtures (Dataset v1.4.0 – v1.5.4)**:
+- **PQC, HTTPS Inspection, VPN Communities, and PKI Fixtures (Dataset v1.4.0 – v1.5.5)**:
   - Populates `show-https-layers`, `show-https-rulebase`, `show-multiple-key-exchanges-objects` (classical DH + hybrid `kyber-768`/`kyber-1024`), `show-vpn-communities-meshed`/`star`/`remote-access` (including R82.20 nested `"encryption"` on `vpn-community-remote-access` and populated `multiple-key-exchanges` with `use-multiple-key-exchanges: false` on even-domain `vpn-community-star`), `show-trusted-cas`, `show-external-trusted-cas`, `show-opsec-trusted-cas`, and `show-interoperable-devices` with full pagination, `details-level`, `filter`, singular 404 lookups, `v1.9` vs `v2.2` contract gating, `where-used`, and delete referential integrity.
+  - Dataset `v1.5.5` ships 19 VPN communities (9 meshed, 6 star, 4 remote access) covering the full downstream PQC VPN classification spectrum: the 12 original communities (4 `VPN_Meshed_<dom>_PQC`, 4 `VPN_Star_<dom>_Hub`, 4 `VPN_RemoteAccess_<dom>`) plus 7 additive communities – 4 quantum-safe ready `VPN_Meshed_<dom>_PQC_Ready` (ML-KEM-ready members with active `uid-mke-<dom>-pqc1024` refs and no external peers), `VPN_Star_Perimeter_QSKE_Off` (QSKE explicitly disabled), `VPN_Star_Branch_Kyber_Draft` (R82 Kyber-768 draft members, no MKE configured), and `VPN_Meshed_DC_Pod_Unused_Legacy` (explicit empty `gateways: []` retaining 3DES/SHA1/DH-group-2 and IKEv1 hygiene blockers).
 
 ## 2. Running the Standalone HTTPS Mock Server for MMP / FPCR
 
@@ -178,11 +179,11 @@ Pass `overlay_dirs=[...]` (or repeatable `--overlay-dir`) to layer JSON fixtures
 - **Unified SSH/CPRID CLI hooks**: `cli_mock.register_cli_command_handler(...)` and `cli_mock.set_command_override(...)` share deterministic precedence across SSH and CPRID (`cli-override` > CLI hooks > legacy overrides > M2 disk fixtures > legacy disk/`tasks/` fixtures).
 - **Authenticated runtime control (`enable_test_control=True`)**: `POST /__testing__/profile`, `POST /__testing__/cli-override`, `POST /__testing__/faults`, and `POST /__testing__/seed` mutate runtime state in memory with full `snapshot_state()` / `restore_state()` / `reset()` isolation.
 
-## 5. Stateful `show-logs` Emulator, HTTPS Inspection & VPN IKE PQC Logs & `logs/` Overlays (Dataset v1.5.4)
+## 5. Stateful `show-logs` Emulator, HTTPS Inspection & VPN IKE PQC Logs & `logs/` Overlays (Dataset v1.5.5)
 
 `FileReplayApiMock` and `CheckPointReplayHttpServer` emulate Check Point Management API `show-logs` synchronously across `v1.9`..`v2.2` with strict `NewQueryRequest` / `TopRequest` validation, safe recursive-descent SmartConsole filter parsing (`()` > `NOT` > explicit/implicit `AND` > `OR`, `*` wildcards, max 256 tokens / depth 16), bounded 256-entry LRU `query-id` cursor pagination, domain / `System Data` / `standalone_sms` scoping, and reverse-chronological ordering:
 
-- **Built-in v1.5.4 log fixtures (`logs/<domain>.json`, 176 entries)**: Stored with deterministic `relative_age_seconds` offsets (no wall-clock timestamps on disk) and materialized at query time into `{"iso-8601": "...Z", "posix": <ms>}`. The 4 PQC-active domains (`Branch`, `Perimeter`, `DC_Pod`, `Partner_DMZ`) include:
+- **Built-in v1.5.5 log fixtures (`logs/<domain>.json`, 176 entries)**: Stored with deterministic `relative_age_seconds` offsets (no wall-clock timestamps on disk) and materialized at query time into `{"iso-8601": "...Z", "posix": <ms>}`. The 4 PQC-active domains (`Branch`, `Perimeter`, `DC_Pod`, `Partner_DMZ`) include:
   - All 4 asymmetric HTTPS Inspection dual-leg postures (`both_legs_pqc`, `gw_upgrades_to_pqc`, `gw_downgrades_from_pqc`, `both_legs_classical` [TLSv1.3 & TLSv1.2]) using R82.20 SmartLog fields (`client_to_gateway_ciphers`, `client_to_gateway_group`, `gateway_to_server_ciphers`, `gateway_to_server_group`, `type: "Connection"` for `Inspect` and TLS-failure entries, `type: "Session"` for `Bypass` entries, and `type: "Control"` for control records so `blade:"HTTPS Inspection" AND NOT type:Control` filters them cleanly; `48` total HTTPS Inspection logs).
   - 20 deterministic canonical R82.20 `blade: "VPN"` IKE negotiation records (`5` per PQC-active domain: a 3-record hybrid PQC tunnel and a 2-record classical IKEv2 tunnel emitting `vpn_feature_name: "IKE"`, `action: "Key Install"`, `scheme: "IKEv2 [UDP (IPv4)]"`, `description`, `methods: list[str]` [`ENC:`/`INTEG:`/`KE:`/`AKE1: ML-KEM 1024.`], IP-literal `peer_gateway`, `peer_gateway_attr`, `cookiei`/`cookier`, and `srckeyid`/`dstkeyid` + `ike_ids` on Auth, while `blade:"IPsec VPN"` returns `0` and `blade:"VPN-1 & FireWall-1"` Encrypt/Decrypt records remain intact; `total_vpn_ike_logs: 20`).
   - Firewall, `VPN-1 & FireWall-1`, IPS, Application Control, and Audit logs (`18` total Audit logs) cross-referenced to real policy-enforcing gateways and dataset rules.

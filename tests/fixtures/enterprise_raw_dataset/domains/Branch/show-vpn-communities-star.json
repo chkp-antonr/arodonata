@@ -62,9 +62,51 @@
         }
       },
       "comments": "Star VPN community for Branch (hybrid PQC)"
+    },
+    {
+      "uid": "uid-vpn-star-branch-kyber-draft",
+      "name": "VPN_Star_Branch_Kyber_Draft",
+      "type": "vpn-community-star",
+      "domain": {
+        "uid": "uid-dom-branch",
+        "name": "Branch",
+        "domain-type": "domain"
+      },
+      "center-gateways": [
+        {
+          "uid": "uid-branch-gw-002",
+          "name": "br-reg-gw-002",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-branch",
+            "name": "Branch",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "satellite-gateways": [
+        {
+          "uid": "uid-branch-gw-003",
+          "name": "br-reg-gw-003",
+          "type": "simple-gateway",
+          "domain": {
+            "uid": "uid-dom-branch",
+            "name": "Branch",
+            "domain-type": "domain"
+          }
+        }
+      ],
+      "encryption-method": "ikev2 only",
+      "encryption-suite": "custom",
+      "ike-phase-1": {
+        "encryption-algorithm": "aes-256",
+        "data-integrity": "sha256",
+        "diffie-hellman-group": "group-19"
+      },
+      "comments": "Star VPN \u2013 R82 Kyber-768 draft members, no MKE configured"
     }
   ],
   "from": 1,
-  "to": 1,
-  "total": 1
+  "to": 2,
+  "total": 2
 }
