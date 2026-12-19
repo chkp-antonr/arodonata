@@ -585,7 +585,7 @@ flowchart TB
 
 # Hexagonal Ports & Adapters
 
-Arodonata v2 isolates all Check Point Management API, gateway CLI execution, and SQL database details behind five core `Protocol` interfaces defined in `src/arodonata/core/ports/__init__.py`.
+Arodonata v2 isolates all Check Point Management API, gateway CLI execution, and SQL database details behind eight core `Protocol` interfaces defined in `src/arodonata/core/ports/__init__.py`.
 
 ## Core Protocols (`arodonata.core.ports`)
 
@@ -593,8 +593,8 @@ Arodonata v2 isolates all Check Point Management API, gateway CLI execution, and
 
 Defines the asynchronous contract for communicating with Check Point Management and MDSM servers:
 
-- `api_call(mgmt_name, command, payload=None, *, domain=None, sid=None, server_ip=None, wait_for_task=True, timeout=None) -> ApiCallResult`
-- `api_query(mgmt_name, command, *, domain=None, details_level="standard", payload=None, sid=None, server_ip=None, limit=300) -> ApiQueryResult`
+- `api_call(mgmt_name, command, payload=None, *, domain=None, sid=None, server_ip=None, wait_for_task=True, timeout=None, task_timeout=None) -> ApiCallResult`
+- `api_query(mgmt_name, command, *, domain=None, details_level="standard", payload=None, sid=None, server_ip=None, limit=300, stop_when=None) -> ApiQueryResult`
 - `create_dedicated_session(mgmt_name, domain=None, *, auth=None, session_name=None, session_description=None) -> tuple[str, str]`
 - `logout_sid(mgmt_name, sid, *, server_ip=None) -> Awaitable[bool]`
 - `close(*, logout=None) -> None` (when `logout=None`, auto-logs out active sessions only if the client owns an auto-created ephemeral `:memory:` SQLite engine)
@@ -1120,7 +1120,7 @@ Cached network objects (`host`, `network`, `address-range`, `group`, `dns-domain
 | `subnet6`, `mask_length6` | `str / int \| None` | `INDEX` (`subnet6`) | IPv6 network CIDR subnet and mask (`0..128`) |
 | `ipv4_address_first`, `ipv4_address_last` | `str \| None` | — | IPv4 address range bounds |
 | `ipv6_address_first`, `ipv6_address_last` | `str \| None` | — | IPv6 address range bounds |
-| `fqdn`, `is_sub_domain` | `str / bool` | `INDEX` (`fqdn`) | DNS domain FQDN and subdomain flag |
+| `fqdn`, `is_sub_domain` | `str \| None / bool \| None` | `INDEX` (`fqdn`) | DNS domain FQDN and subdomain flag |
 | `members` | `list[str]` (JSON) | `NOT NULL` | Member UIDs for `group` objects |
 | `comments`, `color`, `tags`, `nat_settings` | `str / JSON` | `NOT NULL` (`comments`, `tags`, `nat_settings`) | Metadata, tag names, and automatic NAT settings |
 | `raw_data`, `updated_at` | `JSON / datetime` | `NOT NULL` | Full API payload (hydrating `application-site` URLs/categories) and naive UTC timestamp |
@@ -1134,11 +1134,12 @@ Dedicated cache table for service objects (`service-tcp`, `service-udp`, `servic
 | `id` | `str` | `PK` | `"{mgmt_name}:{domain_name}:{uid}"` |
 | `service_id` | `str` | `INDEX` | Human-readable composite key `"{mgmt_name}:{domain_name}:{name}"` |
 | `uid`, `name`, `type` | `str` | `INDEX` | Service UID, name, and canonical type |
-| `mgmt_name`, `domain_name`, `original_domain` | `str` | `INDEX` | Server, domain, and owning domain |
+| `mgmt_name`, `domain_name` | `str` | `INDEX` | Server and domain |
+| `original_domain` | `str \| None` | `INDEX` | Owning domain reported by Check Point |
 | `port`, `protocol` | `str \| None` | `INDEX` | Port/range string (e.g., `"443"`, `"8080-8090"`) and protocol |
 | `icmp_type`, `icmp_code` | `int \| None` | — | ICMP type and code |
 | `members` | `list[str]` (JSON) | `NOT NULL` | Member service UIDs for `service-group` |
-| `session_timeout`, `match_for_any` | `int / bool` | — | Service session timeout and `match-for-any` flag |
+| `session_timeout`, `match_for_any` | `int \| None / bool \| None` | — | Service session timeout and `match-for-any` flag |
 | `comments`, `tags`, `raw_data`, `updated_at` | `str / JSON / datetime` | `NOT NULL` | Metadata, tag names, raw payload, and naive UTC timestamp (`color` is nullable) |
 
 #### 8. `arodonata_assets` (`AssetRecord`)
@@ -1332,7 +1333,7 @@ Lightweight per-domain visibility and type linkage joining `(mgmt_name, domain_n
 
 # Caching, Incremental Synchronization & Search
 
-Arodonata v2 coordinates multi-domain synchronization through `DomainSyncCoordinator` (`src/arodonata/core/services/sync_coordinator.py`) and exposes four cache freshness modes (`CacheMode`).
+Arodonata v2 coordinates multi-domain synchronization through `DomainSyncCoordinator` (`src/arodonata/core/services/sync/coordinator.py`; re-exported for backward compatibility by `src/arodonata/core/services/sync_coordinator.py`) and exposes four cache freshness modes (`CacheMode`).
 
 ## 1. The Four `CacheMode` Policies
 
@@ -1451,7 +1452,7 @@ Arodonata v2 enforces a strict architectural separation between **shared read-on
 - **Credential-Bound Pooling (`C4`)**: All read commands (`show-*`, `where-used`, `verify-policy`) use a pooled session stored in `arodonata_sid_cache` keyed by `"{mgmt_name}:{domain_name}:{auth_identity}"`, where `domain_name` normalizes `None` to `SYSTEM_DOMAIN_KEY` (`"System Data"`) and `auth_identity` is the `AuthContext.identity_key` (`"{principal}:{digest}"`, derived via memoized `PBKDF2-HMAC-SHA256` for username/password credentials and `HMAC-SHA256` for API keys, optionally keyed with `ARODONATA_SID_CACHE_KEY`). Treat password-derived `auth_identity` rows and `arodonata_sid_cache` as sensitive cache metadata. Distinct users or API keys in multi-tenant hosts never collide or share a `sid`.
 - **Hard Read-Only Guard**: `AMgmtClient` checks `is_readonly_command(command)` before using a cached `sid`. Attempting to run `add-*`, `set-*`, `delete-*`, `publish`, `discard`, or `run-script` on the shared session raises `SessionStateError` immediately.
 - **Persistent Reuse Across Invocations**: When configured with PostgreSQL or file-backed SQLite, `await client.close()` leaves valid `arodonata_sid_cache` sessions alive so subsequent worker invocations reuse existing logins without triggering Check Point's login rate limiter (auto-logout on close runs only when `logout=True` or on an owned ephemeral `:memory:` SQLite DB).
-- **Startup & Max-Sessions `SessionCleaner`**: `SessionCleaner` (`src/arodonata/adapters/checkpoint/sessions.py`) inspects open Web API sessions where `application == "arodonata"` or `session-name` starts with `"arodonata"` with `changes == 0` and `locks == 0`. It discards orphaned sessions via **`discard {"uid": target_uid}`** (never `logout`, which cannot close foreign UIDs) while leaving `SmartConsole`, third-party, and dirty sessions untouched. Startup cleanup is also invoked on max-sessions errors and skips cleanly in cold `"dynamic"` mode with no active auth.
+- **Startup & Max-Sessions `SessionCleaner`**: `SessionCleaner` (`src/arodonata/adapters/checkpoint/session_cleaner.py`; re-exported by `src/arodonata/adapters/checkpoint/sessions.py`) inspects open Web API sessions where `application == "arodonata"` or `session-name` starts with `"arodonata"` with `changes == 0` and `locks == 0`. It discards orphaned sessions via **`discard {"uid": target_uid}`** (never `logout`, which cannot close foreign UIDs) while leaving `SmartConsole`, third-party, and dirty sessions untouched. Startup cleanup is also invoked on max-sessions errors and skips cleanly in cold `"dynamic"` mode with no active auth.
 
 ## 2. Isolated `WriteSession` & `SessionOverlay`
 
@@ -1570,7 +1571,7 @@ When planning an object or service:
 
 - **Access, HTTPS, and Threat Rules**: Matched by `uid`, `name`, or traffic tuple (`source`, `destination`, `service`, `action`).
 - **NAT Rules**: Matched by `uid`, `name`, or original/translated traffic tuple, normalizing Check Point's built-in `"Original"` (`NAT_ORIGINAL_OBJECT_UID`) and `"Any"` (`NAT_ANY_OBJECT_UID`) sentinel UIDs so re-planning an applied NAT rule is idempotent (`Outcome.UNCHANGED`).
-- **Cleanup Rule Anchoring**: `is_cleanup_rule()` identifies any rule with `"cleanup"` in its name or any trailing `Any / Any / Any` rule at the end of a layer or section. When `position: "bottom"` or `{"bottom": "<section>"}` is requested alongside a trailing cleanup rule, `position_helper` automatically anchors the new rule `{"above": "<cleanup_rule_uid>"}` so traffic rules are never placed below the cleanup drop rule.
+- **Cleanup Rule Anchoring**: `is_cleanup_rule()` identifies any `Any / Any / Any` access, HTTPS, or threat rule (or a NAT rule named with `"cleanup"` whose original traffic is `Any / Any / Any`) regardless of position, while `resolve_rule_position()` checks only the trailing rule in the layer or section. When `position: "bottom"` or `{"bottom": "<section>"}` is requested alongside a trailing cleanup rule, `position_helper` automatically anchors the new rule `{"above": "<cleanup_rule_uid>"}` so traffic rules are never placed below the cleanup drop rule.
 
 ### 5. Dedicated-Session `Executor` & Compensating Rollback (`executor.py`, `inverse.py`)
 
@@ -2532,7 +2533,7 @@ Both `FileReplayApiMock` and `CheckPointReplayHttpServer` emulate stateful Check
 - **Stateful Object, Service, Group & Rule CRUD**: Supports `show-*` / `add-*` / `set-*` / `delete-*` for `host`, `network`, `address-range`, `dns-domain`, `application-site`, `group`, `service-tcp`, `service-udp`, `service-icmp`, `service-icmp6`, `service-other`, `service-group`, `access-rule`, `access-section`, `access-layer` (including inline layers), `https-rule`, `threat-rule`, `nat-rule`, `nat-section`, plus `show-https-rulebase`, `show-threat-rulebase`, `verify-policy`, `install-policy`, `show-unused-objects`, and `delete-unused-objects`.
 - **Referential Integrity & Consistency**: Enforces Check Point deletion blocking (`generic_err_object_cannot_be_deleted` with `blocking-errors`) whenever an object or group is referenced by groups, Access rules, or NAT rules, and keeps `where-used`, `show-objects`, `show-object`, and `objects-dictionary` synchronized after every change.
 - **MDSM `Global` Read/Write Protection**: `Global` objects and groups are visible across local user domains (`show-object`, `show-objects`, `where-used`, `show-access-rulebase`), while local-domain `set-*` / `delete-*` calls targeting `Global` entities are rejected with `generic_err_object_read_only`. Also supports `show-global-assignments`, `show-global-assignment`, `assign-global-assignment`, and `assign-global-policy`.
-- **Stateful Script Repository & `run-script` Permissions**: Supports per-domain `add-repository-script`, `show-repository-script`, `show-repository-scripts`, `set-repository-script`, and `delete-repository-script` (isolated in uncommitted `WorkSession` overlays until `publish`), `script-type="repository"` execution with positional `args`, `read-only` session rejection, and configurable `allow_one_time_script` / `allow_repository_script` / `manage_repository_scripts` permission toggles.
+- **Stateful Script Repository & `run-script` Permissions**: Supports per-domain `add-repository-script`, `show-repository-script`, `show-repository-scripts`, `set-repository-script`, and `delete-repository-script` (isolated in uncommitted `WorkSession` overlays until `publish`), `script-type="repository"` execution with positional `args`, `read-only` session rejection, configurable `allow_one_time_script` / `allow_repository_script` boolean toggles, and the `manage_repository_scripts` RBAC mode (`"write"`, `"read"`, or `"none"`).
 
 ## Fast Snapshot/Restore, Test Control Endpoints, and Call-Log Assertions
 
