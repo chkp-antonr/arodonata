@@ -203,5 +203,5 @@ If you have existing Global domain objects without the prefix and want to add it
 ## Related Documentation
 
 - [CPCRUD User Guide](../user-guide/cpcrud.md)
-- [Naming Prefixes Configuration](../configuration/naming-prefixes.md)
-- [MDSM Domain Management](../architecture/mdsm-domains.md)
+- [Configuration](../configuration/index.md)
+- [Sessions, MDSM & `SessionOverlay`](../architecture/sessions-and-mdm.md)

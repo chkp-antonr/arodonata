@@ -55,7 +55,7 @@ When planning an object or service:
 
 - **Access, HTTPS, and Threat Rules**: Matched by `uid`, `name`, or traffic tuple (`source`, `destination`, `service`, `action`).
 - **NAT Rules**: Matched by `uid`, `name`, or original/translated traffic tuple, normalizing Check Point's built-in `"Original"` (`NAT_ORIGINAL_OBJECT_UID`) and `"Any"` (`NAT_ANY_OBJECT_UID`) sentinel UIDs so re-planning an applied NAT rule is idempotent (`Outcome.UNCHANGED`).
-- **Cleanup Rule Anchoring**: `is_cleanup_rule()` identifies any rule with `"cleanup"` in its name or any trailing `Any / Any / Any` rule at the end of a layer or section. When `position: "bottom"` or `{"bottom": "<section>"}` is requested alongside a trailing cleanup rule, `position_helper` automatically anchors the new rule `{"above": "<cleanup_rule_uid>"}` so traffic rules are never placed below the cleanup drop rule.
+- **Cleanup Rule Anchoring**: `is_cleanup_rule()` identifies any `Any / Any / Any` access, HTTPS, or threat rule (or a NAT rule named with `"cleanup"` whose original traffic is `Any / Any / Any`) regardless of position, while `resolve_rule_position()` checks only the trailing rule in the layer or section. When `position: "bottom"` or `{"bottom": "<section>"}` is requested alongside a trailing cleanup rule, `position_helper` automatically anchors the new rule `{"above": "<cleanup_rule_uid>"}` so traffic rules are never placed below the cleanup drop rule.
 
 ### 5. Dedicated-Session `Executor` & Compensating Rollback (`executor.py`, `inverse.py`)
 

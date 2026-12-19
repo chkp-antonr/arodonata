@@ -1,6 +1,6 @@
 # Hexagonal Ports & Adapters
 
-Arodonata v2 isolates all Check Point Management API, gateway CLI execution, and SQL database details behind five core `Protocol` interfaces defined in `src/arodonata/core/ports/__init__.py`.
+Arodonata v2 isolates all Check Point Management API, gateway CLI execution, and SQL database details behind eight core `Protocol` interfaces defined in `src/arodonata/core/ports/__init__.py`.
 
 ## Core Protocols (`arodonata.core.ports`)
 
@@ -8,8 +8,8 @@ Arodonata v2 isolates all Check Point Management API, gateway CLI execution, and
 
 Defines the asynchronous contract for communicating with Check Point Management and MDSM servers:
 
-- `api_call(mgmt_name, command, payload=None, *, domain=None, sid=None, server_ip=None, wait_for_task=True, timeout=None) -> ApiCallResult`
-- `api_query(mgmt_name, command, *, domain=None, details_level="standard", payload=None, sid=None, server_ip=None, limit=300) -> ApiQueryResult`
+- `api_call(mgmt_name, command, payload=None, *, domain=None, sid=None, server_ip=None, wait_for_task=True, timeout=None, task_timeout=None) -> ApiCallResult`
+- `api_query(mgmt_name, command, *, domain=None, details_level="standard", payload=None, sid=None, server_ip=None, limit=300, stop_when=None) -> ApiQueryResult`
 - `create_dedicated_session(mgmt_name, domain=None, *, auth=None, session_name=None, session_description=None) -> tuple[str, str]`
 - `logout_sid(mgmt_name, sid, *, server_ip=None) -> Awaitable[bool]`
 - `close(*, logout=None) -> None` (when `logout=None`, auto-logs out active sessions only if the client owns an auto-created ephemeral `:memory:` SQLite engine)

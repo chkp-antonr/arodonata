@@ -9,7 +9,7 @@ This bundle combines the Downstream Integration Guide (`docs/CAPABILITIES.md`), 
 
 # Arodonata v2: Capabilities & Downstream Integration Guide
 
-**Version:** 2.10.2 · **Status:** Canonical Architecture Specification · **Date:** December 2026
+**Version:** 2.11.0 · **Status:** Canonical Architecture Specification · **Date:** December 2026
 
 ## 1. Executive Summary & Architectural Role
 
@@ -586,7 +586,7 @@ Cached network objects (`host`, `network`, `address-range`, `group`, `dns-domain
 | `subnet6`, `mask_length6` | `str / int \| None` | `INDEX` (`subnet6`) | IPv6 network CIDR subnet and mask (`0..128`) |
 | `ipv4_address_first`, `ipv4_address_last` | `str \| None` | — | IPv4 address range bounds |
 | `ipv6_address_first`, `ipv6_address_last` | `str \| None` | — | IPv6 address range bounds |
-| `fqdn`, `is_sub_domain` | `str / bool` | `INDEX` (`fqdn`) | DNS domain FQDN and subdomain flag |
+| `fqdn`, `is_sub_domain` | `str \| None / bool \| None` | `INDEX` (`fqdn`) | DNS domain FQDN and subdomain flag |
 | `members` | `list[str]` (JSON) | `NOT NULL` | Member UIDs for `group` objects |
 | `comments`, `color`, `tags`, `nat_settings` | `str / JSON` | `NOT NULL` (`comments`, `tags`, `nat_settings`) | Metadata, tag names, and automatic NAT settings |
 | `raw_data`, `updated_at` | `JSON / datetime` | `NOT NULL` | Full API payload (hydrating `application-site` URLs/categories) and naive UTC timestamp |
@@ -600,11 +600,12 @@ Dedicated cache table for service objects (`service-tcp`, `service-udp`, `servic
 | `id` | `str` | `PK` | `"{mgmt_name}:{domain_name}:{uid}"` |
 | `service_id` | `str` | `INDEX` | Human-readable composite key `"{mgmt_name}:{domain_name}:{name}"` |
 | `uid`, `name`, `type` | `str` | `INDEX` | Service UID, name, and canonical type |
-| `mgmt_name`, `domain_name`, `original_domain` | `str` | `INDEX` | Server, domain, and owning domain |
+| `mgmt_name`, `domain_name` | `str` | `INDEX` | Server and domain |
+| `original_domain` | `str \| None` | `INDEX` | Owning domain reported by Check Point |
 | `port`, `protocol` | `str \| None` | `INDEX` | Port/range string (e.g., `"443"`, `"8080-8090"`) and protocol |
 | `icmp_type`, `icmp_code` | `int \| None` | — | ICMP type and code |
 | `members` | `list[str]` (JSON) | `NOT NULL` | Member service UIDs for `service-group` |
-| `session_timeout`, `match_for_any` | `int / bool` | — | Service session timeout and `match-for-any` flag |
+| `session_timeout`, `match_for_any` | `int \| None / bool \| None` | — | Service session timeout and `match-for-any` flag |
 | `comments`, `tags`, `raw_data`, `updated_at` | `str / JSON / datetime` | `NOT NULL` | Metadata, tag names, raw payload, and naive UTC timestamp (`color` is nullable) |
 
 #### 8. `arodonata_assets` (`AssetRecord`)

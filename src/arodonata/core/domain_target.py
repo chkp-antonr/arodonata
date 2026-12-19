@@ -72,11 +72,11 @@ def classify_domain_key(dom_key: str, cached: Sequence[DomainInfo] | None) -> Do
     """Classify normalized domain key `dom_key` using `cached` domains as server-kind context.
 
     Rules, in order (D2):
-    1. System key -> `SystemData()`
+    1. Empty/whitespace-only or system key -> `SystemData()`
     2. Matching cached row by name -> `classify_domain_info(row)`
     3. No cached domains at all and name is `SMC_USER_DOMAIN` -> `SmsLocal()` (cold-start preservation)
     4. Name `"Global"` -> `GlobalDomain()`
-    5. Otherwise -> `Cma(name=dom_key)`
+    5. Otherwise -> `Cma(name=clean)`
     """
     clean = dom_key.strip()
     if not clean or clean == SYSTEM_DOMAIN_KEY:

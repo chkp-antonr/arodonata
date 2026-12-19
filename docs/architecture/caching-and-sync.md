@@ -1,6 +1,6 @@
 # Caching, Incremental Synchronization & Search
 
-Arodonata v2 coordinates multi-domain synchronization through `DomainSyncCoordinator` (`src/arodonata/core/services/sync_coordinator.py`) and exposes four cache freshness modes (`CacheMode`).
+Arodonata v2 coordinates multi-domain synchronization through `DomainSyncCoordinator` (`src/arodonata/core/services/sync/coordinator.py`; re-exported for backward compatibility by `src/arodonata/core/services/sync_coordinator.py`) and exposes four cache freshness modes (`CacheMode`).
 
 ## 1. The Four `CacheMode` Policies
 
