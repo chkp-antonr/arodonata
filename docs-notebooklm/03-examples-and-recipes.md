@@ -2111,7 +2111,7 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
-from arodonata import ArodonataClient, ArodonataSettings
+from arodonata import ArodonataClient, ArodonataSettings, ServerIdentityError
 
 log = logging.getLogger(__name__)
 
@@ -2290,9 +2290,27 @@ async def _discard_open_sessions(client: ArodonataClient, mgmt_name: str, domain
         domain,
         session_name="cp-guard-discard",
     )
+    # Resolve the guard's own session uid so the sweep never discards its own session: a listed
+    # `uid` can never equal the raw SID (different identifier spaces), so the former
+    # `uid == sid` comparison was dead code (REQ-ITEST-027 / SCN-ITEST-027-1).
+    own_uid = ""
+    # The uid lookup lives inside the logout-protected try below: a cancellation (or any
+    # interrupt) during `show-session` must still reach `finally: logout_sid()` so the guard
+    # session never leaks open on the lab server (REQ-ITEST-027 / SCN-ITEST-027-1).
     try:
+        try:
+            own = await client.api_call(mgmt_name, "show-session", {}, domain=domain, sid=sid, server_ip=server_ip)
+            if own.success and isinstance(own.data, dict):
+                own_uid = str(own.data.get("uid") or "")
+        except ServerIdentityError:
+            raise
+        except Exception:
+            own_uid = ""
+        if not own_uid:
+            # Fail-safe: without a resolvable uid we rely on the zero-changes/zero-locks filter only.
+            log.warning("[%s] guard session uid unresolved; relying on the changes/locks filter only", domain)
         for uid in dirty_uids:
-            if uid == sid:
+            if own_uid and uid == own_uid:
                 continue
             disc = await client.api_call(
                 mgmt_name,

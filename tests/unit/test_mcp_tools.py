@@ -4408,3 +4408,181 @@ async def test_show_object_generic_object_routes_non_uuid_to_plural_and_uuid_to_
             cmd == "show-generic-object" and (pl or {}).get("uid") == "11111111-2222-3333-4444-555555555555"
             for cmd, pl in seen_calls
         )
+
+
+@pytest.mark.spec("SCN-MCP-019-4")
+async def test_scn_mcp_019_4_search_and_query_charge_every_scope_under_final_eff_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-MCP-019-4: search_objects/query_objects compute the final effective mode across scopes first, then charge EVERY scope against it (rolling back pre-charged slots on failure) before executing any scope."""
+    from datetime import timedelta
+
+    import arodonata.mcp.tools.objects as objects_mod
+    from arodonata.core.models.common import utc_now
+    from arodonata.core.models.domains import DomainInfo, DomainSyncState
+    from arodonata.core.models.objects import CPObject
+    from arodonata.mcp.quota import MCPToolQuotaManager
+
+    real_enforce = objects_mod._enforce_live_quota_if_sync_required
+    old_t = utc_now() - timedelta(seconds=7200)
+    fresh_t = utc_now() - timedelta(seconds=60)
+
+    async def _seed_domains(client: ArodonataClient) -> None:
+        await client.cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="dom-corp", name="Corp")])
+
+    # (a) cache_mode="cache" with an uninitialized objects scope (upgraded to "smart") and a stale-but-initialized
+    #     assets scope: the stale scope MUST charge under the upgraded effective mode, never under "cache".
+    fake_a = MCPFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    async with ArodonataClient(settings, api=fake_a) as client:
+        await _seed_domains(client)
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1", domain_name="Corp", scope="assets", item_type="*", synced_at=old_t, status="ok"
+            )
+        )
+        quota_a = MCPToolQuotaManager(live_rate_limit_per_minute=10)
+        server_a = create_mcp_server(client, auth_mode="host", quota_manager=quota_a)
+        seen_a: list[tuple[str, str, bool]] = []
+
+        async def spy_a(cli: Any, mgmt: Any, dom: Any, scope: Any, mode: Any, **kw: Any) -> bool:
+            charged = await real_enforce(cli, mgmt, dom, scope, mode, **kw)
+            seen_a.append((str(scope), str(mode), charged))
+            return charged
+
+        monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", spy_a)
+        await server_a.call_tool(
+            "search_objects",
+            {"query": "Web", "domain": "Corp", "types": ["host", "simple-gateway"], "cache_mode": "cache"},
+        )
+        assert seen_a == [("objects", "smart", True), ("assets", "smart", True)]
+        # The invocation-level live bucket dedups repeated per-scope charges (delta semantics)
+        assert quota_a.live_bucket_count("anonymous") == 1
+        monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", real_enforce)
+
+    # (b) An uninitialized scope alone is charged once under the upgraded effective mode.
+    fake_b = MCPFakeApi()
+    async with ArodonataClient(settings, api=fake_b) as client:
+        await _seed_domains(client)
+        quota_b = MCPToolQuotaManager(live_rate_limit_per_minute=10)
+        server_b = create_mcp_server(client, auth_mode="host", quota_manager=quota_b)
+        seen_b: list[tuple[str, str, bool]] = []
+
+        async def spy_b(cli: Any, mgmt: Any, dom: Any, scope: Any, mode: Any, **kw: Any) -> bool:
+            charged = await real_enforce(cli, mgmt, dom, scope, mode, **kw)
+            seen_b.append((str(scope), str(mode), charged))
+            return charged
+
+        monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", spy_b)
+        await server_b.call_tool(
+            "search_objects", {"query": "Web", "domain": "Corp", "types": ["host"], "cache_mode": "cache"}
+        )
+        assert seen_b == [("objects", "smart", True)]
+        assert quota_b.live_bucket_count("anonymous") == 1
+        monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", real_enforce)
+
+    # (c) An all-warm "cache" call charges nothing for any scope.
+    fake_c = MCPFakeApi()
+    async with ArodonataClient(settings, api=fake_c) as client:
+        await _seed_domains(client)
+        await client.cache.upsert_objects(
+            [
+                CPObject.from_cp_dict(
+                    "mds1", "Corp", {"uid": "h-warm", "name": "Web_warm", "type": "host", "ipv4-address": "10.9.9.9"}
+                )
+            ]
+        )
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1", domain_name="Corp", scope="objects", item_type="*", synced_at=fresh_t, status="ok"
+            )
+        )
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1", domain_name="Corp", scope="assets", item_type="*", synced_at=fresh_t, status="ok"
+            )
+        )
+        quota_c = MCPToolQuotaManager(live_rate_limit_per_minute=10)
+        server_c = create_mcp_server(client, auth_mode="host", quota_manager=quota_c)
+        seen_c: list[tuple[str, str, bool]] = []
+
+        async def spy_c(cli: Any, mgmt: Any, dom: Any, scope: Any, mode: Any, **kw: Any) -> bool:
+            charged = await real_enforce(cli, mgmt, dom, scope, mode, **kw)
+            seen_c.append((str(scope), str(mode), charged))
+            return charged
+
+        monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", spy_c)
+        res_c = await server_c.call_tool(
+            "search_objects",
+            {"query": "Web", "domain": "Corp", "types": ["host", "simple-gateway"], "cache_mode": "cache"},
+        )
+        assert seen_c == [("objects", "cache", False), ("assets", "cache", False)]
+        assert quota_c.live_bucket_count("anonymous") == 0
+        assert res_c.is_error is False
+        monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", real_enforce)
+
+    # (d) A charge failure on the second scope rolls back the first scope's pre-charged slot before any execution.
+    fake_d = MCPFakeApi()
+    async with ArodonataClient(settings, api=fake_d) as client:
+        await _seed_domains(client)
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1", domain_name="Corp", scope="assets", item_type="*", synced_at=old_t, status="ok"
+            )
+        )
+        quota_d = MCPToolQuotaManager(live_rate_limit_per_minute=10)
+        server_d = create_mcp_server(client, auth_mode="host", quota_manager=quota_d)
+        executed_d: list[bool] = []
+
+        async def flaky_enforce(cli: Any, mgmt: Any, dom: Any, scope: Any, mode: Any, **kw: Any) -> bool:
+            if scope == "assets":
+                raise RuntimeError("charge backend exploded")
+            return await real_enforce(cli, mgmt, dom, scope, mode, **kw)
+
+        async def recorder(*args: Any, **kwargs: Any) -> Any:
+            executed_d.append(True)
+            raise RuntimeError("execution must not run after a charge failure")
+
+        monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", flaky_enforce)
+        monkeypatch.setattr(client, "search_objects", recorder)
+        res_d = await server_d.call_tool(
+            "search_objects",
+            {"query": "Web", "domain": "Corp", "types": ["host", "simple-gateway"], "cache_mode": "cache"},
+        )
+        assert res_d.is_error is True
+        assert executed_d == []  # no scope executed after the charge failure
+        assert quota_d.live_bucket_count("anonymous") == 0  # pre-charged slot rolled back
+        monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", real_enforce)
+
+    # (e) query_objects charges every scope (objects uninitialized + services/assets stale) under the upgraded mode.
+    fake_e = MCPFakeApi()
+    async with ArodonataClient(settings, api=fake_e) as client:
+        await _seed_domains(client)
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1", domain_name="Corp", scope="services", item_type="*", synced_at=old_t, status="ok"
+            )
+        )
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1", domain_name="Corp", scope="assets", item_type="*", synced_at=old_t, status="ok"
+            )
+        )
+        quota_e = MCPToolQuotaManager(live_rate_limit_per_minute=10)
+        server_e = create_mcp_server(client, auth_mode="host", quota_manager=quota_e)
+        seen_e: list[tuple[str, str, bool]] = []
+
+        async def spy_e(cli: Any, mgmt: Any, dom: Any, scope: Any, mode: Any, **kw: Any) -> bool:
+            charged = await real_enforce(cli, mgmt, dom, scope, mode, **kw)
+            seen_e.append((str(scope), str(mode), charged))
+            return charged
+
+        monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", spy_e)
+        await server_e.call_tool(
+            "query_objects",
+            {"domain": "Corp", "types": ["host", "service-tcp", "simple-gateway"], "cache_mode": "cache"},
+        )
+        assert [(s, m) for s, m, _ in seen_e] == [("objects", "smart"), ("services", "smart"), ("assets", "smart")]
+        assert all(charged for _, _, charged in seen_e)
+        assert quota_e.live_bucket_count("anonymous") == 1  # deduped intra-invocation charge
+        monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", real_enforce)

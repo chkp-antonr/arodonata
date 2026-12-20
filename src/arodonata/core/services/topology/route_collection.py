@@ -147,10 +147,12 @@ async def _execute_coalesced_target(
                 executor="cprid",
             )
         raw_leader_err = f"Coalescing leader flight failed: {exc}"
+        # Unconditional redaction: header-shaped SID material is scrubbed even when the known-SID
+        # list is empty (REQ-TOPO-028 / SCN-TOPO-028-3 – strictly more redaction, never less).
         return GatewayCliResult(
             success=False,
             error_code="coalesce_leader_failed",
-            error_message=redact_sid(raw_leader_err, known_sids=known_sids) if known_sids else raw_leader_err,
+            error_message=redact_sid(raw_leader_err, known_sids=known_sids),
             executor="cprid",
         )
 

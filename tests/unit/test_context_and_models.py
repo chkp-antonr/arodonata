@@ -333,3 +333,347 @@ async def test_auth_context_identity_key_pbkdf2_and_evicted_error_omits_digest(
     digest_suffix = peppered.split(":", 1)[1]
     assert "alice" in str(exc_info.value)
     assert digest_suffix not in str(exc_info.value)
+
+
+@pytest.mark.spec("SCN-SESS-028-4")
+def test_begin_mutation_checkpoint_snapshot_rollback_restores_pre_mutation_checkpoint() -> None:
+    """SCN-SESS-028-4: the single O(1) pre-mutation checkpoint snapshot is restored on pre-send rollback across nested/concurrent begins."""
+    # (a) In-block manual checkpoint + pre-send failure -> checkpoint restored
+    ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="s-snap-a", server_ip="10.0.0.1")
+    ws.record_checkpoint_publish()
+    assert ws.last_checkpoint == "published"
+    ws.begin_mutation()
+    ws.finish_mutation(presend_failed=True)
+    assert ws.last_checkpoint == "published"
+    assert ws.has_uncommitted_writes is False
+    assert ws._checkpoint_before_mutation_captured is False
+
+    # (b) Nested begins, both pre-send: the outer captured "published" survives and restores last
+    ws_b = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="s-snap-b", server_ip="10.0.0.1")
+    ws_b.record_checkpoint_publish()
+    ws_b.begin_mutation()  # 0->1 transition captures "published"
+    ws_b.begin_mutation()  # nested begin must not overwrite the captured value
+    ws_b.finish_mutation(presend_failed=True)  # pending 1 -> no rollback yet
+    assert ws_b.has_uncommitted_writes is True
+    ws_b.finish_mutation(presend_failed=True)  # pending 0 -> restore the outer captured value
+    assert ws_b.last_checkpoint == "published"
+    assert ws_b.has_uncommitted_writes is False
+
+    # (b2) Concurrent A/B begins: A's confirmed success blocks B's pre-send rollback (ADR-001)
+    ws_b2 = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="s-snap-b2", server_ip="10.0.0.1")
+    ws_b2.record_checkpoint_discard()
+    ws_b2.begin_mutation()
+    ws_b2.begin_mutation()
+    ws_b2.finish_mutation()  # A succeeds -> confirmed dirty
+    ws_b2.finish_mutation(presend_failed=True)  # B pre-send -> rollback blocked, checkpoint not faked
+    assert ws_b2.has_uncommitted_writes is True
+    assert ws_b2.last_checkpoint is None
+
+    # (c) Pre-send + pre-send: rollback fires only when the last in-flight mutation settles
+    ws_c = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="s-snap-c", server_ip="10.0.0.1")
+    ws_c.begin_mutation()
+    ws_c.begin_mutation()
+    ws_c.finish_mutation(presend_failed=True)  # pending 1 -> still dirty
+    assert ws_c.has_uncommitted_writes is True
+    ws_c.finish_mutation(presend_failed=True)  # pending 0 -> rollback (captured snapshot was None)
+    assert ws_c.has_uncommitted_writes is False
+    assert ws_c.last_checkpoint is None
+
+    # (d) A confirmed (post-send) mutation blocks rollback of a later pre-send failure
+    ws_d = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="s-snap-d", server_ip="10.0.0.1")
+    ws_d.record_checkpoint_publish()
+    ws_d.begin_mutation()
+    ws_d.finish_mutation()  # confirmed dirty
+    ws_d.begin_mutation()
+    ws_d.finish_mutation(presend_failed=True)
+    assert ws_d.has_uncommitted_writes is True
+    assert ws_d.last_checkpoint is None
+
+    # (e) O(1): repeated begins never accumulate snapshots; one restore consumes the single slot
+    ws_e = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="s-snap-e", server_ip="10.0.0.1")
+    ws_e.record_checkpoint_publish()
+    for _ in range(5):
+        ws_e.begin_mutation()
+    for _ in range(4):
+        ws_e.finish_mutation(presend_failed=True)
+    assert ws_e.has_uncommitted_writes is True
+    ws_e.finish_mutation(presend_failed=True)
+    assert ws_e.last_checkpoint == "published"
+    assert ws_e._checkpoint_before_mutation_captured is False
+
+
+@pytest.mark.spec("SCN-SESS-028-2")
+def test_mark_publish_indeterminate_clears_dirty_flag_and_snapshot() -> None:
+    """SCN-SESS-028-2 / DA-014: mark_publish_indeterminate() clears the dirty flag per WriteSession.yaml while preserving the no-discard invariant."""
+    from arodonata.core.context import WriteSessionState
+
+    ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="s-indet", server_ip="10.0.0.1")
+    ws.record_checkpoint_publish()
+    ws.begin_mutation()
+    assert ws.has_uncommitted_writes is True
+    ws.mark_publish_indeterminate()
+    assert ws.state is WriteSessionState.PUBLISH_INDETERMINATE
+    assert ws.has_uncommitted_writes is False
+    assert ws._checkpoint_before_mutation_captured is False
+    # Idempotent re-entry keeps the guarantees
+    ws.mark_publish_indeterminate()
+    assert ws.has_uncommitted_writes is False
+
+
+@pytest.mark.spec("SCN-SESS-028-4")
+def test_is_presend_failure_predicate_classifies_errors_for_rollback() -> None:
+    """SCN-SESS-028-4 / DA-022: the shared predicate treats RateLimitTimeoutError as pre-send; post-send and identity errors stay confirmed-dirty."""
+    import asyncio
+
+    from arodonata.core.context import is_presend_failure
+    from arodonata.core.errors import ApiTimeoutError, RateLimitTimeoutError, ServerIdentityError, TransportError
+
+    assert is_presend_failure(RateLimitTimeoutError("rate limited")) is True
+    assert is_presend_failure(TransportError("dial refused", request_sent=False)) is True
+    assert is_presend_failure(TransportError("read timed out", request_sent=True)) is False
+    assert is_presend_failure(ApiTimeoutError("api timed out")) is False
+    assert is_presend_failure(ServerIdentityError("sid mismatch")) is False
+    assert is_presend_failure(asyncio.CancelledError()) is False
+
+
+@pytest.mark.spec("SCN-SESS-028-1")
+async def test_open_api_write_session_resolves_uid_via_show_session_replay() -> None:
+    """SCN-SESS-028-1 / DA-009: the best-effort uid hint resolves through the FileReplayApiMock seam, enabling in-block self-discard checkpointing."""
+    from arodonata.core.context import is_self_discard_payload, open_api_write_session
+    from arodonata.testing import FileReplayApiMock
+
+    mock = FileReplayApiMock()
+    try:
+        async with open_api_write_session(mock, "mds1", "Branch", publish_on_exit=False, discard_on_exit=False) as ws:
+            assert ws.session_uid is not None
+            assert ws.session_uid.strip()
+            assert is_self_discard_payload(ws, {"uid": ws.session_uid}) is True
+            assert is_self_discard_payload(ws, {"uid": "someone-else"}) is False
+    finally:
+        await mock.close()
+
+
+@pytest.mark.spec("SCN-SESS-028-1")
+async def test_open_api_write_session_uid_resolution_fail_safe_and_cancel_safe(contract_checked: Any) -> None:
+    """SCN-SESS-028-1 / EA-050: uid resolution failure keeps None without raising; cancellation during resolution still logs out the dedicated SID."""
+    import asyncio
+
+    from arodonata.core.context import is_self_discard_payload, open_api_write_session
+    from arodonata.core.models.common import ApiCallResult
+
+    class _FailUidApi:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def create_dedicated_session(self, *args: Any, **kwargs: Any) -> tuple[str, str]:
+            return "sid-fail", "10.0.0.1"
+
+        async def api_call(self, mgmt: str, cmd: str, *args: Any, **kwargs: Any) -> ApiCallResult:
+            self.calls.append(cmd)
+            if cmd == "show-session":
+                raise RuntimeError("show-session unavailable")
+            return ApiCallResult(success=True, data={})
+
+        async def logout_sid(self, mgmt: str, sid: str, **kwargs: Any) -> bool:
+            self.calls.append(f"logout:{sid}")
+            return True
+
+    fake = _FailUidApi()
+    async with open_api_write_session(contract_checked(fake), "mds1", "Corp") as ws:  # type: ignore[arg-type]
+        assert ws.session_uid is None
+        # Fail-safe semantics: explicit-uid discards are treated as foreign (never checkpointed),
+        # payload-less discards remain self.
+        assert is_self_discard_payload(ws, {"uid": "uid-42"}) is False
+        assert is_self_discard_payload(ws, None) is True
+    assert fake.calls == ["show-session", "publish", "logout:sid-fail"]
+
+    # Cancellation during resolution: the lifecycle-protected region still runs shielded logout.
+    class _HangingUidApi:
+        def __init__(self) -> None:
+            self.logout_called = False
+            self.in_show_session = asyncio.Event()
+
+        async def create_dedicated_session(self, *args: Any, **kwargs: Any) -> tuple[str, str]:
+            return "sid-hang", "10.0.0.1"
+
+        async def api_call(self, mgmt: str, cmd: str, *args: Any, **kwargs: Any) -> ApiCallResult:
+            if cmd == "show-session":
+                self.in_show_session.set()
+                await asyncio.Event().wait()  # hang until cancelled
+            return ApiCallResult(success=True, data={})
+
+        async def logout_sid(self, mgmt: str, sid: str, **kwargs: Any) -> bool:
+            self.logout_called = True
+            return True
+
+    hang = _HangingUidApi()
+
+    async def _run() -> None:
+        async with open_api_write_session(
+            contract_checked(hang),  # type: ignore[arg-type]
+            "mds1",
+            "Corp",
+            publish_on_exit=False,
+            discard_on_exit=False,
+        ):
+            pass  # pragma: no cover
+
+    task = asyncio.create_task(_run())
+    await asyncio.wait_for(hang.in_show_session.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert hang.logout_called is True
+
+
+@pytest.mark.spec("SCN-SESS-028-2")
+async def test_indeterminate_publish_invalidates_domain_skips_discard_and_dirty_exit_auto_discards() -> None:
+    """SCN-SESS-028-2: indeterminate publish invalidates the domain cache and skips discard; dirty publish_on_exit=False exits auto-discard before logout."""
+    from arodonata.core.context import WriteSession, WriteSessionState, run_write_session_lifecycle
+    from arodonata.core.errors import SessionError
+    from arodonata.core.models.common import ApiCallResult
+
+    calls: list[str] = []
+    invalidated: list[tuple[str, str]] = []
+
+    async def _api_call_indeterminate(_mgmt: str, cmd: str, _payload: dict[str, Any], **_kw: Any) -> ApiCallResult:
+        calls.append(cmd)
+        if cmd == "publish":
+            return ApiCallResult(success=False, status_code=503, error_message="MDS unavailable")
+        return ApiCallResult(success=True, data={})
+
+    async def _api_call_ok(_mgmt: str, cmd: str, _payload: dict[str, Any], **_kw: Any) -> ApiCallResult:
+        calls.append(cmd)
+        return ApiCallResult(success=True, data={})
+
+    async def _logout_ok(*_a: Any, **_kw: Any) -> bool:
+        calls.append("logout")
+        return True
+
+    def _invalidate(mgmt: str, dom: str) -> None:
+        invalidated.append((mgmt, dom))
+
+    # Indeterminate publish result -> publish_indeterminate state, dirty cleared, discard skipped, cache invalidated
+    ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="sid-indet-lc", server_ip="10.0.0.1")
+    with pytest.raises(SessionError):
+        async with run_write_session_lifecycle(
+            ws,
+            api_call_fn=_api_call_indeterminate,
+            logout_fn=_logout_ok,
+            domain="Corp",
+            on_domain_invalidated=_invalidate,
+        ):
+            pass
+    assert ws.state is WriteSessionState.PUBLISH_INDETERMINATE
+    assert ws.has_uncommitted_writes is False
+    assert calls == ["publish", "logout"]  # discard is skipped on indeterminate publish
+    assert invalidated == [("mds1", "Corp")]
+
+    # Dirty publish_on_exit=False exit auto-discards before logout (EA-003)
+    calls.clear()
+    ws_dirty = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="sid-indet-dirty", server_ip="10.0.0.1")
+    ws_dirty.begin_mutation()
+    ws_dirty.finish_mutation()  # confirmed dirty
+    async with run_write_session_lifecycle(
+        ws_dirty,
+        api_call_fn=_api_call_ok,
+        logout_fn=_logout_ok,
+        domain="Corp",
+        publish_on_exit=False,
+    ):
+        pass
+    assert calls == ["discard", "logout"]
+
+    # Zero-write publish_on_exit=False exit runs no discard
+    calls.clear()
+    ws_clean = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="sid-indet-clean", server_ip="10.0.0.1")
+    async with run_write_session_lifecycle(
+        ws_clean,
+        api_call_fn=_api_call_ok,
+        logout_fn=_logout_ok,
+        domain="Corp",
+        publish_on_exit=False,
+    ):
+        pass
+    assert calls == ["logout"]
+
+
+@pytest.mark.spec("SCN-SESS-028-3")
+async def test_await_shielded_step_captures_outer_cancel_during_drain_window() -> None:
+    """SCN-SESS-028-3: an outer CancelledError arriving during the shielded-cleanup drain window is captured into pending_cancel, never silently suppressed."""
+    import asyncio
+
+    from arodonata.core.context import _await_shielded_step
+
+    started = asyncio.Event()
+    cleanup_tasks: list[asyncio.Task[bool]] = []
+
+    async def _stubborn_cleanup() -> bool:
+        cleanup_tasks.append(asyncio.current_task())  # type: ignore[arg-type]
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(2.0)  # resist cancellation well past the 0.05 s drain window
+        return False
+
+    async def _run() -> tuple[bool | None, asyncio.CancelledError | None]:
+        return await _await_shielded_step(_stubborn_cleanup(), timeout=0.2)
+
+    task = asyncio.create_task(_run())
+    await asyncio.wait_for(started.wait(), timeout=5)
+    await asyncio.sleep(0.22)  # 0.2 s deadline fires; the drain window is open (cleanup resists)
+    task.cancel()  # outer cancellation lands inside the drain window
+    result, pending = await asyncio.wait_for(task, timeout=5)
+    assert result is None
+    assert pending is not None
+    assert isinstance(pending, asyncio.CancelledError)
+
+    for t in cleanup_tasks:
+        t.cancel()
+    await asyncio.gather(*cleanup_tasks, return_exceptions=True)
+
+
+@pytest.mark.spec("SCN-SESS-028-3")
+async def test_lifecycle_reraises_outer_cancel_during_shielded_discard_and_still_logs_out() -> None:
+    """SCN-SESS-028-3: an outer cancellation during an in-flight shielded discard is re-raised only after deterministic logout completes."""
+    import asyncio
+
+    from arodonata.core.context import WriteSession, run_write_session_lifecycle
+    from arodonata.core.models.common import ApiCallResult
+
+    calls: list[str] = []
+    discard_started = asyncio.Event()
+
+    async def _api_call_slow_discard(_mgmt: str, cmd: str, _payload: dict[str, Any], **_kw: Any) -> ApiCallResult:
+        calls.append(cmd)
+        if cmd == "discard":
+            discard_started.set()
+            await asyncio.sleep(0.2)  # slow cleanup inside the shielded step
+        return ApiCallResult(success=True, data={})
+
+    async def _logout_ok(*_a: Any, **_kw: Any) -> bool:
+        calls.append("logout")
+        return True
+
+    ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="sid-drain", server_ip="10.0.0.1")
+    ws.begin_mutation()
+    ws.finish_mutation()  # confirmed dirty -> discard on exit
+
+    async def _run() -> None:
+        async with run_write_session_lifecycle(
+            ws,
+            api_call_fn=_api_call_slow_discard,
+            logout_fn=_logout_ok,
+            domain="Corp",
+            publish_on_exit=False,
+        ):
+            pass
+
+    task = asyncio.create_task(_run())
+    await asyncio.wait_for(discard_started.wait(), timeout=5)
+    task.cancel()  # outer cancellation while the shielded discard is in flight
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == ["discard", "logout"]  # logout still runs deterministically before the re-raise
+    assert ws.discarded is True

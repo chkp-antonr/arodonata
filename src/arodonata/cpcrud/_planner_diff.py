@@ -199,7 +199,9 @@ def _plan_value_conflict_action(
             ),
         )
     if policy.on_ip_conflict == "reuse":
-        res_map[req_name] = matched.name
+        # Never pollute `res_map` with an empty-key entry for unnamed specs (REQ-CPCRUD-022)
+        if req_name:
+            res_map[req_name] = matched.name
         prior = (
             _build_prior_object_state(matched) if isinstance(matched, CPObject) else _build_prior_service_state(matched)
         )

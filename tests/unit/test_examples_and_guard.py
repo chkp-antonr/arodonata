@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import os
@@ -15,6 +16,7 @@ from starlette.testclient import TestClient
 
 from arodonata import ArodonataClient, ArodonataSettings
 from arodonata.core.context import get_user_context
+from arodonata.core.errors import ServerIdentityError
 from arodonata.core.models.common import ApiCallResult
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -167,3 +169,118 @@ async def test_session_guard_atomic_permissions_symlink_json_and_lock(
         with pytest.raises(RuntimeError, match=f"holder_pid={os.getpid()}"):
             async with guard.guarded_session(fake_client, "mds1", ["Corp"]):
                 pass
+
+
+class _SweepFakeApi:
+    """Fake `ApiPort` for the guard sweep: records discards/logouts and can interrupt `show-session`."""
+
+    def __init__(self) -> None:
+        self.discarded: list[str] = []
+        self.logged_out: list[str] = []
+        self.fail_show_session = False
+        self.cancel_show_session = False
+        self.identity_error_show_session = False
+
+    async def create_dedicated_session(self, *args: Any, **kwargs: Any) -> tuple[str, str]:
+        return "sid-guard-1", "10.0.0.1"
+
+    async def api_call(
+        self, mgmt: str, cmd: str, payload: dict[str, Any] | None = None, **kwargs: Any
+    ) -> ApiCallResult:
+        if cmd == "show-sessions":
+            return ApiCallResult(
+                success=True,
+                data={
+                    "objects": [
+                        {"uid": "uid-guard-own", "state": "network-lock", "changes": 1, "locks": 1},
+                        {"uid": "uid-stale-1", "state": "open", "changes": 2, "locks": 0},
+                        {"uid": "uid-published", "state": "published", "changes": 3, "locks": 1},
+                        {"uid": "uid-clean", "state": "open", "changes": 0, "locks": 0},
+                        {"uid": "", "state": "open", "changes": 5, "locks": 1},
+                    ]
+                },
+            )
+        if cmd == "show-session":
+            if self.cancel_show_session:
+                raise asyncio.CancelledError()
+            if self.identity_error_show_session:
+                raise ServerIdentityError("server identity probe failed")
+            if self.fail_show_session:
+                raise RuntimeError("show-session unavailable")
+            return ApiCallResult(success=True, data={"uid": "uid-guard-own"})
+        if cmd == "discard":
+            self.discarded.append(str((payload or {}).get("uid") or ""))
+            return ApiCallResult(success=True, data={})
+        return ApiCallResult(success=True, data={})
+
+    async def logout_sid(self, mgmt: str, sid: str, **kwargs: Any) -> bool:
+        self.logged_out.append(sid)
+        return True
+
+    async def close(self, **kwargs: Any) -> None:
+        return None
+
+
+@pytest.mark.spec("SCN-ITEST-027-1")
+async def test_session_guard_discard_sweep_excludes_own_uid_and_keeps_foreign(contract_checked: Any) -> None:
+    """SCN-ITEST-027-1: the guard sweep excludes its own session by the uid resolved via show-session and still discards foreign stale sessions."""
+    guard = _load_example_module("_session_guard_sweep", "examples/_session_guard.py")
+
+    settings = ArodonataSettings(
+        mgmt_names=["mds1"],
+        mgmt_servers=["10.0.0.1"],
+        api_key="secret",
+        tls_trust="lab-memory",
+        database_url="sqlite+aiosqlite:///:memory:",
+    )
+
+    # Resolved own uid -> the guard's own session is never discarded; foreign stale sessions still are
+    fake = _SweepFakeApi()
+    client = ArodonataClient(settings, api=contract_checked(fake))  # type: ignore[arg-type]
+    await client.initialize(run_startup_cleanup=False)
+    try:
+        await guard._discard_open_sessions(client, "mds1", "Corp")
+    finally:
+        await client.close(logout=False)
+    assert fake.discarded == ["uid-stale-1"]
+
+    # Fail-safe: unresolved own uid -> warn and rely on the changes/locks filter (sweep completes)
+    fake2 = _SweepFakeApi()
+    fake2.fail_show_session = True
+    client2 = ArodonataClient(settings, api=contract_checked(fake2))  # type: ignore[arg-type]
+    await client2.initialize(run_startup_cleanup=False)
+    try:
+        await guard._discard_open_sessions(client2, "mds1", "Corp")
+    finally:
+        await client2.close(logout=False)
+    assert "uid-stale-1" in fake2.discarded
+    assert "uid-guard-own" in fake2.discarded  # no uid exclusion possible; the filter is the only guard
+
+
+@pytest.mark.spec("SCN-ITEST-027-1")
+async def test_session_guard_sweep_interrupt_during_uid_lookup_still_logs_out(contract_checked: Any) -> None:
+    """SCN-ITEST-027-1: a cancellation or ServerIdentityError during the uid lookup still reaches the logout finally (no leaked guard session)."""
+    guard = _load_example_module("_session_guard_sweep_interrupt", "examples/_session_guard.py")
+    settings = ArodonataSettings(
+        mgmt_names=["mds1"],
+        mgmt_servers=["10.0.0.1"],
+        api_key="secret",
+        tls_trust="lab-memory",
+        database_url="sqlite+aiosqlite:///:memory:",
+    )
+
+    for flag, exc_type in (
+        ("cancel_show_session", asyncio.CancelledError),
+        ("identity_error_show_session", ServerIdentityError),
+    ):
+        fake = _SweepFakeApi()
+        setattr(fake, flag, True)
+        client = ArodonataClient(settings, api=contract_checked(fake))  # type: ignore[arg-type]
+        await client.initialize(run_startup_cleanup=False)
+        try:
+            with pytest.raises(exc_type):
+                await guard._discard_open_sessions(client, "mds1", "Corp")
+        finally:
+            await client.close(logout=False)
+        assert fake.logged_out == ["sid-guard-1"]
+        assert fake.discarded == []

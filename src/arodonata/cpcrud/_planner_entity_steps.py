@@ -367,7 +367,8 @@ async def plan_object_step(
                             reader=reader,
                             res_map=res_map,
                         )
-                        if act_auto.outcome != Outcome.ERROR:
+                        # Never pollute `res_map` with an empty-key entry for unnamed specs (REQ-CPCRUD-022)
+                        if act_auto.outcome != Outcome.ERROR and req_name:
                             res_map[req_name] = act_auto.resolved_name or existing_by_auto.name
                         return act_auto
 
@@ -543,7 +544,8 @@ async def plan_service_step(
                             reader=reader,
                             res_map=res_map,
                         )
-                        if act_auto.outcome != Outcome.ERROR:
+                        # Never pollute `res_map` with an empty-key entry for unnamed specs (REQ-CPCRUD-022)
+                        if act_auto.outcome != Outcome.ERROR and req_name:
                             res_map[req_name] = act_auto.resolved_name or existing_by_auto.name
                         return act_auto
 

@@ -3747,3 +3747,134 @@ async def test_explicit_entity_uid_and_virtual_overlay_enforce_authority_and_typ
         assert act.target_uid != "real-host-uid"
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CPCRUD-022-4")
+def test_plan_value_conflict_action_reuse_never_writes_empty_key() -> None:
+    """SCN-CPCRUD-022-4: the `_planner_diff.py` reuse branch never registers an empty-string `res_map` key for unnamed specs."""
+    from arodonata.cpcrud._planner_diff import _plan_value_conflict_action
+    from arodonata.cpcrud.models import ConflictPolicy
+
+    matched = CPObject(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="u-matched",
+        name="custom-host",
+        type="host",
+        ipv4_address="10.9.9.9",
+    )
+    res_map: dict[str, str] = {"existing-named": "Other"}
+    act = _plan_value_conflict_action(
+        action_id="a1",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        verb="add-host",
+        entity_type="host",
+        req_name="",
+        matched=matched,
+        conflict_label="IP",
+        policy=ConflictPolicy(on_ip_conflict="reuse"),
+        spec={"type": "host", "ipv4-address": "10.9.9.9"},
+        res_map=res_map,
+    )
+    assert act is not None
+    assert act.resolved_name == "custom-host"
+    assert res_map == {"existing-named": "Other"}  # no "" key added for the unnamed spec
+
+
+@pytest.mark.asyncio
+@pytest.mark.spec("SCN-CPCRUD-022-4")
+async def test_unnamed_conflict_specs_never_pollute_resolutions_across_plan() -> None:
+    """SCN-CPCRUD-022-4: unnamed conflict specs in the auto-name reuse branches and the diff reuse branch never add `""` keys, and named resolutions register exactly as before."""
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+
+    await _seed_fresh_cache(
+        cache,
+        session_uid=api.published_uid,
+        objects=[
+            CPObject(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="h-auto",
+                name="Host_10.50.0.10",
+                type="host",
+                ipv4_address="10.50.0.10",
+            ),
+            CPObject(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="h-holder",
+                name="holder-a",
+                type="host",
+                ipv4_address="10.53.0.9",
+            ),
+        ],
+        services=[
+            CPService(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="s-tcp-443",
+                name="TCP_443",
+                type="service-tcp",
+                port="443",
+                protocol="tcp",
+            ),
+            CPService(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="s-tcp-444",
+                name="TCP_444",
+                type="service-tcp",
+                port="444",
+                protocol="tcp",
+            ),
+        ],
+    )
+
+    planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")
+    plan = await planner.decide(
+        {
+            "mgmt_name": "mds1",
+            "domain": "Corp",
+            "objects": [
+                # Unnamed host: value matches `h-auto`; the auto-name hits the existing
+                # auto-named entity -> object auto-name reuse branch.
+                {"type": "host", "ipv4-address": "10.50.0.10", "on_ip_conflict": "create_new"},
+                # Named host: value matches `h-holder`; creates under the auto-name and
+                # registers its named resolution exactly as before.
+                {"type": "host", "name": "named-host", "ipv4-address": "10.53.0.9", "on_ip_conflict": "create_new"},
+            ],
+            "services": [
+                # Unnamed service: the auto-name hits the existing `TCP_443` -> service auto-name reuse branch.
+                {"type": "service-tcp", "port": "443", "on_ip_conflict": "create_new"},
+                # Unnamed service: value matches `TCP_444` under `reuse` -> diff reuse branch.
+                {"type": "service-tcp", "port": "444", "on_ip_conflict": "reuse"},
+            ],
+            "groups": [
+                {"type": "group", "name": "grp-auto", "members": ["named-host"]},
+            ],
+        },
+        naming_prefixes=NamingPrefixes(),
+    )
+    await db.close()
+
+    # No empty-string key may leak into the plan's name resolutions
+    assert "" not in plan.name_resolutions
+    for dom_res in plan.domain_name_resolutions.values():
+        assert "" not in dom_res
+
+    # Named resolutions register exactly as before and group members resolve through them
+    assert plan.name_resolutions.get("named-host") == "Host_10.53.0.9"
+    by_req = {a.requested_name: a for a in plan.actions if a.requested_name}
+    assert by_req["named-host"].outcome == Outcome.CREATE
+    assert by_req["named-host"].resolved_name == "Host_10.53.0.9"
+    assert by_req["grp-auto"].payload["members"] == ["Host_10.53.0.9"]
+
+    # The three unnamed conflict specs plan through the guarded branches without errors
+    # (the planner backfills `requested_name` with the resolved auto-name)
+    assert by_req["Host_10.50.0.10"].outcome == Outcome.UNCHANGED  # object auto-name reuse branch
+    assert by_req["TCP_443"].outcome == Outcome.UNCHANGED  # service auto-name reuse branch
+    assert by_req["TCP_444"].outcome == Outcome.REUSE  # diff reuse branch

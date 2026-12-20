@@ -17,7 +17,6 @@
     "tests/unit/test_cpcrud_planner.py",
     "tests/unit/test_cpcrud_state_reader.py",
     "tests/unit/test_cpcrud_validator.py",
-    "tests/unit/test_examples_and_guard.py",
     "tests/unit/test_gateway_exec_lifecycle.py",
     "tests/unit/test_gateway_exec_orchestrator.py",
     "tests/unit/test_mcp_security.py",

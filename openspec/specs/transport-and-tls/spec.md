@@ -144,8 +144,7 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 **ID**: REQ-TRANS-006\
 **Intent**: Guarantee gap-free and duplicate-free multi-page Check Point object listings even under concurrent SmartConsole mutations.\
 **Non-goals**: Rulebase section-merge pagination (`REQ-RULE-001`).
-
-`AMgmtClient.api_query()` SHALL page object listings in chunks (default 300, max 500), acquiring and releasing a per-MDS concurrency slot per page so short API calls can interleave between pages, and verifying `from`, `to`, `total`, and object UID uniqueness across pages.
+`AMgmtClient.api_query()` SHALL page object listings in chunks (default 300/max 500), taking a per-MDS slot per page, verifying `from`/`to`/`total` continuity and UID uniqueness. For task queries lacking stable `uid`/`id`, dedup identity SHALL use positional identity from each item's absolute server-side offset (`__idx_{absolute_offset+idx}`, consistent across both passes) instead of `(type, name)`, so duplicated `(type, name)` entries cannot cause false `paging_inconsistent` failures.
 
 #### Scenario: SCN-TRANS-006-1 — Boundary swap duplicate UID recovery
 
@@ -166,6 +165,13 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 
 - **WHEN** `paginate_objects(..., stop_when=...)` (or `api_query(..., stop_when=...)`) completes boundary-swap recovery on a page and `stop_when(items)` returns `True`
 - **THEN** pagination SHALL stop cleanly without fetching remaining older pages and SHALL return `success=True` with the collected pages and server `total` without triggering a final-count `paging_inconsistent` error
+
+#### Scenario: SCN-TRANS-006-5 — Task-query items without stable uid keep duplicate (type, name) entries
+
+- **GIVEN** a task-query collection served across multiple pages where two distinct entries share the same `(type, name)` and carry no `uid` or `id`
+- **WHEN** `paginate_objects()` deduplicates items across pages
+- **THEN** both entries SHALL be collected under distinct positional identities derived from each item's absolute server-side offset (`__idx_{absolute_offset+idx}` at both the main pass and any boundary-window re-read) and the final distinct count SHALL match `total` without raising `paging_inconsistent`
+- **AND** an overlapping boundary-window re-read SHALL reproduce the same positional identity for already-collected rows (never double-counting), and entries carrying stable `uid`/`id` SHALL keep UID-based deduplication and boundary-window recovery unchanged
 
 ### Requirement: Socket-Level Connect and Read Timeouts Without Automatic Resend
 

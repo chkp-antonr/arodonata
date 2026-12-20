@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from enum import StrEnum
 from functools import lru_cache
@@ -532,6 +532,17 @@ def classify_publish_outcome(exc_or_result: BaseException | ApiCallResult) -> Pu
     return PublishOutcomeKind.FAILED
 
 
+def is_presend_failure(exc: BaseException) -> bool:
+    """Return `True` when `exc` provably failed before the request hit the wire (rollback is safe).
+
+    `RateLimitTimeoutError` subclasses `TransportError` and is always `phase="connect"` /
+    `request_sent=False`, so it counts as pre-send; post-send `TransportError`/`ApiTimeoutError`
+    (default `phase="read"`) count as confirmed-dirty; `ServerIdentityError` is not a
+    `TransportError` and stays confirmed-dirty per ADR-011.
+    """
+    return isinstance(exc, TransportError) and not exc.request_sent
+
+
 def is_self_discard_payload(ws: WriteSession, payload: Mapping[str, Any] | None) -> bool:
     """Return `True` only when `discard` targets `ws` itself (never foreign or unverifiable `uid`)."""
     if not payload:
@@ -581,6 +592,8 @@ class WriteSession:
         self._pending_mutations: int = 0
         self._confirmed_dirty: bool = False
         self._last_checkpoint: Literal["published", "discarded"] | None = None
+        self._checkpoint_before_mutation: Literal["published", "discarded"] | None = None
+        self._checkpoint_before_mutation_captured: bool = False
         self._exit_auto_action_suppressed: bool = False
 
     @property
@@ -633,6 +646,11 @@ class WriteSession:
             raise SessionStateError(
                 f"Cannot mark WriteSession dirty in state {self._state!r} (closed={self._is_closed})."
             )
+        # Capture the pre-mutation checkpoint only on the 0->1 pending transition so nested or
+        # concurrent begins can never overwrite the outer value (single O(1) snapshot, REQ-SESS-028).
+        if self._pending_mutations == 0 and not self._checkpoint_before_mutation_captured:
+            self._checkpoint_before_mutation = self._last_checkpoint
+            self._checkpoint_before_mutation_captured = True
         self._pending_mutations += 1
         self._has_uncommitted_writes = True
         self._last_checkpoint = None
@@ -643,6 +661,8 @@ class WriteSession:
             self._pending_mutations -= 1
         if not presend_failed:
             self._confirmed_dirty = True
+            if self._pending_mutations == 0:
+                self._clear_checkpoint_snapshot()
         elif (
             self._state == WriteSessionState.ACTIVE
             and not self._is_closed
@@ -650,6 +670,14 @@ class WriteSession:
             and self._pending_mutations == 0
         ):
             self._has_uncommitted_writes = False
+            if self._checkpoint_before_mutation_captured:
+                self._last_checkpoint = self._checkpoint_before_mutation
+                self._clear_checkpoint_snapshot()
+
+    def _clear_checkpoint_snapshot(self) -> None:
+        """Drop the captured pre-mutation checkpoint once it is consumed or no longer meaningful."""
+        self._checkpoint_before_mutation = None
+        self._checkpoint_before_mutation_captured = False
 
     def mark_dirty(self) -> None:
         """Record uncommitted mutations on an active, open `WriteSession`."""
@@ -661,16 +689,6 @@ class WriteSession:
         self._confirmed_dirty = True
         self._last_checkpoint = None
 
-    def restore_clean_after_presend_failure(self) -> None:
-        """Revert `has_uncommitted_writes` only when no confirmed or concurrent mutation exists."""
-        if (
-            self._state == WriteSessionState.ACTIVE
-            and not self._is_closed
-            and not self._confirmed_dirty
-            and self._pending_mutations == 0
-        ):
-            self._has_uncommitted_writes = False
-
     def record_checkpoint_publish(self) -> None:
         """Record an in-block manual `publish` while keeping `WriteSession` active for subsequent work."""
         if self._state != WriteSessionState.ACTIVE or self._is_closed:
@@ -681,6 +699,7 @@ class WriteSession:
         self._confirmed_dirty = False
         self._pending_mutations = 0
         self._last_checkpoint = "published"
+        self._clear_checkpoint_snapshot()
         self.overlay.clear()
 
     def record_checkpoint_discard(self) -> None:
@@ -693,6 +712,7 @@ class WriteSession:
         self._confirmed_dirty = False
         self._pending_mutations = 0
         self._last_checkpoint = "discarded"
+        self._clear_checkpoint_snapshot()
         self.overlay.clear()
 
     def mark_published(self) -> None:
@@ -706,6 +726,7 @@ class WriteSession:
         self._confirmed_dirty = False
         self._pending_mutations = 0
         self._last_checkpoint = None
+        self._clear_checkpoint_snapshot()
         self.overlay.clear()
 
     def mark_discarded(self) -> None:
@@ -719,6 +740,7 @@ class WriteSession:
         self._confirmed_dirty = False
         self._pending_mutations = 0
         self._last_checkpoint = None
+        self._clear_checkpoint_snapshot()
         self.overlay.clear()
 
     def mark_publish_indeterminate(self) -> None:
@@ -730,9 +752,11 @@ class WriteSession:
                 f"Forbidden WriteSession transition {self._state.value!r} -> 'publish_indeterminate'."
             )
         self._state = WriteSessionState.PUBLISH_INDETERMINATE
+        self._has_uncommitted_writes = False
         self._confirmed_dirty = False
         self._pending_mutations = 0
         self._last_checkpoint = None
+        self._clear_checkpoint_snapshot()
         self.overlay.clear()
 
     @property
@@ -898,8 +922,14 @@ async def _await_shielded_step[T](
             remaining = deadline - loop.time()
             if remaining <= 0:
                 task.cancel()
-                with suppress(asyncio.CancelledError):
+                try:
                     await asyncio.wait({task}, timeout=0.05)
+                except asyncio.CancelledError as drain_exc:
+                    # A cancellation arriving during the drain window must be captured (at most
+                    # one) and re-raised by the caller's finally chain – never silently dropped
+                    # (REQ-SESS-028 / SCN-SESS-028-3 cancel-resilient cleanup).
+                    if pending_cancel is None:
+                        pending_cancel = drain_exc
                 if task.done() and not task.cancelled():
                     task.exception()
                 desc = label or "Shielded cleanup"
@@ -910,8 +940,11 @@ async def _await_shielded_step[T](
             break
         except TimeoutError:
             task.cancel()
-            with suppress(asyncio.CancelledError):
+            try:
                 await asyncio.wait({task}, timeout=0.05)
+            except asyncio.CancelledError as drain_exc:
+                if pending_cancel is None:
+                    pending_cancel = drain_exc
             if task.done() and not task.cancelled():
                 task.exception()
             desc = label or "Shielded cleanup"
@@ -1188,11 +1221,17 @@ async def open_api_write_session(
     user: UserContext | None = None,
     session_name: str | None = None,
     session_description: str | None = None,
+    session_uid: str | None = None,
     publish_on_exit: bool = True,
     discard_on_exit: bool = True,
     on_domain_invalidated: Callable[[str, str | None], None] | None = None,
 ) -> AsyncIterator[WriteSession]:
-    """Open an isolated `WriteSession` directly against an `ApiPort` with discard/publish/logout lifecycle."""
+    """Open an isolated `WriteSession` directly against an `ApiPort` with discard/publish/logout lifecycle.
+
+    When `session_uid` is omitted it is resolved best-effort via a no-`uid` `show-session` self-query
+    (EA-050) **inside** the lifecycle-protected region, so cancellation during resolution still runs
+    shielded logout + `clear_sid()`; any failure keeps `None` (previous behavior) and never raises.
+    """
     dom_key = normalize_domain_key(domain)
     resolved_user = user or get_user_context()
     eff_name = session_name or (resolved_user.session_name if resolved_user else None)
@@ -1210,6 +1249,7 @@ async def open_api_write_session(
         domain_name=dom_key,
         sid=sid,
         server_ip=server_ip,
+        session_uid=session_uid,
         session_name=eff_name,
         auth=auth,
         user=resolved_user,
@@ -1224,6 +1264,44 @@ async def open_api_write_session(
         discard_on_exit=discard_on_exit,
         on_domain_invalidated=on_domain_invalidated,
     ) as bound_ws:
+        if bound_ws.session_uid is None:
+            try:
+                uid_res = await api.api_call(
+                    mgmt_name,
+                    "show-session",
+                    {},
+                    domain=domain,
+                    sid=sid,
+                    server_ip=server_ip,
+                    wait_for_task=False,
+                )
+                raw_uid = uid_res.data.get("uid") if uid_res.success else None
+                if raw_uid is not None and str(raw_uid).strip():
+                    bound_ws.session_uid = str(raw_uid)
+                else:
+                    # Unresolved uid hint: warn for both the error-result shape (success=False)
+                    # and the missing-uid shape (EA-050) so operators get a signal either way.
+                    logger.warning(
+                        "show-session uid hint unavailable; in-block manual self-discard with explicit uid "
+                        "will not checkpoint on this WriteSession.",
+                        mgmt_name=mgmt_name,
+                        domain=dom_key,
+                        error_type=uid_res.error_code if not uid_res.success else "uid_absent",
+                        detail=redact_sid(uid_res.error_message or "", known_sids=[sid]),
+                    )
+            except ServerIdentityError:
+                # ADR-011: never suppress ServerIdentityError; the lifecycle finally block still runs
+                # shielded logout + clear_sid() before the error propagates.
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "show-session uid hint unavailable; in-block manual self-discard with explicit uid "
+                    "will not checkpoint on this WriteSession.",
+                    mgmt_name=mgmt_name,
+                    domain=dom_key,
+                    error_type=type(exc).__name__,
+                    detail=redact_sid(str(exc), known_sids=[sid]),
+                )
         yield bound_ws
 
 
@@ -1383,6 +1461,7 @@ __all__ = [
     "get_auth_context",
     "get_user_context",
     "get_write_session",
+    "is_presend_failure",
     "is_self_discard_payload",
     "is_write_session_mutating_command",
     "normalize_domain_key",

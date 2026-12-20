@@ -270,7 +270,14 @@ def _reconcile_routes_against_static(
                 )
             )
 
-        if re_entry.topology_zone == "external":
+        # Only full-span default routes are skipped on external rows (Phase 1 owns them);
+        # non-default external routes proceed to the coverage check below (REQ-TOPO-044).
+        if (
+            re_entry.topology_zone == "external"
+            and re_entry.prefix_len == 0
+            and re_entry.ip_first_int == 0
+            and re_entry.ip_last_int == (MAX_IPV4_INT if re_entry.ip_version == 4 else MAX_IPV6_INT)
+        ):
             continue
 
         same_if_static = static_by_if.get(re_entry.interface_name, [])
@@ -490,8 +497,10 @@ def _reconcile_gateways_routes_batch_sync(
             norm_ifs_by_name: dict[str, _NormalizedInterface] = {
                 norm.interface_name: norm for norm in _normalize_gateway_interfaces(gw_asset)
             }
+            # Coverage includes external statics (REQ-TOPO-044): the extractor's full-span
+            # `external_interface` entries keep properly modeled external interfaces quiet.
             static_by_if: dict[str, list[GatewayTopologyEntry]] = defaultdict(list)
-            for se in af_static_internal:
+            for se in af_static_entries:
                 static_by_if[se.interface_name].append(se)
 
             route_by_if: dict[str, list[GatewayTopologyEntry]] = defaultdict(list)
