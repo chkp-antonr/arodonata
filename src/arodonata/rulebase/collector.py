@@ -53,7 +53,6 @@ async def _fetch_domain_packages_raw(
         mgmt_name,
         domain_name,
         "show-packages",
-        data_keys=("packages",),
         sid=sid,
         server_ip=server_ip,
         strict=strict,
@@ -587,18 +586,17 @@ async def collect_domain_rulebase_snapshot(
         for nr in nat_paged.nat_rules:
             nat_rules_by_key[(nr.package_uid, nr.uid)] = nr
 
-    layer_list_specs: tuple[tuple[RulebaseType, str, str], ...] = (
-        ("access", "show-access-layers", "access-layers"),
-        ("https", "show-https-layers", "https-layers"),
-        ("threat", "show-threat-layers", "threat-layers"),
+    layer_list_specs: tuple[tuple[RulebaseType, str], ...] = (
+        ("access", "show-access-layers"),
+        ("https", "show-https-layers"),
+        ("threat", "show-threat-layers"),
     )
-    for r_type, list_cmd, list_key in layer_list_specs:
+    for r_type, list_cmd in layer_list_specs:
         raw_list = await list_collection_with_fallback(
             api,
             mgmt_name,
             domain_name,
             list_cmd,
-            data_keys=(list_key, "layers"),
             sid=sid,
             server_ip=server_ip,
             strict=False,

@@ -5,7 +5,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 ## Package Map
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
-- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 82 module(s)
+- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 83 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 36 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 9 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 26 module(s)
@@ -3562,6 +3562,28 @@ mds_ip_by_domain: dict[str, str] = field(default_factory=dict)
 is_partial: bool = False
 partial_error: str | None = None
 ```
+### `arodonata/core/services/_overlay_pagination.py`
+
+Shared WriteSession overlay + filter + sort + pagination orchestration for typed cache queries.
+
+Extracted from the near-verbatim query paths of `ObjectService.get_objects()` and
+`ServiceCacheService.get_services()` (audit finding DA-019): this helper owns the overlay
+probe, the unlimited cache query, the overlay merge, the matcher filter, the deterministic
+order sort, and the offset/limit slice. Callers supply only the three divergent pieces:
+the cached-fetch callable, the overlay applier, and the query matcher.
+
+#### Module-Level Functions
+
+##### `async def query_with_overlay_pagination(query: QueryT, *, fetch_cached: Callable[..., Awaitable[list[EntityT]]], apply_overlay: Callable[..., list[EntityT]], matches_query: Callable[[EntityT, QueryT], bool]) -> list[EntityT]`
+
+Return cached `query` results with the active `WriteSession` overlay merged, filtered, sorted, and paginated.
+
+When no `WriteSession` overlay matches the query scope, the raw cached results are returned
+unchanged (the query's own `limit`/`offset` were already applied by the cache layer). When an
+overlay matches, the cache is queried without pagination, the overlay is applied, the matcher
+filter runs, results are sorted by `query.order_by`, and the `limit`/`offset` slice is applied
+here (`limit=None` means "to the end").
+
 ### `arodonata/core/services/_typed_cache_sync.py`
 
 Shared generic incremental/full sync and WriteSession overlay helpers for objects and services.
@@ -4323,7 +4345,7 @@ Validate non-blank script name or UID string without NUL bytes.
 
 Validate non-blank repository script body string without NUL bytes.
 
-##### `def validate_positive_int(value: Any, *, label: str) -> int`
+##### `def validate_strictly_positive_int(value: Any, *, label: str) -> int`
 
 Validate strictly positive integer rejecting booleans (`isinstance(True, int)`).
 
@@ -4431,7 +4453,7 @@ Exact/case-insensitive cross-entity object lookup helpers for `SearchService`.
 
 Match assets by `uid`, `name`, `asset_id`, or `id` (exact or case-insensitive).
 
-##### `async def find_object_impl(svc: Any, mgmt_name: str, domain: str | None = None, name_or_uid: str = '', *, obj_type: str | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> CPObject | CPService | Asset | None`
+##### `async def find_object_impl(svc: SearchService, mgmt_name: str, domain: str | None = None, name_or_uid: str = '', *, obj_type: str | None = None, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> CPObject | CPService | Asset | None`
 
 Find a single `CPObject`, `CPService`, or `Asset` by exact `uid`, `name`, or composite ID.
 
@@ -4445,15 +4467,15 @@ Structured cross-domain object/service/asset filtering, aggregation, and cache-s
 
 Normalize `types` filters and compute `(requested_types, want_objects, want_services, want_assets)`.
 
-##### `async def describe_objects_impl(svc: Any, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, include_global: bool = True) -> dict[str, Any]`
+##### `async def describe_objects_impl(svc: SearchService, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, include_global: bool = True) -> dict[str, Any]`
 
 Return progressive-disclosure schema and summary counts for cached objects, services, and assets.
 
-##### `async def query_objects_impl(svc: Any, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, scope_origin: Literal['all', 'local', 'global'] = 'all', name_pattern: str | None = None, ip_subnet: str | None = None, port: str | None = None, protocol: str | None = None, tags: Sequence[str] | None = None, raw_filters: Sequence[RawFilter] | None = None, parent_id: str | None = None, parent_asset_id: str | None = None, include_global: bool = False, group_by: Sequence[str] | None = None, aggregate: Literal['count', 'list', 'describe'] = 'list', limit: int = 100, offset: int = 0, cache_mode: CacheMode = 'cache', cache_ttl: float | None = None) -> dict[str, Any]`
+##### `async def query_objects_impl(svc: SearchService, *, mgmt_name: str | None = None, domain_name: str | None = None, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, scope_origin: Literal['all', 'local', 'global'] = 'all', name_pattern: str | None = None, ip_subnet: str | None = None, port: str | None = None, protocol: str | None = None, tags: Sequence[str] | None = None, raw_filters: Sequence[RawFilter] | None = None, parent_id: str | None = None, parent_asset_id: str | None = None, include_global: bool = False, group_by: Sequence[str] | None = None, aggregate: Literal['count', 'list', 'describe'] = 'list', limit: int = 100, offset: int = 0, cache_mode: CacheMode = 'cache', cache_ttl: float | None = None) -> dict[str, Any]`
 
 Execute structured cross-domain filtering, grouping, counting, or schema description.
 
-##### `async def get_cache_status_impl(svc: Any, *, mgmt_name: str | None = None, domain_name: str | None = None, scope: SyncScope | None = None) -> dict[str, Any]`
+##### `async def get_cache_status_impl(svc: SearchService, *, mgmt_name: str | None = None, domain_name: str | None = None, scope: SyncScope | None = None) -> dict[str, Any]`
 
 Inspect `domain_sync_state` across scopes and return per-domain/per-type freshness.
 
@@ -4467,11 +4489,11 @@ Group/service-group/asset membership resolution, deduplication, and implicit dom
 
 Deduplicate cross-domain entities by `uid`, preferring the owning (`original_domain` / `Global`) copy.
 
-##### `async def resolve_implicit_domain_mode_impl(svc: Any, mgmt_name: str, eff_domain: str | None, cache_mode: CacheMode) -> tuple[str | None, CacheMode]`
+##### `async def resolve_implicit_domain_mode_impl(svc: SearchService, mgmt_name: str, eff_domain: str | None, cache_mode: CacheMode, *, domain_service: DomainService | None = None) -> tuple[str | None, CacheMode]`
 
 Resolve `(single_domain_or_none, effective_cache_mode)` when `domain` is omitted.
 
-##### `async def resolve_group_with_members_impl(svc: Any, mgmt_name: str, domain: str | None = None, group_name_or_uid: str = '', *, recursive: bool = True, max_depth: int = 5, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> tuple[CPObject | CPService | Asset | None, list[CPObject | CPService | Asset]]`
+##### `async def resolve_group_with_members_impl(svc: SearchService, mgmt_name: str, domain: str | None = None, group_name_or_uid: str = '', *, recursive: bool = True, max_depth: int = 5, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> tuple[CPObject | CPService | Asset | None, list[CPObject | CPService | Asset]]`
 
 Resolve `(target_group_entity, members)` for `group_name_or_uid` in `(mgmt_name, domain)`.
 
@@ -4485,7 +4507,7 @@ Cache-first object search, recursive group membership resolution, and structured
 
 ##### Methods
 
-###### `def __init__(self, *, cache: _SearchServiceCachePort, object_service: ObjectService, service_cache: ServiceCacheService | None = None, asset_service: AssetRefreshService | None = None, settings: ArodonataSettings | None = None, now_fn: Callable[[], datetime] = utc_now) -> None`
+###### `def __init__(self, *, cache: _SearchServiceCachePort, object_service: ObjectService, service_cache: ServiceCacheService | None = None, asset_service: AssetRefreshService | None = None, domain_service: DomainService | None = None, settings: ArodonataSettings | None = None, now_fn: Callable[[], datetime] = utc_now) -> None`
 
 _No docstring._
 
@@ -4568,7 +4590,7 @@ Build reverse member-to-group/category index per `(mgmt_name, domain_name)` and 
 
 Return `True` if `asset`'s primary attributes or interface IPv4/IPv6 addresses match `term`.
 
-##### `async def search_objects_impl(svc: Any, query: str, *, classified_terms: list[ClassifiedSearchTerm], mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, types: Sequence[str] | None = None, include_global: bool = False, max_depth: int = 2, exact_match: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> SearchResult`
+##### `async def search_objects_impl(svc: SearchService, query: str, *, classified_terms: list[ClassifiedSearchTerm], mgmt_name: str | None = None, domains: Sequence[str] | str | None = None, types: Sequence[str] | None = None, include_global: bool = False, max_depth: int = 2, exact_match: bool = False, cache_mode: CacheMode = 'smart', cache_ttl: float | None = None) -> SearchResult`
 
 Execute cache-first object/asset term search and parent group expansion.
 
@@ -8506,7 +8528,7 @@ Convert a raw Check Point Threat Prevention rule dict into `ThreatRuleEntry`.
 ```
 Page `show-*-rulebase` in chunks of up to 100 rules, stitching split sections and preserving empty trailing sections.
 
-##### `async def list_collection_with_fallback(api: ApiPort, mgmt_name: str, domain_name: str, command: str, *, data_keys: tuple[str, ...], sid: str | None = None, server_ip: str | None = None, strict: bool = True, rbac_denied_out: list[str] | None = None) -> list[dict[str, Any]]`
+##### `async def list_collection_with_fallback(api: ApiPort, mgmt_name: str, domain_name: str, command: str, *, sid: str | None = None, server_ip: str | None = None, strict: bool = True, rbac_denied_out: list[str] | None = None) -> list[dict[str, Any]]`
 
 Query a paginated list command strictly via `api_query`, honoring RBAC softening when `strict=False`.
 

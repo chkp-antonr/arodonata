@@ -631,7 +631,6 @@ async def test_rulebase_pager_runtime_errors_scrub_explicit_and_pattern_sids() -
             "mds1",
             "Corp",
             "show-nat-packages",
-            data_keys=("packages",),
             sid="bare_list_sid_888",
         )
     assert "bare_list_sid_888" not in str(exc_list.value)
@@ -667,7 +666,6 @@ async def test_list_collection_never_falls_back_to_unpaginated_api_call() -> Non
             "mds1",
             "Corp",
             "show-packages",
-            data_keys=("packages",),
         )
     assert api.api_calls == []
 

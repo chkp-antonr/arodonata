@@ -31,13 +31,6 @@ from arodonata.core.services._asset_linking import (
     VSX_PARENT_TYPES,
     ClusterRelationshipManager,
     VSXRelationshipManager,
-    _extract_interfaces_from_generic,
-    _extract_vsx_parent_ref,
-    _is_slot_object,
-    _is_vsx_slot0_object,
-    _link_parent_and_child_assets,
-    _merge_vs_slot_data,
-    _unwrap_object_list,
 )
 from arodonata.core.services.sync_coordinator import DomainProbeResult, DomainSyncCoordinator
 from arodonata.core.telemetry import span_attrs, traced
@@ -45,21 +38,6 @@ from arodonata.core.telemetry import span_attrs, traced
 logger = arlogi.get_logger(__name__)
 
 _VSX_RECONCILE_LOCK_WAIT_TIMEOUT_S = 15.0
-
-_REEXPORTED_LINKING_HELPERS = (
-    CLUSTER_MEMBER_TYPES,
-    CLUSTER_PARENT_TYPES,
-    VSX_CHILD_TYPES,
-    VSX_GENERIC_OBJECT_CLASSES,
-    VSX_PARENT_TYPES,
-    _extract_interfaces_from_generic,
-    _extract_vsx_parent_ref,
-    _is_slot_object,
-    _is_vsx_slot0_object,
-    _link_parent_and_child_assets,
-    _merge_vs_slot_data,
-    _unwrap_object_list,
-)
 
 
 def _open_reconcile_lock(provider: Any, key: str) -> Any:
@@ -181,11 +159,6 @@ class AssetRefreshService:
             getattr(self._cache, "upsert_sync_state", None)
         ):
             return self._cache
-        coord_cache = getattr(self._coordinator, "_cache", None)
-        if callable(getattr(coord_cache, "get_sync_state", None)) and callable(
-            getattr(coord_cache, "upsert_sync_state", None)
-        ):
-            return coord_cache
         return None
 
     async def _has_pending_vsx_reconcile(self, mgmt_name: str | None) -> bool:

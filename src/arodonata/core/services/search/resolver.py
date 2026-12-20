@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from arodonata.core.errors import AmbiguousObjectError, ServerIdentityError, ValidationError
 from arodonata.core.models.assets import Asset
@@ -14,6 +14,10 @@ from arodonata.core.models.services import CPService
 from arodonata.core.primitives import parse_composite_id
 from arodonata.core.services.search.terms import _enforce_scan_cap, _resolve_max_cache_scan_rows
 from arodonata.core.services.service_cache import ServiceCacheService
+
+if TYPE_CHECKING:
+    from arodonata.core.services.domain_service import DomainService
+    from arodonata.core.services.search.service import SearchService
 
 
 def dedup_entities_by_uid(
@@ -74,10 +78,12 @@ def _expand_group_bfs(
 
 
 async def resolve_implicit_domain_mode_impl(
-    svc: Any,
+    svc: SearchService,
     mgmt_name: str,
     eff_domain: str | None,
     cache_mode: CacheMode,
+    *,
+    domain_service: DomainService | None = None,
 ) -> tuple[str | None, CacheMode]:
     """Resolve `(single_domain_or_none, effective_cache_mode)` when `domain` is omitted."""
     if eff_domain is not None:
@@ -94,11 +100,9 @@ async def resolve_implicit_domain_mode_impl(
         )
         if len(seeded_non_global) > 1:
             return None, "cache"
-        coord = getattr(svc._object_service, "_coordinator", None)
-        dom_svc = getattr(coord, "_domain_service", None) if coord is not None else None
-        if dom_svc is not None:
+        if domain_service is not None:
             try:
-                cached_domains = await dom_svc.get_domains(
+                cached_domains = await domain_service.get_domains(
                     mgmt_name=mgmt_name,
                     include_global=True,
                     cache_mode="smart",
@@ -117,7 +121,7 @@ async def resolve_implicit_domain_mode_impl(
 
 
 async def _load_object_group_scope(
-    svc: Any,
+    svc: SearchService,
     mgmt_name: str,
     eff_domain: str | None,
     clean_target: str,
@@ -166,7 +170,7 @@ async def _load_object_group_scope(
 
 
 async def _load_service_group_scope(
-    svc: Any,
+    svc: SearchService,
     mgmt_name: str,
     eff_domain: str | None,
     clean_target: str,
@@ -225,7 +229,7 @@ async def _load_service_group_scope(
 
 
 async def _load_asset_candidates(
-    svc: Any,
+    svc: SearchService,
     mgmt_name: str,
     eff_domain: str | None,
     clean_target: str,
@@ -283,7 +287,7 @@ async def _load_asset_candidates(
 
 
 async def _expand_asset_children(
-    svc: Any,
+    svc: SearchService,
     mgmt_name: str,
     target_asset: Asset,
     all_assets: Sequence[Asset],
@@ -331,7 +335,7 @@ async def _expand_asset_children(
 
 
 async def resolve_group_with_members_impl(
-    svc: Any,
+    svc: SearchService,
     mgmt_name: str,
     domain: str | None = None,
     group_name_or_uid: str = "",

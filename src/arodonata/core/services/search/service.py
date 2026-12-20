@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from datetime import datetime
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from arodonata.core.config import ArodonataSettings
 from arodonata.core.context import get_write_session
@@ -38,6 +38,9 @@ from arodonata.core.services.search.terms import (
 from arodonata.core.services.service_cache import ServiceCacheService
 from arodonata.core.telemetry import span_attrs, traced
 
+if TYPE_CHECKING:
+    from arodonata.core.services.domain_service import DomainService
+
 _SEARCH_TRACE_MODULE = "arodonata.core.services.search_service"
 
 
@@ -64,6 +67,7 @@ class SearchService:
         object_service: ObjectService,
         service_cache: ServiceCacheService | None = None,
         asset_service: AssetRefreshService | None = None,
+        domain_service: DomainService | None = None,
         settings: ArodonataSettings | None = None,
         now_fn: Callable[[], datetime] = utc_now,
     ) -> None:
@@ -71,6 +75,7 @@ class SearchService:
         self._object_service = object_service
         self._service_cache = service_cache
         self._asset_service = asset_service
+        self._domain_service = domain_service
         self._settings = settings
         self._now: Callable[[], datetime] = lambda: to_naive_utc(now_fn())
 
@@ -130,7 +135,9 @@ class SearchService:
         cache_mode: CacheMode,
     ) -> tuple[str | None, CacheMode]:
         """Resolve `(single_domain_or_none, effective_cache_mode)` when `domain` is omitted."""
-        return await resolve_implicit_domain_mode_impl(self, mgmt_name, eff_domain, cache_mode)
+        return await resolve_implicit_domain_mode_impl(
+            self, mgmt_name, eff_domain, cache_mode, domain_service=self._domain_service
+        )
 
     async def _resolve_implicit_domain_mode(
         self,

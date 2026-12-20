@@ -6,7 +6,7 @@ import ipaddress
 from collections import defaultdict, deque
 from collections.abc import Sequence
 from fnmatch import fnmatchcase
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from arodonata.core.errors import ValidationError
 from arodonata.core.models.assets import Asset
@@ -27,10 +27,13 @@ from arodonata.core.primitives import (
 )
 from arodonata.core.services.object_service import ObjectService
 
+if TYPE_CHECKING:
+    from arodonata.core.services.search.service import SearchService
+
 _DEFAULT_MAX_CACHE_SCAN_ROWS: int = 100_000
 
 
-def _resolve_max_cache_scan_rows(svc: Any) -> int:
+def _resolve_max_cache_scan_rows(svc: SearchService) -> int:
     """Resolve the configured local cache scan safety cap from `SearchService` or its `ObjectService` settings."""
     settings = getattr(svc, "_settings", None)
     if settings is None:
@@ -395,7 +398,7 @@ def asset_matches_classified_term(
 
 
 async def search_objects_impl(
-    svc: Any,
+    svc: SearchService,
     query: str,
     *,
     classified_terms: list[ClassifiedSearchTerm],

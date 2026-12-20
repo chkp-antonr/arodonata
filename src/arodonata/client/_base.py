@@ -184,6 +184,7 @@ class ClientBase:
             object_service=self._object_service,
             service_cache=self._service_cache,
             asset_service=self._asset_service,
+            domain_service=self._domain_service,
             settings=self._settings,
             now_fn=now_fn,
         )

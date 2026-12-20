@@ -32,9 +32,9 @@ from arodonata.core.services.scripts._validation import (
     build_script_extra_fields,
     ensure_status_writable,
     validate_optional_timeout,
-    validate_positive_int,
     validate_script_body,
     validate_script_ref,
+    validate_strictly_positive_int,
 )
 from arodonata.core.services.scripts.errors import _classify_api_error, _map_script_session_errors
 from arodonata.core.services.scripts.execution import (
@@ -225,7 +225,7 @@ class ScriptRepositoryService:
         limit: int = 300,
     ) -> list[RepositoryScript]:
         """List repository scripts in `domain` (`show-repository-scripts`)."""
-        eff_limit = validate_positive_int(limit, label="list_repository_scripts.limit")
+        eff_limit = validate_strictly_positive_int(limit, label="list_repository_scripts.limit")
         dom_key = normalize_domain_key(domain)
         span_attrs(mgmt_name=mgmt_name, domain=dom_key, details_level=details_level)
 
@@ -581,7 +581,7 @@ class ScriptRepositoryService:
         ref = validate_script_ref(script_name_or_uid)
         eff_timeout = validate_optional_timeout(timeout, label="run_repository_script.timeout")
         eff_script_timeout = (
-            validate_positive_int(script_timeout, label="run_repository_script.script_timeout")
+            validate_strictly_positive_int(script_timeout, label="run_repository_script.script_timeout")
             if script_timeout is not None
             else None
         )
