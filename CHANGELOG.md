@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v2.12.0 (2026-12-20)
+
+### Feat
+
+- **testing**: add R82.10/R82.20 built-in VPN CLI fixtures (`vpn tu tlist`, `fw tab -t <table> -s`, case-sensitive `cpstat vpn`) and ClusterXL active-member SmartLog `orig` attribution (`Dataset v1.5.6`) (#190)
+
+### Fix
+
+- **core**: audit remediation wave 1 – topology external-interface reconciliation (`REQ-TOPO-044`), `WriteSession` indeterminate-publish/cancel-drain/pre-send-rollback integrity (`EA-050`), session-guard self-exclusion, MCP cross-scope live quota, CPCRUD planner empty-key guard, and pager positional fallback (#187)
+- **testing**: audit remediation wave 2 – UTF-8 `surrogateescape` test-control auth, `run-script` task path-traversal guard, explicit `uid` uniqueness on `add-*`, `show-changes` unsupported-combination validation, R82.10/R82.20 VPN/run-script quirks (`EA-049`/`EA-051`), and spec/contract hygiene (#188)
+
+### Refactor
+
+- **core**: audit remediation wave 3 – strict `TYPE_CHECKING` typing across `search`, explicit `DomainService` injection, shared `_overlay_pagination` helper, and dead-code cleanup (#189)
+
+### Docs & Tests
+
+- **docs**: fix verified doc-drift findings and rebuild NotebookLM/plugin bundles (#186)
+- **integration**: probe bounded `show-changes` session pairs in live `EA-S5` test (#191)
+
 ## v2.11.0 (2026-12-18)
 
 ### Feat
