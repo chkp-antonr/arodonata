@@ -12396,6 +12396,17 @@ Count total object and rule change items inside a `show-changes` delta container
 
 Parse an ISO-8601 date string or posix int/dict into epoch milliseconds.
 
+##### `def show_changes_unsupported_combo(req: Mapping[str, Any], *, to_uid: str, staged: bool) -> tuple[str, str, int] | None`
+
+Return `(error_code, message, status_code)` for an unsupported `show-changes` combination.
+
+Session pagination (`from`/`to`/`total` counters) is not emulated, a date range against a
+single session's delta is meaningless, and a staged delta has no session range. Pure
+precondition: evaluated before any session/delta access. `limit`/`offset` rejection fires
+when the key's value is not `None` (explicit `None` counts as absent). `staged` means the
+target session is a staged work session visible to the caller's binding; callers must gate
+it on binding visibility so cross-domain probes keep their 404 not-found semantics.
+
 ##### `def build_show_changes_task(task_id: str, change_entries: list[dict[str, Any]]) -> dict[str, Any]`
 
 Build a Check Point `show-changes` task object matching `ChangeReportCollector`.

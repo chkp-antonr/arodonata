@@ -459,3 +459,58 @@ async def test_mock_server_explicit_test_control_token_blocks_sid_fallback_and_w
             ) as ok_resp:
                 assert ok_resp.status == 200
                 assert "calls" in (await ok_resp.json())
+
+
+@pytest.mark.spec("SCN-ITEST-027-2")
+@pytest.mark.asyncio
+async def test_mock_server_nonascii_test_token_returns_401_never_500() -> None:
+    """SCN-ITEST-027-2: a non-ASCII X-Arodonata-Test-Token yields HTTP 401, never a compare_digest crash."""
+    import asyncio
+    import ssl
+    import types
+
+    async with CheckPointReplayHttpServer(
+        host="127.0.0.1",
+        port=0,
+        enable_test_control=True,
+        test_control_token="explicit-ctrl-secret-93",
+    ) as srv:
+        # (a) Raw TLS socket sending latin-1 token bytes: aiohttp's server decodes header values
+        # with utf-8/surrogateescape, so byte 0xF6 arrives as a lone surrogate; a plain strict
+        # .encode("utf-8") would raise UnicodeEncodeError, so the comparison must round-trip bytes.
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+        reader, writer = await asyncio.open_connection("127.0.0.1", srv.port, ssl=ssl_ctx)
+        writer.write(
+            b"GET /__testing__/call-log HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"X-Arodonata-Test-Token: t\xf6k\r\n"
+            b"Connection: close\r\n"
+            b"\r\n"
+        )
+        await writer.drain()
+        status_line = await asyncio.wait_for(reader.readline(), timeout=15)
+        raw_body = await asyncio.wait_for(reader.read(), timeout=15)
+        writer.close()
+        assert b"401" in status_line
+        assert b"generic_err_invalid_credentials" in raw_body
+
+        # (b) Non-ASCII token via an aiohttp client (encoded as UTF-8/latin-1 header bytes)
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as http:
+            async with http.get(
+                f"https://127.0.0.1:{srv.port}/__testing__/call-log",
+                headers={"X-Arodonata-Test-Token": "tökën"},
+            ) as resp:
+                assert resp.status == 401
+                assert (await resp.json())["code"] == "generic_err_invalid_credentials"
+
+    # (c) Direct unit case: a lone-surrogate str never raises out of _authorize_testing_request
+    server = CheckPointReplayHttpServer(
+        host="127.0.0.1", port=0, enable_test_control=True, test_control_token="explicit-ctrl-secret-93"
+    )
+    lone_surrogate_request = types.SimpleNamespace(headers={"X-Arodonata-Test-Token": "t\udcf6k"})
+    resp = server._authorize_testing_request(lone_surrogate_request)
+    assert resp is not None
+    assert resp.status == 401
+    assert json.loads(resp.body)["code"] == "generic_err_invalid_credentials"

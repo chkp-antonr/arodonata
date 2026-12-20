@@ -6,6 +6,7 @@ import base64
 import copy
 import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from arodonata.core.models.common import ApiCallResult
@@ -13,11 +14,33 @@ from arodonata.core.models.common import ApiCallResult
 from ._cli_hooks import CliCallContext, CliHookResult, resolve_cli_command_output
 from ._emulator_models import SidBinding, WorkSession, cp_error, summarize_payload
 from ._faults import build_cprid_failed_task
+from ._overlays import _is_safe_token
 from ._replay_cli import VS_NAME_SCRIPT_RE, VSID_SCRIPT_RE
 from ._replay_repo_scripts import extract_repo_script_body
 
 if TYPE_CHECKING:
     from .replay_mock import FileReplayApiMock
+
+
+def _task_fixture_path(tasks_dir: Path, node_name: str, suffix: str) -> Path | None:
+    """Resolve the `tasks/` fixture `node_name`+`suffix`, or `None` when unsafe or outside `tasks/`.
+
+    Caller-supplied run-script targets can carry traversal payloads (e.g. `../../evil`), so the
+    filename token must satisfy `SAFE_TOKEN_RE` and the resolved candidate must stay inside
+    `tasks_dir` (same containment pattern as `_overlays._safe_cli_file`). Unsafe input fails
+    closed to `None`: the run falls back to the ordinary CLI-stdout task path.
+    """
+    if not _is_safe_token(node_name) or "/" in suffix or "\\" in suffix or ".." in suffix:
+        return None
+    candidate = tasks_dir / f"{node_name}{suffix}"
+    try:
+        resolved = candidate.resolve()
+        base = tasks_dir.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(base):
+        return None
+    return candidate
 
 
 def _extract_domain_gateway_target_refs(domain_data: Mapping[str, Any]) -> set[str]:
@@ -427,14 +450,20 @@ def handle_run_script(
                 ],
             }
         else:
-            task_file = mock._dataset_dir / "tasks" / f"{node_name}__vs_{vsid}.json"
-            if not task_file.is_file() and vsid == 0:
-                alt_task_file = mock._dataset_dir / "tasks" / f"{node_name}__vs_none.json"
-                if alt_task_file.is_file():
+            tasks_dir = mock._dataset_dir / "tasks"
+            task_file = _task_fixture_path(tasks_dir, node_name, f"__vs_{vsid}.json")
+            if task_file is not None and not task_file.is_file() and vsid == 0:
+                alt_task_file = _task_fixture_path(tasks_dir, node_name, "__vs_none.json")
+                if alt_task_file is not None and alt_task_file.is_file():
                     task_file = alt_task_file
             override_stdout = mock._cli_mock.get_raw_cli_stdout(node_name, vsid)
 
-            if task_file.is_file() and (node_name, vsid) not in mock._cli_mock._cli_overrides and not prepend_resolved:
+            if (
+                task_file is not None
+                and task_file.is_file()
+                and (node_name, vsid) not in mock._cli_mock._cli_overrides
+                and not prepend_resolved
+            ):
                 task_payload = json.loads(task_file.read_text(encoding="utf-8"))
                 tasks_list = task_payload.get("tasks", [])
                 if tasks_list:

@@ -294,7 +294,11 @@ class CheckPointReplayHttpServer:
     def _authorize_testing_request(self, request: web.Request) -> web.Response | None:
         token = request.headers.get("X-Arodonata-Test-Token", "").strip()
         if token:
-            if hmac.compare_digest(token, self._test_control_token):
+            # aiohttp decodes header values with utf-8/surrogateescape, so a non-ASCII token
+            # arrives as a str carrying lone surrogates; compare wire bytes, never raise.
+            token_bytes = token.encode("utf-8", "surrogateescape")
+            expected_bytes = self._test_control_token.encode("utf-8", "surrogateescape")
+            if hmac.compare_digest(token_bytes, expected_bytes):
                 return None
             return web.json_response(
                 {

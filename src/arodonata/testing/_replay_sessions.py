@@ -13,6 +13,7 @@ from ._emulator_changes import (
     compute_session_delta,
     count_delta_items,
     parse_checkpoint_date_ms,
+    show_changes_unsupported_combo,
 )
 from ._emulator_models import PublishedDelta, SidBinding, WorkSession, cp_error, cp_ok
 from .profiles import ServerKind, ServerQuirk, wrap_r82_show_changes_entries
@@ -400,6 +401,12 @@ def handle_show_changes(
     from_ms = parse_checkpoint_date_ms(req.get("from-date"))
     to_ms = parse_checkpoint_date_ms(req.get("to-date"))
     global_dom = mock._effective_domain_files("Global", binding)
+    staged_ws = mock._work_sessions.get(to_uid) if to_uid else None
+    staged_to = staged_ws is not None and staged_ws.state in ("open", "disconnected")
+    binding_ok = staged_ws is None or binding is None or binding.domain in ("System Data", staged_ws.domain)
+    combo = show_changes_unsupported_combo(req, to_uid=to_uid, staged=staged_to and binding_ok)
+    if combo is not None:
+        return cp_error(combo[0], combo[1], status_code=combo[2])
 
     change_entries: list[dict[str, Any]] = []
     if to_uid and to_uid in mock._work_sessions and mock._work_sessions[to_uid].state in ("open", "disconnected"):

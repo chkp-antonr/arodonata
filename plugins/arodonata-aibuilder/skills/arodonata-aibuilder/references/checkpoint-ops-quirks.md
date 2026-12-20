@@ -80,14 +80,17 @@ Operational rules and field-proven edge cases for building Check Point automatio
 - **SmartLog `blade:"VPN"` Is Canonical for IKEv2 Phase 1 DH & ML-KEM/Kyber (`EA-049`)**:
   - Neither `vpn tu tlist` nor interactive `vpn tu` prints Phase 1 Diffie-Hellman groups or ML-KEM/Kyber additional key exchanges.
   - Query SmartLog via Management API `show-logs` with `blade:"VPN"` (NOT `blade:"IPsec VPN"`, which returns `0` records). Hybrid PQC negotiations emit `AKE1: ML-KEM 1024.` on `Intermediate` (`IKE_INTERMEDIATE`) records identically regardless of `use_mlkem_over_kyber=0` or `1`; correlate `Initial`, `Intermediate`, and `Auth` records by `(orig, cookiei)` and match active tunnel SPIs via `srckeyid` / `dstkeyid`.
+  - On ClusterXL Active-Up pairs, SmartLog IKE records are attributed to the active member's hostname (`orig`); the parent cluster object name carries zero entries, and the standby holds the state-synced SA with an identical `Out SPI` but omitted `In Stat` / `Out Stat` lines (`EA-049`).
 - **`vpn shell` Removal & Interactive `vpn tu` EOF Loop**:
   - `vpn shell` is removed on Gaia `R82+`.
   - Interactive `vpn tu` loops indefinitely on EOF unless terminated with a blank `<Enter>` line (for example, `printf "1\n\n" | vpn tu`).
 - **`vpn tu tlist` Stale `Disconnected` Boxes & ClusterXL Standby Omissions**:
   - `vpn tu tlist` retains stale `Disconnected` / `No outbound SPI` tunnel boxes for roughly `60s` after teardown (mislabeled as `IKEv1` on `R82.20`).
   - ClusterXL Standby members omit `In Stat` / `Out Stat` lines on state-synced `Connected` tunnel boxes; do not treat missing stat lines on Standby as a parse error or broken tunnel.
+  - On R82.10/R82.20, `vpn tu tlist` prints peers as `|`-bordered ASCII table rows – e.g. `| Peer: 10.192.13.64 - cnbei-cl1-8210-64 | MSA: <addr> | i: 2 ref: 3 |` – not bare `Peer:` lines; parsers must strip the `|` borders before extracting fields.
 - **Case-Sensitive `cpstat vpn` Flavors**:
   - `cpstat vpn` flavor names are strictly case-sensitive: use `-f IKE` (uppercase) for IKE stats and `-f ipsec` (lowercase), which is the only flavor exposing `IPsec Remote Access Licenses:`. Passing `-f remote_access` fails with `RC=1`.
 - **Kernel Table & `fw ctl` Quirks**:
   - `fw tab -t ike2sas` fails silently with `RC=0` (empty/non-existent table); use the real kernel tables `ikev2_sas`, `IKE_SA_table`, and `userc_users`.
   - `fw ctl get int ike_support_ike_fragmentation` fails with `RC=137` on R82.10/R82.20 gateways; do not rely on it in non-interactive probes.
+  - `fw tab -t <tbl> -s` prints a whitespace-delimited summary row (e.g. `localhost ikev2_sas 461 1 1 0`) without a `#VALS =` header; parse the row positionally rather than expecting a `#VALS` line.

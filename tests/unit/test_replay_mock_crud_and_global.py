@@ -1156,3 +1156,58 @@ async def test_replay_emulator_application_site_group_and_category_parity(tmp_pa
     )
     assert blocked_del.success is False
     assert "still referenced" in (blocked_del.error_message or "")
+
+
+@pytest.mark.spec("SCN-ITEST-011-1")
+def test_explicit_uid_collision_rejected_while_unique_uids_and_allocator_succeed() -> None:
+    """SCN-ITEST-011-1: handle_entity_crud rejects an explicit-uid add whose UID already exists."""
+    from arodonata.testing._emulator_entity_crud import handle_entity_crud
+
+    api = FileReplayApiMock()
+    dom_files = api._domain_data["Branch"]
+    global_files = api._domain_data.get("Global", {})
+    published_uid = str(dom_files["show-hosts"]["objects"][0]["uid"])
+
+    def _run_add(name: str, ip: str, uid: str | None = None):
+        payload: dict[str, object] = {"name": name, "ipv4-address": ip}
+        if uid is not None:
+            payload["uid"] = uid
+        result = handle_entity_crud(
+            "add-host",
+            payload,
+            dom_name="Branch",
+            dom_files=dom_files,
+            global_files=global_files,
+            all_domains_effective=api._domain_data,
+            uid_allocator=lambda _obj_type: f"allocated-{name}",
+            now_ms=1_760_000_000_000,
+            user_name="uid-probe",
+            locked_uids_out=set(),
+        )
+        assert result is not None
+        return result[0]
+
+    # 1. A unique explicit UID still succeeds (the allocator-issued path is unaffected).
+    unique = _run_add("Uid_Probe_Unique", "10.230.1.1", "uid-probe-unique-1")
+    assert unique.success
+    assert unique.data["uid"] == "uid-probe-unique-1"
+
+    # 2. The same explicit UID again (against the staged object) -> 400 err_validation_failed.
+    staged_dup = _run_add("Uid_Probe_Staged_Dup", "10.230.1.2", "uid-probe-unique-1")
+    assert not staged_dup.success
+    assert staged_dup.status_code == 400
+    assert staged_dup.error_code == "err_validation_failed"
+    assert "More than one object with uid [uid-probe-unique-1] exists" in (staged_dup.error_message or "")
+
+    # 3. Collision with a published dataset object UID -> 400 err_validation_failed.
+    published_dup = _run_add("Uid_Probe_Published_Dup", "10.230.1.3", published_uid)
+    assert not published_dup.success
+    assert published_dup.status_code == 400
+    assert published_dup.error_code == "err_validation_failed"
+    assert f"More than one object with uid [{published_uid}] exists" in (published_dup.error_message or "")
+
+    # 4. No explicit UID -> the allocator still assigns a fresh UID.
+    allocated = _run_add("Uid_Probe_Allocated", "10.230.1.4")
+    assert allocated.success
+    assert allocated.data["uid"] == "allocated-Uid_Probe_Allocated"
+    assert allocated.data["uid"] not in ("uid-probe-unique-1", published_uid)
