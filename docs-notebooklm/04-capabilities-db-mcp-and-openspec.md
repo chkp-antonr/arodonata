@@ -8471,37 +8471,43 @@ Every library model that carries a secret, identified by secret field markers or
 ### Requirement: Built-In Standard Check Point CLI and CPRID Command Fixtures
 
 **ID**: REQ-ITEST-058\
-**Intent**: Provide deterministic gateway-aware Check Point CLI outputs offline.\
-**Non-goals**: Hardcoding proprietary downstream (`MMP_v2`) scripts.
+**Intent**: Provide deterministic built-in CLI outputs for standard Check Point commands (including hotfix, HA, and platform-specific variations) so that mock testing does not depend on disk fixtures for common operational queries, extended with the live-verified R82.10/R82.20 VPN operational commands (`vpn tu tlist`, `fw tab`, case-sensitive `cpstat vpn` flavors).\
+**Non-goals**: Emulating live hardware serial collection or adding new CPRID-specific command-key semantics.
 
-`_cli_builtin_fixtures.py` SHALL parse compiled `GatewayCommandBundle` (including base64 `gexec -a`) and standalone standard Check Point commands (`fw ver`, `cpinfo -y all`, `cpstat os -f all`, `cphaprob state`, `asg stat`, `show asset/version/configuration`), emitting deterministic R81.20/R82, SHA-256 hardware, multi-SGM, and VSX outputs overridable per target tuple.
+`_cli_builtin_fixtures.py` SHALL parse compiled `GatewayCommandBundle` (including base64 `gexec -a`) and standalone standard Check Point commands (`fw ver`, `cpinfo -y all`, `cpstat os -f all`, `cphaprob state`, `asg stat`, `show asset/version/configuration`, `vpn tu tlist`, `fw tab -t <table> -s`, `cpstat vpn -f <flavor>`), emitting deterministic R81.20/R82, SHA-256 hardware, multi-SGM, VSX, and R82.10/R82.20 VPN CLI outputs overridable per target tuple.
 
 #### Scenario: SCN-ITEST-058-1 — Built-in CLI responder emits deterministic OS, hotfix, status, asset, and R81.20 vs R82 CLISH configuration outputs
 
-- **GIVEN** a `FileReplayApiMock` and `FileReplayCliMock` backed by `enterprise_raw_dataset` containing `R81.20` and `R82.20` gateways, clusters, and Scalable Platforms
-- **WHEN** `fw ver`, `cpinfo -y all`, `cpstat os -f all`, `cphaprob state`, `asg stat`, `clish -c "show asset all"`, `clish -c "show version all"`, and `clish -c "show configuration"` run via SSH or CPRID
-- **THEN** each command SHALL emit deterministic output reflecting gateway version, hardware, management IP, interfaces, cluster role, and SHA-256-derived `Serial Number`, `Model`, `Mgmt MAC`, and `LOM`
-- **AND** `clish -c "show configuration"` SHALL emit distinct `R81.20` vs `R82`/`R82.20` syntax differences
+- **GIVEN** a `FileReplayCliMock` with `R81.20` and `R82.10` gateway metadata overrides
+- **WHEN** built-in standard commands execute
+- **THEN** the responder SHALL return deterministic, hardware-identity-aware outputs without disk access
 
 #### Scenario: SCN-ITEST-058-2 — Compiled GatewayCommandBundle and gexec scripts emit per-SGM blocks on Scalable Platforms and per-VS blocks on VSX chassis
 
-- **GIVEN** compiled `GatewayCommandBundle` scripts targeting Scalable Platforms (`dc-pod-maestro-sg-04`, `dc-pod-exl-smo-01` with `sgm_scope="all_sgms"`) and VSX chassis (`dc-vsx-chassis-01`, `dc-pod-vsx-local-01` with `vs_scope="all"` or explicit VS lists)
-- **WHEN** executed over SSH or CPRID
-- **THEN** Scalable Platform `gexec` bundles SHALL emit `[1_01]` and `[1_02]` per-SGM blocks resolving each `(sgm_id, vsid, command_key)` independently through `resolve_cli_command_output(...)`
-- **AND** VSX bundles SHALL emit per-VS blocks from `list_virtual_systems(node_name)` while excluding L2 Virtual Switch (`dc-pod-vsw207` / VSID 500)
+- **GIVEN** a compiled bundle with global/local/all-SGM sections, VSX targets, and base64 `gexec` scripts
+- **WHEN** the replay CLI mock renders the bundle output
+- **THEN** it SHALL emit deterministic `===ARODONATA_SGM_*===` / `===ARODONATA_EXEC_BUNDLE_*===` blocks with per-SGM and per-VS command entries
 
 #### Scenario: SCN-ITEST-058-3 — Runtime cli-override mutates built-in hardware asset output per node, VSID, SGM, and command key with snapshot and reset isolation
 
-- **GIVEN** a running `FileReplayApiMock` or `CheckPointReplayHttpServer(enable_test_control=True)` serving built-in `show_asset_all` output
-- **WHEN** `POST /__testing__/cli-override` (or `set_command_override`) overrides `(node_name, vsid, sgm_id, command_key="show_asset_all")` mid-scenario and later `restore_state()` or `reset()` runs
-- **THEN** subsequent SSH and CPRID `show_asset_all` calls SHALL return the overridden RMA hardware output for that exact target tuple without affecting other SGMs or nodes
-- **AND** `restore_state()` and `reset()` SHALL revert back to the deterministic built-in baseline
+- **GIVEN** a `FileReplayCliMock` with runtime CLI overrides registered via `set_cli_override`
+- **WHEN** built-in commands execute for the overridden `(node_name, vsid, sgm_id, command_key)` tuples
+- **THEN** the override output SHALL win over the built-in fixture, other tuples SHALL keep built-in output, and `snapshot_state`/`restore_state`/`reset` SHALL isolate the overrides deterministically
 
 #### Scenario: SCN-ITEST-058-4 — Gateway attribute patches and overlays reflect in built-in CLI outputs without mutating disk fixtures
 
-- **GIVEN** a `FileReplayApiMock` with an overlay directory or runtime `patch_gateway_attributes(...)` updating a gateway's `version`, `hardware`, or `interfaces`
-- **WHEN** built-in CLI commands (`fw ver`, `clish -c "show asset all"`, `clish -c "show configuration"`) execute against that gateway
-- **THEN** built-in outputs SHALL reflect the overlaid or patched gateway metadata without modifying `dataset_dir` on disk
+- **GIVEN** a `FileReplayApiMock` with patched gateway attributes or overlay-provided gateway metadata
+- **WHEN** built-in commands execute for the patched/overlaid gateway
+- **THEN** the built-in responder SHALL reflect the patched/overlaid metadata (hardware, version, cluster membership) deterministically without writing to the base dataset directory
+
+#### Scenario: SCN-ITEST-058-5 — Built-in R82.10/R82.20 VPN CLI responders emit bordered tunnel tables, kernel-table summaries, and case-sensitive cpstat vpn flavors with ClusterXL Active/Standby fidelity
+
+- **GIVEN** a `FileReplayApiMock` and `FileReplayCliMock` backed by `enterprise_raw_dataset` (`v1.5.6`) with PQC-active-domain gateways (`Branch`, `Perimeter`, `DC_Pod`, `Partner_DMZ`) and the `Perimeter` ClusterXL pair (`perim-edge-1a` active, `perim-edge-1b` standby)
+- **WHEN** `vpn tu tlist`, `fw tab -t ikev2_sas -s`, `fw tab -t ike2sas -s`, `cpstat vpn -f IKE`, `cpstat vpn -f ipsec`, `cpstat vpn -f remote_access`, and wrong-case flavors (`-f ike`, `-f IPSEC`) execute over SSH (`execute_command`), CPRID (`one time`, `repository`, and compiled `GatewayCommandBundle`), or a runtime `cli-override` (`/__testing__/cli-override` / `set_cli_override`) wins at Tier 1
+- **THEN** `vpn tu tlist` SHALL emit `|`-prefixed ASCII-bordered `Connected` tunnel boxes carrying `| Peer: 198.51.101.{10+dom_idx} - Peer_<dom>_External_GW_01 | MSA: ... | i: ... ref: ... |`, `Out SPI`/`In SPI` aligned with the deterministic `blade: "VPN"` IKE fixture SPIs (`0x{dom_idx:02x}11aa01`/`0x{dom_idx:02x}22bb01` and the classical `0x{dom_idx:02x}33cc02`/`0x{dom_idx:02x}44dd02`), `State: Connected`, and `IKEv2`; the active ClusterXL member SHALL carry `In Stat:`/`Out Stat:` lines while a Standby member SHALL emit the state-synced `Connected` entry with the same `Out SPI` and SHALL omit both stat lines (`EA-049`)
+- **AND** `fw tab -t <real kernel table> -s` SHALL emit a whitespace-delimited `localhost <table_name> <id> <vals> <peak> <slinks>` summary row without a `#VALS =` header, while `fw tab -t ike2sas` (with or without `-s`) SHALL return empty/no-table output with `RC=0`
+- **AND** `cpstat vpn -f IKE` and `-f ipsec` (exact case) SHALL return realistic stats with `RC=0` (the `ipsec` flavor exposing `IPsec Remote Access Licenses:`), while `-f remote_access` or any wrong-case flavor SHALL fail closed with `RC=1` and realistic stderr
+- **AND** a Tier 1 runtime `cli-override` SHALL replace the built-in VPN output for the matched target tuple across all three execution paths, and `reset()` SHALL restore the built-in baseline
 
 ### Requirement: PQC, HTTPS Inspection, VPN, and PKI Management API Emulation and Dataset v1.4.0
 
@@ -8509,13 +8515,13 @@ Every library model that carries a secret, identified by secret field markers or
 **Intent**: Emulate PQC, HTTPS, VPN, CA, and interoperable Management APIs on the enterprise raw dataset with R82.20 payload fidelity.\
 **Non-goals**: Altering the 9 legacy manifest counts or modifying production SDK transport/cache/adapter modules.
 
-Dataset `v1.5.5` SHALL provide deterministic PQC, HTTPS, VPN, CA, and interoperable fixtures without changing the 9 legacy counts, including 19 VPN communities covering the full PQC classification spectrum. `FileReplayApiMock` SHALL serve all 11 plural/rulebase and 7 singular commands under `enforce_api_contract=True` with pagination, `details-level`, `filter`, HTTP 404 misses, version gating, `where-used`, delete blocking, overlays, reset isolation, and nested remote-access encryption.
+Dataset `v1.5.6` SHALL provide deterministic PQC, HTTPS, VPN, CA, and interoperable fixtures without changing the 9 legacy counts, including 19 VPN communities covering the full PQC classification spectrum. `FileReplayApiMock` SHALL serve all 11 plural/rulebase and 7 singular commands under `enforce_api_contract=True` with pagination, `details-level`, `filter`, HTTP 404 misses, version gating, `where-used`, delete blocking, overlays, reset isolation, and nested remote-access encryption.
 
 #### Scenario: SCN-ITEST-059-1 — Dataset v1.4.0 generates deterministic PQC, HTTPS, VPN, CA, and interoperable fixtures while preserving all 9 legacy manifest counts
 
 - **GIVEN** `generate_enterprise_raw_dataset()` running with `DEFAULT_SEED`
 - **WHEN** the dataset is generated into a fresh directory and compared against `tests/fixtures/enterprise_raw_dataset/`
-- **THEN** `manifest["version"]` SHALL equal `DATASET_VERSION` (`"1.5.5"`), all 9 legacy manifest counts (`10`, `9`, `346`, `317`, `2951`, `210`, `1050`, `120`, `327`) SHALL remain unchanged, and additive PQC/HTTPS/VPN/CA counts SHALL be populated with byte-for-byte deterministic parity
+- **THEN** `manifest["version"]` SHALL equal `DATASET_VERSION` (`"1.5.6"), all 9 legacy manifest counts (`10`,`9`,`346`,`317`,`2951`,`210`,`1050`,`120`,`327`) SHALL remain unchanged, and additive PQC/HTTPS/VPN/CA counts SHALL be populated with byte-for-byte deterministic parity
 - **AND** HTTPS layers SHALL avoid colliding with `"Branch_HTTPS"` and HTTPS rules SHALL not reference `uid-perimeter-bulk-host-001` or objects expected to remain unused
 
 #### Scenario: SCN-ITEST-059-2 — Plural and singular PQC, HTTPS, VPN, CA, and interoperable commands support pagination, details-level, filter, and HTTP 404 on miss
@@ -8540,7 +8546,7 @@ Dataset `v1.5.5` SHALL provide deterministic PQC, HTTPS, VPN, CA, and interopera
 
 #### Scenario: SCN-ITEST-059-5 — R82.20 vpn-community-remote-access nested encryption and vpn-community-star stale multiple-key-exchanges fixture fidelity
 
-- **GIVEN** the generated `v1.5.5` dataset loaded into `FileReplayApiMock` and `CheckPointReplayHttpServer` with `enforce_api_contract=True` on `v2.2`
+- **GIVEN** the generated `v1.5.6` dataset loaded into `FileReplayApiMock` and `CheckPointReplayHttpServer` with `enforce_api_contract=True` on `v2.2`
 - **WHEN** callers query `show-vpn-community-remote-access` / `show-vpn-communities-remote-access` and `show-vpn-community-star` / `show-vpn-communities-star` across PQC-active domains
 - **THEN** `vpn-community-remote-access` SHALL nest `encryption-method`, `ike-phase-1`, and `ike-phase-2` under `"encryption"` (without flat top-level `"encryption-method"` or `"encryption-suite"`), while substring `filter` and `where-used` continue to resolve nested `"encryption"` fields
 - **AND** `vpn-community-star` on even PQC-active domains (`Perimeter`, `Partner_DMZ`) SHALL set `use-multiple-key-exchanges` to `false` while still populating `"multiple-key-exchanges"` (so callers must gate on `use-multiple-key-exchanges is True`), whereas odd PQC-active domains (`Branch`, `DC_Pod`) SHALL set `use-multiple-key-exchanges` to `true` with `"multiple-key-exchanges"` populated
@@ -8548,7 +8554,7 @@ Dataset `v1.5.5` SHALL provide deterministic PQC, HTTPS, VPN, CA, and interopera
 
 #### Scenario: SCN-ITEST-059-6 — Dataset v1.5.5 adds 7 deterministic VPN communities covering the full PQC classification spectrum while preserving all original fixture shapes
 
-- **GIVEN** `generate_enterprise_raw_dataset()` running with `DEFAULT_SEED` and the generated `v1.5.5` dataset loaded into `FileReplayApiMock(enforce_api_contract=True)` on `v2.2`
+- **GIVEN** `generate_enterprise_raw_dataset()` running with `DEFAULT_SEED` and the generated `v1.5.6` dataset loaded into `FileReplayApiMock(enforce_api_contract=True)` on `v2.2`
 - **WHEN** callers inspect `manifest["counts"]`, query singular `show-vpn-community-meshed` / `show-vpn-community-star` for all 7 new communities, and run `where-used` on their member gateways and `uid-mke-<dom>-pqc1024` objects
 - **THEN** manifest totals SHALL equal `total_vpn_communities_meshed=9`, `total_vpn_communities_star=6`, `total_vpn_communities_remote_access=4`, and all 12 original VPN communities SHALL remain byte-for-byte unmodified
 - **AND** the 4 `VPN_Meshed_<dom>_PQC_Ready` communities (`Branch` gw-004/006, `Perimeter` dmz-02/04, `DC_Pod` vm-gw-03/maestro-sg-04, `Partner_DMZ` onearm-03/04) SHALL carry `aes-256`/`sha384`/`group-20` phase-1 with active `uid-mke-<dom>-pqc1024` refs in both phases and zero interoperable-device peers, each singular lookup SHALL resolve, and `where-used` SHALL list each community for its member gateways and MKE objects
@@ -8593,38 +8599,39 @@ Dataset `v1.5.5` SHALL provide deterministic PQC, HTTPS, VPN, CA, and interopera
 ### Requirement: Deterministic Dataset v1.5.4 Built-In Log Fixtures and Rolling-Window Materialization
 
 **ID**: REQ-ITEST-061\
-**Intent**: Provide deterministic, gateway- and rule-referenced HTTPS Inspection PQC dual-leg, canonical R82.20 `blade: "VPN"` IKE negotiation, and Firewall/VPN/IPS/Application Control/Audit log fixtures whose rolling windows stay non-empty on any date, aligned to R82.20 SmartLog field names.\
+**Intent**: Provide deterministic, gateway- and rule-referenced HTTPS Inspection PQC dual-leg, canonical R82.20 `blade: "VPN"` IKE negotiation, and Firewall/VPN/IPS/Application Control/Audit log fixtures whose rolling windows stay non-empty on any date, aligned to R82.20 SmartLog field names and live ClusterXL Active-Up `orig` attribution.\
 **Non-goals**: Altering any of the 9 legacy manifest counts, 10 Wave M2 PQC/HTTPS/VPN/CA counts, `total_https_inspection_logs` (`48`), `total_audit_logs` (`18`), `total_vpn_ike_logs` (`20`), or adding metadata-empty `Session` rows to HTTPS Inspection fixtures.
 
-Dataset `v1.5.5` SHALL generate deterministic per-domain log fixtures (`logs/<domain>.json`) using `relative_age_seconds` offsets covering HTTPS Inspection PQC postures, Bypass, TLS failure, `Control`, canonical R82.20 `blade: "VPN"` IKE negotiation records (hybrid PQC and classical), Firewall, `VPN-1 & FireWall-1`, IPS, Application Control, and Audit logs (`total_logs=176`, `total_https_inspection_logs=48`, `total_audit_logs=18`, `total_vpn_ike_logs=20`).
+Dataset `v1.5.6` SHALL generate deterministic per-domain log fixtures (`logs/<domain>.json`) using `relative_age_seconds` offsets covering HTTPS Inspection PQC postures, Bypass, TLS failure, `Control`, canonical R82.20 `blade: "VPN"` IKE negotiation records (hybrid PQC and classical, ClusterXL orig = active member), Firewall, `VPN-1 & FireWall-1`, IPS, Application Control, and Audit logs (`total_logs=176`, `total_https_inspection_logs=48`, `total_audit_logs=18`, `total_vpn_ike_logs=20`).
 
 #### Scenario: SCN-ITEST-061-1 — Dataset v1.5.2 preserves all 9 legacy, 10 Wave M2, HTTPS, and Audit counts while adding deterministic cross-referenced VPN IKE log fixtures
 
-- **GIVEN** `generate_enterprise_raw_dataset()` running with `DEFAULT_SEED`
-- **WHEN** the dataset is generated into a fresh directory and compared against `tests/fixtures/enterprise_raw_dataset/`
-- **THEN** `manifest["version"]` SHALL equal `"1.5.5"`, all 9 legacy counts (`10`, `9`, `346`, `317`, `2951`, `210`, `1050`, `120`, `327`), all 10 Wave M2 PQC/HTTPS/VPN/CA counts, `total_https_inspection_logs` (`48`), and `total_audit_logs` (`18`) SHALL remain unchanged, while `total_logs` SHALL equal `176` and `total_vpn_ike_logs` SHALL equal `20` with byte-for-byte deterministic parity
-- **AND** every generated log entry SHALL store `relative_age_seconds` (no wall-clock timestamps on disk) and reference only real policy-enforcing gateways (never L2 Virtual Switches such as `dc-pod-vsw207`) and exact dataset HTTPS/access rule UIDs and names
+- **GIVEN** the generated `enterprise_raw_dataset` fixtures on disk
+- **WHEN** manifest counts and per-domain `logs/<domain>.json` entries are inspected
+- **THEN** `manifest["version"]` SHALL equal `DATASET_VERSION` (`"1.5.6"`), all 9 legacy manifest counts (`10`, `9`, `346`, `317`, `2951`, `210`, `1050`, `120`, `327`), all 10 Wave M2 PQC/HTTPS/VPN/CA counts, `total_logs` (`176`), `total_https_inspection_logs` (`48`), `total_audit_logs` (`18`), and `total_vpn_ike_logs` (`20`) SHALL hold with byte-for-byte deterministic parity
+- **AND** every log entry SHALL carry `relative_age_seconds` (no static `time`), a `rule_uid` referencing the corresponding domain rule, and an `orig` belonging to a policy-enforcing gateway of that domain – with the single ClusterXL Active-Up exception that canonical `blade: "VPN"` IKE records of a policy cluster (`CpmiGatewayCluster` / `simple-cluster`) carry the active `cluster-member` hostname (`perim-edge-1a`) rather than the parent cluster object name, while `dc-pod-vsw207` and non-policy appliances SHALL still never appear as `orig`
 
 #### Scenario: SCN-ITEST-061-2 — Built-in HTTPS Inspection logs cover all four PQC dual-leg postures, Bypass, TLS failure, and Control filtering
 
-- **GIVEN** the generated dataset `v1.5.5` loaded into `FileReplayApiMock`
-- **WHEN** `show-logs` queries `Branch`, `Perimeter`, `DC_Pod`, and `Partner_DMZ` with `blade:"HTTPS Inspection"` and `blade:"HTTPS Inspection" AND NOT type:Control`
-- **THEN** each PQC-active domain SHALL expose `Inspect` logs (`type: "Connection"`) using `client_to_gateway_ciphers`, `client_to_gateway_group`, `gateway_to_server_ciphers`, and `gateway_to_server_group` covering `both_legs_pqc`, `gw_upgrades_to_pqc`, `gw_downgrades_from_pqc`, and `both_legs_classical` (TLSv1.3 and legacy TLSv1.2), plus `Bypass` logs (`type: "Session"`, `HTTPS_inspection_rule_name`, `bypass_reason`, `resource`, `proxied_server_ip`) and TLS failure alerts (`type: "Connection"`, `failure_details`)
-- **AND** `blade:"HTTPS Inspection" AND NOT type:Control` SHALL exclude the `type: "Control"` records while retaining all 11 `Inspect`, `Bypass`, and TLS failure entries per PQC-active domain
+- **GIVEN** the generated dataset loaded into `FileReplayApiMock` on `v2.2`
+- **WHEN** `show-logs` is queried in each PQC-active domain (`Branch`, `Perimeter`, `DC_Pod`, `Partner_DMZ`) with `blade:"HTTPS Inspection"`
+- **THEN** the emulator SHALL expose both-leg `both_legs_pqc` (client and gateway legs ML-KEM), `gw_upgrades_to_pqc`, `gw_downgrades_from_pqc`, and `both_legs_classical` records with R82.20 SmartLog field names, plus Bypass (non-PQC destination, no `type`), TLS-failure, and `type: "Control"` records
+- **AND** filters `blade:"HTTPS Inspection" AND NOT type:Control`, `client_to_gateway_group: "X25519MLKEM768"`, `gateway_to_server_group: "X25519MLKEM768"`, `type: "Bypass"`, `action: "Reject"`, and `action: "Accept" AND blade:"HTTPS Inspection"` SHALL match the expected deterministic records
 
 #### Scenario: SCN-ITEST-061-3 — Relative-age timestamps materialize cleanly across all rolling-window and custom time frames with optional reference_time
 
-- **GIVEN** a `FileReplayApiMock` with built-in relative-age logs and an optional pinned UTC `reference_time`
-- **WHEN** `show-logs` queries every rolling-window `time-frame` (`last-hour`, `today`, `last-24-hours`, `yesterday`, `this-week`, `last-7-days`, `this-month`, `last-30-days`, `all-time`) and a multi-day `custom` range
-- **THEN** every materialized log entry SHALL carry `"time": {"iso-8601": "<YYYY-MM-DDTHH:MM:SSZ>", "posix": <epoch_ms>}` with internal `relative_age_seconds` stripped
-- **AND** each rolling-window and multi-day `custom` time frame SHALL return deterministic non-empty slices relative to `reference_time` (or current UTC when unpinned)
+- **GIVEN** the dataset logs loaded into `FileReplayApiMock`
+- **WHEN** `show-logs` materializes timestamps for each documented rolling window and custom frame
+- **THEN** every record SHALL receive an `{"iso-8601": "...Z", "posix": <ms>}` `time` derived from `relative_age_seconds`, and an explicit `reference_time` SHALL shift the materialized window deterministically
 
 #### Scenario: SCN-ITEST-061-4 — Built-in blade:"VPN" IKE negotiation logs model hybrid PQC and classical correlation while blade:"IPsec VPN" returns 0
 
-- **GIVEN** the generated dataset `v1.5.5` loaded into `FileReplayApiMock` and `CheckPointReplayHttpServer`
-- **WHEN** `show-logs` queries PQC-active domains (`Branch`, `Perimeter`, `DC_Pod`, `Partner_DMZ`) with `blade:"VPN"`, `blade:"IPsec VPN"`, `blade:"VPN-1 & FireWall-1"`, `cookiei:...`, `srckeyid:...`, `methods:"*ML-KEM*"`, `methods:"AKE1: ML-KEM 1024."`, `peer_gateway:<ip>`, `peer_gateway_attr:"Peer_<domain>_External_GW_01"`, and free-text `"ML-KEM 1024"` / `"Peer_<domain>_External_GW_01"`
-- **THEN** each PQC-active domain SHALL return 5 `blade: "VPN"` records (20 total) carrying `vpn_feature_name: "IKE"`, `action: "Key Install"`, `scheme: "IKEv2 [UDP (IPv4)]"`, `description`, `methods: list[str]`, IP-literal `peer_gateway` (`198.51.101.{10 + dom_idx}`), and `peer_gateway_attr: [{"isCHKPObject": "true", "resolved": "Peer_<domain>_External_GW_01"}]` without legacy synthetic keys (`ike_version`, `ike_phase`, `ike_methods`, `message`): a 3-record hybrid PQC tunnel sharing `(orig, cookiei)` (Initial without `cookier`, Intermediate with `cookier` and `methods: ["AKE1: ML-KEM 1024."]`, and Auth with `cookier`, `srckeyid`, `dstkeyid`, `ike_ids`, and `community: "VPN_Meshed_<domain>_PQC"`) and a 2-record classical IKEv2 tunnel sharing `(orig, cookiei)` with no Intermediate (Initial without `cookier` and Auth with `cookier`, `srckeyid`, `dstkeyid`, `ike_ids`, and `community: "VPN_Star_<domain>_Hub"`)
-- **AND** `_replay_log_filter.py` SHALL match `list[str]` (`methods`) and nested `Mapping` (`peer_gateway_attr`) values for field and free-text queries while `blade:"VPN"` remains strict exact scalar match, `blade:"IPsec VPN"` returns `0` records, and `blade:"VPN-1 & FireWall-1"` Encrypt/Decrypt records remain intact
+- **GIVEN** the dataset `v1.5.6` loaded into `FileReplayApiMock` and `CheckPointReplayHttpServer`
+- **WHEN** `show-logs` is queried with `blade:"VPN"` (canonical R82.20 SmartLog blade) in each PQC-active domain
+- **THEN** the emulator SHALL return 5 deterministic IKE records per domain (3 hybrid PQC Meshed + 2 classical Star) carrying `vpn_feature_name: "IKE"`, `scheme: "IKEv2 [UDP (IPv4)]"`, `description`, `methods: list[str]` (`AKE1: ML-KEM 1024.` on the hybrid Intermediate record, empty on the classical one), IP-literal `peer_gateway`, `peer_gateway_attr`, `cookiei`/`cookier` (`cookier` absent on the Initial record), `srckeyid`/`dstkeyid` on the Auth record, and `ike_ids` on every record, while `blade:"IPsec VPN"` SHALL return `0`
+- **AND** the `Perimeter` ClusterXL hybrid PQC VPN IKE logs (`log-perimeter-vpn-ike-001..003`) SHALL carry `orig == "perim-edge-1a"` (the active cluster member) and SHALL never carry the parent cluster object name `"perim-edge-cluster"`, while standalone and Virtual System domains keep their unchanged `orig`
+- **AND** the `srckeyid`/`dstkeyid` of the hybrid PQC Auth record SHALL equal the deterministic `Out SPI`/`In SPI` values emitted by the built-in `vpn tu tlist` responder for that domain (SPI correlation, `EA-049`)
+- **AND** the same records SHALL be returned with identical counts and fields through the authenticated HTTPS seam
 
 ### Requirement: Layered logs/ Overlays, Runtime Log Seeding, and Snapshot/Reset Isolation
 
@@ -8686,9 +8693,9 @@ Dataset `v1.5.5` SHALL generate deterministic per-domain log fixtures (`logs/<do
 
 #### Scenario: SCN-ITEST-064-1 — Canonical key priority serves "packages" and "access-layers" with empty-domain fallbacks
 
-- **GIVEN** a `FileReplayApiMock` loaded with the `v1.5.5` dataset and an overlay domain lacking `show-packages.json` / `show-access-layers.json`
+- **GIVEN** a `FileReplayApiMock` loaded with the `v1.5.6` dataset and an overlay domain lacking `show-packages.json` / `show-access-layers.json`
 - **WHEN** `api_call("show-packages")` and `api_call("show-access-layers")` execute on both a normal domain and the overlay domain
-- **THEN** responses SHALL use `"packages"` and `"access-layers"` as collection keys (never `"objects"`), matching the generated `v1.5.5` fixture shape
+- **THEN** responses SHALL use `"packages"` and `"access-layers"` as collection keys (never `"objects"`), matching the generated `v1.5.6` fixture shape
 - **AND** the overlay domain SHALL return `{"packages": [], "from": 0, "to": 0, "total": 0}` and `{"access-layers": [], "from": 0, "to": 0, "total": 0}` respectively instead of HTTP 400
 
 #### Scenario: SCN-ITEST-064-2 — seed_domain_object on canonical collections is immediately visible and eliminates split-brain
@@ -12964,9 +12971,9 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
   status: unverified
   evidence:
     none: true
-    note: "Manually observed on live R82.20 mds6 Lab_PQC_S2S; guarded offline by Dataset v1.5.3 canonical blade:'VPN' IKE fixtures (REQ-ITEST-061) and vpn-community-star stale-reference fixtures (REQ-ITEST-059), pending an automated tests/integration/b1/ live-lab probe."
+    note: "Manually observed on live R82.20 mds6 Lab_PQC_S2S; guarded offline by Dataset v1.5.6 canonical blade:'VPN' IKE fixtures with ClusterXL Active-Up active-member `orig` attribution (REQ-ITEST-061), the built-in R82.10/R82.20 VPN CLI responders `vpn tu tlist` / `fw tab -t <table> [-s]` / `cpstat vpn -f <flavor>` with Active (`In Stat:`/`Out Stat:`) vs Standby (stat lines omitted, state-synced `Out SPI`) fidelity (REQ-ITEST-058), and vpn-community-star stale-reference fixtures (REQ-ITEST-059), pending an automated tests/integration/b1/ live-lab probe."
   quirks_doc: "5. VPN Communities, IKE SmartLog & HTTPS Inspection R82.20 Quirks"
-  refs: [REQ-ITEST-059, REQ-ITEST-061]
+  refs: [REQ-ITEST-058, REQ-ITEST-059, REQ-ITEST-061]
 
 - id: EA-050
   statement: A `show-session` call with an empty payload (no `uid`) returns the caller's own session, and its response `uid` field – when the server includes it – identifies that session; consumers must treat the resolved uid as a best-effort hint and fail safe (warn and continue) when the call fails or the response omits `uid`.

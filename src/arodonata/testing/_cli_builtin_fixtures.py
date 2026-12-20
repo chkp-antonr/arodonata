@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
+from ._cli_vpn_fixtures import VPN_BUILTIN_COMMAND_KEYS, infer_vpn_command_key, render_vpn_cli_command
 from ._overlays import discover_domains, load_layered_json
 
 ROUTE_COLLECTION_MARKERS: Final[tuple[str, ...]] = (
@@ -20,17 +21,20 @@ ROUTE_COLLECTION_MARKERS: Final[tuple[str, ...]] = (
     "===ARODONATA_EXEC_BUNDLE_START===",
 )
 
-BUILTIN_COMMAND_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "fw_ver",
-        "cpinfo_y_all",
-        "cpstat_os",
-        "cphaprob_state",
-        "asg_stat",
-        "show_asset_all",
-        "show_version_all",
-        "show_configuration",
-    }
+BUILTIN_COMMAND_KEYS: Final[frozenset[str]] = (
+    frozenset(
+        {
+            "fw_ver",
+            "cpinfo_y_all",
+            "cpstat_os",
+            "cphaprob_state",
+            "asg_stat",
+            "show_asset_all",
+            "show_version_all",
+            "show_configuration",
+        }
+    )
+    | VPN_BUILTIN_COMMAND_KEYS
 )
 
 _SGM_BLOCK_RE = re.compile(
@@ -152,7 +156,7 @@ def infer_command_key(command: str) -> str | None:
         return "show_version_all"
     if norm == "show configuration":
         return "show_configuration"
-    return None
+    return infer_vpn_command_key(norm)
 
 
 def _unquote_shell_arg(raw_arg: str) -> str:
@@ -492,6 +496,11 @@ def render_builtin_cli_command(
         node_name=node_name,
         is_scalable_platform=_is_scalable_platform(node_name, ""),
     )
+
+    vpn_hit = render_vpn_cli_command(node_name, command=command, command_key=eff_key, metadata=meta)
+    if vpn_hit is not None:
+        return vpn_hit
+
     ver = meta.version or "R81.20"
     is_r82 = ver.startswith("R82")
     build_num = "996001" if is_r82 else "631"

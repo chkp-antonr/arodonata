@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
-DATASET_VERSION = "1.5.5"
+DATASET_VERSION = "1.5.6"
 DEFAULT_SEED = 20261108
 
 USER_DOMAINS: tuple[str, ...] = (

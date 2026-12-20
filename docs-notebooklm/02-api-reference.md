@@ -13,7 +13,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
 - **client** — 8 module(s)
-- **testing** — 49 module(s)
+- **testing** — 50 module(s)
 
 
 ---
@@ -12130,6 +12130,27 @@ command_key: str | None = None
 node_name: str | None = None
 predicate: CliPredicate | None = None
 ```
+### `arodonata/testing/_cli_vpn_fixtures.py`
+
+Built-in R82.10/R82.20 VPN operational CLI fixtures (live-verified, EA-049).
+
+Pure-leaf responders for the built-in `vpn tu tlist`, `fw tab -t <table> [-s]`, and
+case-sensitive `cpstat vpn -f <flavor>` command families. The module imports only the
+stdlib and `._dataset_logs.PQC_ACTIVE_DOMAINS` so `_cli_builtin_fixtures` can delegate
+to it without an import cycle, keeping the ADR-017 Option 3 SDK extraction boundary
+untouched. Output shapes follow the live-verified captures in
+`docs/troubleshooting/checkpoint-ops-quirks.md` section 5.
+
+#### Module-Level Functions
+
+##### `def infer_vpn_command_key(norm: str) -> str | None`
+
+Infer a VPN command key from an already-normalized (unwrapped, lowercased) command.
+
+##### `def render_vpn_cli_command(node_name: str, *, command: str, command_key: str | None = None, metadata: GatewayFixtureMetadata | None = None) -> tuple[str, str, int] | None`
+
+Render built-in R82.10/R82.20 VPN CLI output, or `None` when `command` is not a VPN command.
+
 ### `arodonata/testing/_dataset_common.py`
 
 Shared constants, IO helpers, specs, and build context for the enterprise raw dataset generator.
@@ -12358,7 +12379,7 @@ Populate the +57 heterogeneous gateway/cluster/VSX/cross-domain VS assets and re
 
 ### `arodonata/testing/_dataset_logs.py`
 
-Deterministic built-in Check Point log fixtures (Dataset v1.5.3) with relative-age timestamps.
+Deterministic built-in Check Point log fixtures (Dataset v1.5.6) with relative-age timestamps.
 
 #### Module-Level Functions
 
