@@ -60,6 +60,23 @@ def _check_name_conflict(
     return None
 
 
+def _check_uid_conflict(
+    dom_files: Mapping[str, Any],
+    global_files: Mapping[str, Any],
+    uid: str,
+) -> bool:
+    """Return `True` when `uid` is already assigned to an object in this domain or in `Global`."""
+    for file_map in (dom_files, global_files):
+        for cand_spec in ENTITY_SPECS:
+            items = file_map.get(cand_spec.plural_show, {}).get("objects", [])
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if isinstance(item, dict) and item.get("uid") == uid:
+                    return True
+    return False
+
+
 def _propagate_object_rename(dom_files: dict[str, Any], renamed_obj: Mapping[str, Any]) -> None:
     """Propagate an object's updated `name` into local group `members`, reverse `groups`, and `objects-dictionary`."""
     obj_uid = str(renamed_obj["uid"])
@@ -189,7 +206,17 @@ def handle_entity_crud(
                 None,
             )
 
-        assigned_uid = str(req.get("uid") or "").strip() or uid_allocator(spec.obj_type)
+        explicit_uid = str(req.get("uid") or "").strip()
+        if explicit_uid and _check_uid_conflict(dom_files, global_files, explicit_uid):
+            return (
+                cp_error(
+                    "err_validation_failed",
+                    f"More than one object with uid [{explicit_uid}] exists",
+                    status_code=400,
+                ),
+                None,
+            )
+        assigned_uid = explicit_uid or uid_allocator(spec.obj_type)
         ts = format_timestamp(now_ms)
         new_obj: dict[str, Any] = {
             "uid": assigned_uid,

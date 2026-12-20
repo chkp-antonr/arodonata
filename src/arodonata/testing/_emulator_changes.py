@@ -409,6 +409,42 @@ def parse_checkpoint_date_ms(value: Any) -> int | None:
     return int(dt.timestamp() * 1000)
 
 
+def show_changes_unsupported_combo(
+    req: Mapping[str, Any],
+    *,
+    to_uid: str,
+    staged: bool,
+) -> tuple[str, str, int] | None:
+    """Return `(error_code, message, status_code)` for an unsupported `show-changes` combination.
+
+    Session pagination (`from`/`to`/`total` counters) is not emulated, a date range against a
+    single session's delta is meaningless, and a staged delta has no session range. Pure
+    precondition: evaluated before any session/delta access. `limit`/`offset` rejection fires
+    when the key's value is not `None` (explicit `None` counts as absent). `staged` means the
+    target session is a staged work session visible to the caller's binding; callers must gate
+    it on binding visibility so cross-domain probes keep their 404 not-found semantics.
+    """
+    if req.get("limit") is not None or req.get("offset") is not None:
+        return (
+            "err_validation_failed",
+            "show-changes does not support limit/offset; session pagination is not emulated",
+            400,
+        )
+    if to_uid and (req.get("from-date") not in (None, "") or req.get("to-date") not in (None, "")):
+        return (
+            "err_validation_failed",
+            "show-changes does not support from-date/to-date together with to-session",
+            400,
+        )
+    if to_uid and staged and str(req.get("from-session") or "").strip():
+        return (
+            "err_validation_failed",
+            "show-changes does not support from-session with a staged to-session",
+            400,
+        )
+    return None
+
+
 def build_show_changes_task(task_id: str, change_entries: list[dict[str, Any]]) -> dict[str, Any]:
     """Build a Check Point `show-changes` task object matching `ChangeReportCollector`."""
     return {

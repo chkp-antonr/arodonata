@@ -15,7 +15,7 @@ lifecycle:
   forbidden_transitions: []
 invariants:
   - id: INV-TASK-001
-    statement: ServerIdentityError and 404 / is_not_found_error responses fail fast on attempt 1 without retries; transient poll errors are strictly bounded by max_consecutive_errors; multi-task partial failures with absent peer IDs return task_partial_failure_indeterminate immediately without hanging until task_timeout.
+    statement: ServerIdentityError and permanent not-found responses (HTTP 404, or 4xx with error code generic_err_object_not_found) fail fast on attempt 1 without retries; transient poll errors are strictly bounded by max_consecutive_errors; multi-task partial failures with absent peer IDs return task_partial_failure_indeterminate immediately without hanging until task_timeout.
     check_kind: property
   - id: INV-TASK-002
     statement: asyncio.CancelledError propagates unmodified, unknown terminal task statuses never yield success=True, and known SIDs never appear in ApiCallResult.error_message or TaskPollError.

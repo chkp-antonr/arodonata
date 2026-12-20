@@ -17,6 +17,8 @@ This repository strictly adheres to **Spec-Driven Development** powered by **Ope
 arodonata-v2/
 ├── openspec/                 # [TRACKED] Canonical specs, changes, and system invariants
 │   ├── config.yaml           # OpenSpec project configuration (schema: arodonata)
+│   ├── contracts/            # [TRACKED] Machine-checked API & task contracts (`check_contracts.py`)
+│   ├── external-assumptions.yaml  # [TRACKED] EA registry of live-lab assumptions (`check_external_assumptions.py`)
 │   ├── schemas/arodonata/    # Custom OpenSpec schema & spec template with REQ/SCN IDs
 │   └── specs/                # Deployed library capabilities
 ├── scripts/                  # [TRACKED] Repository tooling (`check_spec_traceability.py`, `check_branch_coverage.py`)
@@ -25,6 +27,7 @@ arodonata-v2/
 │   ├── CAPABILITIES.md       # [TRACKED] Downstream integration guide & capability matrix
 │   ├── index.md              # [TRACKED] MkDocs home & quickstart
 │   ├── _html/                # [TRACKED] Optional manually-rebuilt portable single-file HTML bundle (out-of-gate)
+│   ├── adr/                  # [TRACKED] Architecture Decision Records (ADR-001..)
 │   ├── architecture/         # [TRACKED] Architecture, database schema, caching, sessions, CPCRUD
 │   ├── configuration/        # [TRACKED] Settings, multi-server setup, TLS verification
 │   ├── development/          # [TRACKED] Contributor & development notes

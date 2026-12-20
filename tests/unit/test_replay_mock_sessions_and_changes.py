@@ -1293,6 +1293,20 @@ async def test_replay_show_session_and_show_changes_enforce_domain_binding() -> 
     assert cross_changes.status_code == 404
     assert cross_changes.error_code == "generic_err_object_not_found"
 
+    # Cross-domain probe WITH from-session must still yield 404 (the staged from-session
+    # rejection is gated on binding visibility), never a 400 validation existence oracle.
+    cross_changes_from = await api.api_call(
+        "mds",
+        "show-changes",
+        {"to-session": other_sess_uid, "from-session": other_sess_uid, "details-level": "full"},
+        domain="Branch",
+        sid=sid_branch,
+        wait_for_task=True,
+    )
+    assert not cross_changes_from.success
+    assert cross_changes_from.status_code == 404
+    assert cross_changes_from.error_code == "generic_err_object_not_found"
+
     # System Data SID and matching-domain SID are both allowed
     assert (await api.api_call("mds", "show-session", {"uid": other_sess_uid}, domain=other_dom, sid=sid_other)).success
     assert (
@@ -1353,3 +1367,81 @@ async def test_replay_range_show_changes_domain_binding_and_bucket8_docs_alignme
         content = (repo_root / rel_path).read_text(encoding="utf-8")
         for target in ("int-8", "int-inventory", "int-ro", "int-smoke-rw"):
             assert target in content, f"{target} missing from {rel_path}"
+
+
+@pytest.mark.spec("SCN-ITEST-010-3")
+@pytest.mark.asyncio
+async def test_show_changes_unsupported_combo_matrix_and_retained_modes() -> None:
+    """SCN-ITEST-010-3: unsupported show-changes combinations fail closed; retained modes keep working."""
+    from arodonata.testing._emulator_changes import show_changes_unsupported_combo
+
+    # Pure helper assertions (stateless precondition, no session access).
+    assert show_changes_unsupported_combo({"limit": 10}, to_uid="", staged=False) is not None
+    assert show_changes_unsupported_combo({"offset": 5}, to_uid="s1", staged=True) is not None
+    assert show_changes_unsupported_combo({"from-date": "2026-01-01"}, to_uid="s1", staged=False) is not None
+    assert show_changes_unsupported_combo({"to-date": "2026-01-02"}, to_uid="s1", staged=False) is not None
+    assert show_changes_unsupported_combo({"from-session": "s0"}, to_uid="s1", staged=True) is not None
+    assert show_changes_unsupported_combo({"from-session": "s0"}, to_uid="s1", staged=False) is None
+    assert show_changes_unsupported_combo({"limit": None}, to_uid="s1", staged=True) is None
+    assert show_changes_unsupported_combo({}, to_uid="", staged=False) is None
+
+    api = FileReplayApiMock()
+    login = await api.api_call("mds", "login", {"user": "admin", "password": "pw", "domain": "Branch"})
+    assert login.success
+    sid = login.data["sid"]
+    staged_uid = login.data["uid"]
+
+    add_res = await api.api_call(
+        "mds",
+        "add-host",
+        {"name": "Scn_Matrix_Host", "ipv4-address": "10.231.1.1"},
+        domain="Branch",
+        sid=sid,
+    )
+    assert add_res.success
+
+    async def _show_changes(extra: dict[str, object]):
+        payload: dict[str, object] = {"to-session": staged_uid, "details-level": "full", **extra}
+        return await api.api_call("mds", "show-changes", payload, domain="Branch", sid=sid, wait_for_task=True)
+
+    # Staged mode: rejected combinations fail closed with 400 err_validation_failed.
+    for rejected in (
+        {"limit": 10},
+        {"offset": 5},
+        {"from-date": "2026-01-01"},
+        {"to-date": "2026-01-02"},
+        {"from-session": staged_uid},
+    ):
+        res = await _show_changes(rejected)
+        assert not res.success, f"expected rejection for {rejected}"
+        assert res.status_code == 400
+        assert res.error_code == "err_validation_failed"
+
+    # Staged mode: retained – to-session alone succeeds (explicit `limit=None` counts as absent
+    # at the handler level per the pure-helper assertion above; the contract layer rejects
+    # None-typed `limit` upstream, so the HTTP path never expresses it).
+    assert (await _show_changes({})).success
+
+    # Publish, then verify published-mode behavior.
+    publish_res = await api.api_call("mds", "publish", {}, domain="Branch", sid=sid, wait_for_task=True)
+    assert publish_res.success
+
+    rejected_published = await _show_changes({"limit": 10})
+    assert not rejected_published.success
+    assert rejected_published.status_code == 400
+    assert rejected_published.error_code == "err_validation_failed"
+
+    # Published mode: to-session alone and a from-session+to-session pair are retained.
+    assert (await _show_changes({})).success
+    assert (await _show_changes({"from-session": "baseline-any-uid"})).success
+
+    # History mode (no to-session): date/range filtering keeps working.
+    history = await api.api_call(
+        "mds",
+        "show-changes",
+        {"from-date": "2020-01-01", "details-level": "full"},
+        domain="Branch",
+        sid=sid,
+        wait_for_task=True,
+    )
+    assert history.success

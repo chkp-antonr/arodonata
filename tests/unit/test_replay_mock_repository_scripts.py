@@ -406,3 +406,79 @@ async def test_replay_inline_exec_bundle_no_unbound_local_and_snapshot_restores_
     mock.reset()
     assert cli._bundle_overrides == {}
     assert cli._sgm_command_overrides == {}
+
+
+@pytest.mark.spec("SCN-ITEST-051-3")
+async def test_replay_run_script_task_fixture_path_traversal_guard(tmp_path) -> None:
+    """SCN-ITEST-051-3: task-fixture lookups fail closed on traversal payloads and never read outside `tasks/`."""
+    import json
+
+    from arodonata.testing._replay_run_script import _task_fixture_path
+    from arodonata.testing.dataset_generator import ensure_enterprise_raw_dataset
+
+    # 1. Unit: the helper rejects traversal/absolute tokens and unsafe suffixes, accepts safe ones.
+    tasks_dir = tmp_path / "dataset" / "tasks"
+    tasks_dir.mkdir(parents=True)
+    safe = _task_fixture_path(tasks_dir, "gw-node-01", "__vs_0.json")
+    assert safe is not None and safe.name == "gw-node-01__vs_0.json"
+    assert _task_fixture_path(tasks_dir, "../../evil", "__vs_0.json") is None
+    assert _task_fixture_path(tasks_dir, "a/../../evil", "__vs_none.json") is None
+    assert _task_fixture_path(tasks_dir, "/etc/passwd", "__vs_0.json") is None
+    assert _task_fixture_path(tasks_dir, "gw-node-01", "../../escape.json") is None
+    assert _task_fixture_path(tasks_dir, "", "__vs_0.json") is None
+
+    # Every existing dataset fixture stem still resolves through the helper (no silent drops).
+    real_tasks_dir = ensure_enterprise_raw_dataset() / "tasks"
+    fixture_files = sorted(real_tasks_dir.glob("*.json"))
+    assert fixture_files
+    for fixture_file in fixture_files:
+        name = fixture_file.name
+        if "__vs_" in name:
+            node_name, vs_part = name.split("__vs_", 1)
+            suffix = f"__vs_{vs_part}"
+        else:
+            node_name, suffix = name, ""
+        resolved = _task_fixture_path(real_tasks_dir, node_name, suffix)
+        assert resolved is not None and resolved.is_file(), f"fixture stem dropped: {name}"
+
+    # 2. Integration: a fixture planted one level above the tmp dataset must never be read.
+    marker = "ESCAPED-FIXTURE-MARKER-DA006"
+    dataset_dir = ensure_enterprise_raw_dataset(tmp_path / "dataset")
+    planted = tmp_path / "evil-node__vs_0.json"
+    planted.write_text(
+        json.dumps(
+            {
+                "tasks": [
+                    {
+                        "task-id": "t-evil",
+                        "status": "succeeded",
+                        "task-details": [
+                            {
+                                "uid": "td-evil",
+                                "gatewayId": "g-evil",
+                                "gatewayName": "../../evil-node",
+                                "statusCode": "succeeded",
+                                "statusDescription": "Succeeded",
+                                "responseMessage": base64.b64encode(marker.encode()).decode(),
+                                "responseError": "",
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    mock = FileReplayApiMock(dataset_dir=dataset_dir)
+    res = await mock.api_call(
+        "mds",
+        "run-script",
+        {"script-name": "arodonata-evil-probe", "script": "echo hi\n", "targets": ["../../evil-node"]},
+        domain="Branch",
+    )
+    # Synthetic ad-hoc targets stay allowed (REQ-ITEST-051 non-goal): the call is not rejected,
+    # but the planted fixture must not leak into the response in plain or base64 form.
+    assert res.success is True
+    dumped = json.dumps(res.data)
+    assert marker not in dumped
+    assert base64.b64encode(marker.encode()).decode() not in dumped

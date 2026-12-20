@@ -576,7 +576,7 @@
   refs: [REQ-ITEST-059]
 
 - id: EA-049
-  statement: 'On Check Point R82.10 / R82.20, SmartLog show-logs with blade:"VPN" (not blade:"IPsec VPN", which returns 0 records) is the canonical source for IKEv2 Phase 1 DH and ML-KEM/Kyber negotiation details, emitting vpn_feature_name:"IKE", action:"Key Install", scheme:"IKEv2 [UDP (IPv4)]", description, methods:list[str] (ENC:/INTEG:/KE: on Initial/Auth and ["AKE1: ML-KEM 1024."] on Intermediate, identical for use_mlkem_over_kyber=0/1), IP-literal peer_gateway, peer_gateway_attr:[{"isCHKPObject":"true","resolved":"<obj>"}], cookiei/cookier (cookier absent on Initial), srckeyid/dstkeyid and ike_ids on Auth; and vpn-community-star may still populate multiple-key-exchanges when use-multiple-key-exchanges is false (callers must gate on use-multiple-key-exchanges is True).'
+  statement: 'On Check Point R82.10 / R82.20, SmartLog show-logs with blade:"VPN" (not blade:"IPsec VPN", which returns 0 records) is the canonical source for IKEv2 Phase 1 DH and ML-KEM/Kyber negotiation details, emitting vpn_feature_name:"IKE", action:"Key Install", scheme:"IKEv2 [UDP (IPv4)]", description, methods:list[str] (ENC:/INTEG:/KE: on Initial/Auth and ["AKE1: ML-KEM 1024."] on Intermediate, identical for use_mlkem_over_kyber=0/1), IP-literal peer_gateway, peer_gateway_attr:[{"isCHKPObject":"true","resolved":"<obj>"}], cookiei/cookier (cookier absent on Initial), srckeyid/dstkeyid and ike_ids on Auth; and vpn-community-star may still populate multiple-key-exchanges when use-multiple-key-exchanges is false (callers must gate on use-multiple-key-exchanges is True). On ClusterXL Active-Up pairs, IKE records are attributed to the active member hostname (orig), the parent cluster object name carries zero entries, and the standby holds the state-synced SA with an identical Out SPI but omitted In Stat/Out Stat.'
   status: unverified
   evidence:
     none: true
@@ -591,3 +591,12 @@
     none: true
     note: "The no-uid self-session form is already used across the codebase (AMgmtClient `is_self_show_session` classification for bare `show-session`; FileReplayApiMock returns the active work session's `to_checkpoint_dict()` including `uid`), but no live-lab probe or schema fixture pins the no-uid response `uid` field yet. Consumers (`open_api_write_session` uid hint, `examples/_session_guard.py` self-exclusion) never treat resolution as a hard dependency: any failure logs a warning and keeps `uid=None` (previous behavior)."
   refs: [REQ-SESS-028, REQ-ITEST-027]
+
+- id: EA-051
+  statement: On Check Point MDSM, multi-target `run-script` with `targets=[...]` fails all-or-nothing with HTTP 404 (`Requested object [<name>] not found`) when any included target is a `*_dls` Domain Log Server (e.g. `General_dls`), stale/unresolvable, or owned by a foreign domain, even when the remaining targets are valid gateways; direct `run-script` / `ScriptRepositoryService.run_repository_script(..., targets=[...])` callers must filter non-SIC and foreign-domain targets before issuing multi-target calls.
+  status: unverified
+  evidence:
+    none: true
+    note: "Observed on live R82.10/R82.20 MDSM mds6 (Cross-Repo Ripple Brief Wave A); `GatewayExecutionService` already marks `log_server` targets `is_sic_managed=False` and dispatches them as single-target calls, so only direct multi-target callers are exposed. Deferred live-lab verification task tracked in openspec/changes/audit-wave2-testing-and-quirks/tasks.md."
+  quirks_doc: "4. MDSM Global Domain & Failover Semantics"
+  refs: [REQ-GWEXEC-004, REQ-GWEXEC-015, REQ-ITEST-051]

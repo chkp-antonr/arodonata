@@ -504,12 +504,12 @@ HTTPS transport SHALL fail closed on non-empty non-JSON 2xx responses without re
 **Intent**: Stop wasting poll budgets on permanent 404 errors or stalled partial multi-task failures, prevent SID leaks in task summaries, and lock down transport/task contracts with Hypothesis tests.\
 **Non-goals**: Changing Check Point `show-task` backoff parameters (`REQ-TRANS-005`).
 
-`TaskWaiter` SHALL fail fast with `TaskPollError` on the first `404` or object-not-found `show-task` response, return failure immediately on partial multi-task failure when peer tasks are absent while waiting on in-progress peers, redact known SIDs in task error summaries, and satisfy formal `ApiTransport` and `TaskWaiter` class contracts verified by Hypothesis property suites.
+`TaskWaiter` SHALL fail fast with `TaskPollError` on the first permanent not-found `show-task` response (HTTP `404`, or `4xx` with error code `generic_err_object_not_found`), return failure immediately on partial multi-task failure when peer tasks are absent while waiting on in-progress peers, redact known SIDs in task error summaries, and satisfy formal `ApiTransport` and `TaskWaiter` class contracts verified by Hypothesis property suites.
 
 #### Scenario: SCN-TRANS-019-1 — TaskWaiter raises TaskPollError on first 404 or object-not-found poll without retrying
 
 - **GIVEN** `TaskWaiter.wait_for_tasks()` polling `show-task` for one or more task IDs
-- **WHEN** `show-task` returns HTTP `404` or `generic_err_object_not_found` (`is_not_found_error` true)
+- **WHEN** `show-task` returns HTTP `404`, or a `4xx` response whose error code is `generic_err_object_not_found` (permanent not-found, `is_not_found_error` true)
 - **THEN** `TaskWaiter` SHALL raise `TaskPollError` immediately on the first poll attempt without consuming `max_consecutive_errors` retries
 
 #### Scenario: SCN-TRANS-019-2 — Multi-task polling returns failure immediately when a task fails and peers are absent, while waiting on in-progress peers
