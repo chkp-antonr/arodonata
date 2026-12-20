@@ -355,3 +355,114 @@ async def test_show_tasks_skips_task_unpacking_and_positive_short_timeout_polls_
     with pytest.raises(TaskTimeoutError):
         await waiter.wait_for_tasks("t-short", _poll_pending)
     assert polls >= 1
+
+
+def _task_page(items: list[dict[str, Any]], *, offset: int, limit: int, total: int) -> ApiCallResult:
+    """Wrap listing items into the `tasks[].task-details[]` shape task-query commands replay."""
+    to = min(offset + len(items), total)
+    return ApiCallResult(
+        success=True,
+        data={
+            "tasks": [
+                {
+                    "task-id": f"task-{offset}",
+                    "status": "succeeded",
+                    "task-details": [
+                        {"objects": items, "from": offset + 1, "to": to, "total": total},
+                    ],
+                }
+            ]
+        },
+    )
+
+
+@pytest.mark.spec("SCN-TRANS-006-5")
+def test_get_item_identity_task_query_positional_vs_object_name_based() -> None:
+    """SCN-TRANS-006-5: task-query items lacking uid/id keep positional identity; object listings keep name-based identity."""
+    from arodonata.adapters.checkpoint.pager import _get_item_identity
+
+    row = {"type": "change", "name": "dup-op"}
+    assert _get_item_identity(row, 12, is_task_query=True) == "__idx_12"
+    assert _get_item_identity(row, 12) == "change:dup-op"  # object listings unchanged
+    assert _get_item_identity({"uid": "u-1"}, 12, is_task_query=True) == "u-1"
+    assert _get_item_identity({"id": "id-1"}, 12, is_task_query=True) == "id-1"
+    assert _get_item_identity({}, 7, is_task_query=True) == "__idx_7"
+
+
+@pytest.mark.spec("SCN-TRANS-006-5")
+async def test_task_query_duplicate_type_name_rows_without_uid_complete_without_inconsistency() -> None:
+    """SCN-TRANS-006-5: distinct task-query entries sharing (type, name) and lacking uid collect under distinct positional identities; the final count matches total (no paging_inconsistent)."""
+    dup_row = {"type": "change", "name": "dup-op"}
+    calls: list[tuple[int, int]] = []
+
+    async def page_caller(payload: dict[str, Any]) -> ApiCallResult:
+        offset = int(payload["offset"])
+        limit = int(payload["limit"])
+        calls.append((offset, limit))
+        if offset == 0:
+            return _task_page([dict(dup_row), dict(dup_row)], offset=0, limit=limit, total=3)
+        return _task_page([dict(dup_row)], offset=offset, limit=limit, total=3)
+
+    res = await paginate_objects("show-changes", page_caller, limit=2)
+    assert res.success is True  # old name-collapse dedup raised paging_inconsistent here
+    assert res.total == 3
+    assert len(res.objects) == 3
+    assert calls == [(0, 2), (2, 2)]
+
+
+@pytest.mark.spec("SCN-TRANS-006-5")
+async def test_task_query_boundary_window_overlap_never_double_counts() -> None:
+    """SCN-TRANS-006-5: an overlapping boundary-window re-read reproduces the same positional identity for uid-less rows already collected (no double-count), while uid rows keep UID-based dedup."""
+    t1 = {"uid": "task-1"}
+    t2 = {"uid": "task-2"}
+    dup_a = {"type": "change", "name": "dupA"}
+    t4 = {"uid": "task-4"}
+    t5 = {"uid": "task-5"}
+    t6 = {"uid": "task-6"}
+    all_rows = [t1, t2, dup_a, t4, t5, t6]
+    calls: list[tuple[int, int]] = []
+
+    async def page_caller(payload: dict[str, Any]) -> ApiCallResult:
+        offset = int(payload["offset"])
+        limit = int(payload["limit"])
+        calls.append((offset, limit))
+        if len(calls) == 3:
+            # Window re-read at the absolute win_offset=0 (overlaps already-collected rows)
+            return _task_page(all_rows, offset=0, limit=limit, total=6)
+        if offset == 0:
+            return _task_page(all_rows[0:3], offset=0, limit=limit, total=6)
+        # Server re-sends task-2 across the boundary -> UID collision triggers the window re-read
+        return _task_page([t2, t4, t5], offset=3, limit=limit, total=6)
+
+    res = await paginate_objects("show-changes", page_caller, limit=3)
+    assert res.success is True
+    assert res.total == 6
+    assert len(res.objects) == 6  # dupA collected exactly once despite the overlapping window
+    assert sum(1 for o in res.objects if o.get("name") == "dupA") == 1
+    assert calls == [(0, 3), (3, 3), (0, 20)]  # window recovery, no full restart
+
+
+@pytest.mark.spec("SCN-TRANS-006-5")
+async def test_task_query_total_change_mid_listing_fails_closed() -> None:
+    """SCN-TRANS-006-5: uid-less task rows use positional identity, so the total/continuity check is the only drift guard – a mid-listing total change restarts once, then fails closed."""
+    calls: list[int] = []
+
+    async def task_caller(payload: dict[str, Any]) -> ApiCallResult:
+        offset = int(payload["offset"])
+        limit = int(payload["limit"])
+        calls.append(offset)
+        if offset == 0:
+            return _task_page(
+                [{"name": "row-1", "type": "host"}, {"name": "row-2", "type": "host"}],
+                offset=0,
+                limit=limit,
+                total=4,
+            )
+        # Total changed mid-listing from 4 to 5 on both passes: positional identity cannot
+        # detect the drift via boundary dedup, so the total check must fail closed.
+        return _task_page([{"name": "row-3", "type": "host"}], offset=2, limit=limit, total=5)
+
+    res = await paginate_objects("show-unused-objects", task_caller, limit=2)
+    assert res.success is False
+    assert res.code == "paging_inconsistent"
+    assert calls == [0, 2, 0, 2]

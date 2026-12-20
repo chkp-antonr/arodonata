@@ -314,6 +314,15 @@ Return `True` if `command` creates uncommitted session writes inside a `WriteSes
 
 Classify a `publish` exception or `ApiCallResult` per `ADR-001` and `EA-032`.
 
+##### `def is_presend_failure(exc: BaseException) -> bool`
+
+Return `True` when `exc` provably failed before the request hit the wire (rollback is safe).
+
+`RateLimitTimeoutError` subclasses `TransportError` and is always `phase="connect"` /
+`request_sent=False`, so it counts as pre-send; post-send `TransportError`/`ApiTimeoutError`
+(default `phase="read"`) count as confirmed-dirty; `ServerIdentityError` is not a
+`TransportError` and stays confirmed-dirty per ADR-011.
+
 ##### `def is_self_discard_payload(ws: WriteSession, payload: Mapping[str, Any] | None) -> bool`
 
 Return `True` only when `discard` targets `ws` itself (never foreign or unverifiable `uid`).
@@ -378,12 +387,16 @@ Execute cleanup steps sequentially under shield so `CancelledError` never skips 
 ```
 Bind `ws` to `contextvars`, auto-discard/publish per exit mode, and always run cancel-resilient logout.
 
-##### `async def open_api_write_session(api: ApiPort, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, publish_on_exit: bool = True, discard_on_exit: bool = True, on_domain_invalidated: Callable[[str, str | None], None] | None = None) -> AsyncIterator[WriteSession]`
+##### `async def open_api_write_session(api: ApiPort, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, session_uid: str | None = None, publish_on_exit: bool = True, discard_on_exit: bool = True, on_domain_invalidated: Callable[[str, str | None], None] | None = None) -> AsyncIterator[WriteSession]`
 
 ```python
 @asynccontextmanager
 ```
 Open an isolated `WriteSession` directly against an `ApiPort` with discard/publish/logout lifecycle.
+
+When `session_uid` is omitted it is resolved best-effort via a no-`uid` `show-session` self-query
+(EA-050) **inside** the lifecycle-protected region, so cancellation during resolution still runs
+shielded logout + `clear_sid()`; any failure keeps `None` (previous behavior) and never raises.
 
 ##### `def update_overlay_from_command(overlay: SessionOverlay, command: str, payload: dict[str, Any] | None, result: ApiCallResult) -> None`
 
@@ -608,10 +621,6 @@ Finalize an in-flight mutation, rolling back dirty only if no mutation confirmed
 ###### `def mark_dirty(self) -> None`
 
 Record uncommitted mutations on an active, open `WriteSession`.
-
-###### `def restore_clean_after_presend_failure(self) -> None`
-
-Revert `has_uncommitted_writes` only when no confirmed or concurrent mutation exists.
 
 ###### `def record_checkpoint_publish(self) -> None`
 

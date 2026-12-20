@@ -204,8 +204,25 @@ async def test_reconciler_routing_defined_split_diagnostics_and_actionable_helpe
                 cidr="10.5.0.0/24",
                 source_type="gaia_static_route",
             ),
+            # De-masked: the external-interface live route genuinely carries topology_zone="external"
+            # (REQ-TOPO-044: non-default external routes must still emit missing_in_topology).
             _make_entry(
-                gw_uid="gw-recon", gw_name="gw-recon", if_name="eth6", cidr="10.6.0.0/24", source_type="bgp_route"
+                gw_uid="gw-recon",
+                gw_name="gw-recon",
+                if_name="eth6",
+                cidr="10.6.0.0/24",
+                source_type="bgp_route",
+                zone="external",
+            ),
+            # Full-span default route on the external interface stays skipped in Phase 3
+            # (Phase 1 owns default-route comparison); it must add no discrepancy here.
+            _make_entry(
+                gw_uid="gw-recon",
+                gw_name="gw-recon",
+                if_name="eth6",
+                cidr="0.0.0.0/0",
+                source_type="bgp_route",
+                zone="external",
             ),
         ]
         await client.cache.replace_domain_topology("mds1", "Corp", entries)
@@ -272,6 +289,65 @@ async def test_reconciler_routing_defined_split_diagnostics_and_actionable_helpe
             assert by_if_sup[sup_if].is_actionable is False
         assert {d.interface_name for d in report_suppressed.actionable_discrepancies} == {"eth5", "eth6"}
         assert report_suppressed.active_discrepancies_count == 2
+
+
+@pytest.mark.spec("SCN-TOPO-044-2")
+async def test_external_static_full_span_covers_non_external_routes_on_same_interface() -> None:
+    """A full-span external static entry suppresses every Phase 3 route check on its interface, internal-zone routes included."""
+    async with ArodonataClient(settings=_make_settings(), api=FileReplayApiMock()) as client:
+        gw = Asset(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            uid="gw-ext-static",
+            name="gw-ext-static",
+            type="simple-gateway",
+            is_policy_target=True,
+            interfaces=[
+                # External interface without a routing-defined behind-mode: without static
+                # coverage its routes would emit missing_in_topology (warning).
+                _make_if_dict("eth1", is_external=True),
+                _make_if_dict("eth2"),
+            ],
+        )
+        await client.cache.upsert_assets([gw])
+
+        entries = [
+            # The extractor emits this full-span external_interface entry for every
+            # is_external interface; the reconciler's coverage index includes it.
+            _make_entry(
+                gw_uid="gw-ext-static",
+                gw_name="gw-ext-static",
+                if_name="eth1",
+                cidr="0.0.0.0/0",
+                source_type="external_interface",
+                zone="external",
+                source_ref="leads-to-internet",
+            ),
+            # Internal-zone live route on the external interface: covered by the full-span
+            # static above, so no Phase 3 discrepancy (coverage is interface-wide).
+            _make_entry(
+                gw_uid="gw-ext-static",
+                gw_name="gw-ext-static",
+                if_name="eth1",
+                cidr="10.9.0.0/24",
+                source_type="bgp_route",
+            ),
+            # Control: the same route shape on an interface without static coverage still warns.
+            _make_entry(
+                gw_uid="gw-ext-static",
+                gw_name="gw-ext-static",
+                if_name="eth2",
+                cidr="10.10.0.0/24",
+                source_type="bgp_route",
+            ),
+        ]
+        await client.cache.replace_domain_topology("mds1", "Corp", entries)
+
+        report = await client.reconcile_gateway_topology(mgmt_name="mds1", domain="Corp", cache_mode="cache")
+        by_if = {d.interface_name: d for d in report.discrepancies}
+        assert "eth1" not in by_if
+        assert by_if["eth2"].discrepancy_type == "missing_in_topology"
+        assert by_if["eth2"].severity == "warning"
 
 
 @pytest.mark.spec("SCN-TOPO-045-1")

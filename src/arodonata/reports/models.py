@@ -465,10 +465,7 @@ class RenderOptions(BaseModel):
     def _sanitize_options(self) -> RenderOptions:
         self.title = redact_sid(self.title)
         if self.header_fields:
-            self.header_fields = {
-                redact_sid(str(k)): str(v) if isinstance(v, str) else str(v)
-                for k, v in sanitize_mapping(self.header_fields).items()
-            }
+            self.header_fields = {redact_sid(str(k)): str(v) for k, v in sanitize_mapping(self.header_fields).items()}
         return self
 
 

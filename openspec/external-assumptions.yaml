@@ -583,3 +583,11 @@
     note: "Manually observed on live R82.20 mds6 Lab_PQC_S2S; guarded offline by Dataset v1.5.3 canonical blade:'VPN' IKE fixtures (REQ-ITEST-061) and vpn-community-star stale-reference fixtures (REQ-ITEST-059), pending an automated tests/integration/b1/ live-lab probe."
   quirks_doc: "5. VPN Communities, IKE SmartLog & HTTPS Inspection R82.20 Quirks"
   refs: [REQ-ITEST-059, REQ-ITEST-061]
+
+- id: EA-050
+  statement: A `show-session` call with an empty payload (no `uid`) returns the caller's own session, and its response `uid` field – when the server includes it – identifies that session; consumers must treat the resolved uid as a best-effort hint and fail safe (warn and continue) when the call fails or the response omits `uid`.
+  status: unverified
+  evidence:
+    none: true
+    note: "The no-uid self-session form is already used across the codebase (AMgmtClient `is_self_show_session` classification for bare `show-session`; FileReplayApiMock returns the active work session's `to_checkpoint_dict()` including `uid`), but no live-lab probe or schema fixture pins the no-uid response `uid` field yet. Consumers (`open_api_write_session` uid hint, `examples/_session_guard.py` self-exclusion) never treat resolution as a hard dependency: any failure logs a warning and keeps `uid=None` (previous behavior)."
+  refs: [REQ-SESS-028, REQ-ITEST-027]

@@ -563,8 +563,7 @@ Continuous integration on `master_v2` pushes and pull requests SHALL run ruff li
 **ID**: REQ-ITEST-027\
 **Intent**: Eliminate hardcoded credentials and header-spoofed principals in `examples/12_mcp_embedded.py`, prevent concurrent clobbering of `examples/_session_guard.py`, enforce domain isolation and test-control token strictness in testing doubles, and harden CI workflows.\
 **Non-goals**: Changing live lab integration test topology (`REQ-ITEST-011`..`REQ-ITEST-016`).
-
-`examples/12_mcp_embedded.py` SHALL require an explicit `ACME_HOST_API_KEY` with constant-time verification and credential-bound principals (`cpcrud=False` default), `examples/_session_guard.py` SHALL use atomic `0600`/`0700` symlink-safe writes and run locking, replay `show-session`/`show-changes` SHALL enforce domain binding, and GitHub workflows SHALL use least-privilege job permissions, SHA-pinned actions, and `uv sync --locked`.
+`examples/12_mcp_embedded.py` SHALL require `ACME_HOST_API_KEY`, verify it in constant time, binding principals to the credential; `examples/_session_guard.py` SHALL write state atomically (`0600`/`0700`, symlink-safe) under locking; replay `show-session`/`show-changes` SHALL enforce domain binding; workflows SHALL use least-privilege permissions, SHA-pinned actions. The guard's discard sweep SHALL exclude its own session by the `show-session`-resolved `uid` on the guard SID, never the raw SID.
 
 #### Scenario: SCN-ITEST-027-1 — Embedded MCP example fails fast without ACME_HOST_API_KEY and lab guard writes atomically under lock
 
@@ -572,6 +571,7 @@ Continuous integration on `master_v2` pushes and pull requests SHALL run ruff li
 - **WHEN** the example authenticates or `_write_state_file()` / `guarded_session()` executes
 - **THEN** `examples/12_mcp_embedded.py` SHALL fail fast without a hardcoded default token, compare bearer tokens with `hmac.compare_digest`, derive principal from the credential rather than `X-Client-ID`, and default `cpcrud=False`
 - **AND** `examples/_session_guard.py` SHALL write state atomically (`0700` dir, `O_CREAT|O_EXCL|O_NOFOLLOW` `0600` temp file + `os.replace`), guard concurrent runs with an advisory lock/PID check, and handle `JSONDecodeError` fail-closed
+- **AND** `_discard_open_sessions()` SHALL resolve the guard session's own `uid` via `show-session` on the guard SID and exclude that `uid` from discard (fail-safe: when `show-session` cannot resolve the `uid`, it SHALL log a warning and rely on the zero-changes/zero-locks filter rather than comparing `uid` to the raw SID)
 
 #### Scenario: SCN-ITEST-027-2 — Replay emulator show-session/show-changes enforce domain binding and mock_server honors --test-control-token
 

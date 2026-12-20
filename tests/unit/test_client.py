@@ -1437,3 +1437,67 @@ def test_canonical_port_inventories_and_readme_extras_alignment() -> None:
 
     getting_started = (root / "docs/getting-started/index.md").read_text(encoding="utf-8")
     assert "`crypto`" in getting_started and "`ssh`" in getting_started
+
+
+@pytest.mark.spec("SCN-SESS-028-4")
+async def test_rate_limit_pre_send_rollback_and_post_send_confirmed_dirty_via_amgmt_and_facade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SCN-SESS-028-4 / DA-022: RateLimitTimeoutError rolls back dirty tracking + checkpoint; post-send errors stay confirmed-dirty; the nested facade path matches."""
+    from arodonata.adapters.checkpoint.client import AMgmtClient
+    from arodonata.core.context import WriteSession, write_session_context
+    from arodonata.core.errors import RateLimitTimeoutError, TransportError
+
+    settings = ArodonataSettings(
+        mgmt_names=["mds1"],
+        mgmt_servers=["10.0.0.1"],
+        api_key="secret",
+        tls_trust="lab-memory",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'presend_rollback.db'}",
+    )
+    monkeypatch.setenv("ARODONATA_LAB", "1")
+    client = AMgmtClient(settings)
+    await client._db.initialize()
+    try:
+        # 1. RateLimitTimeoutError is always pre-send -> dirty rollback + checkpoint restore
+        ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="sid-rl-1", server_ip="10.0.0.1")
+        ws.record_checkpoint_publish()
+
+        async def _rate_limited(_host: str, _command: str, _payload: Any = None, **_kw: Any) -> ApiCallResult:
+            raise RateLimitTimeoutError("rate limited")
+
+        monkeypatch.setattr(client.transport, "execute", _rate_limited)
+        with write_session_context(ws):
+            with pytest.raises(RateLimitTimeoutError):
+                await client.api_call("mds1", "add-host", {"name": "h-rl"}, domain="Corp", sid="sid-rl-1")
+        assert ws.has_uncommitted_writes is False
+        assert ws.last_checkpoint == "published"
+        assert ws._confirmed_dirty is False
+
+        # 2. Post-send TransportError -> confirmed dirty, no rollback
+        ws2 = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="sid-rl-2", server_ip="10.0.0.1")
+        ws2.record_checkpoint_publish()
+
+        async def _post_send_fail(_host: str, _command: str, _payload: Any = None, **_kw: Any) -> ApiCallResult:
+            raise TransportError("connection reset mid-read", phase="read", request_sent=True)
+
+        monkeypatch.setattr(client.transport, "execute", _post_send_fail)
+        with write_session_context(ws2):
+            with pytest.raises(TransportError):
+                await client.api_call("mds1", "add-host", {"name": "h-ps"}, domain="Corp", sid="sid-rl-2")
+        assert ws2.has_uncommitted_writes is True
+        assert ws2.last_checkpoint is None
+        assert ws2._confirmed_dirty is True
+
+        # 3. Nested facade path: ArodonataClient(api=AMgmtClient) rolls back identically
+        facade = ArodonataClient(settings, api=client)
+        ws3 = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="sid-rl-3", server_ip="10.0.0.1")
+        ws3.record_checkpoint_discard()
+        monkeypatch.setattr(client.transport, "execute", _rate_limited)
+        with write_session_context(ws3):
+            with pytest.raises(RateLimitTimeoutError):
+                await facade.api_call("mds1", "add-host", {"name": "h-nested"}, domain="Corp", sid="sid-rl-3")
+        assert ws3.has_uncommitted_writes is False
+        assert ws3.last_checkpoint == "discarded"
+    finally:
+        await client._db.close()

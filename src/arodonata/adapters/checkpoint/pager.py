@@ -94,14 +94,22 @@ def _extract_page_items(page_data: dict[str, Any], collection_key: str | None = 
     return []
 
 
-def _get_item_identity(item: dict[str, Any], fallback_idx: int) -> str:
-    """Return the unique identifier (`uid`, `id`, or `name`) for deduplication across pages."""
+def _get_item_identity(item: dict[str, Any], fallback_idx: int, *, is_task_query: bool = False) -> str:
+    """Return the unique identifier (`uid`, `id`, positional, or `name`) for deduplication across pages.
+
+    `fallback_idx` must be the item's absolute server-side offset within the listing. For task queries
+    (e.g. `show-changes`), collections legitimately contain duplicate `(type, name)` pairs, so such
+    items keep positional identity `__idx_{absolute_offset+idx}` instead of collapsing by name
+    (SCN-TRANS-006-5); a positional identity is never fabricated as a UID.
+    """
     uid = item.get("uid")
     if isinstance(uid, str) and uid:
         return uid
     item_id = item.get("id")
     if isinstance(item_id, str) and item_id:
         return item_id
+    if is_task_query:
+        return f"__idx_{fallback_idx}"
     name = item.get("name")
     if isinstance(name, str) and name:
         obj_type = str(item.get("type") or "")
@@ -282,7 +290,7 @@ async def _run_single_pagination_pass(
 
         boundary_duplicates_detected = False
         for idx, item in enumerate(items):
-            uid = _get_item_identity(item, offset + idx)
+            uid = _get_item_identity(item, offset + idx, is_task_query=is_task_query)
             if uid in seen_uids:
                 boundary_duplicates_detected = True
                 continue
@@ -331,7 +339,7 @@ async def _run_single_pagination_pass(
                 )
             win_items = _extract_page_items(win_data, collection_key=collection_key)
             for idx, w_item in enumerate(win_items):
-                w_uid = _get_item_identity(w_item, win_offset + idx)
+                w_uid = _get_item_identity(w_item, win_offset + idx, is_task_query=is_task_query)
                 if w_uid not in seen_uids:
                     seen_uids.add(w_uid)
                     collected.append(w_item)

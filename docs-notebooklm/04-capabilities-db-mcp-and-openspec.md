@@ -5024,7 +5024,7 @@ Staged-session ownership verification MUST compare `staged_entry.owner_key == ca
 **Intent**: Eliminate cross-namespace rule/object pollution, intra-plan virtual rule section/layer collisions, missing parent-group dependencies on CREATE, and lossy ICMP code matching.\
 **Non-goals**: Changing Check Point template JSON schema keywords (`REQ-CPCRUD-001`).
 
-CPCRUD MUST isolate rule renames and failures from object/service `name_resolutions` and failed object-name sets. Virtual rules MUST carry `target_key`-scoped UIDs, `section_name`/`section_uid` (with `'top'` anchor support), and scoped `DELETE` keys. CREATE steps MUST resolve `groups` via `name_resolutions` with `depends_on` tracking, and `find_icmp_service()` MUST require exact `(icmp_type, icmp_code)` equality when `icmp_code` is `None`.
+CPCRUD MUST isolate rule renames and failures from `name_resolutions` and failed object-name sets. Virtual rules MUST carry `target_key`-scoped UIDs, `section_name`/`section_uid` (`'top'` anchor), and scoped `DELETE` keys. CREATE steps MUST resolve `groups` via `name_resolutions` with `depends_on` tracking; `find_icmp_service()` MUST require exact `(icmp_type, icmp_code)` equality. Planner `res_map` registrations MUST skip empty requested names so unnamed entities never pollute resolutions.
 
 #### Scenario: SCN-CPCRUD-022-1 — Rule renames and failures stay isolated from objects and across policy layers
 
@@ -5044,6 +5044,13 @@ CPCRUD MUST isolate rule renames and failures from object/service `name_resoluti
 - **GIVEN** a domain containing a code-specific ICMP service (e.g., type `3`, code `1`) and no all-codes type `3` service (`icmp_code=None`)
 - **WHEN** a plan declares all-codes `icmp/3` under `on_ip_conflict="reuse"`
 - **THEN** `CPCRUD` SHALL NOT reuse the code-specific service and SHALL plan creation of the all-codes ICMP service
+
+#### Scenario: SCN-CPCRUD-022-4 — Unnamed conflict specs never pollute res_map/name_resolutions with an empty key
+
+- **GIVEN** a plan with unnamed conflicting specs (value conflicts resolved through the auto-name reuse branches) alongside named conflict specs
+- **WHEN** `_plan_value_conflict_action()` or `Planner.decide()` registers resolutions for those specs
+- **THEN** the reuse branches SHALL register `res_map[req_name]` only for non-empty `req_name` values, so no `""` key is ever added to `res_map`/`name_resolutions`
+- **AND** named conflict specs SHALL register their resolved names exactly as before, leaving the plan's `name_resolutions` free of empty keys
 
 ### Requirement: Fail-Closed Staged UID Recovery, Real-Rule Traffic-Tuple Isolation, and Per-Domain Plan Resolutions
 
@@ -6185,8 +6192,7 @@ The cache layer SHALL persist `TopologyAnnotation` records in `arodonata_topolog
 **ID**: REQ-TOPO-013\
 **Intent**: Quantify path reliability transparently using configurable signed evidence deltas and conflict penalties.\
 **Non-goals**: Policy rule inference evidence (`REQ-TOPO-014`).
-
-`TopologyService` SHALL compute endpoint and flow confidence in `[0.0, 1.0]` by summing configurable signed evidence deltas (`TopologyConfidenceWeights` for positive route, static topology, annotation, and policy/VPN/bridge hooks, minus conflict penalties) and attaching `confidence`, `is_standby_path`, and `confidence_factors` (`list[ConfidenceDelta]`) to each `TrafficFlowMatch` and `AffectedGatewayCandidate`.
+`TopologyService` SHALL compute endpoint and flow confidence in `[0.0, 1.0]` by summing configurable signed evidence deltas (`TopologyConfidenceWeights`) and attaching `confidence`, `is_standby_path`, and `confidence_factors` to each `TrafficFlowMatch` and `AffectedGatewayCandidate`. The `has_live_routes` flag SHALL derive from effective entries remaining after annotation-`ignore` filtering (and `manual` synthesis), so default and `source_types` paths agree.
 
 #### Scenario: SCN-TOPO-013-1 — Delta confidence reflects route agreement, detect-only anti-spoofing, conflicts, and standby annotations
 
@@ -6194,6 +6200,13 @@ The cache layer SHALL persist `TopologyAnnotation` records in `arodonata_topolog
 - **THEN** case (a) SHALL clamp to `confidence=1.0`
 - **AND** case (b) SHALL yield a high penalized confidence that increases when static topology has `trust_static_topology=False`
 - **AND** case (c) SHALL set `is_standby_path=True` with `admin_standby_dynamic` recorded in `confidence_factors`
+
+#### Scenario: SCN-TOPO-013-2 — has_live_routes reflects annotation-filtered effective entries
+
+- **GIVEN** gateway entries whose only live-route sources are fully dropped by annotation-`disposition="ignore"` records (or whose only surviving live evidence is a synthesized `manual` entry)
+- **WHEN** `_build_effective_gateway_entries()` produces `(effective_entries, has_live_routes, ...)` for the default and `source_types` paths
+- **THEN** `has_live_routes` SHALL be computed from the filtered effective entries, so an all-ignored live-route set reports `has_live_routes=False` and both evaluation paths agree
+- **AND** a gateway retaining at least one non-ignored live-route entry SHALL report `has_live_routes=True`
 
 ### Requirement: Policy and NAT Rule Topology Inference and Confidence Evidence
 
@@ -6508,8 +6521,7 @@ The system SHALL persist `TopologyNetworkExclusion` rules (`scope` in `{"global"
 **ID**: REQ-TOPO-028\
 **Intent**: Prevent accidental global exclusion wipes, align gateway-wide ignore precedence with SCN-TOPO-026-2, and ensure uniform SID redaction and VSX bundle failure integrity.\
 **Non-goals**: Adding IPv6 gateway topology or changing default 192.0.2.0/24 exclusion CIDR values.
-
-Filter-based `delete_topology_network_exclusions()` with gateway filters SHALL preserve global and wildcard exclusions (and incompatible schema recreation SHALL reseed defaults), gateway-wide `ignore` annotations SHALL suppress `policy_inferred` matching while honoring specific overrides, and gateway CLI execution SHALL scrub active and cached SIDs uniformly while keeping failed VSX bundles failed.
+Gateway-filtered `delete_topology_network_exclusions()` SHALL preserve global/wildcard exclusions (schema recreation reseeds defaults), gateway-wide `ignore` SHALL suppress `policy_inferred` matching while honoring specific overrides, and gateway CLI execution SHALL scrub active and cached SIDs uniformly, keeping failed VSX bundles failed. Coalescing-leader failure messages SHALL invoke `redact_sid(..., known_sids=...)` unconditionally, redacting header-shaped SIDs even when empty.
 
 #### Scenario: SCN-TOPO-028-1 — Gateway-filtered exclusion deletion preserves global and wildcard exclusions and incompatible recreation reseeds defaults
 
@@ -6528,8 +6540,8 @@ Filter-based `delete_topology_network_exclusions()` with gateway filters SHALL p
 #### Scenario: SCN-TOPO-028-3 — Gateway CLI results scrub active and cached SIDs uniformly and failed VSX bundles never promote followers to success
 
 - **GIVEN** SSH or `cprid` gateway CLI execution when active write or cached SIDs exist, or a failed VSX bundle execution with `error_code=None`
-- **WHEN** `execute_gateway_cli()` or `collect_gateway_routes()` returns or coalesces VSX bundle results
-- **THEN** `stdout`, `stderr`, `error_message`, and `bundle_stdout` SHALL redact both active and cached SIDs uniformly
+- **WHEN** `execute_gateway_cli()` or `collect_gateway_routes()` returns or coalesces VSX bundle results, including a coalescing-leader flight failure
+- **THEN** `stdout`, `stderr`, `error_message`, and `bundle_stdout` SHALL redact both active and cached SIDs uniformly, and the coalescing-leader `error_message` SHALL be passed through `redact_sid(..., known_sids=...)` unconditionally (never skipped when `known_sids` is empty)
 - **AND** failed VSX bundle slices SHALL resolve `error_code` to `vsx_bundle_run_failed` (never `vs_context_error`) so coalesced followers remain `success=False`
 
 ### Requirement: Targeted Route Failure Surfacing, Fail-Closed Malformed CLI Parsing, Safe Unfiltered Delete Guards, and Default Parity
@@ -6933,15 +6945,15 @@ When resolving a topology object reference by name via the Management API, `Topo
 **ID**: REQ-TOPO-044\
 **Intent**: Split routing-defined vs undefined reconciliation and expose non-breaking actionable report helpers.\
 **Non-goals**: Changing Pydantic serialization schemas or removing `resolved_by_routing` from `discrepancies`.
-
-Only non-external routing-defined interfaces SHALL emit `resolved_by_routing` (`info`); undefined, empty, missing, or external interfaces MUST emit `missing_in_topology`. `is_actionable`, `actionable_discrepancies`, and `active_discrepancies_count` SHALL be plain `@property` accessors.
+Only non-external routing-defined interfaces SHALL emit `resolved_by_routing` (`info`); undefined or external ones MUST emit `missing_in_topology`. In static-vs-live reconciliation, only full-span default routes (prefix_len 0) SHALL be skipped on `topology_zone="external"` entries; non-default live routes there SHALL proceed through static coverage and annotation suppression. `is_actionable`, `actionable_discrepancies`, and `active_discrepancies_count` SHALL be `@property` accessors.
 
 #### Scenario: SCN-TOPO-044-1 — Routing-defined interfaces emit resolved_by_routing while undefined, empty, missing, and external interfaces emit missing_in_topology
 
-- **GIVEN** a policy-enforcing gateway with cached live routes across interfaces configured as `network defined by routing`, `defined by routes`, `not defined`, empty `behind_mode`, missing in SmartConsole, and `is_external=True` with stale `behind_mode`
+- **GIVEN** a policy-enforcing gateway with cached live routes across interfaces configured as `network defined by routing`, `defined by routes`, `not defined`, empty `behind_mode`, missing in SmartConsole, and `is_external=True` with stale `behind_mode`, where the external-interface live route genuinely carries `topology_zone="external"` and a non-default prefix, plus a separate full-span `0.0.0.0/0` live route tagged `topology_zone="external"`
 - **WHEN** `reconcile_gateway_topology()` executes
 - **THEN** only the non-external `network defined by routing` and `defined by routes` interfaces SHALL emit `resolved_by_routing` (`severity="info"`, `is_actionable=False`)
 - **AND** `not defined`, empty, missing, and `is_external=True` interfaces SHALL emit `missing_in_topology` (`severity="warning"`, `is_actionable=True`, or `severity="info"` / `is_actionable=False` when suppressed by annotation or `trust_static_topology=False`)
+- **AND** the non-default external-interface live route SHALL reach the same-interface static coverage check and emit `missing_in_topology` (unless covered by a same-interface static interval – the extractor's full-span `external_interface` entries keep properly modeled gateways quiet), while the full-span external `0.0.0.0/0` route SHALL remain skipped in this phase (handled exclusively by the default-route phase)
 
 #### Scenario: SCN-TOPO-044-2 — Actionable discrepancy helpers filter non-actionable items without altering Pydantic serialization
 
@@ -7542,8 +7554,7 @@ Continuous integration on `master_v2` pushes and pull requests SHALL run ruff li
 **ID**: REQ-ITEST-027\
 **Intent**: Eliminate hardcoded credentials and header-spoofed principals in `examples/12_mcp_embedded.py`, prevent concurrent clobbering of `examples/_session_guard.py`, enforce domain isolation and test-control token strictness in testing doubles, and harden CI workflows.\
 **Non-goals**: Changing live lab integration test topology (`REQ-ITEST-011`..`REQ-ITEST-016`).
-
-`examples/12_mcp_embedded.py` SHALL require an explicit `ACME_HOST_API_KEY` with constant-time verification and credential-bound principals (`cpcrud=False` default), `examples/_session_guard.py` SHALL use atomic `0600`/`0700` symlink-safe writes and run locking, replay `show-session`/`show-changes` SHALL enforce domain binding, and GitHub workflows SHALL use least-privilege job permissions, SHA-pinned actions, and `uv sync --locked`.
+`examples/12_mcp_embedded.py` SHALL require `ACME_HOST_API_KEY`, verify it in constant time, binding principals to the credential; `examples/_session_guard.py` SHALL write state atomically (`0600`/`0700`, symlink-safe) under locking; replay `show-session`/`show-changes` SHALL enforce domain binding; workflows SHALL use least-privilege permissions, SHA-pinned actions. The guard's discard sweep SHALL exclude its own session by the `show-session`-resolved `uid` on the guard SID, never the raw SID.
 
 #### Scenario: SCN-ITEST-027-1 — Embedded MCP example fails fast without ACME_HOST_API_KEY and lab guard writes atomically under lock
 
@@ -7551,6 +7562,7 @@ Continuous integration on `master_v2` pushes and pull requests SHALL run ruff li
 - **WHEN** the example authenticates or `_write_state_file()` / `guarded_session()` executes
 - **THEN** `examples/12_mcp_embedded.py` SHALL fail fast without a hardcoded default token, compare bearer tokens with `hmac.compare_digest`, derive principal from the credential rather than `X-Client-ID`, and default `cpcrud=False`
 - **AND** `examples/_session_guard.py` SHALL write state atomically (`0700` dir, `O_CREAT|O_EXCL|O_NOFOLLOW` `0600` temp file + `os.replace`), guard concurrent runs with an advisory lock/PID check, and handle `JSONDecodeError` fail-closed
+- **AND** `_discard_open_sessions()` SHALL resolve the guard session's own `uid` via `show-session` on the guard SID and exclude that `uid` from discard (fail-safe: when `show-session` cannot resolve the `uid`, it SHALL log a warning and rely on the zero-changes/zero-locks filter rather than comparing `uid` to the raw SID)
 
 #### Scenario: SCN-ITEST-027-2 — Replay emulator show-session/show-changes enforce domain binding and mock_server honors --test-control-token
 
@@ -9080,8 +9092,7 @@ MCP `change_report` MUST cap total `session_uids`, charge live quota proportiona
 **ID**: REQ-MCP-019\
 **Intent**: Close cross-scope quota amplification, silent live-filter drops, premature probe suppression, and async staged-store TOCTOU races.\
 **Non-goals**: Changing MCP bearer auth verification (`REQ-MCP-002`).
-
-`change_report` MUST deduplicate sessions by `(mgmt, domain, session_uid)` and validate `scopes` before fan-out quota charges, rolling back pre-charged slots on upfront cap errors. `list_objects`/`list_services` MUST deduplicate/cap `types`, charge proportional live quota, and honor `names`/`uids` in `live` mode; `list_assets(..., cache_mode="live")` MUST query `details_level="full"`. Probe tracking MUST mark servers only on live refresh, and staged-store operations MUST be lock-serialized.
+`change_report` MUST dedup by `(mgmt, domain, session_uid)` and validate `scopes` before fan-out charges. `list_objects`/`list_services` MUST cap `types` with proportional live quota. `search_objects`/`query_objects` MUST compute the final effective mode across all scopes (incl. uninitialized upgrades) and charge EVERY scope against it, all charging before execution, rolling back on charge failure. Probe tracking MUST mark servers only on live refresh; staged-store ops MUST be lock-serialized.
 
 #### Scenario: SCN-MCP-019-1 — change_report and list_objects/list_services prevent quota amplification and slot leaks
 
@@ -9103,6 +9114,13 @@ MCP `change_report` MUST cap total `session_uids`, charge live quota proportiona
 - **WHEN** MCP updates `staged_session_store` and `plan_store`
 - **THEN** capacity checks, eviction selection, and slot reservation SHALL execute atomically without `MAX_STORED_PLANS` overflow or `KeyError`
 - **AND** `plan_store` / `last_report_by_caller` SHALL only be written after staging succeeds, and concurrent operations on an in-flight staged key SHALL be rejected
+
+#### Scenario: SCN-MCP-019-4 — search_objects and query_objects charge every scope against the final effective mode
+
+- **GIVEN** a `search_objects` or `query_objects` call under `cache_mode="cache"` (or `"smart"`) where one requested scope is uninitialized (upgraded to live sync) while another requested scope is initialized but stale, or where the first scope's upgrade would leave the second scope's per-scope check charging `"cache"`
+- **WHEN** MCP resolves per-scope upgrades and charges live quota before executing the search/query
+- **THEN** MCP SHALL compute the final effective mode across all requested scopes first, charge EVERY scope's live-quota enforcement against that effective mode, and complete all charging before executing any scope (rolling back pre-charged slots on charge failure)
+- **AND** a stale scope executing live under the upgraded effective mode SHALL be charged (never under-charged at `"cache"`), while an all-warm `"cache"` call SHALL charge nothing
 
 ### Requirement: Pre-Validation Quota Enforcement, Global Smart Quota Accounting, Dynamic Rulebase Discovery, and Paginated Live Collections
 
@@ -10284,14 +10302,14 @@ Every session and routing decision SHALL treat a domain as exactly one of: syste
 **ID**: REQ-SESS-028\
 **Intent**: Prevent object lock leaks (`EA-003`), stale cache reads after indeterminate publish, IP-hopping, and dropped logouts.\
 **Non-goals**: Changing synchronous `ArodonataClient.write_session(...)` return type or discarding zero-write `publish_on_exit=False` blocks.
-
-`WriteSession` SHALL enforce `WriteSessionState(StrEnum)`, `is_closed`, `has_uncommitted_writes`, and idempotent `.published`/`.discarded` properties. Active `WriteSession` SHALL block non-cached failover IP-hopping, sync in-block `publish`/self-`discard` checkpoints, auto-discard dirty `publish_on_exit=False` exits unless `discard_on_exit=False`, invalidate cache without discard on indeterminate `publish`, run cancel-safe cleanup, and meet `WriteSession.yaml` v2.
+`WriteSession` SHALL enforce `WriteSessionState(StrEnum)`, auto-discard dirty `publish_on_exit=False` exits unless opted out, meeting `WriteSession.yaml` v2. Pre-send failures SHALL roll back dirty tracking and restore the `begin_mutation()` checkpoint through one `TransportError(request_sent=False)` predicate. Drain-window cancellations SHALL be captured and re-raised. `open_api_write_session()` SHALL accept `session_uid` (no-`uid` `show-session` resolution, fail-safe `None`).
 
 #### Scenario: SCN-SESS-028-1 — WriteSessionState transitions, idempotent flags, and in-block manual publish/self-discard checkpoints
 
-- **GIVEN** an active `WriteSession` whose caller runs `api_call("publish")`, self-`discard` (`uid` absent or matching `ws.session_uid` case-insensitively), or foreign/unknown-UID `discard {"uid": ...}`, or assigns `.published` / `.discarded` directly
+- **GIVEN** an active `WriteSession` whose caller runs `api_call("publish")`, self-`discard` (`uid` absent or matching `ws.session_uid` case-insensitively), or foreign/unknown-UID `discard {"uid": ...}`, or assigns `.published` / `.discarded` directly – including sessions opened via `open_api_write_session()` whose `session_uid` was supplied explicitly or resolved via `show-session`
 - **WHEN** the command completes or the block exits
 - **THEN** in-block manual `publish` and self-`discard` SHALL record a checkpoint keeping `ws.state == ACTIVE` (so subsequent calls in the same block remain bound to `ws`) while clearing `ws.overlay` and `has_uncommitted_writes`, and foreign/unknown-UID `discard` SHALL leave `ws` unchanged
+- **AND** when `open_api_write_session()` cannot resolve the dedicated session `uid` (unsupported `show-session`), it SHALL fail safe with `session_uid=None` (preserving foreign-discard treatment) instead of raising
 - **AND** clean exit without further writes SHALL finalize `PUBLISHED`/`DISCARDED` without duplicate API calls, `clear_sid()` SHALL transition `active -> closed` and set `is_closed = True`, `get_write_session()` SHALL return `None` when `state != ACTIVE` or `is_closed`, and forbidden transitions (`published <-> discarded`, `publish_indeterminate -> discarded`, `closed -> published|discarded`) SHALL raise `SessionStateError`
 
 #### Scenario: SCN-SESS-028-2 — Dirty publish_on_exit=False auto-discards by default and indeterminate publish invalidates cache
@@ -10299,13 +10317,21 @@ Every session and routing decision SHALL treat a domain as exactly one of: syste
 - **GIVEN** a `write_session(..., publish_on_exit=False)` block with `discard_on_exit=True` vs. `discard_on_exit=False` that dispatches mutating writes vs. non-mutating commands (`show-*`, `verify-policy`, `install-policy`, `run-script`, `revert-to-revision`, `take-over-session`), or a `publish` failing with `CancelledError` / `TransportError(request_sent=True)` / `ApiTimeoutError` / `TaskTimeoutError` / `TaskPollError` / `task_partially_succeeded` / `task_partial_failure_indeterminate` / `task_unknown` / `invalid_json_response` / `502..504`
 - **WHEN** the `write_session()` block exits
 - **THEN** dirty `publish_on_exit=False` exits with `discard_on_exit=True` SHALL run shielded `discard` before `logout` (`EA-003`) while zero-write or `discard_on_exit=False` blocks SHALL exit without `discard`
-- **AND** indeterminate `publish` (via shared `classify_publish_outcome()`) SHALL transition `ws` to `publish_indeterminate`, skip `discard`, and invoke `on_domain_invalidated()`
+- **AND** indeterminate `publish` (via shared `classify_publish_outcome()`) SHALL transition `ws` to `publish_indeterminate`, clear `has_uncommitted_writes` per `WriteSession.yaml`, skip `discard`, and invoke `on_domain_invalidated()`
 
 #### Scenario: SCN-SESS-028-3 — Non-cached sessions disable failover IP-hopping, _mutate_object gates discard, and nested cancellation completes logout
 
 - **GIVEN** an active `WriteSession` or explicit dedicated `sid` (`not ctx.using_cached_sid`) hitting a read-only connect/failover condition inside `AMgmtClient.api_call()`, a failing `ClientInventoryMixin._mutate_object()` discard, or a second `asyncio.CancelledError` arriving during `discard`
 - **WHEN** `api_call()`, `_mutate_object()`, or `run_write_session_lifecycle()` executes cleanup
 - **THEN** `AMgmtClient.api_call()` SHALL trigger failover only when `ctx.active_ws is None and ctx.using_cached_sid`, `_mutate_object()` SHALL set `ws.discarded = True` only on confirmed `discard_res.success`, and `logout_sid` SHALL still run deterministically before re-raising `CancelledError`
+- **AND** an outer `CancelledError` arriving while `_await_shielded_step()` drains a cancelled cleanup task within its 50 ms window SHALL be captured into the pending cancellation and re-raised by `shielded_best_effort()` / `run_write_session_lifecycle()`, never silently suppressed
+
+#### Scenario: SCN-SESS-028-4 — Unified pre-send rollback predicate and in-block checkpoint restoration
+
+- **GIVEN** an active `WriteSession` with a recorded in-block checkpoint (or a pre-existing `last_checkpoint`) that dispatches a mutating command failing before the request leaves the client – `TransportError(request_sent=False)`, `RateLimitTimeoutError`, or a connect-phase `ApiTimeoutError` – versus a post-send failure or `ServerIdentityError`
+- **WHEN** `AMgmtClient.api_call()` or `ClientLifecycleMixin.api_call()` finishes the tracked mutation with `finish_mutation(presend_failed=...)`
+- **THEN** both call paths SHALL apply the identical pre-send predicate (`isinstance(exc, TransportError) and not exc.request_sent`), rolling back `has_uncommitted_writes` only when no mutation is pending and none was confirmed dirty
+- **AND** a rolled-back pre-send failure SHALL restore the `_last_checkpoint` value snapshotted by `begin_mutation()` so a valid in-block checkpoint is not erased, while `ServerIdentityError` and post-send failures SHALL keep the session confirmed-dirty
 
 ### Requirement: SessionOverlay Partial-Update Merge and Synthetic Rename Fidelity
 
@@ -10499,8 +10525,7 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 **ID**: REQ-TRANS-006\
 **Intent**: Guarantee gap-free and duplicate-free multi-page Check Point object listings even under concurrent SmartConsole mutations.\
 **Non-goals**: Rulebase section-merge pagination (`REQ-RULE-001`).
-
-`AMgmtClient.api_query()` SHALL page object listings in chunks (default 300, max 500), acquiring and releasing a per-MDS concurrency slot per page so short API calls can interleave between pages, and verifying `from`, `to`, `total`, and object UID uniqueness across pages.
+`AMgmtClient.api_query()` SHALL page object listings in chunks (default 300/max 500), taking a per-MDS slot per page, verifying `from`/`to`/`total` continuity and UID uniqueness. For task queries lacking stable `uid`/`id`, dedup identity SHALL use positional identity from each item's absolute server-side offset (`__idx_{absolute_offset+idx}`, consistent across both passes) instead of `(type, name)`, so duplicated `(type, name)` entries cannot cause false `paging_inconsistent` failures.
 
 #### Scenario: SCN-TRANS-006-1 — Boundary swap duplicate UID recovery
 
@@ -10521,6 +10546,13 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 
 - **WHEN** `paginate_objects(..., stop_when=...)` (or `api_query(..., stop_when=...)`) completes boundary-swap recovery on a page and `stop_when(items)` returns `True`
 - **THEN** pagination SHALL stop cleanly without fetching remaining older pages and SHALL return `success=True` with the collected pages and server `total` without triggering a final-count `paging_inconsistent` error
+
+#### Scenario: SCN-TRANS-006-5 — Task-query items without stable uid keep duplicate (type, name) entries
+
+- **GIVEN** a task-query collection served across multiple pages where two distinct entries share the same `(type, name)` and carry no `uid` or `id`
+- **WHEN** `paginate_objects()` deduplicates items across pages
+- **THEN** both entries SHALL be collected under distinct positional identities derived from each item's absolute server-side offset (`__idx_{absolute_offset+idx}` at both the main pass and any boundary-window re-read) and the final distinct count SHALL match `total` without raising `paging_inconsistent`
+- **AND** an overlapping boundary-window re-read SHALL reproduce the same positional identity for already-collected rows (never double-counting), and entries carrying stable `uid`/`id` SHALL keep UID-based deduplication and boundary-window recovery unchanged
 
 ### Requirement: Socket-Level Connect and Read Timeouts Without Automatic Resend
 
@@ -12923,4 +12955,12 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
     note: "Manually observed on live R82.20 mds6 Lab_PQC_S2S; guarded offline by Dataset v1.5.3 canonical blade:'VPN' IKE fixtures (REQ-ITEST-061) and vpn-community-star stale-reference fixtures (REQ-ITEST-059), pending an automated tests/integration/b1/ live-lab probe."
   quirks_doc: "5. VPN Communities, IKE SmartLog & HTTPS Inspection R82.20 Quirks"
   refs: [REQ-ITEST-059, REQ-ITEST-061]
+
+- id: EA-050
+  statement: A `show-session` call with an empty payload (no `uid`) returns the caller's own session, and its response `uid` field – when the server includes it – identifies that session; consumers must treat the resolved uid as a best-effort hint and fail safe (warn and continue) when the call fails or the response omits `uid`.
+  status: unverified
+  evidence:
+    none: true
+    note: "The no-uid self-session form is already used across the codebase (AMgmtClient `is_self_show_session` classification for bare `show-session`; FileReplayApiMock returns the active work session's `to_checkpoint_dict()` including `uid`), but no live-lab probe or schema fixture pins the no-uid response `uid` field yet. Consumers (`open_api_write_session` uid hint, `examples/_session_guard.py` self-exclusion) never treat resolution as a hard dependency: any failure logs a warning and keeps `uid=None` (previous behavior)."
+  refs: [REQ-SESS-028, REQ-ITEST-027]
 ```

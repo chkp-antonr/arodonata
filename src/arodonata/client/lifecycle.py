@@ -16,6 +16,7 @@ from arodonata.core.context import (
     WriteSessionState,
     classify_publish_outcome,
     get_write_session,
+    is_presend_failure,
     is_self_discard_payload,
     is_write_session_mutating_command,
     normalize_domain_key,
@@ -24,7 +25,6 @@ from arodonata.core.context import (
 )
 from arodonata.core.context import auth_context as _ctx_auth_context
 from arodonata.core.context import user_context as _ctx_user_context
-from arodonata.core.errors import TransportError
 from arodonata.core.events import CPCRUDEvent
 from arodonata.core.models.common import ApiCallResult, ApiQueryResult
 from arodonata.core.primitives import validate_command_name
@@ -128,8 +128,10 @@ class ClientLifecycleMixin(ClientBase):
             )
         except BaseException as exc:
             if tracked_mut and target_ws is not None:
-                presend_only = isinstance(exc, TransportError) and not exc.request_sent
-                target_ws.finish_mutation(presend_failed=presend_only)
+                # Shared pre-send predicate: only `TransportError` with `request_sent=False` (e.g. the
+                # always-pre-send `RateLimitTimeoutError`) rolls back dirty tracking; post-send
+                # transport failures and `ServerIdentityError` stay confirmed-dirty (REQ-SESS-028).
+                target_ws.finish_mutation(presend_failed=is_presend_failure(exc))
             if (
                 (self._amgmt is None or not self._amgmt_invalidation_wired)
                 and clean_cmd == "publish"

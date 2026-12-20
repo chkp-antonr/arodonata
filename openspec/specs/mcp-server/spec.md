@@ -385,8 +385,7 @@ MCP `change_report` MUST cap total `session_uids`, charge live quota proportiona
 **ID**: REQ-MCP-019\
 **Intent**: Close cross-scope quota amplification, silent live-filter drops, premature probe suppression, and async staged-store TOCTOU races.\
 **Non-goals**: Changing MCP bearer auth verification (`REQ-MCP-002`).
-
-`change_report` MUST deduplicate sessions by `(mgmt, domain, session_uid)` and validate `scopes` before fan-out quota charges, rolling back pre-charged slots on upfront cap errors. `list_objects`/`list_services` MUST deduplicate/cap `types`, charge proportional live quota, and honor `names`/`uids` in `live` mode; `list_assets(..., cache_mode="live")` MUST query `details_level="full"`. Probe tracking MUST mark servers only on live refresh, and staged-store operations MUST be lock-serialized.
+`change_report` MUST dedup by `(mgmt, domain, session_uid)` and validate `scopes` before fan-out charges. `list_objects`/`list_services` MUST cap `types` with proportional live quota. `search_objects`/`query_objects` MUST compute the final effective mode across all scopes (incl. uninitialized upgrades) and charge EVERY scope against it, all charging before execution, rolling back on charge failure. Probe tracking MUST mark servers only on live refresh; staged-store ops MUST be lock-serialized.
 
 #### Scenario: SCN-MCP-019-1 — change_report and list_objects/list_services prevent quota amplification and slot leaks
 
@@ -408,6 +407,13 @@ MCP `change_report` MUST cap total `session_uids`, charge live quota proportiona
 - **WHEN** MCP updates `staged_session_store` and `plan_store`
 - **THEN** capacity checks, eviction selection, and slot reservation SHALL execute atomically without `MAX_STORED_PLANS` overflow or `KeyError`
 - **AND** `plan_store` / `last_report_by_caller` SHALL only be written after staging succeeds, and concurrent operations on an in-flight staged key SHALL be rejected
+
+#### Scenario: SCN-MCP-019-4 — search_objects and query_objects charge every scope against the final effective mode
+
+- **GIVEN** a `search_objects` or `query_objects` call under `cache_mode="cache"` (or `"smart"`) where one requested scope is uninitialized (upgraded to live sync) while another requested scope is initialized but stale, or where the first scope's upgrade would leave the second scope's per-scope check charging `"cache"`
+- **WHEN** MCP resolves per-scope upgrades and charges live quota before executing the search/query
+- **THEN** MCP SHALL compute the final effective mode across all requested scopes first, charge EVERY scope's live-quota enforcement against that effective mode, and complete all charging before executing any scope (rolling back pre-charged slots on charge failure)
+- **AND** a stale scope executing live under the upgraded effective mode SHALL be charged (never under-charged at `"cache"`), while an all-warm `"cache"` call SHALL charge nothing
 
 ### Requirement: Pre-Validation Quota Enforcement, Global Smart Quota Accounting, Dynamic Rulebase Discovery, and Paginated Live Collections
 

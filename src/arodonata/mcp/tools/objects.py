@@ -13,6 +13,7 @@ from arodonata.core.models.assets import Asset
 from arodonata.core.models.common import (
     DEFAULT_OBJECT_TYPES,
     DEFAULT_SERVICE_TYPES,
+    CacheMode,
     SyncScope,
     expand_asset_types,
     normalize_object_type,
@@ -31,6 +32,7 @@ from arodonata.mcp.errors import (
     json_tool_result,
     mcp_tool_guard,
     resolve_mgmt_name,
+    rollback_active_quota_if_needed,
     validate_domain_or_fail,
 )
 from arodonata.mcp.quota import MCPToolQuotaManager
@@ -416,37 +418,46 @@ async def _search_objects_impl(
     )
     target_domains = clean_domains if domains is not None else ([eff_domain] if eff_domain else None)
 
-    eff_mode = mode
+    # Pass 1: resolve every scope's upgraded mode and the final effective mode (no quota side effects)
+    search_scope_modes: list[tuple[SyncScope, CacheMode]] = []
     if want_search_objects:
-        upgraded_obj = await _upgrade_uninitialized_cache_mode(
-            client, eff_mgmt, eff_domain, "objects", mode, domains=target_domains
-        )
-        if upgraded_obj != "cache" and eff_mode == "cache":
-            eff_mode = upgraded_obj
-        await _enforce_live_quota_if_sync_required(
-            client,
-            eff_mgmt,
-            eff_domain,
-            "objects",
-            upgraded_obj,
-            domains=target_domains,
-            include_global=include_global,
+        search_scope_modes.append(
+            (
+                "objects",
+                await _upgrade_uninitialized_cache_mode(
+                    client, eff_mgmt, eff_domain, "objects", mode, domains=target_domains
+                ),
+            )
         )
     if want_search_assets:
-        upgraded_asset = await _upgrade_uninitialized_cache_mode(
-            client, eff_mgmt, eff_domain, "assets", mode, domains=target_domains
+        search_scope_modes.append(
+            (
+                "assets",
+                await _upgrade_uninitialized_cache_mode(
+                    client, eff_mgmt, eff_domain, "assets", mode, domains=target_domains
+                ),
+            )
         )
-        if upgraded_asset != "cache" and eff_mode == "cache":
-            eff_mode = upgraded_asset
-        await _enforce_live_quota_if_sync_required(
-            client,
-            eff_mgmt,
-            eff_domain,
-            "assets",
-            upgraded_asset,
-            domains=target_domains,
-            include_global=include_global,
-        )
+    eff_mode = mode
+    for _scope, scope_mode in search_scope_modes:
+        if scope_mode != "cache" and eff_mode == "cache":
+            eff_mode = scope_mode
+
+    # Pass 2a: charge EVERY scope against the final effective mode before executing any scope
+    # (SCN-MCP-019-4); roll back pre-charged live slots on charge failure (REQ-MCP-019 pattern)
+    charged_live = 0
+    try:
+        for scope, _scope_mode in search_scope_modes:
+            if await _enforce_live_quota_if_sync_required(
+                client, eff_mgmt, eff_domain, scope, eff_mode, domains=target_domains, include_global=include_global
+            ):
+                charged_live += 1
+    except Exception:
+        if charged_live:
+            rollback_active_quota_if_needed(live_only=True)
+        raise
+
+    # Pass 2b: execute every scope under the shared effective mode
     result = await client.search_objects(
         query,
         mgmt_name=eff_mgmt,
@@ -578,25 +589,41 @@ async def _query_objects_impl(
         cache_mode=mode,
     )
 
-    eff_mode = mode
+    # Pass 1: resolve every scope's upgraded mode and the final effective mode (no quota side effects)
+    query_scope_modes: list[tuple[SyncScope, list[str] | None, CacheMode]] = []
     for q_scope, q_types in target_scopes:
         if q_scope in ("objects", "services", "assets"):
             upgraded = await _upgrade_uninitialized_cache_mode(
                 client, eff_mgmt, eff_domain, q_scope, mode, domains=clean_domains
             )
-            if upgraded != "cache" and eff_mode == "cache":
-                eff_mode = upgraded
-            await _enforce_live_quota_if_sync_required(
+            query_scope_modes.append((q_scope, q_types, upgraded))
+    eff_mode = mode
+    for _q_scope, _q_types, scope_mode in query_scope_modes:
+        if scope_mode != "cache" and eff_mode == "cache":
+            eff_mode = scope_mode
+
+    # Pass 2a: charge EVERY scope against the final effective mode before executing any scope
+    # (SCN-MCP-019-4); roll back pre-charged live slots on charge failure (REQ-MCP-019 pattern)
+    charged_live = 0
+    try:
+        for q_scope, q_types, _scope_mode in query_scope_modes:
+            if await _enforce_live_quota_if_sync_required(
                 client,
                 eff_mgmt,
                 eff_domain,
                 q_scope,
-                upgraded,
+                eff_mode,
                 domains=domains,
                 item_types=q_types,
                 include_global=include_global,
-            )
+            ):
+                charged_live += 1
+    except Exception:
+        if charged_live:
+            rollback_active_quota_if_needed(live_only=True)
+        raise
 
+    # Pass 2b: execute every scope under the shared effective mode
     eff_limit = max(1, min(int(limit), 1000))
     eff_offset = max(0, int(offset))
     result = await client.query_objects(

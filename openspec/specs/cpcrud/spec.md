@@ -601,7 +601,7 @@ Staged-session ownership verification MUST compare `staged_entry.owner_key == ca
 **Intent**: Eliminate cross-namespace rule/object pollution, intra-plan virtual rule section/layer collisions, missing parent-group dependencies on CREATE, and lossy ICMP code matching.\
 **Non-goals**: Changing Check Point template JSON schema keywords (`REQ-CPCRUD-001`).
 
-CPCRUD MUST isolate rule renames and failures from object/service `name_resolutions` and failed object-name sets. Virtual rules MUST carry `target_key`-scoped UIDs, `section_name`/`section_uid` (with `'top'` anchor support), and scoped `DELETE` keys. CREATE steps MUST resolve `groups` via `name_resolutions` with `depends_on` tracking, and `find_icmp_service()` MUST require exact `(icmp_type, icmp_code)` equality when `icmp_code` is `None`.
+CPCRUD MUST isolate rule renames and failures from `name_resolutions` and failed object-name sets. Virtual rules MUST carry `target_key`-scoped UIDs, `section_name`/`section_uid` (`'top'` anchor), and scoped `DELETE` keys. CREATE steps MUST resolve `groups` via `name_resolutions` with `depends_on` tracking; `find_icmp_service()` MUST require exact `(icmp_type, icmp_code)` equality. Planner `res_map` registrations MUST skip empty requested names so unnamed entities never pollute resolutions.
 
 #### Scenario: SCN-CPCRUD-022-1 — Rule renames and failures stay isolated from objects and across policy layers
 
@@ -621,6 +621,13 @@ CPCRUD MUST isolate rule renames and failures from object/service `name_resoluti
 - **GIVEN** a domain containing a code-specific ICMP service (e.g., type `3`, code `1`) and no all-codes type `3` service (`icmp_code=None`)
 - **WHEN** a plan declares all-codes `icmp/3` under `on_ip_conflict="reuse"`
 - **THEN** `CPCRUD` SHALL NOT reuse the code-specific service and SHALL plan creation of the all-codes ICMP service
+
+#### Scenario: SCN-CPCRUD-022-4 — Unnamed conflict specs never pollute res_map/name_resolutions with an empty key
+
+- **GIVEN** a plan with unnamed conflicting specs (value conflicts resolved through the auto-name reuse branches) alongside named conflict specs
+- **WHEN** `_plan_value_conflict_action()` or `Planner.decide()` registers resolutions for those specs
+- **THEN** the reuse branches SHALL register `res_map[req_name]` only for non-empty `req_name` values, so no `""` key is ever added to `res_map`/`name_resolutions`
+- **AND** named conflict specs SHALL register their resolved names exactly as before, leaving the plan's `name_resolutions` free of empty keys
 
 ### Requirement: Fail-Closed Staged UID Recovery, Real-Rule Traffic-Tuple Isolation, and Per-Domain Plan Resolutions
 

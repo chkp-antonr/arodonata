@@ -145,7 +145,6 @@ def _build_effective_gateway_entries(
       skips positive `topology_specific_*` deltas and suppresses the `-0.10` static-conflict penalty on live routes
       without discarding connected-subnet evidence.
     """
-    has_live_routes = any(e.source_type in LIVE_ROUTE_SOURCES for e in gw_entries)
     gw_trust_static, if_trust_static, ann_by_if_cidr, ann_by_if_wildcard = _index_annotations_for_gateway(
         gw_annotations
     )
@@ -233,6 +232,11 @@ def _build_effective_gateway_entries(
                 )
             )
             existing_if_cidrs.add((if_name, cidr_str))
+
+    # `has_live_routes` reflects the effective entries after annotation-`ignore` filtering (and manual
+    # synthesis, whose `source_type="manual"` is not a live-route source), so the default and
+    # `source_types` evaluation paths agree on live-route evidence (REQ-TOPO-013, SCN-TOPO-013-2).
+    has_live_routes = any(e.source_type in LIVE_ROUTE_SOURCES for e in filtered)
 
     return filtered, has_live_routes, ann_by_if_cidr, ann_by_if_wildcard, gw_trust_static, if_trust_static
 

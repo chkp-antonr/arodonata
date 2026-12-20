@@ -720,7 +720,9 @@ async def test_canonical_domain_parser_mds_standard_fallback_and_shared_write_se
 
     async with open_api_write_session(contract_checked(_FakeApi()), "mds1", "Corp"):  # type: ignore[arg-type]
         pass
-    assert calls == ["publish", "logout:ws-sid-1"]
+    # `show-session` precedes publish/logout: the best-effort uid hint resolves inside the
+    # lifecycle-protected region (REQ-SESS-028 / EA-050); this fake returns no `uid`.
+    assert calls == ["show-session", "publish", "logout:ws-sid-1"]
     await db.close()
 
 

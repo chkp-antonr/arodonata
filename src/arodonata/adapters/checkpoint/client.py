@@ -62,6 +62,7 @@ from arodonata.core.context import (
     classify_publish_outcome,
     get_user_context,
     get_write_session,
+    is_presend_failure,
     is_self_discard_payload,
     is_write_session_mutating_command,
     run_write_session_lifecycle,
@@ -711,15 +712,23 @@ class AMgmtClient:
         is_system = _is_system_target(classify_domain_key(dom_key, None))
         try:
             res = await self._execute_with_readonly_retry(mgmt_name, dom_key, clean_cmd, payload, ctx, call_budget)
-        except (ServerIdentityError, RateLimitTimeoutError):
+        except ServerIdentityError:
+            # ADR-011: never suppress ServerIdentityError; the session identity is unverifiable, so a
+            # tracked mutation stays confirmed-dirty (no pre-send rollback) and re-raises unchanged.
             if tracked_mut and target_ws is not None:
                 target_ws.finish_mutation(presend_failed=False)
                 tracked_mut = False
             raise
+        except RateLimitTimeoutError as exc:
+            # RateLimitTimeoutError is always phase="connect" / request_sent=False – provably pre-send –
+            # so the shared predicate rolls back dirty tracking (REQ-SESS-028, SCN-SESS-028-4).
+            if tracked_mut and target_ws is not None:
+                target_ws.finish_mutation(presend_failed=is_presend_failure(exc))
+                tracked_mut = False
+            raise
         except (ApiTimeoutError, TransportError) as exc:
             if tracked_mut and target_ws is not None:
-                presend_only = isinstance(exc, TransportError) and not exc.request_sent
-                target_ws.finish_mutation(presend_failed=presend_only)
+                target_ws.finish_mutation(presend_failed=is_presend_failure(exc))
                 tracked_mut = False
             if clean_cmd == "publish" and classify_publish_outcome(exc) in (
                 PublishOutcomeKind.INDETERMINATE,

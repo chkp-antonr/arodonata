@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable
 from pathlib import Path
 from typing import Any
@@ -6131,6 +6132,94 @@ async def test_topology_server_scoped_sid_redaction_and_vsx_bundle_run_failed() 
         await db.close()
 
 
+@pytest.mark.spec("SCN-TOPO-013-2")
+@pytest.mark.asyncio
+async def test_has_live_routes_reflects_annotation_filtered_effective_entries() -> None:
+    """SCN-TOPO-013-2: has_live_routes derives from annotation-`ignore`-filtered effective entries; manual synthesis never counts as live evidence."""
+    from arodonata.core.models.assets import Asset
+    from arodonata.core.models.topology import GatewayTopologyEntry, TopologyAnnotation
+    from arodonata.core.services.topology import scoring
+
+    gw = Asset(
+        id="mds1:Corp:gw-hlr",
+        asset_id="mds1:Corp:gw-hlr",
+        uid="gw-hlr",
+        name="gw-hlr",
+        type="simple-gateway",
+        mgmt_name="mds1",
+        domain_name="Corp",
+    )
+
+    def _live_entry(if_name: str, cidr: str, lo: int, hi: int, prefix_len: int) -> GatewayTopologyEntry:
+        return GatewayTopologyEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            gateway_uid="gw-hlr",
+            gateway_name="gw-hlr",
+            gateway_type="simple-gateway",
+            interface_name=if_name,
+            ip_version=4,
+            topology_zone="internal",
+            anti_spoofing_mode="prevent",
+            source_type="bgp_route",
+            source_ref="bgp_route",
+            cidr_or_range=cidr,
+            ip_first_int=lo,
+            ip_last_int=hi,
+            prefix_len=prefix_len,
+        )
+
+    live_entries = [_live_entry("eth1", "10.10.1.0/24", 0x0A0A0100, 0x0A0A01FF, 24)]
+
+    # All live routes dropped by a gateway-wide ignore -> has_live_routes=False (filtered set is empty)
+    ignore_all = TopologyAnnotation(
+        id="mds1:Corp:gw-hlr:*:*",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        gateway_uid="gw-hlr",
+        gateway_name="gw-hlr",
+        interface_name="*",
+        cidr_or_range="*",
+        disposition="ignore",
+    )
+    eff, has_live, _, _, _, _ = scoring._build_effective_gateway_entries(live_entries, [ignore_all], gateway_asset=gw)
+    assert eff == []
+    assert has_live is False
+
+    # One surviving live route after a specific ignore -> has_live_routes=True
+    ignore_one = TopologyAnnotation(
+        id="mds1:Corp:gw-hlr:eth1:10.10.1.0/24",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        gateway_uid="gw-hlr",
+        gateway_name="gw-hlr",
+        interface_name="eth1",
+        cidr_or_range="10.10.1.0/24",
+        disposition="ignore",
+    )
+    extra_live = _live_entry("eth2", "10.10.2.0/24", 0x0A0A0200, 0x0A0A02FF, 24)
+    eff, has_live, _, _, _, _ = scoring._build_effective_gateway_entries(
+        [*live_entries, extra_live], [ignore_one], gateway_asset=gw
+    )
+    assert [e.cidr_or_range for e in eff] == ["10.10.2.0/24"]
+    assert has_live is True
+
+    # Manual synthesis only (no live entries) -> manual is not a live-route source, stays False
+    manual_ann = TopologyAnnotation(
+        id="mds1:Corp:gw-hlr:eth9:10.99.0.0/24",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        gateway_uid="gw-hlr",
+        gateway_name="gw-hlr",
+        interface_name="eth9",
+        cidr_or_range="10.99.0.0/24",
+        disposition="manual",
+    )
+    eff, has_live, _, _, _, _ = scoring._build_effective_gateway_entries([], [manual_ann], gateway_asset=gw)
+    assert [e.source_type for e in eff] == ["manual"]
+    assert has_live is False
+
+
 @pytest.mark.spec("SCN-TOPO-026-2")
 @pytest.mark.asyncio
 async def test_gateway_wide_wildcard_annotation_suppresses_matching_and_reconciliation() -> None:
@@ -6664,6 +6753,68 @@ async def test_ssh_gateway_cli_and_route_collection_scrub_known_sids_and_failed_
     )
     assert vs_fail.success is False
     assert vs_fail.error_code == "vsx_bundle_run_failed"
+
+
+@pytest.mark.spec("SCN-TOPO-028-3")
+@pytest.mark.asyncio
+async def test_coalesced_leader_error_redacted_unconditionally_without_known_sids() -> None:
+    """SCN-TOPO-028-3: the coalescing-leader error path scrubs header-shaped SID material even when `known_sids` is empty."""
+    from arodonata.core.errors import REDACTED_PLACEHOLDER
+    from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
+    from arodonata.core.services.topology.route_collection import _execute_coalesced_target
+
+    target = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        gateway_uid="gw-1",
+        gateway_name="gw-1",
+        gateway_type="simple-gateway",
+        node_uid="gw-1",
+        node_name="gw-1",
+        node_ipv4="10.0.0.2",
+    )
+
+    class _LeaderFailingCoalescer:
+        def should_coalesce_ssh(self, _target: GatewayCliTarget) -> bool:
+            return False
+
+        async def run_domain_cprid_flight(
+            self,
+            _target: GatewayCliTarget,
+            *,
+            leader_fn: object,
+            follower_fn: object,
+            on_leader_error: object,
+            reclaim_on_failed_future: bool = True,
+        ) -> GatewayCliResult:
+            return on_leader_error(RuntimeError("cprid login refused: X-chkp-sid: abcdef0123456789"))
+
+    _target_out, result = await _execute_coalesced_target(
+        target,
+        api=object(),  # type: ignore[arg-type]
+        eff_cli=None,
+        fallback_to_cprid=False,
+        timeout=1.0,
+        eff_cprid_concurrency=1,
+        eff_ssh_concurrency=1,
+        eff_script_mode="repository",
+        eff_script_name="route_collection",
+        repository_script_args_fn=None,
+        max_routes=100,
+        script_service=object(),  # type: ignore[arg-type]
+        cprid_session_getter=lambda *_args: None,
+        auto_mode_resolver=object(),  # type: ignore[arg-type]
+        coalescer=_LeaderFailingCoalescer(),  # type: ignore[arg-type]
+        get_node_lock=lambda *_args: asyncio.Lock(),
+        get_semaphore=lambda *_args: asyncio.Semaphore(1),
+        get_ssh_semaphore=lambda _n: asyncio.Semaphore(1),
+        known_sids=(),
+    )
+    assert result.success is False
+    assert result.error_code == "coalesce_leader_failed"
+    assert result.error_message is not None
+    assert "abcdef0123456789" not in result.error_message
+    assert REDACTED_PLACEHOLDER in result.error_message
 
 
 @pytest.mark.spec("SCN-TOPO-029-1", "SCN-TOPO-029-2", "SCN-TOPO-029-3")
