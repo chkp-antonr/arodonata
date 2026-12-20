@@ -644,3 +644,20 @@ async def test_validator_planner_bucket_exclusivity_and_group_operation_schema_f
     planner = Planner(api=MagicMock(), cache=MagicMock(), default_mgmt_name="mds1")
     with pytest.raises(ValidationError, match="combine"):
         await planner.decide(mixed_tpl)
+
+
+def test_validate_bucket_exclusivity_targets_domains_key_presence_boundary() -> None:
+    """DA-026: the exclusivity error fires exactly when both 'targets' and 'domains' keys are present, even with None values."""
+    from arodonata.cpcrud.validator import validate_bucket_exclusivity
+
+    exclusivity_err = "<root>: template cannot specify both 'targets' and 'domains'."
+
+    # Both keys present (regardless of values) -> exactly the exclusivity error.
+    assert validate_bucket_exclusivity({"targets": None, "domains": None}) == [exclusivity_err]
+    assert validate_bucket_exclusivity({"targets": None, "domains": [{"domain": "Corp"}]}) == [exclusivity_err]
+    assert validate_bucket_exclusivity({"targets": [{"domain": "Corp"}], "domains": ["Corp"]}) == [exclusivity_err]
+
+    # Only one key present -> no exclusivity error.
+    assert validate_bucket_exclusivity({"targets": [{"domain": "Corp"}]}) == []
+    assert validate_bucket_exclusivity({"domains": ["Corp"]}) == []
+    assert validate_bucket_exclusivity({}) == []

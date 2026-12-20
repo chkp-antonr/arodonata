@@ -31,10 +31,10 @@ from arodonata.core.models.query import (
     RawFilter,
     ServiceQuery,
     matches_service_query,
-    sort_entities_by_order,
 )
 from arodonata.core.models.services import CPService
 from arodonata.core.ports import ApiPort, ServiceCachePort, SyncStatePort
+from arodonata.core.services._overlay_pagination import query_with_overlay_pagination
 from arodonata.core.services._typed_cache_sync import (
     apply_typed_context_overlay,
     can_try_incremental,
@@ -272,31 +272,12 @@ class ServiceCacheService:
                     cache_ttl=cache_ttl,
                 )
 
-            has_overlay = has_matching_write_overlay(
-                mgmt_name=eff_mgmt,
-                domain_name=eff_domain,
-                allowed_domains=eff_query.domains,
-                include_global=eff_include_global,
+            return await query_with_overlay_pagination(
+                eff_query,
+                fetch_cached=self._cache.get_services,
+                apply_overlay=self.apply_context_overlay,
+                matches_query=matches_service_query,
             )
-            cache_query = eff_query.model_copy(update={"limit": None, "offset": 0}) if has_overlay else eff_query
-            cached = await self._cache.get_services(query=cache_query)
-            if not has_overlay:
-                return cached
-
-            merged = self.apply_context_overlay(
-                cached,
-                mgmt_name=eff_mgmt,
-                domain_name=eff_domain,
-                allowed_domains=eff_query.domains,
-                include_global=eff_include_global,
-                types=eff_query.types,
-                names=eff_query.names,
-                uids=eff_query.uids,
-            )
-            filtered = [s for s in merged if matches_service_query(s, eff_query)]
-            ordered = sort_entities_by_order(filtered, eff_query.order_by)
-            end = (eff_query.offset + eff_query.limit) if eff_query.limit is not None else None
-            return ordered[eff_query.offset : end]
 
         if raw_filters is not None:
             built_query = ServiceQuery(

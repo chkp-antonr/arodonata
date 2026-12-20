@@ -36,9 +36,9 @@ from arodonata.core.models.query import (
     ObjectQuery,
     RawFilter,
     matches_object_query,
-    sort_entities_by_order,
 )
 from arodonata.core.ports import ApiPort, ObjectCachePort, SyncStatePort
+from arodonata.core.services._overlay_pagination import query_with_overlay_pagination
 from arodonata.core.services._typed_cache_sync import (
     apply_typed_context_overlay,
     can_try_incremental,
@@ -46,9 +46,6 @@ from arodonata.core.services._typed_cache_sync import (
     full_reload_types,
     has_matching_write_overlay,
     try_incremental_sync,
-)
-from arodonata.core.services._typed_cache_sync import (
-    unwrap_change_item as _unwrap_change_item,
 )
 from arodonata.core.services.sync_coordinator import DomainProbeResult, DomainSyncCoordinator
 from arodonata.core.telemetry import span_attrs, traced
@@ -87,10 +84,6 @@ def resolve_object_query_command(item_type: str) -> tuple[str, dict[str, Any]]:
     if clean in OBJECT_TYPE_TO_SHOW_COMMAND:
         return OBJECT_TYPE_TO_SHOW_COMMAND[clean], {}
     return "show-objects", {"type": clean}
-
-
-# Re-export extract_changes_from_show_changes and _unwrap_change_item for compatibility.
-_COMPAT_CHANGE_HELPERS = (_unwrap_change_item, extract_changes_from_show_changes)
 
 
 class ObjectService:
@@ -298,31 +291,12 @@ class ObjectService:
                     cache_ttl=cache_ttl,
                 )
 
-            has_overlay = has_matching_write_overlay(
-                mgmt_name=eff_mgmt,
-                domain_name=eff_domain,
-                allowed_domains=eff_query.domains,
-                include_global=eff_include_global,
+            return await query_with_overlay_pagination(
+                eff_query,
+                fetch_cached=self._cache.get_objects,
+                apply_overlay=self.apply_context_overlay,
+                matches_query=matches_object_query,
             )
-            cache_query = eff_query.model_copy(update={"limit": None, "offset": 0}) if has_overlay else eff_query
-            cached = await self._cache.get_objects(query=cache_query)
-            if not has_overlay:
-                return cached
-
-            merged = self.apply_context_overlay(
-                cached,
-                mgmt_name=eff_mgmt,
-                domain_name=eff_domain,
-                allowed_domains=eff_query.domains,
-                include_global=eff_include_global,
-                types=eff_query.types,
-                names=eff_query.names,
-                uids=eff_query.uids,
-            )
-            filtered = [o for o in merged if matches_object_query(o, eff_query)]
-            ordered = sort_entities_by_order(filtered, eff_query.order_by)
-            end = (eff_query.offset + eff_query.limit) if eff_query.limit is not None else None
-            return ordered[eff_query.offset : end]
 
         if raw_filters is not None:
             built_query = ObjectQuery(

@@ -1100,14 +1100,12 @@ async def list_collection_with_fallback(
     domain_name: str,
     command: str,
     *,
-    data_keys: tuple[str, ...],
     sid: str | None = None,
     server_ip: str | None = None,
     strict: bool = True,
     rbac_denied_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Query a paginated list command strictly via `api_query`, honoring RBAC softening when `strict=False`."""
-    _ = data_keys
     q_res = await api.api_query(
         mgmt_name,
         command,

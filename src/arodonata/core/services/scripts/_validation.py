@@ -48,7 +48,7 @@ def validate_script_body(value: Any) -> str:
     return value
 
 
-def validate_positive_int(value: Any, *, label: str) -> int:
+def validate_strictly_positive_int(value: Any, *, label: str) -> int:
     """Validate strictly positive integer rejecting booleans (`isinstance(True, int)`)."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValidationError(f"{label} must be a positive integer (got {value!r}).")
@@ -115,7 +115,7 @@ __all__ = [
     "build_script_extra_fields",
     "ensure_status_writable",
     "validate_optional_timeout",
-    "validate_positive_int",
     "validate_script_body",
     "validate_script_ref",
+    "validate_strictly_positive_int",
 ]

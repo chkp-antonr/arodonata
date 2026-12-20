@@ -1604,10 +1604,15 @@ async def test_search_service_group_by_validation_telemetry_range_exact_and_sing
         async def get_services(self, **kwargs: Any) -> list[CPService]:
             return []
 
+    class _BoomDomSvc:
+        async def get_domains(self, **kwargs: Any) -> list[DomainInfo]:
+            raise ServerIdentityError("cert changed")
+
     s = SearchService(
         cache=_StubCache(),  # type: ignore[arg-type]
         object_service=_StubObjSvc(),  # type: ignore[arg-type]
         service_cache=_StubSvcCache(),  # type: ignore[arg-type]
+        domain_service=_BoomDomSvc(),  # type: ignore[arg-type]
     )
 
     with pytest.raises(ValidationError, match="Unsupported group_by"):
@@ -1623,17 +1628,12 @@ async def test_search_service_group_by_validation_telemetry_range_exact_and_sing
     assert found is not None and found.uid == "h1"
     assert refreshed_scopes == ["objects"]
 
-    # DA-013: ServerIdentityError propagates through resolve_implicit_domain_mode
+    # DA-013: ServerIdentityError propagates through resolve_implicit_domain_mode (DA-027: injected seam)
     class _EmptyDomainCache(_StubCache):
         async def get_domains(self, mgmt_name: str, *, include_global: bool = True) -> list[DomainInfo]:
             return []
 
-    class _BoomDomSvc:
-        async def get_domains(self, **kwargs: Any) -> list[DomainInfo]:
-            raise ServerIdentityError("cert changed")
-
     s._cache = _EmptyDomainCache()  # type: ignore[assignment]
-    s._object_service._coordinator = type("C", (), {"_domain_service": _BoomDomSvc()})()  # type: ignore[attr-defined]
     with pytest.raises(ServerIdentityError, match="cert changed"):
         await s.resolve_implicit_domain_mode("m", None, "smart")
 

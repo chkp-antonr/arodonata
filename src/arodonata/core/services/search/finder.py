@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, cast
 
 from arodonata.core.context import SERVICE_COMMAND_TYPES, get_write_session
 from arodonata.core.errors import AmbiguousObjectError, ValidationError
@@ -14,6 +14,9 @@ from arodonata.core.models.common import CANONICAL_ASSET_TYPES, CacheMode, norma
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
 from arodonata.core.services.search.terms import _enforce_scan_cap, _resolve_max_cache_scan_rows
+
+if TYPE_CHECKING:
+    from arodonata.core.services.search.service import SearchService
 
 _ASSET_TYPES_LOWER: frozenset[str] = frozenset(t.lower() for t in CANONICAL_ASSET_TYPES)
 
@@ -103,7 +106,7 @@ def _parse_find_target(
 
 
 async def _find_in_explicit_domain(
-    svc: Any,
+    svc: SearchService,
     mgmt_name: str,
     eff_domain: str,
     target: _ParsedFindTarget,
@@ -139,7 +142,7 @@ async def _find_in_explicit_domain(
             cache_ttl=cache_ttl,
         )
         if by_uid is not None and (clean_type is None or by_uid.type.lower() == clean_type):
-            return cast(CPObject, by_uid)
+            return by_uid
 
         objs = await svc._object_service.get_objects(
             mgmt_name=mgmt_name,
@@ -151,7 +154,7 @@ async def _find_in_explicit_domain(
             cache_ttl=cache_ttl,
         )
         if objs:
-            return cast(CPObject, objs[0])
+            return objs[0]
 
     if target.is_service_type or clean_type is None:
         if ws is not None:
@@ -181,7 +184,7 @@ async def _find_in_explicit_domain(
             cache_ttl=cache_ttl,
         )
         if svc_by_uid is not None and (clean_type is None or svc_by_uid.type.lower() == clean_type):
-            return cast(CPService, svc_by_uid)
+            return svc_by_uid
 
         svcs = await svc._get_services_for_find(
             mgmt_name=mgmt_name,
@@ -193,7 +196,7 @@ async def _find_in_explicit_domain(
             cache_ttl=cache_ttl,
         )
         if svcs:
-            return cast(CPService, svcs[0])
+            return svcs[0]
 
     if target.is_asset_type or clean_type is None:
         assets = await svc._get_assets_for_find(
@@ -206,16 +209,16 @@ async def _find_in_explicit_domain(
         )
         exact_assets = svc._match_assets(assets, target.clean_query, target.lookup_key, case_insensitive=False)
         if exact_assets:
-            return cast(Asset, exact_assets[0])
+            return exact_assets[0]
         ci_assets = svc._match_assets(assets, target.clean_query, target.lookup_key, case_insensitive=True)
         if ci_assets:
-            return cast(Asset, ci_assets[0])
+            return ci_assets[0]
 
     return None
 
 
 def _select_unique_cross_domain_match(
-    svc: Any,
+    svc: SearchService,
     mgmt_name: str,
     clean_query: str,
     chosen_pool: Sequence[CPObject | CPService | Asset],
@@ -235,7 +238,7 @@ def _select_unique_cross_domain_match(
 
 
 async def _find_across_domains(
-    svc: Any,
+    svc: SearchService,
     mgmt_name: str,
     target: _ParsedFindTarget,
     *,
@@ -303,17 +306,14 @@ async def _find_across_domains(
         if not (target.is_asset_type or clean_type is None):
             return []
         scan_cap = _resolve_max_cache_scan_rows(svc)
-        rows = cast(
-            list[Asset],
-            await svc._get_assets_for_find(
-                mgmt_name=mgmt_name,
-                domain=None,
-                types=type_filter,
-                include_global=True,
-                cache_mode="cache",
-                cache_ttl=cache_ttl,
-                limit=scan_cap + 1,
-            ),
+        rows = await svc._get_assets_for_find(
+            mgmt_name=mgmt_name,
+            domain=None,
+            types=type_filter,
+            include_global=True,
+            cache_mode="cache",
+            cache_ttl=cache_ttl,
+            limit=scan_cap + 1,
         )
         _enforce_scan_cap(rows, scan_cap, entity_label="assets")
         return rows
@@ -323,36 +323,30 @@ async def _find_across_domains(
         all_objects: list[CPObject] = (
             []
             if (target.is_service_type or target.is_asset_type)
-            else cast(
-                list[CPObject],
-                await svc._object_service.get_objects(
-                    mgmt_name=mgmt_name,
-                    domain=None,
-                    types=type_filter,
-                    names=None,
-                    include_global=True,
-                    cache_mode="cache",
-                    cache_ttl=cache_ttl,
-                    limit=scan_cap + 1,
-                ),
+            else await svc._object_service.get_objects(
+                mgmt_name=mgmt_name,
+                domain=None,
+                types=type_filter,
+                names=None,
+                include_global=True,
+                cache_mode="cache",
+                cache_ttl=cache_ttl,
+                limit=scan_cap + 1,
             )
         )
         _enforce_scan_cap(all_objects, scan_cap, entity_label="objects")
         all_services: list[CPService] = (
             []
             if not (target.is_service_type or clean_type is None)
-            else cast(
-                list[CPService],
-                await svc._get_services_for_find(
-                    mgmt_name=mgmt_name,
-                    domain=None,
-                    types=type_filter,
-                    names=None,
-                    include_global=True,
-                    cache_mode="cache",
-                    cache_ttl=cache_ttl,
-                    limit=scan_cap + 1,
-                ),
+            else await svc._get_services_for_find(
+                mgmt_name=mgmt_name,
+                domain=None,
+                types=type_filter,
+                names=None,
+                include_global=True,
+                cache_mode="cache",
+                cache_ttl=cache_ttl,
+                limit=scan_cap + 1,
             )
         )
         _enforce_scan_cap(all_services, scan_cap, entity_label="services")
@@ -442,7 +436,7 @@ async def _find_across_domains(
 
 
 async def find_object_impl(
-    svc: Any,
+    svc: SearchService,
     mgmt_name: str,
     domain: str | None = None,
     name_or_uid: str = "",

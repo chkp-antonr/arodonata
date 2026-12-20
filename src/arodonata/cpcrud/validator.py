@@ -133,11 +133,7 @@ def validate_bucket_exclusivity(parsed: Mapping[str, Any]) -> list[str]:
     errors: list[str] = []
     has_targets = parsed.get("targets") is not None if "targets" in parsed else False
     has_domains = parsed.get("domains") is not None if "domains" in parsed else False
-    if (
-        "targets" in parsed
-        and "domains" in parsed
-        and (has_targets or has_domains or ("targets" in parsed and "domains" in parsed))
-    ):
+    if "targets" in parsed and "domains" in parsed:
         errors.append("<root>: template cannot specify both 'targets' and 'domains'.")
     has_root_buckets = any(b in parsed and parsed.get(b) is not None for b in _ROOT_ITEM_BUCKETS)
     if (has_targets or has_domains) and has_root_buckets:

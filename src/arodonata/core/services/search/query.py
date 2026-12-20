@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Sequence
 from fnmatch import fnmatchcase
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 from arodonata.core.errors import ValidationError
 from arodonata.core.models.assets import Asset
@@ -28,6 +28,9 @@ from arodonata.core.services.search.terms import (
     matches_classified_term,
 )
 from arodonata.core.services.service_cache import ServiceCacheService
+
+if TYPE_CHECKING:
+    from arodonata.core.services.search.service import SearchService
 
 _CANONICAL_ASSET_TYPES_LOWER: frozenset[str] = frozenset(t.lower() for t in CANONICAL_ASSET_TYPES)
 
@@ -316,7 +319,7 @@ def _group_query_items(
 
 
 async def describe_objects_impl(
-    svc: Any,
+    svc: SearchService,
     *,
     mgmt_name: str | None = None,
     domain_name: str | None = None,
@@ -455,7 +458,7 @@ async def describe_objects_impl(
 
 
 async def query_objects_impl(
-    svc: Any,
+    svc: SearchService,
     *,
     mgmt_name: str | None = None,
     domain_name: str | None = None,
@@ -525,14 +528,11 @@ async def query_objects_impl(
                     mode=cache_mode,
                     cache_ttl=cache_ttl,
                 )
-        return cast(
-            dict[str, Any],
-            await svc.describe_objects(
-                mgmt_name=mgmt_name,
-                domain_name=cache_domain_filter,
-                domains=target_domains,
-                include_global=want_global_dom,
-            ),
+        return await svc.describe_objects(
+            mgmt_name=mgmt_name,
+            domain_name=cache_domain_filter,
+            domains=target_domains,
+            include_global=want_global_dom,
         )
 
     group_specs = _parse_and_validate_group_by(group_by)
@@ -696,7 +696,7 @@ async def query_objects_impl(
 
 
 async def get_cache_status_impl(
-    svc: Any,
+    svc: SearchService,
     *,
     mgmt_name: str | None = None,
     domain_name: str | None = None,
