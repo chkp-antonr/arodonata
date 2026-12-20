@@ -280,7 +280,7 @@
     {
       "id": "log-perimeter-vpn-ike-001",
       "relative_age_seconds": 120,
-      "orig": "perim-edge-cluster",
+      "orig": "perim-edge-1a",
       "blade": "VPN",
       "vpn_feature_name": "IKE",
       "type": "Log",
@@ -311,7 +311,7 @@
     {
       "id": "log-perimeter-vpn-ike-002",
       "relative_age_seconds": 115,
-      "orig": "perim-edge-cluster",
+      "orig": "perim-edge-1a",
       "blade": "VPN",
       "vpn_feature_name": "IKE",
       "type": "Log",
@@ -341,7 +341,7 @@
     {
       "id": "log-perimeter-vpn-ike-003",
       "relative_age_seconds": 110,
-      "orig": "perim-edge-cluster",
+      "orig": "perim-edge-1a",
       "blade": "VPN",
       "vpn_feature_name": "IKE",
       "type": "Log",

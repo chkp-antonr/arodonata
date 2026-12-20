@@ -1,4 +1,4 @@
-"""Deterministic built-in Check Point log fixtures (Dataset v1.5.3) with relative-age timestamps."""
+"""Deterministic built-in Check Point log fixtures (Dataset v1.5.6) with relative-age timestamps."""
 
 from __future__ import annotations
 
@@ -447,7 +447,34 @@ def _build_core_blade_logs(domain: str, gws: list[str], octet: int) -> list[dict
     return entries
 
 
-def _build_vpn_ike_logs(domain: str, gws: list[str], octet: int, dom_idx: int) -> list[dict[str, Any]]:
+def _resolve_vpn_ike_orig_name(ctx: DatasetBuildContext, domain: str, gw_name: str) -> str:
+    """Resolve the ClusterXL Active-Up SmartLog `orig` for a VPN IKE log (EA-049).
+
+    Live R82.20 attributes `blade: "VPN"` IKE records to the active cluster-member
+    hostname; the parent cluster object name carries zero entries. Non-cluster and
+    member-less cluster gateways keep their own name unchanged.
+    """
+    for gw in ctx.gateways_by_domain[domain]:
+        if str(gw.get("name") or "").strip() != gw_name:
+            continue
+        if str(gw.get("type") or "") not in ("CpmiGatewayCluster", "simple-cluster"):
+            return gw_name
+        members = gw.get("cluster-members") or gw.get("cluster-member-names") or []
+        if not isinstance(members, list) or not members:
+            return gw_name
+        first = members[0]
+        member_name = str(first.get("name") or "").strip() if isinstance(first, dict) else str(first).strip()
+        return member_name or gw_name
+    return gw_name
+
+
+def _build_vpn_ike_logs(
+    ctx: DatasetBuildContext,
+    domain: str,
+    gws: list[str],
+    octet: int,
+    dom_idx: int,
+) -> list[dict[str, Any]]:
     """Build 5 deterministic R82.20 `blade: "VPN"` IKE negotiation logs for a PQC-active domain."""
     slug = domain.lower()
     rule_uid = f"uid-arule-{slug}-0001"
@@ -456,7 +483,8 @@ def _build_vpn_ike_logs(domain: str, gws: list[str], octet: int, dom_idx: int) -
     peer_gw = f"Peer_{domain}_External_GW_01"
     ike_ids = f"<10.{octet}.0.0/24><198.51.101.0/24>"
 
-    pqc_gw, cls_gw = gws[0], gws[1 % len(gws)]
+    pqc_gw = _resolve_vpn_ike_orig_name(ctx, domain, gws[0])
+    cls_gw = _resolve_vpn_ike_orig_name(ctx, domain, gws[1 % len(gws)])
     pqc_src, cls_src = f"10.{octet}.0.1", f"10.{octet}.0.2"
     pqc_cookiei, pqc_cookier = f"{dom_idx:02x}a1b2c3d4e5f601", f"{dom_idx:02x}9e8d7c6b5a4f01"
     cls_cookiei, cls_cookier = f"{dom_idx:02x}f0e1d2c3b4a502", f"{dom_idx:02x}1029384756ab02"
@@ -582,7 +610,7 @@ def populate_logs_dataset(ctx: DatasetBuildContext) -> dict[str, int]:
             https_logs = _build_https_inspection_logs(dom, gws, octet)
             dom_logs.extend(https_logs)
             total_https_inspection_logs += len(https_logs)
-            vpn_ike_logs = _build_vpn_ike_logs(dom, gws, octet, pqc_dom_idx[dom])
+            vpn_ike_logs = _build_vpn_ike_logs(ctx, dom, gws, octet, pqc_dom_idx[dom])
             dom_logs.extend(vpn_ike_logs)
             total_vpn_ike_logs += len(vpn_ike_logs)
         core_logs = _build_core_blade_logs(dom, gws, octet)

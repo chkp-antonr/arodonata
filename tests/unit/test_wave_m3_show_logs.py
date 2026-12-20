@@ -1,4 +1,4 @@
-"""Wave M3 tests: stateful `show-logs` emulator, dataset v1.5.3 log fixtures, overlays, and HTTPS seam."""
+"""Wave M3 tests: stateful `show-logs` emulator, dataset v1.5.6 log fixtures, overlays, and HTTPS seam."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Any
 import aiohttp
 import pytest
 
+from arodonata.testing._cli_builtin_fixtures import GatewayFixtureMetadata, render_builtin_cli_command
 from arodonata.testing._dataset_common import POLICY_GW_TYPES, USER_DOMAINS
 from arodonata.testing._dataset_logs import PQC_ACTIVE_DOMAINS
 from arodonata.testing._replay_log_filter import LogFilterSyntaxError, compile_log_filter, matches_log_filter
@@ -323,10 +324,10 @@ async def test_show_logs_top_aggregation_returned_fields_log_servers_and_type() 
 
 @pytest.mark.spec("SCN-ITEST-061-1")
 def test_dataset_v150_log_counts_and_gateway_rule_cross_references() -> None:
-    """Dataset v1.5.3 preserves legacy + M2 + HTTPS + Audit counts and adds 20 canonical VPN IKE logs."""
+    """Dataset v1.5.6 preserves legacy + M2 + HTTPS + Audit counts and adds 20 canonical VPN IKE logs."""
     root = ensure_enterprise_raw_dataset()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == DATASET_VERSION == "1.5.5"
+    assert manifest["version"] == DATASET_VERSION == "1.5.6"
     counts = manifest["counts"]
     assert counts["total_logs"] == 176
     assert counts["total_https_inspection_logs"] == 48
@@ -340,12 +341,29 @@ def test_dataset_v150_log_counts_and_gateway_rule_cross_references() -> None:
             for g in gws_doc["objects"]
             if str(g.get("type") or "") in POLICY_GW_TYPES and not bool(g.get("isBridge"))
         }
+        # ClusterXL Active-Up exception (EA-049): blade:"VPN" IKE records of a policy cluster
+        # carry the active cluster-member hostname instead of the parent cluster object name.
+        cluster_active_members: set[str] = set()
+        for g in gws_doc["objects"]:
+            if str(g.get("type") or "") not in ("CpmiGatewayCluster", "simple-cluster"):
+                continue
+            members = g.get("cluster-members") or g.get("cluster-member-names") or []
+            if isinstance(members, list) and members:
+                first = members[0]
+                member_name = str(first.get("name") or "").strip() if isinstance(first, dict) else str(first).strip()
+                if member_name:
+                    cluster_active_members.add(member_name)
         logs_doc = json.loads((root / "logs" / f"{dom}.json").read_text(encoding="utf-8"))
         for entry in logs_doc["logs"]:
             assert "relative_age_seconds" in entry and "time" not in entry
-            assert entry["orig"] in policy_gws
+            allowed_origs = policy_gws | (cluster_active_members if entry.get("blade") == "VPN" else set())
+            assert entry["orig"] in allowed_origs
             assert entry["orig"] != "dc-pod-vsw207"
             assert entry["rule_uid"].startswith(f"uid-arule-{dom.lower()}-")
+        if dom == "Perimeter":
+            vpn_origs = {e["orig"] for e in logs_doc["logs"] if e.get("blade") == "VPN"}
+            assert "perim-edge-1a" in vpn_origs
+            assert "perim-edge-cluster" not in vpn_origs
 
 
 @pytest.mark.asyncio
@@ -685,7 +703,8 @@ async def test_seed_logs_testing_endpoint_snapshot_reset_legacy_subclass_and_htt
 @pytest.mark.asyncio
 @pytest.mark.spec("SCN-ITEST-061-4")
 async def test_builtin_vpn_ike_logs_pqc_and_classical_correlation_and_https_seam() -> None:
-    """PQC-active domains expose 5 canonical R82.20 `blade:"VPN"` IKE logs each, `blade:"IPsec VPN"` returns 0."""
+    """PQC-active domains expose 5 canonical R82.20 `blade:"VPN"` IKE logs each with ClusterXL Active-Up
+    `orig` fidelity (EA-049), `blade:"IPsec VPN"` returns 0, and the built-in `vpn tu tlist` SPIs align."""
     mock = _make_mock(api_version="v2.2")
     total_vpn_ike = 0
     domain_octets = {"Branch": 10, "Perimeter": 40, "DC_Pod": 70, "Partner_DMZ": 90}
@@ -744,6 +763,28 @@ async def test_builtin_vpn_ike_logs_pqc_and_classical_correlation_and_https_seam
         assert cls_auth["srckeyid"].startswith("0x") and cls_auth["dstkeyid"].startswith("0x")
         assert cls_auth["community"] == f"VPN_Star_{dom}_Hub"
         assert cls_auth["methods"] == ["ENC: AES-256.", "INTEG: HMAC-SHA2-384."]
+
+        # SPI correlation with the built-in `vpn tu tlist` responder for this domain (EA-049)
+        assert pqc_auth["srckeyid"] == f"0x{dom_idx:02x}11aa01"
+        assert pqc_auth["dstkeyid"] == f"0x{dom_idx:02x}22bb01"
+        tlist_meta = GatewayFixtureMetadata(node_name=f"{dom.lower()}-gw-tlist", domain=dom, version="R82.20")
+        tlist_hit = render_builtin_cli_command(
+            tlist_meta.node_name,
+            command="vpn tu tlist",
+            command_key="vpn_tu_tlist",
+            metadata=tlist_meta,
+        )
+        assert tlist_hit is not None
+        tlist_out, _tlist_err, tlist_rc = tlist_hit
+        assert tlist_rc == 0
+        assert pqc_auth["srckeyid"] in tlist_out and pqc_auth["dstkeyid"] in tlist_out
+        assert cls_auth["srckeyid"] in tlist_out and cls_auth["dstkeyid"] in tlist_out
+
+        # ClusterXL Active-Up orig fidelity (EA-049): the Perimeter ClusterXL PQC logs attribute to the
+        # active member `perim-edge-1a`; the parent cluster object name never appears as `orig`.
+        if dom == "Perimeter":
+            assert {r["orig"] for r in pqc_group} == {"perim-edge-1a"}
+            assert all(r["orig"] != "perim-edge-cluster" for r in vpn_res.data["logs"])
 
         # Explicit field filters (cookiei, srckeyid, methods wildcard & exact, peer_gateway IP, peer_gateway_attr)
         for flt, expected_total in (
@@ -835,3 +876,19 @@ async def test_builtin_vpn_ike_logs_pqc_and_classical_correlation_and_https_seam
             ) as r_ft:
                 assert r_ft.status == 200
                 assert (await r_ft.json())["total"] == 1
+            # ClusterXL Active-Up orig fidelity through the authenticated HTTPS seam (EA-049)
+            async with http.post(
+                f"{srv.base_url}/login", json={"api-key": "dummy-key", "domain": "Perimeter"}
+            ) as r_login_p:
+                assert r_login_p.status == 200
+                http_sid_p = (await r_login_p.json())["sid"]
+            async with http.post(
+                f"{srv.base_url}/show-logs",
+                headers={"X-chkp-sid": http_sid_p},
+                json={"new-query": {"filter": 'blade:"VPN"', "time-frame": "all-time"}},
+            ) as r_vpn_p:
+                assert r_vpn_p.status == 200
+                p_json = await r_vpn_p.json()
+                assert p_json["total"] == 5
+                assert {e["orig"] for e in p_json["logs"]} == {"perim-edge-1a", "perim-dmz-gw-01"}
+                assert all(e["orig"] != "perim-edge-cluster" for e in p_json["logs"])

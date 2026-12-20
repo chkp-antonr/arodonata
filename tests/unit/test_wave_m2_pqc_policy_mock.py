@@ -18,7 +18,7 @@ def test_dataset_v140_pqc_counts_and_non_collision_invariants() -> None:
     """Dataset v1.4.0 preserves all 9 legacy counts, adds PQC/HTTPS/VPN/CA counts, and avoids collisions."""
     root = ensure_enterprise_raw_dataset()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == DATASET_VERSION == "1.5.5"
+    assert manifest["version"] == DATASET_VERSION == "1.5.6"
     counts = manifest["counts"]
 
     assert counts["total_domains"] == 10
@@ -335,10 +335,10 @@ async def test_r8220_vpn_community_remote_access_nested_encryption_and_star_stal
 @pytest.mark.spec("SCN-ITEST-059-6")
 @pytest.mark.asyncio
 async def test_pqc_vpn_classification_spectrum_additive_communities() -> None:
-    """Dataset v1.5.5 adds 7 additive VPN communities covering the full PQC classification spectrum."""
+    """Dataset v1.5.6 adds 7 additive VPN communities covering the full PQC classification spectrum."""
     root = ensure_enterprise_raw_dataset()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == DATASET_VERSION == "1.5.5"
+    assert manifest["version"] == DATASET_VERSION == "1.5.6"
     counts = manifest["counts"]
 
     # 1. Manifest totals: 9 meshed (4 original + 4 PQC_Ready + 1 unused legacy), 6 star, 4 remote access.
