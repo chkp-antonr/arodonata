@@ -8,7 +8,7 @@ import socket
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from weakref import WeakKeyDictionary
 
 from arodonata.adapters.checkpoint.peer_policy import PeerAddressPolicy, is_normalized_ip_literal
@@ -431,6 +431,7 @@ class AsyncSshGatewayCliAdapter:
                             executor="ssh",
                             error_code="ssh_output_limit_exceeded",
                             error_message=msg,
+                            dispatch_phase="post_dispatch",
                         )
                 await proc.wait()
                 return self._build_process_result(proc, raw_out, raw_err)
@@ -462,6 +463,7 @@ class AsyncSshGatewayCliAdapter:
                 executor="ssh",
                 error_code="ssh_signal_terminated",
                 error_message=sig_msg if not stderr else f"{sig_msg} {stderr.strip()}",
+                dispatch_phase="post_dispatch",
             )
         eff_rc = int(rc)
         ok = eff_rc == 0
@@ -473,10 +475,28 @@ class AsyncSshGatewayCliAdapter:
             exit_code=eff_rc,
             executor="ssh",
             error_message=err_msg,
+            dispatch_phase="post_dispatch",
         )
 
     async def _run_on_entry(self, entry: _PooledSshEntry, script: str, timeout: float) -> GatewayCliResult:
-        if self._max_output_bytes is not None and callable(getattr(entry.conn, "create_process", None)):
+        if self._max_output_bytes is not None:
+            if not callable(getattr(entry.conn, "create_process", None)):
+                # DA-013 / INV-SSH-003: `run()` exposes no incremental read seam (EA-031), so a run-only
+                # connection cannot guarantee bounded capture. Fail closed pre-dispatch instead of buffering
+                # the full remote output and checking afterwards.
+                msg = (
+                    f"SSH connection exposes no create_process(); bounded output capture for "
+                    f"max_output_bytes={self._max_output_bytes} cannot be guaranteed. The script was not dispatched."
+                )
+                return GatewayCliResult(
+                    success=False,
+                    stderr=msg,
+                    exit_code=1,
+                    executor="ssh",
+                    error_code="ssh_bounded_streaming_unsupported",
+                    error_message=msg,
+                    dispatch_phase="pre_dispatch",
+                )
             res = await self._run_bounded_process(entry.conn, script, timeout)
             entry.last_used = self._monotonic()
             return res
@@ -485,22 +505,6 @@ class AsyncSshGatewayCliAdapter:
         entry.last_used = self._monotonic()
         raw_out = str(getattr(proc, "stdout", "") or "")
         raw_err = str(getattr(proc, "stderr", "") or "")
-        if self._max_output_bytes is not None:
-            out_bytes = len(raw_out.encode("utf-8"))
-            err_bytes = len(raw_err.encode("utf-8"))
-            if out_bytes + err_bytes > self._max_output_bytes:
-                msg = f"SSH command output exceeded max_output_bytes={self._max_output_bytes}."
-                return GatewayCliResult(
-                    success=False,
-                    stdout=self._scrub_text(
-                        raw_out.encode("utf-8")[: self._max_output_bytes].decode("utf-8", errors="ignore")
-                    ),
-                    stderr=self._scrub_text(raw_err) or msg,
-                    exit_code=1,
-                    executor="ssh",
-                    error_code="ssh_output_limit_exceeded",
-                    error_message=msg,
-                )
         return self._build_process_result(proc, raw_out, raw_err)
 
     def _should_retry_stale(
@@ -521,7 +525,10 @@ class AsyncSshGatewayCliAdapter:
             bundle is not None and _is_stale_connection_error(exc, self._ssh_mod)
         )
 
-    def _format_failure_result(self, exc: BaseException, *, timeout: float) -> GatewayCliResult:
+    def _format_failure_result(
+        self, exc: BaseException, *, timeout: float, pre_dispatch: bool = False
+    ) -> GatewayCliResult:
+        phase: Literal["pre_dispatch", "post_dispatch"] = "pre_dispatch" if pre_dispatch else "post_dispatch"
         if isinstance(exc, TimeoutError):
             msg = f"SSH execution timed out after {timeout:g}s."
             return GatewayCliResult(
@@ -531,6 +538,7 @@ class AsyncSshGatewayCliAdapter:
                 executor="ssh",
                 error_code="ssh_timeout",
                 error_message=msg,
+                dispatch_phase=phase,
             )
         msg = self._scrub_text(str(exc)) or f"SSH execution failed ({type(exc).__name__})"
         return GatewayCliResult(
@@ -539,6 +547,7 @@ class AsyncSshGatewayCliAdapter:
             exit_code=1,
             executor="ssh",
             error_message=msg,
+            dispatch_phase=phase,
         )
 
     async def execute(
@@ -567,6 +576,7 @@ class AsyncSshGatewayCliAdapter:
                 executor="ssh",
                 error_code="missing_ssh_host",
                 error_message=f"Target {target.gateway_name!r} has no IPv4 address or hostname.",
+                dispatch_phase="pre_dispatch",
             )
 
         host, port, username = self._resolve_target_endpoint(target)
@@ -577,7 +587,8 @@ class AsyncSshGatewayCliAdapter:
         except ServerIdentityError:
             raise
         except Exception as exc:
-            return self._format_failure_result(exc, timeout=eff_timeout)
+            # Connection acquisition failed; the script was never dispatched (DA-005 pre-dispatch class).
+            return self._format_failure_result(exc, timeout=self._connect_timeout, pre_dispatch=True)
 
         try:
             return await self._run_on_entry(entry, script, eff_timeout)
@@ -605,11 +616,19 @@ class AsyncSshGatewayCliAdapter:
                         isinstance(retry_exc, TimeoutError) or _is_stale_connection_error(retry_exc, self._ssh_mod)
                     ):
                         await self._evict_entry(key, fresh_entry)
-                    return self._format_failure_result(retry_exc, timeout=eff_timeout)
+                    return self._format_failure_result(
+                        retry_exc,
+                        timeout=eff_timeout,
+                        pre_dispatch=_is_pre_exec_channel_error(retry_exc, self._ssh_mod),
+                    )
 
             if isinstance(exc, TimeoutError) or _is_stale_connection_error(exc, self._ssh_mod):
                 await self._evict_entry(key, entry)
-            return self._format_failure_result(exc, timeout=eff_timeout)
+            return self._format_failure_result(
+                exc,
+                timeout=eff_timeout,
+                pre_dispatch=_is_pre_exec_channel_error(exc, self._ssh_mod),
+            )
 
     async def execute_command(
         self,

@@ -59,7 +59,11 @@ class MCPToolQuotaManager:
         self._window_seconds = float(window_seconds)
         self._monotonic = monotonic_fn
         self._max_tracked_clients = int(max_tracked_clients)
-        self._clients: OrderedDict[str, tuple[deque[float], deque[float]]] = OrderedDict()
+        # Each slot records `(consumed_at, owner_token)`: the per-invocation token lets rollback remove only
+        # the rolling-back invocation's own slots when concurrent invocations share one `client_id` (DA-015).
+        self._clients: OrderedDict[str, tuple[deque[tuple[float, str | None]], deque[tuple[float, str | None]]]] = (
+            OrderedDict()
+        )
 
     @classmethod
     def from_settings(
@@ -95,7 +99,7 @@ class MCPToolQuotaManager:
         client_id: str,
         *,
         cutoff: float,
-    ) -> tuple[deque[float], deque[float]] | None:
+    ) -> tuple[deque[tuple[float, str | None]], deque[tuple[float, str | None]]] | None:
         """Return `(general_dq, live_dq)` for `client_id`, evicting only idle/expired entries at capacity."""
         buckets = self._clients.get(client_id)
         if buckets is not None:
@@ -105,9 +109,9 @@ class MCPToolQuotaManager:
         if len(self._clients) >= self._max_tracked_clients:
             expired_cids: list[str] = []
             for cid, (gen_dq, liv_dq) in self._clients.items():
-                while gen_dq and gen_dq[0] <= cutoff:
+                while gen_dq and gen_dq[0][0] <= cutoff:
                     gen_dq.popleft()
-                while liv_dq and liv_dq[0] <= cutoff:
+                while liv_dq and liv_dq[0][0] <= cutoff:
                     liv_dq.popleft()
                 if not gen_dq and not liv_dq:
                     expired_cids.append(cid)
@@ -121,7 +125,7 @@ class MCPToolQuotaManager:
         self._clients[client_id] = buckets
         return buckets
 
-    def _get_buckets(self, client_id: str) -> tuple[deque[float], deque[float]]:
+    def _get_buckets(self, client_id: str) -> tuple[deque[tuple[float, str | None]], deque[tuple[float, str | None]]]:
         """Return `(general_dq, live_dq)` for `client_id` within capacity (empty fallback if saturated)."""
         cutoff = float(self._monotonic()) - self._window_seconds
         buckets = self._get_buckets_if_capacity_allows(client_id, cutoff=cutoff)
@@ -133,8 +137,8 @@ class MCPToolQuotaManager:
         oldest_ts: float | None = None
         for gen_dq, liv_dq in self._clients.values():
             for dq in (gen_dq, liv_dq):
-                if dq and (oldest_ts is None or dq[0] < oldest_ts):
-                    oldest_ts = dq[0]
+                if dq and (oldest_ts is None or dq[0][0] < oldest_ts):
+                    oldest_ts = dq[0][0]
         if oldest_ts is None:
             return 0.001
         return max(0.001, round((oldest_ts + self._window_seconds) - now, 3))
@@ -144,6 +148,7 @@ class MCPToolQuotaManager:
         client_id: str | None,
         *,
         is_live: bool = False,
+        owner_token: str | None = None,
     ) -> QuotaDecision:
         """Check per-client quotas and consume a slot if permitted."""
         clean_cid = client_id.strip() if isinstance(client_id, str) and client_id.strip() else "anonymous"
@@ -173,14 +178,14 @@ class MCPToolQuotaManager:
             )
         general_dq, live_dq = buckets
 
-        while general_dq and general_dq[0] <= cutoff:
+        while general_dq and general_dq[0][0] <= cutoff:
             general_dq.popleft()
-        while live_dq and live_dq[0] <= cutoff:
+        while live_dq and live_dq[0][0] <= cutoff:
             live_dq.popleft()
 
         # Validate both buckets before mutating either so a live rejection never consumes general quota.
         if is_live and self._live_limit > 0 and len(live_dq) >= self._live_limit:
-            retry_after = max(0.001, round((live_dq[0] + self._window_seconds) - now, 3))
+            retry_after = max(0.001, round((live_dq[0][0] + self._window_seconds) - now, 3))
             return QuotaDecision(
                 allowed=False,
                 client_id=clean_cid,
@@ -191,7 +196,7 @@ class MCPToolQuotaManager:
             )
 
         if self._general_limit > 0 and len(general_dq) >= self._general_limit:
-            retry_after = max(0.001, round((general_dq[0] + self._window_seconds) - now, 3))
+            retry_after = max(0.001, round((general_dq[0][0] + self._window_seconds) - now, 3))
             return QuotaDecision(
                 allowed=False,
                 client_id=clean_cid,
@@ -202,9 +207,9 @@ class MCPToolQuotaManager:
             )
 
         if self._general_limit > 0:
-            general_dq.append(now)
+            general_dq.append((now, owner_token))
         if is_live and self._live_limit > 0:
-            live_dq.append(now)
+            live_dq.append((now, owner_token))
 
         if is_live and self._live_limit > 0:
             live_rem = max(0, self._live_limit - len(live_dq))
@@ -232,8 +237,26 @@ class MCPToolQuotaManager:
             retry_after_seconds=0.0,
         )
 
-    def check_and_consume_live_only(self, client_id: str | None, *, cost: int = 1) -> QuotaDecision:
+    def check_and_consume_live_only(
+        self,
+        client_id: str | None,
+        *,
+        cost: int = 1,
+        owner_token: str | None = None,
+    ) -> QuotaDecision:
         """Check and consume `cost` slots from the `live` quota bucket after `general` was already charged."""
+        # DA-015: stamp slots with the invoking call's `owner_token` when provided so rollback can never
+        # evict a concurrent same-client invocation's newer slots; `None` keeps legacy unowned behavior.
+        return self._consume_live_slots(client_id, cost=cost, owner_token=owner_token)
+
+    def _consume_live_slots(
+        self,
+        client_id: str | None,
+        *,
+        cost: int = 1,
+        owner_token: str | None = None,
+    ) -> QuotaDecision:
+        """Consume `cost` live slots, stamping each with `owner_token` when provided."""
         eff_cost = max(1, int(cost))
         clean_cid = client_id.strip() if isinstance(client_id, str) and client_id.strip() else "anonymous"
         if self._live_limit == 0:
@@ -259,11 +282,11 @@ class MCPToolQuotaManager:
                 retry_after_seconds=self._capacity_retry_after(now=now),
             )
         _general_dq, live_dq = buckets
-        while live_dq and live_dq[0] <= cutoff:
+        while live_dq and live_dq[0][0] <= cutoff:
             live_dq.popleft()
 
         if len(live_dq) + eff_cost > self._live_limit:
-            oldest = live_dq[0] if live_dq else now
+            oldest = live_dq[0][0] if live_dq else now
             retry_after = max(0.001, round((oldest + self._window_seconds) - now, 3))
             return QuotaDecision(
                 allowed=False,
@@ -275,7 +298,7 @@ class MCPToolQuotaManager:
             )
 
         for _ in range(eff_cost):
-            live_dq.append(now)
+            live_dq.append((now, owner_token))
         return QuotaDecision(
             allowed=True,
             client_id=clean_cid,
@@ -293,23 +316,49 @@ class MCPToolQuotaManager:
             return 0
         _general_dq, live_dq = buckets
         cutoff = float(self._monotonic()) - self._window_seconds
-        while live_dq and live_dq[0] <= cutoff:
+        while live_dq and live_dq[0][0] <= cutoff:
             live_dq.popleft()
         return len(live_dq)
 
-    def rollback_consumed(self, client_id: str | None, *, general: int = 0, live: int = 0) -> None:
-        """Roll back up to `general` and `live` most-recently consumed slots for `client_id`."""
+    @staticmethod
+    def _remove_owned_slots(dq: deque[tuple[float, str | None]], count: int, owner_token: str) -> None:
+        """Remove up to `count` newest slots whose owner token matches (newest-first within the owner)."""
+        removed = 0
+        idx = len(dq) - 1
+        while idx >= 0 and removed < count:
+            if dq[idx][1] == owner_token:
+                del dq[idx]
+                removed += 1
+            idx -= 1
+
+    def rollback_consumed(
+        self,
+        client_id: str | None,
+        *,
+        general: int = 0,
+        live: int = 0,
+        owner_token: str | None = None,
+    ) -> None:
+        """Roll back consumed slots for `client_id`.
+
+        With `owner_token`, removes up to `general`/`live` slots owned by that invocation only (never slots of a
+        concurrent same-client invocation). Without it, keeps the legacy newest-first-by-count behavior.
+        """
         clean_cid = client_id.strip() if isinstance(client_id, str) and client_id.strip() else "anonymous"
         buckets = self._clients.get(clean_cid)
         if buckets is None:
             return
         general_dq, live_dq = buckets
-        for _ in range(max(0, int(general))):
-            if general_dq:
-                general_dq.pop()
-        for _ in range(max(0, int(live))):
-            if live_dq:
-                live_dq.pop()
+        if owner_token is None:
+            for _ in range(max(0, int(general))):
+                if general_dq:
+                    general_dq.pop()
+            for _ in range(max(0, int(live))):
+                if live_dq:
+                    live_dq.pop()
+            return
+        self._remove_owned_slots(general_dq, max(0, int(general)), owner_token)
+        self._remove_owned_slots(live_dq, max(0, int(live)), owner_token)
 
 
 __all__ = [

@@ -43,6 +43,7 @@ Validated in CI by `uv run python scripts/check_contracts.py`.
 | [ADR-016](ADR-016-zero-listener-external-sqlite-connection-init.md) | Zero-Listener Lazy Per-Connection Initialization on External SQLite Engines | Accepted |
 | [ADR-017](ADR-017-standalone-replay-mock-boundary-overlays-and-hooks.md) | Standalone Replay Mock Boundary, Overlays, Transport Profiles, and Extension Hooks | Accepted |
 | [ADR-018](ADR-018-resumable-sql-pushed-legacy-shared-cache-migration.md) | Resumable SQL-Pushed Legacy Shared-Cache Migration | Accepted |
+| [ADR-019](ADR-019-dispatch-phase-gated-adhoc-fallback-and-bounded-streaming-refusal.md) | Dispatch-Phase-Gated Ad-Hoc Transport Fallback and Pre-Dispatch Bounded-Streaming Refusal | Accepted |
 
 ## Template (35–50 lines)
 

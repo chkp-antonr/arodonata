@@ -20,6 +20,24 @@ from arodonata.core.services.gateway_exec.resolver import is_non_sic_target
 from arodonata.core.services.script_service import ScriptRepositoryService
 from arodonata.core.services.topology.route_scripts import AutoScriptModeResolver
 
+#: Error codes that provably mean the script never reached the remote gateway on a transport result lacking
+#: an explicit ``dispatch_phase`` (DA-005 pre-dispatch allow-list). ``no_available_transport`` is deliberately
+#: absent: it is an orchestrator-generated final result, never a gated transport result.
+_PRE_DISPATCH_ERROR_CODES: frozenset[str] = frozenset(
+    {"missing_ssh_host", "non_sic_requires_ssh", "ssh_bounded_streaming_unsupported"}
+)
+
+
+def is_verified_pre_dispatch_failure(res: GatewayCliResult) -> bool:
+    """Return True only when an unsuccessful result provably occurred before the script was dispatched."""
+    if res.success:
+        return False
+    if res.dispatch_phase == "pre_dispatch":
+        return True
+    if res.dispatch_phase == "post_dispatch":
+        return False
+    return res.error_code in _PRE_DISPATCH_ERROR_CODES
+
 
 class CliPortGatewayTransport:
     """`GatewayTransportPort` adapter wrapping a `GatewayCliPort` or `GatewayCliCallable`."""
@@ -360,6 +378,7 @@ async def execute_over_chain(
     cprid_ceiling: int,
     skip_transports: Collection[str] | None = None,
     allow_stale_retry: bool | None = None,
+    vs_wrapped: bool = False,
 ) -> GatewayCliResult:
     """Execute `script` across ordered transports with split SSH/CPRID ceilings and fail-closed checks."""
     errors: list[str] = []
@@ -427,7 +446,7 @@ async def execute_over_chain(
                 error_message=str(exc),
             )
 
-        if bundle is not None and res.success:
+        if res.success and (bundle is not None or vs_wrapped):
             parsed_check = parse_bundle_stdout(res.stdout, dedupe_sgms=False) if res.stdout else {}
             if not has_valid_bundle_payload(parsed_check):
                 res = GatewayCliResult(
@@ -439,7 +458,15 @@ async def execute_over_chain(
                     error_code="bundle_output_malformed",
                     error_message=(
                         f"{t_name} returned empty or malformed bundle output without command/VS execution markers."
+                        if bundle is not None
+                        else (
+                            f"{t_name} returned empty or marker-less VS-wrapped ad-hoc output without "
+                            "command/VS execution markers."
+                        )
                     ),
+                    # The wrapped/bundle script already executed on the gateway: stamping post-dispatch keeps
+                    # the DA-005 one-time execution invariant for ad-hoc scripts (fallback blocked below).
+                    dispatch_phase="post_dispatch",
                 )
 
         last_res = res
@@ -448,6 +475,10 @@ async def execute_over_chain(
         detail = res.error_message or res.stderr or f"{t_name} exited with {res.exit_code}"
         errors.append(f"{t_name}: {detail}")
         if not fallback or idx == len(transport_order) - 1:
+            break
+        if bundle is None and not is_verified_pre_dispatch_failure(res):
+            # DA-005: an ad-hoc script whose failure is post-dispatch or unclassified must never be
+            # re-executed on a fallback transport (e.g. CPRID ``run-script`` inline).
             break
 
     if (

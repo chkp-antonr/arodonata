@@ -601,6 +601,7 @@ class GatewayExecutionService:
                     cprid_concurrency=eff_cprid_conc,
                     cprid_ceiling=cprid_ceiling,
                     allow_stale_retry=False,
+                    vs_wrapped=wrap_vs_context,
                 )
             return build_adhoc_node_result(target, cli_res, wrap_vs_context=wrap_vs_context)
 

@@ -433,8 +433,14 @@ async def test_run_gateway_script_adhoc_with_vs_wrapping_never_writes_repository
         captured: list[str] = []
 
         async def _ssh_cli(_t: GatewayCliTarget, script: str) -> str:
+            # DA-011/SCN-GWEXEC-008-5: `wrap_vs_context=True` output is now validated in the transport chain,
+            # so the fake gateway echoes the VS/command markers a real wrapped script would produce.
             captured.append(script)
-            return "adhoc-ok"
+            return (
+                "===ARODONATA_VS_START vsid=0 name=VS0===\n"
+                "===ARODONATA_CMD_START check===\nadhoc-ok\n===ARODONATA_CMD_END check rc=0===\n"
+                "===ARODONATA_VS_END===\n"
+            )
 
         out_ssh = await svc.run_gateway_script(
             "ip route show",
@@ -444,6 +450,7 @@ async def test_run_gateway_script_adhoc_with_vs_wrapping_never_writes_repository
             gateway_cli=_ssh_cli,
         )
         assert out_ssh.succeeded_targets == 1
+        assert "adhoc-ok" in out_ssh.nodes[0].raw_stdout
         assert "/etc/profile.d/CP.sh" in captured[0]
         assert "/etc/profile.d/vsenv.sh" in captured[0]
         assert "ip route show" in captured[0]
@@ -1664,3 +1671,203 @@ async def test_resolve_cprid_execution_domains_facade_hydration_and_fail_closed(
         _ = gw_exec_pkg
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-GWEXEC-005-4")
+@pytest.mark.asyncio
+async def test_run_gateway_script_adhoc_never_reexecutes_after_post_dispatch_failure() -> None:
+    """SCN-GWEXEC-005-4 (DA-005): post-dispatch/unclassified ad-hoc failures never fall back to CPRID; pre-dispatch does."""
+
+    class _PhaseSshTransport:
+        name = "ssh"
+
+        def __init__(self, result: GatewayCliResult) -> None:
+            self.result = result
+            self.calls = 0
+
+        def supports_target(self, target: GatewayCliTarget) -> bool:
+            _ = target
+            return True
+
+        async def execute(
+            self,
+            target: GatewayCliTarget,
+            script: str,
+            *,
+            timeout: float = 30.0,
+            **kwargs: Any,
+        ) -> GatewayCliResult:
+            _ = (target, script, timeout, kwargs)
+            self.calls += 1
+            return self.result
+
+        async def close(self) -> None:
+            return None
+
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+        api = _FakeExecApi()
+        dom_svc = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+        coord = DomainSyncCoordinator(
+            settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=dom_svc
+        )
+        asset_svc = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord)
+        await cache.replace_domain_assets(
+            "mds1",
+            "DomA",
+            [
+                Asset.from_cp_dict(
+                    "mds1", "DomA", {"uid": "u1", "name": "gw-1", "type": "simple-gateway", "ipv4-address": "10.0.0.11"}
+                )
+            ],
+        )
+        tr = _PhaseSshTransport(GatewayCliResult(success=False, exit_code=1, executor="ssh"))
+        svc = GatewayExecutionService(settings=settings, api=api, cache=cache, asset_service=asset_svc)
+
+        blocked_cases = {
+            "nonzero_exit": GatewayCliResult(
+                success=False, exit_code=3, executor="ssh", error_message="rc=3", dispatch_phase="post_dispatch"
+            ),
+            "timeout": GatewayCliResult(
+                success=False,
+                exit_code=1,
+                executor="ssh",
+                error_code="ssh_timeout",
+                error_message="timed out",
+                dispatch_phase="post_dispatch",
+            ),
+            "output_limit": GatewayCliResult(
+                success=False,
+                exit_code=1,
+                executor="ssh",
+                error_code="ssh_output_limit_exceeded",
+                dispatch_phase="post_dispatch",
+            ),
+            "signal": GatewayCliResult(
+                success=False,
+                exit_code=143,
+                executor="ssh",
+                error_code="ssh_signal_terminated",
+                dispatch_phase="post_dispatch",
+            ),
+            "unknown_phase": GatewayCliResult(
+                success=False, exit_code=1, executor="ssh", error_message="mid-stream disconnect"
+            ),
+        }
+        for label, failure in blocked_cases.items():
+            tr.result = failure
+            tr.calls = 0
+            api.calls.clear()
+            out = await svc.run_gateway_script(
+                "iptables -F",
+                mgmt_name="mds1",
+                domains=["DomA"],
+                transports=[tr, "cprid"],
+                fallback=True,
+            )
+            assert out.succeeded_targets == 0, label
+            assert out.failed_targets == 1, label
+            assert tr.calls == 1, label
+            assert [c for c in api.calls if c[1] == "run-script"] == [], label
+            assert out.nodes[0].executor == "ssh", label
+
+        fallback_cases = {
+            "legacy_missing_host": GatewayCliResult(
+                success=False, exit_code=1, executor="ssh", error_code="missing_ssh_host", error_message="no host"
+            ),
+            "explicit_pre_dispatch": GatewayCliResult(
+                success=False,
+                exit_code=1,
+                executor="ssh",
+                error_code="ssh_connect_failed",
+                error_message="kex failed",
+                dispatch_phase="pre_dispatch",
+            ),
+        }
+        for label, failure in fallback_cases.items():
+            tr.result = failure
+            tr.calls = 0
+            api.calls.clear()
+            out = await svc.run_gateway_script(
+                "fw tab -t user_resources -x",
+                mgmt_name="mds1",
+                domains=["DomA"],
+                transports=[tr, "cprid"],
+                fallback=True,
+            )
+            assert out.succeeded_targets == 1, label
+            assert out.nodes[0].executor == "cprid", label
+            assert tr.calls == 1, label
+            assert len([c for c in api.calls if c[1] == "run-script"]) == 1, label
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-GWEXEC-008-5")
+@pytest.mark.asyncio
+async def test_run_gateway_script_wrapped_adhoc_markerless_output_fails_closed() -> None:
+    """SCN-GWEXEC-008-5 (DA-011): empty or marker-less `wrap_vs_context=True` stdout fails closed, no CPRID re-run."""
+    db, cache, api, svc = await _make_exec_service()
+    try:
+        gw = Asset.from_cp_dict("mds1", "DomA", {"uid": "u-gw", "name": "gw-1", "type": "simple-gateway"})
+        await cache.replace_domain_assets("mds1", "DomA", [gw])
+
+        for bad_output in ("", "plain text without markers\n"):
+
+            async def _raw_cli(_t: GatewayCliTarget, _script: str, _out: str = bad_output) -> str:
+                return _out
+
+            api.calls.clear()
+            out = await svc.run_gateway_script(
+                "ip route show",
+                mgmt_name="mds1",
+                domains=["DomA"],
+                wrap_vs_context=True,
+                gateway_cli=_raw_cli,
+                fallback=True,
+            )
+            assert out.succeeded_targets == 0, bad_output
+            assert out.nodes[0].error_code == "bundle_output_malformed", bad_output
+            assert [c for c in api.calls if c[1] == "run-script"] == [], bad_output
+
+        async def _raw_plain(_t: GatewayCliTarget, _script: str) -> str:
+            return "default via 10.0.0.1 dev eth0"
+
+        out_plain = await svc.run_gateway_script(
+            "ip route show",
+            mgmt_name="mds1",
+            domains=["DomA"],
+            gateway_cli=_raw_plain,
+        )
+        assert out_plain.succeeded_targets == 1
+        assert "10.0.0.1" in out_plain.nodes[0].raw_stdout
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-GWEXEC-012-3")
+def test_decode_cprid_task_output_fails_closed_on_present_invalid_tasks() -> None:
+    """SCN-GWEXEC-012-3 (DA-009): a present `tasks` value that carries no valid task dicts never rescues via top-level output."""
+    from arodonata.core.services.gateway_exec._cprid_executor import decode_cprid_task_output
+
+    for payload in (
+        {"tasks": [], "responseMessage": "b2s="},
+        {"tasks": [], "output": "ok"},
+        {"tasks": None, "output": "ok"},
+        {"tasks": "ok", "responseMessage": "b2s="},
+        {"tasks": ["not-a-dict"], "output": "ok"},
+    ):
+        ok_bad, out_bad, err_bad = decode_cprid_task_output(payload)
+        assert ok_bad is False, payload
+        assert out_bad == "", payload
+        assert "cprid_empty_payload" in err_bad, payload
+
+    ok_legacy, out_legacy, _ = decode_cprid_task_output(
+        {"task-details": [{"statusCode": "succeeded", "responseMessage": "aGk="}], "status": "succeeded"}
+    )
+    assert ok_legacy is True
+    assert out_legacy == "hi"

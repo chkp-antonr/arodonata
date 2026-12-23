@@ -632,6 +632,11 @@ class FileReplayCliMock(GatewayCliPort):
         stdout = resolved_hook.stdout
         if prepend_resolved_marker and f"===ARODONATA_VSID_RESOLVED={resolved_vsid}===" not in stdout:
             stdout = f"===ARODONATA_VSID_RESOLVED={resolved_vsid}===\n{stdout}"
+        if "===ARODONATA_VS_START" in command:
+            # `compile_adhoc_vs_wrapped_script` embeds VS marker `printf`s, so a real gateway echoes the
+            # VS_START/VS_END framing around the ad-hoc body. The chain validates wrapped ad-hoc stdout
+            # (SCN-GWEXEC-008-5), so the mock must emit the markers a live wrapper would produce.
+            stdout = f"===ARODONATA_VS_START vsid={resolved_vsid} name=VS{resolved_vsid}===\n{stdout}===ARODONATA_VS_END===\n"
 
         ok = resolved_hook.exit_code == 0
         return GatewayCliResult(

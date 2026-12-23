@@ -36,9 +36,16 @@ def decode_cprid_task_output(data: dict[str, Any]) -> tuple[bool, str, str]:
         return False, "", "cprid_empty_payload"
 
     tasks: list[dict[str, Any]] = []
-    if isinstance(data.get("tasks"), list):
+    if "tasks" in data:
+        if not isinstance(data["tasks"], list):
+            # DA-009: a present `tasks` value that is not a list is never decodable; fail closed instead of
+            # falling through to legacy top-level output decoding.
+            return False, "", "cprid_empty_payload"
         tasks = [t for t in data["tasks"] if isinstance(t, dict)]
-        if not tasks and not (data.get("responseMessage") or data.get("response-message") or data.get("output")):
+        if not tasks:
+            # SCN-GWEXEC-012-3 / INV-SCRIPT-003: a present `tasks` list with no valid task dicts is an empty
+            # payload even when top-level `responseMessage`/`output` suggests success (e.g. `{"tasks": [],
+            # "output": "ok"}`); fail closed before any top-level extraction.
             return False, "", "cprid_empty_payload"
     elif "task-details" in data or "status" in data:
         tasks = [data]

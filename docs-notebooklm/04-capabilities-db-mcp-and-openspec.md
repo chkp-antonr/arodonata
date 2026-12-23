@@ -5642,7 +5642,7 @@ Unified target resolution SHALL map gateways, cluster members, cross-domain VSX 
 **Intent**: Maximize SSH throughput without saturating MDS CPRID queues, keep transport ordering extensible for future Gaia API adapters, and support ad-hoc scripts cleanly.\
 **Non-goals**: Implementing a built-in HTTP Gaia API adapter in this change.
 
-Gateway execution SHALL support an ordered pluggable transport chain (default `["ssh", "cprid"]`, extensible via `GatewayTransportPort`) with independent SSH (`gateway_ssh_concurrency`) and CPRID (`gateway_cprid_concurrency`) semaphores, zero-arg CPRID `repository`/`inline`/`auto` fallback, and `run_gateway_script()` one-time execution with optional `wrap_vs_context=True`.
+Gateway execution SHALL support an ordered pluggable transport chain (default `["ssh", "cprid"]`, extensible via `GatewayTransportPort`) with independent SSH (`gateway_ssh_concurrency`) and CPRID (`gateway_cprid_concurrency`) semaphores, zero-arg CPRID `repository`/`inline`/`auto` fallback, and `run_gateway_script()` one-time execution with optional `wrap_vs_context=True`. Ad-hoc (`bundle is None`) fallback advances on verified pre-dispatch failures only (`SCN-GWEXEC-005-4`).
 
 #### Scenario: SCN-GWEXEC-005-1 — Independent SSH and CPRID semaphores avoid MDS API starvation
 
@@ -5661,6 +5661,13 @@ Gateway execution SHALL support an ordered pluggable transport chain (default `[
 - **GIVEN** an ad-hoc shell script passed to `run_gateway_script(..., wrap_vs_context=True)`
 - **WHEN** executed over SSH or `cprid` inline mode
 - **THEN** the script SHALL execute wrapped in `CP.sh`/`vsenv.sh` VS context switching without writing any entry to Check Point Script Repository
+
+#### Scenario: SCN-GWEXEC-005-4 — Ad-hoc post-dispatch transport failures block CPRID re-execution while verified pre-dispatch failures still fall back
+
+- **GIVEN** `run_gateway_script(..., fallback=True)` where the SSH transport first returns an unsuccessful `GatewayCliResult` marked `dispatch_phase="post_dispatch"` (nonzero exit, `ssh_timeout`, or `ssh_output_limit_exceeded`), and separately one marked `dispatch_phase="pre_dispatch"` (connect/auth failure) or carrying an allow-listed unconfigured `error_code`
+- **WHEN** the transport chain evaluates fallback to `cprid`
+- **THEN** post-dispatch or `unknown`-phase failures SHALL terminate the chain with the original failed result and SHALL NOT invoke any CPRID `run-script` call for the ad-hoc script
+- **AND** verified pre-dispatch failures SHALL still fall back to the next transport exactly once, and declarative-bundle (`bundle is not None`) fallback SHALL remain unchanged
 
 ### Requirement: Fixed Bundle Repository Script Lifecycle and Offline `mgmt_cli` Bootstrap
 
@@ -5710,6 +5717,7 @@ Gateway execution SHALL support an ordered pluggable transport chain (default `[
 - **GIVEN** an active pooled SSH connection to an ElasticXL SMO VIP whose underlying peer fails over on reuse
 - **WHEN** `AsyncSshGatewayCliAdapter` executes a declarative bundle (`bundle is not None`) or hits pre-exec `ChannelOpenError` vs. an ad-hoc script (`bundle is None` / `allow_stale_retry=False`) encountering post-dispatch `BrokenPipeError`
 - **THEN** declarative bundles and pre-exec `ChannelOpenError` SHALL evict the dead connection and retry once on a fresh connection, whereas ad-hoc scripts SHALL evict without re-executing
+- **AND** every unsuccessful `GatewayCliResult` returned by the adapter SHALL carry `dispatch_phase` classification (`pre_dispatch` before the script reached the gateway, `post_dispatch` after command dispatch, `unknown` when unclassified)
 
 ### Requirement: Gateway Execution Shell Safety, Fail-Closed Outcomes, Transport Isolation, and SSH Hardening
 
@@ -5746,6 +5754,13 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 - **WHEN** SSH connections open, verify host keys, retry, or close concurrently
 - **THEN** `close()` SHALL synchronize with connect locks via `_closed`, failed retry entries SHALL be evicted from the pool, and `asyncssh.HostKeyNotVerifiable` or key-extraction errors SHALL raise `ServerIdentityError` or `TrustStoreError` fail-closed
 - **AND** `known_hosts` and TOFU lock paths SHALL reject symlinks (`O_NOFOLLOW`), unsafe ownership, and group/world-writable permissions (`0o700` dirs / `0o600` lock files)
+
+#### Scenario: SCN-GWEXEC-008-5 — Empty or marker-less VS-wrapped ad-hoc stdout fails closed as bundle_output_malformed without duplicate execution
+
+- **GIVEN** `run_gateway_script(..., wrap_vs_context=True, fallback=True)` whose transport reports `success=True` with empty stdout, or with non-empty stdout that contains no VS/command/error markers and therefore parses to an SGM map without any command, VS result, or error
+- **WHEN** the transport chain validates the successful wrapped result
+- **THEN** the result SHALL be replaced by `success=False`, `error_code="bundle_output_malformed"`, non-zero `exit_code`, and `dispatch_phase="post_dispatch"`
+- **AND** because the wrapper already executed on the gateway, the `REQ-GWEXEC-005` ad-hoc gate SHALL block any next-transport re-execution of the same script
 
 ### Requirement: Allow-List Validation of Virtual System Names and Scope Tokens
 
@@ -5840,6 +5855,13 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 - **WHEN** `execute()` or `close()` runs
 - **THEN** oversized output SHALL be bounded fail-closed without unbounded memory growth, and `close()` SHALL finish closing every pooled connection before re-raising `CancelledError`
 
+#### Scenario: SCN-GWEXEC-011-5 — Run-only SSH connections under max_output_bytes fail closed pre-dispatch without buffering or dispatching
+
+- **GIVEN** an `AsyncSshGatewayCliAdapter(..., max_output_bytes=N)` whose pooled connection exposes only `run()` and lacks `create_process`
+- **WHEN** `execute()` selects the execution path
+- **THEN** the adapter SHALL return `success=False`, `error_code="ssh_bounded_streaming_unsupported"`, and `dispatch_phase="pre_dispatch"` without invoking `conn.run` and without materializing any remote output in memory
+- **AND** the same connection without `max_output_bytes` SHALL keep the existing unrestricted `run()` behavior, and connections with `create_process` SHALL keep bounded streaming with `ssh_output_limit_exceeded`
+
 ### Requirement: Lifecycle, Coalescer Slot Reclamation, Unified Semaphores, and Fail-Closed CPRID/Bootstrap
 
 **ID**: REQ-GWEXEC-012\
@@ -5862,9 +5884,11 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 
 #### Scenario: SCN-GWEXEC-012-3 — CPRID and ScriptRepositoryService task decoders fail closed on empty or contradictory statuses
 
-- **GIVEN** a `run-script` response with `{"tasks": []}`, a task entry lacking `"status"`, or an outer `task["status"] == "failed"` paired with `detail["statusCode"] == "succeeded"`
+- **GIVEN** a `run-script` response with `{"tasks": []}` (including `{"tasks": [], "responseMessage": "b2s="}` and `{"tasks": [], "output": "ok"}` shapes), a present `tasks` value that is not a list, a task entry lacking `"status"`, or an outer `task["status"] == "failed"` paired with `detail["statusCode"] == "succeeded"`
 - **WHEN** `decode_cprid_task_output()` or `_decode_run_script_tasks()` decodes the response
-- **THEN** decoding SHALL return `success=False` (`cprid_empty_payload` / `task_failed`) and never allow an inner `"succeeded"` detail to override a failed outer `task_status`
+- **THEN** a present `tasks` value that is not a list, or a list containing no valid task dicts, SHALL fail closed with `cprid_empty_payload` before any top-level `responseMessage`/`response-message`/`output` is considered
+- **AND** decoding SHALL return `success=False` (`cprid_empty_payload` / `task_failed`) and never allow an inner `"succeeded"` detail to override a failed outer `task_status`
+- **AND** payloads where the `"tasks"` key is entirely absent SHALL keep their legacy top-level decoding behavior
 
 #### Scenario: SCN-GWEXEC-012-4 — Offline mgmt_cli bootstrap fails closed on errored RepositoryScriptStatus
 
@@ -8874,13 +8898,20 @@ When `get_group_members` is called without `domain` (and `group_name_or_uid` is 
 **Intent**: Give MCP agents visibility into cache freshness and controlled refresh execution across all scopes.\
 **Non-goals**: Background warm-up coalescing in Python client code (`REQ-CLIENT-002`).
 
-The `arodonata[mcp]` server SHALL expose `cache_control` (`action="status" | "refresh"`) reporting per-domain and per-`item_type` freshness (`last_published_at`, `last_session_uid`, `synced_at`, `cache_age_seconds`) from `arodonata_domain_sync_state` and triggering scoped synchronization across `"domains"`, `"objects"`, `"services"`, `"assets"`, `"rulebase"`, and `"topology"` (with `gateways` and `collect_routes`).
+The `arodonata[mcp]` server SHALL expose `cache_control` (`action="status" | "refresh"`) reporting per-domain and per-`item_type` freshness (`last_published_at`, `last_session_uid`, `synced_at`, `cache_age_seconds`) from `arodonata_domain_sync_state` and triggering scoped synchronization across `"domains"`, `"objects"`, `"services"`, `"assets"`, `"rulebase"`, and `"topology"` (with `gateways` and `collect_routes`). `scope="domains"` uses the shared selector pipeline and quota charging.
 
 #### Scenario: SCN-MCP-005-1 — Cache status inspection and refresh across core and topology scopes
 
 - **WHEN** `cache_control(mgmt_name=..., action="status")` or `cache_control(mgmt_name=..., domain=..., action="refresh", scope="objects" | "topology", gateways=..., collect_routes=...)` is called
 - **THEN** `action="status"` SHALL return per-domain and per-`item_type` status, `last_published_at`, `last_session_uid`, `synced_at`, and `cache_age_seconds` across all six scopes
 - **AND** `action="refresh"` SHALL synchronize the requested scope (forwarding `gateways` and `collect_routes` for `"topology"`), returning `RefreshOutcome` (or `{"scope": "domains", "mgmt_name": ..., "refreshed_count": ..., "domains": [...]}` for `scope="domains"`)
+
+#### Scenario: SCN-MCP-005-2 — scope="domains" refresh validates selectors and charges proportional live quota with rollback
+
+- **GIVEN** `cache_control(action="refresh", scope="domains")` invoked with a singular `domain`, a plural `domains` list containing duplicates, an explicit fan-out count exceeding `live_tool_rate_limit_per_minute`, or an unknown selector, and separately with `mode="cache"`
+- **WHEN** the tool executes the domains scope
+- **THEN** the singular and plural selectors SHALL be merged, stripped, and deduplicated before the scoped `get_domains(...)` refresh executes, unknown selectors SHALL be rejected with `ToolFailure` naming the known domains before execution (on a cold domain cache in a live-capable `mode`, the pre-validation refresh path defined by `REQ-MCP-016` resolves the known-domain set, while `mode="cache"` rejects unknown selectors against cached rows without any live call per `REQ-MCP-013`), and fan-out `C > L` SHALL be rejected upfront with `error_code="rate_limit_exceeded"`, `retry_after_seconds=0.0`, and zero remaining consumed quota slots
+- **AND** non-cache modes SHALL charge proportional live quota (`domain selector count × server count`, implicit refresh capped per `REQ-MCP-014` on an empty bucket) with rollback on failure, while `mode="cache"` SHALL consume zero live quota and issue zero live `show-domains` calls (`REQ-MCP-013`)
 
 ### Requirement: Rulebase Inspection and Local Filtering Tool
 
@@ -9049,6 +9080,13 @@ When `live_tool_rate_limit_per_minute > 0`, implicit all-domain `cache_control(a
 - **THEN** the server SHALL reject the call with `is_error=True`, `error_code="rate_limit_exceeded"`, and actionable guidance to pass batches of `<= L` items when `C > L` (with `retry_after_seconds=0.0` rather than a misleading retry timer)
 - **AND** neither `general` nor `live` quota slots SHALL remain consumed by the rejected invocation
 
+#### Scenario: SCN-MCP-014-3 — Invocation-owned rollback removes only the rolling-back invocation's slots under same-client concurrency
+
+- **GIVEN** two concurrent MCP tool invocations A and B sharing one `client_id`, each consuming a `live` quota slot under its own invocation owner token, with B's slot consumed after A's
+- **WHEN** invocation A rolls back its warm-hit live slot with its owner token while B's slot is the newest entry
+- **THEN** only A's slot SHALL be removed, B's newer slot SHALL survive, and the active live bucket count SHALL remain accurate
+- **AND** `rollback_consumed` without an owner token SHALL keep removing the most-recent slots by count for backward compatibility
+
 ### Requirement: Stalest-Scope Cache Age Reporting Across Multi-Scope Queries
 
 **ID**: REQ-MCP-015\
@@ -9175,7 +9213,7 @@ MCP `list_objects` and `list_services` MUST enforce type caps (`<= 20`) and live
 
 - **GIVEN** a cold DB or a cache where local domains are warm while `'Global'` is cold and `live` quota is exhausted
 - **WHEN** a caller invokes `list_objects` with `> 20` types / `live` quota overflow, `cache_control` with `> 50` domains, or `list_objects(..., include_global=True, cache_mode="smart")`
-- **THEN** `list_objects` SHALL reject before executing live `show-domains`, `cache_control` SHALL roll back pre-charged quota, and `include_global=True` smart calls SHALL enforce `live` quota for cold `'Global'`
+- **THEN** `list_objects` SHALL reject before executing live `show-domains`, `cache_control` SHALL roll back pre-charged quota, and `include_global=True` smart calls SHALL enforce `live` quota for cold `'Global'`; `cache_control(scope="domains")` selectors pass the same shared explicit fan-out cap and dedup checks as every other scope
 
 #### Scenario: SCN-MCP-020-2 — Domain-omitted show_rulebase resolves real domains and live collections paginate cleanly
 
@@ -11621,6 +11659,77 @@ Adopt a 3-phase resumable, SQL-pushed legacy migration architecture in `Database
 
 ---
 
+### `ADR-019-dispatch-phase-gated-adhoc-fallback-and-bounded-streaming-refusal.md`
+
+# ADR-019: Dispatch-Phase-Gated Ad-Hoc Transport Fallback and Pre-Dispatch Bounded-Streaming Refusal
+
+**Status:** Accepted · **Date:** 2026-12-23 · **Related:** REQ-GWEXEC-005, REQ-GWEXEC-007, REQ-GWEXEC-008, REQ-GWEXEC-011, REQ-GWEXEC-012, EA-016, EA-031, ADR-010
+
+## Context
+
+Deep audit `2612221203` (Wave 2 findings `DA-005`, `DA-011`, `DA-013`) confirmed that the transport-chain and SSH-adapter
+boundaries drawn in ADR-010 were only half-enforced for ad-hoc scripts. ADR-010 scoped the *adapter-level* stale retry
+(`allow_stale_retry`, pre-exec `ChannelOpenError`), but the *outer* chain in `execute_over_chain()` still fell back from
+SSH to CPRID on every unsuccessful result, so `run_gateway_script()` re-executed a mutating ad-hoc script inline via
+CPRID after a post-dispatch SSH failure (nonzero exit, timeout, `ssh_output_limit_exceeded`, signal termination, or
+mid-execution disconnect). The same chain skipped output validation for `wrap_vs_context=True` ad-hoc results whenever
+parsing yielded no SGM map, so empty or marker-less stdout stayed `success=True` in violation of `SCN-GWEXEC-008-2`.
+Separately, the `max_output_bytes` guarantee (`INV-SSH-003`, "bounded fail-closed without unbounded memory growth")
+silently degraded on run-only connections lacking `create_process`: `conn.run()` materialized the entire remote output
+before the byte check ever ran.
+
+## Decision
+
+- **Dispatch-phase classification as a first-class result field:** `GatewayCliResult` gains an additive optional
+  `dispatch_phase: "pre_dispatch" | "post_dispatch" | "unknown"` (default `unknown`). Only the transport adapter knows
+  whether bytes reached the gateway, so `AsyncSshGatewayCliAdapter` stamps every failure site (`missing_ssh_host`,
+  connect/acquire errors, and pre-exec `ChannelOpenError` as `pre_dispatch`; process results, output-cap, timeouts
+  after dispatch, and signal termination as `post_dispatch`).
+- **Ad-hoc fallback gated on verified pre-dispatch failures:** when `bundle is None`, the chain advances to the next
+  transport only if the failure is verified pre-dispatch (explicit `pre_dispatch` phase, or a legacy `error_code` in
+  a minimal unconfigured/unsupported allow-list: `missing_ssh_host`, `non_sic_requires_ssh`,
+  `ssh_bounded_streaming_unsupported`). `post_dispatch` and `unknown` fail closed without re-execution. Declarative
+  read-only bundle fallback (`bundle is not None`) is deliberately unchanged: re-running an idempotent read-only
+  bundle is the documented purpose of the chain (`SCN-GWEXEC-005-2`).
+- **VS-wrapped ad-hoc stdout validated inside the chain:** a successful `wrap_vs_context=True` transport result whose
+  stdout is empty or parses without any command/VS/error marker is rewritten in-chain to
+  `success=False, error_code="bundle_output_malformed", dispatch_phase="post_dispatch"`, which the fallback gate then
+  blocks from duplicate re-execution.
+- **Run-only connections refuse bounded work pre-dispatch:** with `max_output_bytes` configured and no callable
+  `create_process` on the pooled connection, the adapter returns `ssh_bounded_streaming_unsupported`
+  (`pre_dispatch`) without invoking `conn.run`, instead of buffering first; the pre-dispatch phase keeps CPRID
+  fallback available for ad-hoc scripts on such connections.
+
+## Rejected Alternatives
+
+- **`stderr` message heuristics for dispatch-phase classification:** string matching is fragile across locales,
+  shells, and secret-redaction, and would misclassify exactly the disconnect/timeout cases this ADR exists to gate;
+  the explicit enum keeps classification at the only site that observes dispatch state.
+- **Streaming `conn.run()` output through a bounded wrapper:** `asyncssh.SSHClientConnection.run()` returns a
+  completed process result and exposes no incremental read seam; wrapping would mean reimplementing `create_process`
+  streaming while pretending to honor a limit the connection cannot guarantee. Refusing pre-dispatch is the only way
+  to keep `INV-SSH-003` unconditional.
+- **Trusting the adapter-level stale-retry guard as the ad-hoc protection:** the guard (`allow_stale_retry=False`)
+  correctly prevents adapter-internal re-execution but is invisible to the outer chain, which re-dispatches the same
+  script through a different transport – proving that fallback gating must live in `execute_over_chain()` itself.
+- **Keeping post-buffering cap checks as a "best-effort" path for run-only connections:** a cap enforced after full
+  materialization defeats the OOM-protection purpose of `max_output_bytes` and silently diverges per connection type.
+
+## Consequences
+
+- `SCN-GWEXEC-005-4` (execution-count regressions for post-dispatch nonzero exit, timeout, output-cap, and signal
+  failures versus pre-dispatch fallback), `SCN-GWEXEC-008-5` (empty/marker-less wrapped stdout), and
+  `SCN-GWEXEC-011-5` (run-only refusal with `conn.run` never invoked) become the deterministic barriers for this
+  class of regression.
+- Downstreams that relied on the pre-fix double-execution recovery or marker-less wrapped success now observe
+  fail-closed errors (`SCN-GWEXEC-008-2` alignment); custom transports with bare unsuccessful results are treated as
+  `unknown` and can opt into pre-dispatch fallback by stamping `dispatch_phase="pre_dispatch"`.
+- `EA-031` is extended to register the AsyncSSH `run()` vs `create_process()` API surface underpinning the
+  bounded-streaming capability check.
+
+
+---
+
 ## Part 6: Class Contracts (`openspec/contracts/`)
 
 
@@ -11706,15 +11815,15 @@ invariants:
     statement: Host tokens, key types, and Strict/KnownHosts/Tofu trust stores reject whitespace/newline/control/NUL injection, symlinks via lstat and O_NOFOLLOW + fstat(fd), unsafe directory/file permissions, and lock-open OSErrors with TrustStoreError.
     check_kind: property
   - id: INV-SSH-003
-    statement: Signal-terminated processes (exit_status is None) return success=False with ssh_signal_terminated and non-zero exit code; TimeoutError maps to ssh_timeout; max_output_bytes truncates boundedly fail-closed; post-dispatch stale retries happen only for declarative bundles or allow_stale_retry=True (never ad-hoc bundle=None unless pre-exec ChannelOpenError).
+    statement: Signal-terminated processes (exit_status is None) return success=False with ssh_signal_terminated and non-zero exit code; TimeoutError maps to ssh_timeout; max_output_bytes is enforced only via the streaming create_process path and connections lacking it fail closed pre-dispatch with ssh_bounded_streaming_unsupported instead of buffering; every failure classifies dispatch_phase (pre_dispatch/post_dispatch/unknown) and post-dispatch stale retries happen only for declarative bundles or allow_stale_retry=True (never ad-hoc bundle=None unless pre-exec ChannelOpenError).
     check_kind: property
   - id: INV-SSH-004
     statement: Safe __repr__/__str__ never expose _password/_passphrase while preserving credentials attributes for compatibility; close() closes all pooled connections deterministically across cancellation and rejects subsequent calls fail-closed.
     check_kind: property
 public_contracts:
   - method: execute
-    forbids: [retaining exit_code=0 when exit_status is None, blindly retrying ad-hoc post-dispatch BrokenPipeError, following known_hosts symlinks, leaking SSH password/passphrase in errors or repr]
-    guarantees: [PeerAddressPolicy IP pinning before connect, fail-closed TrustStoreError/ServerIdentityError propagation, ssh_signal_terminated/ssh_timeout classification, bounded stream capture]
+    forbids: [retaining exit_code=0 when exit_status is None, blindly retrying ad-hoc post-dispatch BrokenPipeError, buffering over-cap output on run-only connections, following known_hosts symlinks, leaking SSH password/passphrase in errors or repr]
+    guarantees: [PeerAddressPolicy IP pinning before connect, fail-closed TrustStoreError/ServerIdentityError propagation, ssh_signal_terminated/ssh_timeout/ssh_bounded_streaming_unsupported classification, dispatch_phase pre_dispatch/post_dispatch/unknown classification, bounded stream capture]
     enforces: [INV-SSH-001, INV-SSH-002, INV-SSH-003, INV-SSH-004]
     fail_mode: raise
   - method: execute_command
@@ -11988,8 +12097,8 @@ public_contracts:
     enforces: [INV-GWEXEC-001, INV-GWEXEC-002, INV-GWEXEC-003, INV-GWEXEC-004, INV-GWEXEC-005]
     fail_mode: raise
   - method: run_gateway_script
-    forbids: [writing ad-hoc scripts to ScriptRepositoryService, retrying post-dispatch stale SSH failures, parsing raw wrap_vs_context=False stdout as bundle output, executing after close()]
-    guarantees: [strict VS token and script validation, allow_stale_retry=False propagation where supported, full SgmExecutionResult + VsExecutionResult error surfacing when wrapped]
+    forbids: [writing ad-hoc scripts to ScriptRepositoryService, retrying post-dispatch stale SSH failures, re-executing an ad-hoc script that already failed post-dispatch or with unknown dispatch phase via CPRID fallback, accepting wrap_vs_context=True stdout lacking VS markers, parsing raw wrap_vs_context=False stdout as bundle output, executing after close()]
+    guarantees: [strict VS token and script validation, allow_stale_retry=False propagation where supported, dispatch_phase-gated ad-hoc fallback (verified pre-dispatch failures only), wrapped stdout validated against the shared bundle pipeline with fail-closed bundle_output_malformed, full SgmExecutionResult + VsExecutionResult error surfacing when wrapped]
     enforces: [INV-GWEXEC-001, INV-GWEXEC-004, INV-GWEXEC-005]
     fail_mode: raise
   - method: set_gateway_cli
@@ -12864,13 +12973,15 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
   refs: [REQ-GWEXEC-006, REQ-GWEXEC-012]
 
 - id: EA-031
-  statement: Standard Gaia OS (R81.x / R82+) runs non-interactive scripts via /bin/bash -s over stdin (so redirecting </dev/null on the bash consumer of a pipe truncates piped stdin to 0 bytes), and asyncssh sets SSHCompletedProcess.exit_status = None (populating exit_signal) when a remote process terminates via signal or abrupt channel drop.
+  statement: Standard Gaia OS (R81.x / R82+) runs non-interactive scripts via /bin/bash -s over stdin (so redirecting </dev/null on the bash consumer of a pipe truncates piped stdin to 0 bytes), asyncssh sets SSHCompletedProcess.exit_status = None (populating exit_signal) when a remote process terminates via signal or abrupt channel drop, and the AsyncSSH API exposes incremental stdout/stderr reads (and thus bounded stream capture) only on the SSHClientConnection.create_process() path, while run() returns a completed process result only after full output materialization.
   status: docs-verified
   evidence:
     docs:
       - https://asyncssh.readthedocs.io/en/latest/api.html#asyncssh.SSHCompletedProcess
+      - https://asyncssh.readthedocs.io/en/latest/api.html#asyncssh.SSHClientConnection.run
+      - https://asyncssh.readthedocs.io/en/latest/api.html#asyncssh.SSHClientConnection.create_process
       - https://www.gnu.org/software/bash/manual/html_node/Redirections.html
-    note: "Official AsyncSSH SSHCompletedProcess documentation specifies exit_status=None on signal termination (exit_signal set), GNU Bash redirection semantics confirm stdin pipe override by </dev/null, and live Gaia /bin/bash -s execution is exercised in tests/integration/b8/test_gateway_exec_readonly.py::test_gateway_command_bundle_over_ssh."
+    note: "Official AsyncSSH SSHCompletedProcess documentation specifies exit_status=None on signal termination (exit_signal set), the run()/create_process() API documentation distinguishes the completed-result-only run() seam from the incrementally readable process streams used for bounded capture, GNU Bash redirection semantics confirm stdin pipe override by </dev/null, and live Gaia /bin/bash -s execution is exercised in tests/integration/b8/test_gateway_exec_readonly.py::test_gateway_command_bundle_over_ssh."
   refs: [REQ-GWEXEC-010, REQ-GWEXEC-011]
 
 - id: EA-032

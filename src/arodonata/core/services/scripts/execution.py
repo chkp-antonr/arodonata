@@ -248,6 +248,10 @@ def _decode_run_script_tasks(
     task_ids: list[str] = []
     target_results: list[ScriptTargetExecutionResult] = []
     tasks_list = [t for t in tasks_raw if isinstance(t, dict)] if isinstance(tasks_raw, list) else []
+    # DA-009 / SCN-GWEXEC-012-3: a present `tasks` key with no decodable task entries (non-list, or a list
+    # without dict entries) is an empty payload; it must not be rescued by top-level `responseMessage`/
+    # `output` synthesis below, so the fail-closed empty-`target_results` path reports `cprid_empty_payload`.
+    tasks_present_empty = isinstance(res.data, dict) and "tasks" in res.data and not tasks_list
 
     for task_idx, task_dict in enumerate(tasks_list):
         target_results.extend(
@@ -261,7 +265,7 @@ def _decode_run_script_tasks(
             )
         )
 
-    if not target_results and isinstance(res.data, dict):
+    if not target_results and isinstance(res.data, dict) and not tasks_present_empty:
         top_msg = res.data.get("responseMessage") or res.data.get("response-message") or res.data.get("output")
         if isinstance(top_msg, str) and top_msg.strip():
             top_stdout = decode_base64_task_message(top_msg)

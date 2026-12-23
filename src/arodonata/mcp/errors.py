@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -114,6 +115,7 @@ class _ActiveQuotaState:
     tool_name: str
     general_units_consumed: int = 0
     live_units_consumed: int = 0
+    owner_token: str = ""
 
     @property
     def live_consumed(self) -> bool:
@@ -182,6 +184,7 @@ def _rollback_active_quota(state: _ActiveQuotaState | None) -> None:
             state.client_id,
             general=state.general_units_consumed,
             live=state.live_units_consumed,
+            owner_token=state.owner_token or None,
         )
         state.general_units_consumed = 0
         state.live_units_consumed = 0
@@ -198,6 +201,7 @@ def rollback_active_quota_if_needed(*, live_only: bool = False) -> None:
                 state.client_id,
                 general=0,
                 live=state.live_units_consumed,
+                owner_token=state.owner_token or None,
             )
             state.live_units_consumed = 0
         return
@@ -249,7 +253,11 @@ def consume_live_quota_if_needed(*, cost: int = 1, cap_at_limit_if_empty: bool =
     delta = eff_cost - state.live_units_consumed
     if delta <= 0:
         return
-    decision = state.quota_manager.check_and_consume_live_only(state.client_id, cost=delta)
+    decision = state.quota_manager.check_and_consume_live_only(
+        state.client_id,
+        cost=delta,
+        owner_token=state.owner_token or None,
+    )
     if not decision.allowed:
         _rollback_active_quota(state)
         raise _emit_rate_limit_failure(state.tool_name, state.client_id, decision)
@@ -500,7 +508,11 @@ def mcp_tool_guard(
                     if quota_manager is not None:
                         client_id = redact_sid(resolve_mcp_caller_id())
                         is_live = is_live_tool(kwargs) if callable(is_live_tool) else bool(is_live_tool)
-                        decision = quota_manager.check_and_consume(client_id, is_live=is_live)
+                        # DA-015 / SCN-MCP-014-3: mint a per-invocation owner token *before* the first slot is
+                        # consumed and keep it only on this invocation's ContextVar state, so rollback can
+                        # never evict a concurrent same-client invocation's slots.
+                        owner_token = uuid.uuid4().hex
+                        decision = quota_manager.check_and_consume(client_id, is_live=is_live, owner_token=owner_token)
                         if not decision.allowed:
                             raise _emit_rate_limit_failure(tool_name, client_id, decision)
                         quota_token = _ACTIVE_MCP_QUOTA_STATE.set(
@@ -512,6 +524,7 @@ def mcp_tool_guard(
                                 live_units_consumed=(
                                     1 if (is_live and quota_manager.live_rate_limit_per_minute > 0) else 0
                                 ),
+                                owner_token=owner_token,
                             )
                         )
                     try:
