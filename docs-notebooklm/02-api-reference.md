@@ -13754,13 +13754,25 @@ Track `port` process-wide so teardown guards can audit unacknowledged violations
 
 The registry holds strong references on purpose: function-local ports are garbage collected
 before fixture teardown runs, and weak references would make swallowed violations on such
-ports invisible to the audit (proven by the SCN-ITEST-037-1 subprocess drill). Retention is
-bounded by the number of contract ports created during the process lifetime (test
-infrastructure only – `arodonata.testing` never ships into production runtimes).
+ports invisible to the audit (proven by the SCN-ITEST-037-1 subprocess drill). Entries are
+pruned by the pytest teardown guard right after each test's audit (see
+`prune_active_contract_ports`), so the retained set stays bounded to the ports alive across
+the current test – never the whole session's constructed doubles with their parsed schema
+caches (test infrastructure only – `arodonata.testing` never ships into production runtimes).
 
 ##### `def active_contract_ports() -> tuple[ContractCheckingApiPort, ...]`
 
 Return all registered `ContractCheckingApiPort` instances in registration order.
+
+##### `def prune_active_contract_ports(ports: Sequence[ContractCheckingApiPort]) -> None`
+
+Drop `ports` from the registry after their owning test's audit has completed.
+
+Strong references are required only across a single test: the autouse teardown guard audits
+each test's freshly registered ports and then prunes them, so test-owned doubles (and their
+parsed schema caches) stay collectable for the rest of the session. Ports constructed in
+module/session-scoped fixtures were already registered before the first test and are never
+pruned, keeping long-lived clients auditable for their whole lifetime.
 
 #### class `ApiContractViolation`
 

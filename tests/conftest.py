@@ -12,7 +12,12 @@ import pytest
 from hypothesis import HealthCheck, settings
 
 from arodonata.api_reference.engine import DEFAULT_API_VERSION
-from arodonata.testing.contract import ApiContractChecker, ContractCheckingApiPort, active_contract_ports
+from arodonata.testing.contract import (
+    ApiContractChecker,
+    ContractCheckingApiPort,
+    active_contract_ports,
+    prune_active_contract_ports,
+)
 
 SID_CANARY_PREFIXES: tuple[str, ...] = ("mock-sid-",)
 
@@ -84,6 +89,9 @@ def contract_violation_teardown_guard() -> Iterator[None]:
     swallow (REQ-ITEST-037 / SCN-ITEST-037-1). Ports that already existed at fixture setup keep
     their baseline violation counts so leaked ports from earlier tests never cascade failures;
     intentional violations must be drained via `acknowledge_violations()` or `violations.clear()`.
+    Test-owned ports (registered after the setup snapshot) are pruned from the process-wide
+    registry once audited, so per-test doubles and their parsed schema caches never accumulate
+    across the session; module/session-scoped ports keep their entries for their whole lifetime.
     """
     before = {port: len(port.violations) for port in active_contract_ports()}
     yield
@@ -94,6 +102,8 @@ def contract_violation_teardown_guard() -> Iterator[None]:
                 offenders.append(port)
         elif len(port.violations) > before[port]:
             offenders.append(port)
+    new_ports = [port for port in active_contract_ports() if port not in before]
+    prune_active_contract_ports(new_ports)
     if not offenders:
         return
     formatted = "\n".join(

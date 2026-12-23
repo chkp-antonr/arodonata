@@ -18,7 +18,7 @@ from arodonata.testing import (
     ApiContractViolationError,
     ContractCheckingApiPort,
 )
-from arodonata.testing.contract import active_contract_ports
+from arodonata.testing.contract import active_contract_ports, prune_active_contract_ports
 
 
 class _CannedApiDouble:
@@ -204,6 +204,28 @@ async def test_contract_checking_wrapper_passes_valid_traffic_unchanged(contract
     assert len(drained) == 1
     assert drained[0].command == "show-sessions"
     assert wrapped.violations == []
+
+
+# Registry lifetime: pytest runs tests in definition order, so the observer executes right after
+# the producer's teardown guard has audited and pruned its ports.
+_PRUNE_PROBE_PORTS: list[ContractCheckingApiPort] = []
+
+
+@pytest.mark.spec("SCN-ITEST-037-1")
+async def test_registry_holds_test_owned_ports_during_test() -> None:
+    """SCN-ITEST-037-1 companion: ports self-register and stay auditable until their audit runs."""
+    port = ContractCheckingApiPort(_CannedApiDouble())
+    _PRUNE_PROBE_PORTS.append(port)
+    assert port in active_contract_ports()
+
+
+@pytest.mark.spec("SCN-ITEST-037-1")
+def test_registry_prunes_test_owned_ports_after_audit() -> None:
+    """SCN-ITEST-037-1 companion: the teardown guard prunes audited ports so the registry stays bounded."""
+    assert _PRUNE_PROBE_PORTS, "producer test must run first (definition order)"
+    assert all(port not in active_contract_ports() for port in _PRUNE_PROBE_PORTS)
+    # Pruning is idempotent and tolerant of unknown ports.
+    prune_active_contract_ports(_PRUNE_PROBE_PORTS)
 
 
 @pytest.mark.spec("SCN-ITEST-037-1")

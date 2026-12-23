@@ -55,7 +55,7 @@
 
 ## 4. DA-020 – Global teardown enforcement for direct `ContractCheckingApiPort` instances
 
-- [x] 4.1 Add a thread-safe strong-ref registry to `src/arodonata/testing/contract.py`
+- [x] 4.1 Add a thread-safe strong-ref registry (pruned per test by the teardown guard) to `src/arodonata/testing/contract.py`
       (`register_active_contract_port()` called from `__init__`, `active_contract_ports()` snapshot with
       dead-ref pruning) keeping the module within `MAX_MODULE_LOC` and the ADR-017 boundary.
 - [x] 4.2 Add `ContractCheckingApiPort.acknowledge_violations()` draining and returning recorded

@@ -108,10 +108,15 @@ LOC) keeps the same boundary (stdlib-only additions).
   registered instances in registration order. **Strong refs are deliberate (implementation amendment):**
   the original weakref plan was disproved by the SCN-ITEST-037-1 subprocess drill – function-local
   ports are garbage collected before fixture teardown runs, so weakref entries die invisible to the
-  audit (the drill passed with exit 0 under weakrefs). Retention is bounded by the number of contract
-  ports created during the process lifetime and lives only in `arodonata.testing` (test infrastructure,
+  audit (the drill passed with exit 0 under weakrefs). Retention is **bounded per test**: the autouse
+  guard prunes freshly registered ports from the registry immediately after auditing them
+  (`prune_active_contract_ports()`), so test-owned doubles and their parsed schema caches never
+  accumulate across a session (a CI performance regression showed unbounded session retention
+  slows timing-sensitive tests); ports created in module/session-scoped fixtures keep their entries
+  for their whole lifetime. The registry lives only in `arodonata.testing` (test infrastructure,
   never a production runtime). A regression asserts `port.any_attr = value` still delegates to the
-  inner double while the registry stays intact.
+  inner double while the registry stays intact, and a paired producer/observer test asserts
+  registration during the test and pruning after the audit.
 - `tests/conftest.py` adds an autouse function-scoped `contract_violation_teardown_guard` fixture: it
   snapshots `{port: violation_count}` at fixture setup – which pytest orders before all non-autouse
   setup fixtures and the test body, so every port constructed by the owning test (fixture-wrapped or
@@ -179,7 +184,7 @@ only; its deferred live-lab verification remains unchecked task 6.1 in the archi
 | --- | --- |
 | Fail-Closed | Session guard raises before yield/persist on any unusable baseline, never unlinks state without a valid restore, and quarantines (renames, never deletes) a deterministically refused legacy baseline so recovery cannot wedge permanently; mock server rejects malformed/non-object JSON with 400 before dispatch; contract-double gate rejects per-class unwrapped doubles and unknown baseline schemas; outbound gate rejects all star imports outside allowlists; registry guard fails closed on swallowed violations. |
 | Trust / Secret / Auth Boundary | Mock-server 400 messages carry parser text/type names only – never request body content, SIDs, or credentials; guard error text names domains and Check Point error codes only; the contract registry stores object references, never payloads; middleware runs after in-handler authorization so auth ordering is preserved. |
-| Concurrency / Cleanup / Idempotency | Contract-port registry mutates only under `threading.Lock` with strong-ref retention bounded by the process-lifetime port count (test-only infrastructure); lock-file digest is a pure deterministic function (idempotent across runs); guard teardown compares violation counts to avoid cascading failures from leaked ports; `mock_server` middleware adds no per-request state. |
+| Concurrency / Cleanup / Idempotency | Contract-port registry mutates only under `threading.Lock` with strong refs pruned by the teardown guard after each test's audit (test-only infrastructure); lock-file digest is a pure deterministic function (idempotent across runs); guard teardown compares violation counts to avoid cascading failures from leaked ports; `mock_server` middleware adds no per-request state. |
 | Real Seam Verification | Regressions run on real seams: real HTTPS `CheckPointReplayHttpServer` with `aiohttp` client and `snapshot_state()` no-mutation proofs; subprocess pytest runs for teardown enforcement; the real `tests/` tree and `scripts/api_contract_baseline.json` validated by the upgraded scanner; synthetic `src/arodonata/core/` trees for star-import drills; `resolve_lock_file()` on `tmp_path`. |
 | ADR Trigger | Not required – no public contract or isolation boundary is altered (all changes are additive test-infrastructure enforcement, stricter validation of malformed input, or tooling granularity); the obviously simpler alternatives are not rejected on architectural grounds (middleware vs per-handler try/except and module- vs class-level baseline are LOC/granularity choices documented here); nothing is expensive to roll back and no ADR is reversed. ADR-017's `MAX_MODULE_LOC = 650` and AST boundary are preserved (`mock_server.py` ~634 LOC, `contract.py` ~410 LOC, stdlib-only imports). |
 
