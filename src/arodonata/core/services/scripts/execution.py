@@ -214,6 +214,10 @@ def _decode_run_script_tasks(
     known_sids: list[str] | None,
 ) -> RepositoryScriptExecutionOutcome:
     """Decode `run-script` task details, scrub any leaked SIDs, and assemble the outcome."""
+    # DA-007: scrub the formatted args once up front so every `RepositoryScriptExecutionOutcome`
+    # construction below (empty-payload and normal paths) carries `known_sids`-scrubbed `args`,
+    # including bare explicit SIDs that match no `redact_sid()` regex pattern (INV-SCRIPT-003).
+    args_str = redact_sid(args_str, known_sids=known_sids)
     tasks_raw = res.data.get("tasks") if isinstance(res.data, dict) else None
     has_tasks = isinstance(tasks_raw, list) and len(tasks_raw) > 0
     if not res.success and not has_tasks:

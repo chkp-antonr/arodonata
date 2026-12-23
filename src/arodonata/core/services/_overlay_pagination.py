@@ -59,6 +59,7 @@ async def query_with_overlay_pagination[QueryT: CacheQueryBase, EntityT: (CPObje
         types=query.types,
         names=query.names,
         uids=query.uids,
+        case_insensitive=query.case_insensitive,
     )
     filtered = [item for item in merged if matches_query(item, query)]
     ordered = sort_entities_by_order(filtered, query.order_by)

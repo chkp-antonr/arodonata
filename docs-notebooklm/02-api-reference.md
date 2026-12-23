@@ -3614,7 +3614,7 @@ Fetch all entities for `probe.stale_types` and atomically replace them in cache.
 
 Return `True` when an active `WriteSession` matches the requested cache query scope.
 
-##### `def apply_typed_context_overlay(cached_items: Sequence[TEntity], *, overlay_apply_fn: Callable[[Any, list[TEntity], Sequence[str] | None], list[TEntity]], mgmt_name: str | None = None, domain_name: str | None = None, allowed_domains: Collection[str] | None = None, include_global: bool = True, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None) -> list[TEntity]`
+##### `def apply_typed_context_overlay(cached_items: Sequence[TEntity], *, overlay_apply_fn: Callable[[Any, list[TEntity], Sequence[str] | None], list[TEntity]], mgmt_name: str | None = None, domain_name: str | None = None, allowed_domains: Collection[str] | None = None, include_global: bool = True, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, case_insensitive: bool = False) -> list[TEntity]`
 
 Merge active `WriteSession` overlay from `contextvars` onto `cached_items`.
 
@@ -4306,7 +4306,7 @@ Ensure requested object types are fresh (unless `cache_mode="cache"`), then retu
 ```
 Fetch a single `CPObject` by `(mgmt_name, domain, uid)`, checking active `WriteSession` overlay first.
 
-###### `def apply_context_overlay(cached_objects: Sequence[CPObject], *, mgmt_name: str | None = None, domain_name: str | None = None, allowed_domains: Collection[str] | None = None, include_global: bool = True, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None) -> list[CPObject]`
+###### `def apply_context_overlay(cached_objects: Sequence[CPObject], *, mgmt_name: str | None = None, domain_name: str | None = None, allowed_domains: Collection[str] | None = None, include_global: bool = True, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, case_insensitive: bool = False) -> list[CPObject]`
 
 ```python
 @staticmethod
@@ -4662,7 +4662,7 @@ Ensure requested service types are fresh (unless `cache_mode="cache"`), then ret
 ```
 Fetch a single `CPService` by `(mgmt_name, domain, uid)`, checking active `WriteSession` overlay first.
 
-###### `def apply_context_overlay(cached_services: Sequence[CPService], *, mgmt_name: str | None = None, domain_name: str | None = None, allowed_domains: Collection[str] | None = None, include_global: bool = True, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None) -> list[CPService]`
+###### `def apply_context_overlay(cached_services: Sequence[CPService], *, mgmt_name: str | None = None, domain_name: str | None = None, allowed_domains: Collection[str] | None = None, include_global: bool = True, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, case_insensitive: bool = False) -> list[CPService]`
 
 ```python
 @staticmethod

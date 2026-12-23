@@ -414,7 +414,7 @@ HTTP-response domain failover during login MUST resolve switched targets through
 **Intent**: Eliminate post-send credential re-transmission, silent multi-page domain truncation, keepalive misrouting, and 100-session cleanup truncation.\
 **Non-goals**: Changing pre-send connect-phase login failover or adding new Check Point API login parameters.
 
-Post-send login failures SHALL fail closed without CMA failover or credential re-transmission, incomplete multi-page `show-domains` discovery SHALL record a failed discovery state without suppressing smart retries, explicit customer-domain `keepalive` calls SHALL route via cached domain active IPs, and automated session cleanup SHALL paginate beyond 100 sessions.
+Post-send login failures SHALL fail closed without CMA failover or credential re-transmission, incomplete multi-page `show-domains` discovery SHALL record a failed discovery state without suppressing smart retries, explicit customer-domain `keepalive` calls SHALL route via cached domain active IPs, and automated session cleanup SHALL paginate beyond 100 sessions and skip live discards when pagination coverage is incomplete.
 
 #### Scenario: SCN-SESS-021-1 — Post-send login transport errors and read timeouts fail closed without failover or credential re-transmission
 
@@ -434,6 +434,20 @@ Post-send login failures SHALL fail closed without CMA failover or credential re
 - **WHEN** `keepalive` executes or automated session cleanup runs
 - **THEN** `keepalive` SHALL resolve the domain's cached active IP rather than the MDS system IP
 - **AND** session cleanup SHALL paginate `show-sessions` beyond 100 entries and log a warning and return `False` if bounded pagination truncates
+
+#### Scenario: SCN-SESS-021-4 — Malformed or contradictory first-page show-domains total marks discovery partial and preserves cached domains
+
+- **GIVEN** a successful first `show-domains` page whose `total` is non-integer, `bool`, negative, `total > 0` with an empty `objects` list, `total == 0` with a non-empty `objects` list, or absent while `from`/`to` pagination markers are present or the page is full (`len(objects) == limit`)
+- **WHEN** `discover_mds_domains()` evaluates the first page
+- **THEN** discovery SHALL be marked `is_partial=True` with a descriptive `partial_error`
+- **AND** `DomainService._discover_server_domains()` SHALL persist discovered rows upsert-only, record a `failed` sync state, and never invoke `replace_domains` pruning so cached domains absent from the incomplete listing survive
+
+#### Scenario: SCN-SESS-021-5 — Duplicate-heavy show-domains pages reconcile unique coverage against the advertised total
+
+- **GIVEN** an MDS server whose remaining `show-domains` pages mix new and duplicate entries so the raw page offset reaches the advertised `total` while unique `(uid, name)` coverage stays below it
+- **WHEN** `_paginate_remaining_domains()` terminates
+- **THEN** it SHALL return `is_partial=True` with a coverage-shortfall error whenever the count of unique discovered domains is below the advertised `total`
+- **AND** `DomainService` SHALL keep existing cached domain rows (upsert-only) instead of pruning against the incomplete set
 
 ### Requirement: Hardened Auth Identity Derivation, Domain Pruning, and Safe Keepalive and Cleanup Handling
 
@@ -463,6 +477,13 @@ Post-send login failures SHALL fail closed without CMA failover or credential re
 - **WHEN** keepalive or cleanup executes
 - **THEN** `keepalive_sid()` SHALL return `False` without evicting the cached SID row on local slot timeout or unsent transport errors
 - **AND** failed `shielded_best_effort`, `logout_sid`, or `SessionCleaner` `discard` calls SHALL log SID-redacted `WARNING` messages (skipping cleaner eviction on failed discard), while non-numeric `changes`/`locks` rows SHALL be treated safely as non-discardable rather than aborting cleanup
+
+#### Scenario: SCN-SESS-022-4 — Blank, omitted, bool, or malformed session counters are non-discardable and never coerced to zero
+
+- **GIVEN** an Arodonata-owned `show-sessions` row with `changes=""` or a whitespace-only counter, an omitted `changes` or `locks` key, or a `bool` counter value
+- **WHEN** `SessionCleaner._is_discardable()` evaluates the row
+- **THEN** `_safe_int()` SHALL return `None` for blank or whitespace-only strings (never `0`)
+- **AND** the row SHALL be classified non-discardable (`(False, None)`) without issuing `discard`, while explicit valid numeric `0` counters on both fields remain discardable
 
 ### Requirement: HA Multi-MDS Peer Deduplication and Explicit `show-global-domain` Payload Contract
 
@@ -517,6 +538,13 @@ When `persist_sid_cache=False`, invalid-credential eviction, MDS topology SID lo
 - **WHEN** cleanup executes and logs failures
 - **THEN** `run_write_session_lifecycle()` SHALL set `ws.discarded = True` only when `discard` returns `success=True` and log a SID-redacted `WARNING` on failure
 - **AND** every `shielded_best_effort()` `logout_sid` / `discard` caller SHALL pass `known_sids` and a descriptive `label` so bare SIDs are scrubbed before logging
+
+#### Scenario: SCN-SESS-024-4 — Incomplete or duplicate-inflated show-sessions pagination suppresses all discard execution
+
+- **GIVEN** a `show-sessions` pagination run that terminates on an empty page or on `offset >= total` while the count of unique session UIDs seen stays below the advertised `total` (duplicate-heavy pages), or that truncates on a fetch failure or page ceiling
+- **WHEN** `SessionCleaner.cleanup_server_sessions()` reaches its termination decision
+- **THEN** it SHALL treat the run as truncated: log a redacted warning, skip executing any collected `discard_targets` against live sessions, and return `False`
+- **AND** pagination completes (`completed_pages=True` with discards executed) only when unique UID coverage is consistent with the advertised `total` or no `total` was reported and the final page was short
 
 ### Requirement: Standalone SmartCenter (SMS) Domain Synthesis and Domainless Login
 

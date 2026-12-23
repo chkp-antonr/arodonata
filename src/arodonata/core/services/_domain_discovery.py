@@ -61,6 +61,48 @@ def coerce_total_domains(raw_total: Any, fallback: int) -> int:
     return max(fallback, parsed) if parsed > 0 else fallback
 
 
+def _first_page_total_violation(
+    page_data: Mapping[str, Any], raw_objs: Sequence[Any], *, page_limit: int = 500
+) -> str | None:
+    """Detect malformed, contradictory, or missing-but-suspect first-page `total` metadata (DA-003/DA-006).
+
+    Returns a human-readable violation message or `None` when the first page is trustworthy enough to
+    anchor pagination. A missing `total` is only acceptable for genuinely non-paginated responses: if
+    `from`/`to` markers are present or the page fills the requested limit (indistinguishable from a
+    truncated first page), the listing must be treated as partial so `DomainService` never prunes cached
+    domains from an incomplete set (`SCN-SESS-021-4`).
+    """
+    raw_total = page_data.get("total")
+    has_markers = "from" in page_data or "to" in page_data
+    if raw_total is None:
+        if has_markers or len(raw_objs) >= page_limit:
+            markers = "/".join(marker for marker in ("from", "to") if marker in page_data)
+            reasons = ([f"pagination markers ({markers})"] if has_markers else []) + (
+                [f"full page ({len(raw_objs)} == limit {page_limit})"] if len(raw_objs) >= page_limit else []
+            )
+            return f"show-domains first page omits 'total' while carrying {' and '.join(reasons)}."
+        return None
+    if isinstance(raw_total, bool):
+        return f"show-domains first page carries non-integer 'total' (bool {raw_total!r})."
+    if isinstance(raw_total, int):
+        parsed: int | None = raw_total
+    elif isinstance(raw_total, float):
+        parsed = int(raw_total) if raw_total.is_integer() else None
+    else:
+        try:
+            text = str(raw_total).strip()
+            parsed = int(text) if text and (text.lstrip("+-").isdigit()) else None
+        except (TypeError, ValueError):
+            parsed = None
+    if parsed is None or parsed < 0:
+        return f"show-domains first page carries malformed 'total' {raw_total!r}."
+    if parsed > 0 and not raw_objs:
+        return f"show-domains first page contradicts itself: total={parsed} with an empty objects list."
+    if parsed == 0 and raw_objs:
+        return f"show-domains first page contradicts itself: total=0 with {len(raw_objs)} objects."
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class MdsDiscoveryResult:
     """Structured result returned by `discover_mds_domains`."""
@@ -378,6 +420,21 @@ async def _paginate_remaining_domains(
         raw_objs.extend(next_objs)
         page_offset += len(next_objs)
 
+    # DA-003 (SCN-SESS-021-4): normal termination must still reconcile unique coverage against the
+    # advertised total; a shortfall means rows were missed (duplicates, sparse pages, or server drift)
+    # and the set must not be trusted for pruning.
+    if len(seen_domain_keys) < total_domains:
+        msg = (
+            f"show-domains pagination on '{mgmt_name}' terminated with {len(seen_domain_keys)} unique "
+            f"domain keys, below the advertised total {total_domains}."
+        )
+        log.warning(
+            f"{msg} Treating discovery as partial.",
+            mgmt_name=mgmt_name,
+            unique=len(seen_domain_keys),
+            total=total_domains,
+        )
+        return True, msg
     return False, None
 
 
@@ -472,8 +529,22 @@ async def discover_mds_domains(
         first_page = res.data.get("objects")
         saw_objects_list = isinstance(first_page, list)
         raw_objs: list[Any] = list(first_page) if isinstance(first_page, list) else []
-        total_domains = coerce_total_domains(res.data.get("total"), len(raw_objs))
-        if isinstance(first_page, list) and len(first_page) > 0 and len(raw_objs) < total_domains:
+        total_violation = _first_page_total_violation(res.data, raw_objs)
+        if total_violation is not None:
+            # DA-003/DA-006 (SCN-SESS-021-4, SCN-SESS-024-4): malformed, contradictory, or
+            # missing-but-suspect first-page `total` metadata cannot anchor pagination. Discovery stays
+            # partial so `DomainService` persists upsert-only and never prunes cached domains.
+            is_partial = True
+            partial_error = total_violation
+            log.warning(
+                f"{total_violation} Treating show-domains discovery on '{mgmt_name}' as partial.",
+                mgmt_name=mgmt_name,
+                objects=len(raw_objs),
+            )
+            total_domains = len(raw_objs)
+        else:
+            total_domains = coerce_total_domains(res.data.get("total"), len(raw_objs))
+        if isinstance(first_page, list) and len(first_page) > 0 and len(raw_objs) < total_domains and not is_partial:
             is_partial, partial_error = await _paginate_remaining_domains(
                 mgmt_name,
                 execute_cmd,

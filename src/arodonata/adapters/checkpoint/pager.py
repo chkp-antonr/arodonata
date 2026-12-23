@@ -53,6 +53,32 @@ PageCaller = Callable[[dict[str, Any]], Awaitable[ApiCallResult]]
 PageStopPredicate = Callable[[list[dict[str, Any]]], bool]
 
 
+def _coerce_page_total(raw_total: Any, *, command: str, offset: int) -> int:
+    """Parse a page `total` fail-closed: reject `bool`, unparseable, fractional, and negative values.
+
+    DA-004 (`SCN-TRANS-006-6`): integer values and integer-valued floats (`5.0`) are accepted,
+    numeric strings only when they parse to exact integers; anything else is a continuity violation.
+    """
+    if isinstance(raw_total, bool):
+        raise _DiscontinuityError(f"Non-integer 'total' (bool) for {command!r} at offset {offset}.")
+    if isinstance(raw_total, int):
+        page_total = raw_total
+    elif isinstance(raw_total, float):
+        if not raw_total.is_integer():
+            raise _DiscontinuityError(f"Fractional 'total' {raw_total!r} for {command!r} at offset {offset}.")
+        page_total = int(raw_total)
+    else:
+        try:
+            page_total = int(str(raw_total).strip())
+        except (TypeError, ValueError):
+            raise _DiscontinuityError(
+                f"Non-integer 'total' {raw_total!r} for {command!r} at offset {offset}."
+            ) from None
+    if page_total < 0:
+        raise _DiscontinuityError(f"Negative 'total' {page_total} for {command!r} at offset {offset}.")
+    return page_total
+
+
 def _unpack_task_details_page(data: dict[str, Any]) -> dict[str, Any]:
     """Unpack the inner pagination dictionary from `tasks[].task-details[]` if present."""
     tasks = data.get("tasks")
@@ -249,15 +275,31 @@ async def _run_single_pagination_pass(
         raw_from = page_data.get("from")
         raw_to = page_data.get("to")
 
-        # If server response is not paginated (no `total` field), return items directly
+        # DA-004 fail-closed: the non-paginated single-shot fast return applies only to a first page
+        # without `from`/`to` markers, without an established expected total, and with a non-full page.
+        # A page lacking `total` while carrying pagination markers, arriving mid-listing, or filling the
+        # requested limit (indistinguishable from a truncated first page) is a continuity violation and
+        # must never return a possibly truncated set as a complete result (SCN-TRANS-006-6).
         if raw_total is None:
-            return ApiQueryResult(
-                success=True,
-                objects=items,
-                total=len(items),
+            if (
+                offset == initial_offset
+                and expected_total is None
+                and raw_from is None
+                and raw_to is None
+                and len(items) < limit
+            ):
+                return ApiQueryResult(
+                    success=True,
+                    objects=items,
+                    total=len(items),
+                )
+            raise _DiscontinuityError(
+                f"Missing pagination 'total' for {command!r} at offset {offset} "
+                f"(from={raw_from}, to={raw_to}, expected_total={expected_total}, items={len(items)}, limit={limit}): "
+                "refusing to trust a page without total in a paginated context."
             )
 
-        page_total = int(raw_total)
+        page_total = _coerce_page_total(raw_total, command=command, offset=offset)
         if expected_total is None:
             expected_total = page_total
         elif page_total != expected_total:
@@ -266,7 +308,14 @@ async def _run_single_pagination_pass(
                 f"expected {expected_total}, got {page_total} at offset {offset}."
             )
 
-        if page_total == 0 or (offset == initial_offset and not items and page_total == 0):
+        # DA-004 fail-closed: `total == 0` alongside non-empty items is contradictory metadata and must
+        # not collapse to a successful empty result; only a genuinely empty listing may fast-return.
+        if page_total == 0:
+            if items:
+                raise _DiscontinuityError(
+                    f"Contradictory pagination metadata for {command!r}: total=0 with {len(items)} "
+                    f"item(s) at offset {offset}."
+                )
             return ApiQueryResult(success=True, objects=[], total=0)
 
         if not items:

@@ -1636,3 +1636,51 @@ async def test_cprid_and_script_fail_closed_validation_and_sid_redaction() -> No
         await svc.run_repository_script("mds1", "demo", "gw1", timeout=float("nan"))
     with pytest.raises(ValidationError):
         await svc.run_repository_script("mds1", "demo", "gw1", script_timeout=True)
+
+
+@pytest.mark.spec("SCN-GWEXEC-013-3")
+def test_bare_explicit_sid_scrubbed_from_outcome_args_on_every_decode_path() -> None:
+    """SCN-GWEXEC-013-3 (DA-007): bare known SIDs in `args` are scrubbed on both empty-target and normal decode paths."""
+    import base64
+
+    from arodonata.core.errors import redact_sid
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.core.services.scripts.execution import _decode_run_script_tasks
+
+    bare_sid = "kQz3pT8xR1mV6yN4wB7dL2sF9hJ5gC0a"
+    # The SID must not match any standalone `redact_sid()` regex pattern: it is only scrubbed via `known_sids`.
+    for args_variant in (f"--debug {bare_sid}", f"--sid {bare_sid}"):
+        assert redact_sid(args_variant, known_sids=None) == args_variant
+
+    empty_res = ApiCallResult(success=True, status_code=200, data={"tasks": []})
+    normal_res = ApiCallResult(
+        success=True,
+        status_code=200,
+        data={
+            "tasks": [
+                {
+                    "task-id": "t-bare",
+                    "status": "succeeded",
+                    "task-details": [
+                        {"statusCode": "succeeded", "responseMessage": base64.b64encode(b"done").decode("ascii")}
+                    ],
+                }
+            ]
+        },
+    )
+    for res in (empty_res, normal_res):
+        for args_variant in (f"--debug {bare_sid}", f"--sid {bare_sid}"):
+            outcome = _decode_run_script_tasks(
+                res,
+                mgmt_name="mds1",
+                dom_key="Corp",
+                ref="demo",
+                args_str=args_variant,
+                target_list=["gw1"],
+                known_sids=[bare_sid],
+            )
+            assert bare_sid not in outcome.args
+            assert bare_sid not in repr(outcome)
+            assert REDACTED_PLACEHOLDER in outcome.args
+            if "--sid" in args_variant:
+                assert "--sid" in outcome.args

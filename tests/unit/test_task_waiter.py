@@ -369,3 +369,39 @@ async def test_task_waiter_fast_fail_404_partial_failure_redaction_and_edge_case
     waiter_cancel = TaskWaiter(monotonic_fn=clock4.monotonic, sleep_fn=clock4.sleep)
     with pytest.raises(asyncio.CancelledError):
         await waiter_cancel.wait_for_tasks("t-cancel", _cancelling_poll)
+
+
+@pytest.mark.spec("SCN-TRANS-005-4")
+async def test_all_succeeded_responses_without_requested_id_coverage_fail_closed() -> None:
+    """SCN-TRANS-005-4 (DA-002): duplicate/unrelated succeeded entries never fake completion; legacy task-id-less single stays accepted."""
+    clock = FakeClockAndSleep()
+    waiter = TaskWaiter(
+        task_timeout=30.0,
+        initial_delay=1.0,
+        max_delay=4.0,
+        backoff_factor=2.0,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+
+    def _succeeded(task_id: str) -> dict[str, Any]:
+        return {"task-id": task_id, "status": "succeeded", "progress-percentage": 100}
+
+    async def duplicate_id_poll(_payload: dict[str, Any]) -> ApiCallResult:
+        # Both entries succeeded but `t-b` was never covered: keep polling, fail closed on timeout.
+        return ApiCallResult(success=True, data={"tasks": [_succeeded("t-a"), _succeeded("t-a")]})
+
+    with pytest.raises(TaskTimeoutError):
+        await waiter.wait_for_tasks(["t-a", "t-b"], duplicate_id_poll)
+
+    async def unrelated_id_poll(_payload: dict[str, Any]) -> ApiCallResult:
+        return ApiCallResult(success=True, data={"tasks": [_succeeded("other")]})
+
+    with pytest.raises(TaskTimeoutError):
+        await waiter.wait_for_tasks(["t-1"], unrelated_id_poll)
+
+    async def legacy_task_id_less_poll(_payload: dict[str, Any]) -> ApiCallResult:
+        return ApiCallResult(success=True, data={"tasks": [{"status": "succeeded", "progress-percentage": 100}]})
+
+    final = await waiter.wait_for_tasks(["t-1"], legacy_task_id_less_poll)
+    assert final.success is True

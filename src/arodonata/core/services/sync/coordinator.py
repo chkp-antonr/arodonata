@@ -49,6 +49,11 @@ from arodonata.core.telemetry import traced
 
 _SYNC_MODULE = "arodonata.core.services.sync_coordinator"
 
+# DA-008 (SCN-CACHE-024-4): bounded in-lock failure-recording hold and short TTL for the guarded
+# post-release re-acquisition of the same domain-sync distributed lock key.
+_IN_LOCK_FAILURE_RECORD_TIMEOUT_SECONDS = 5.0
+_FAILURE_RECORD_LOCK_TTL_SECONDS = 30.0
+
 
 class _MidFlightLockLostError(LockAcquisitionError):
     """Internal marker for distributed lock loss after acquisition (records domain failure, not skip)."""
@@ -259,6 +264,8 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
         probe: DomainProbeResult,
         handler: DomainSyncHandler,
         emit: Callable[[SyncProgressEvent], Awaitable[None]],
+        record_failure: Callable[[Exception], Awaitable[None]] | None = None,
+        failure_ctx: dict[str, bool] | None = None,
     ) -> int:
         """Execute `handler` under distributed `LockPort` with periodic lock renewal and lock-loss abort."""
         dom_label = f"{dom.mgmt_name}:{dom.name}"
@@ -314,6 +321,26 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                 if heartbeat_error is not None:
                     raise heartbeat_error from None
                 raise
+            except ServerIdentityError:
+                # ADR-011: never suppress or record around `ServerIdentityError`; the server identity is
+                # unverifiable, so it propagates immediately without persisting `status="failed"` or
+                # emitting a `DomainSyncFailedEvent`.
+                raise
+            except Exception as exc:
+                if heartbeat_error is None and record_failure is not None:
+                    # DA-008 (SCN-CACHE-024-4): record the failure while still holding the distributed
+                    # lock so a competing worker cannot interpose a newer `status="ok"` slice between
+                    # this failure and its persistence. Bounded so a slow write can never extend the
+                    # hold enough to trip this worker's own heartbeat renewal; on any recording error
+                    # the outer guarded post-release path still records the failure.
+                    with _suppress(Exception):
+                        await asyncio.wait_for(
+                            record_failure(exc),
+                            timeout=_IN_LOCK_FAILURE_RECORD_TIMEOUT_SECONDS,
+                        )
+                        if failure_ctx is not None:
+                            failure_ctx["recorded"] = True
+                raise
             finally:
                 hb_task.cancel()
                 with _suppress(asyncio.CancelledError, Exception):
@@ -333,6 +360,8 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
         state_lock: asyncio.Lock,
         failed_domains: dict[str, str],
         emit: Callable[[SyncProgressEvent], Awaitable[None]],
+        failure_run_started_at: datetime | None = None,
+        distributed_lock_key: str | None = None,
     ) -> None:
         """Persist `status='failed'` only for failed item types while preserving cached rows and sibling fresh slices."""
         dom_label = f"{dom.mgmt_name}:{dom.name}"
@@ -340,22 +369,63 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
         err_str = redact_sid(str(exc), known_sids=known_sids)
         async with state_lock:
             failed_domains[dom_label] = err_str
-        for item_type in failed_types:
-            prev = await self._cache.get_sync_state(dom.mgmt_name, dom.name, scope, item_type)
-            await self._cache.upsert_sync_state(
-                DomainSyncState(
-                    mgmt_name=dom.mgmt_name,
-                    domain_name=dom.name,
-                    scope=scope,
-                    item_type=item_type,
-                    last_published_at=prev.last_published_at if prev else None,
-                    last_session_uid=prev.last_session_uid if prev else None,
-                    synced_at=prev.synced_at if prev else None,
-                    status="failed",
-                    object_count=prev.object_count if prev else 0,
-                    last_error=err_str,
+
+        async def _persist_failed_slices() -> None:
+            for item_type in failed_types:
+                prev = await self._cache.get_sync_state(dom.mgmt_name, dom.name, scope, item_type)
+                # DA-008 (SCN-CACHE-024-4): never regress a newer `status="ok"` slice committed by
+                # another worker after this failing run started. Single-worker failure recording is
+                # unchanged because a solo worker's prior `ok` rows always carry an older `synced_at`.
+                if (
+                    failure_run_started_at is not None
+                    and prev is not None
+                    and prev.status == "ok"
+                    and prev.synced_at is not None
+                    and prev.synced_at >= failure_run_started_at
+                ):
+                    logger.debug(
+                        f"Skipping failed sync-state write for {dom_label}/{scope}/{item_type}: "
+                        f'a newer status="ok" slice (synced_at={prev.synced_at.isoformat()}Z) was '
+                        f"committed after this run started at {failure_run_started_at.isoformat()}Z.",
+                        mgmt_name=dom.mgmt_name,
+                        domain=dom.name,
+                        scope=scope,
+                        item_type=item_type,
+                    )
+                    continue
+                await self._cache.upsert_sync_state(
+                    DomainSyncState(
+                        mgmt_name=dom.mgmt_name,
+                        domain_name=dom.name,
+                        scope=scope,
+                        item_type=item_type,
+                        last_published_at=prev.last_published_at if prev else None,
+                        last_session_uid=prev.last_session_uid if prev else None,
+                        synced_at=prev.synced_at if prev else None,
+                        status="failed",
+                        object_count=prev.object_count if prev else 0,
+                        last_error=err_str,
+                    )
                 )
-            )
+
+        if distributed_lock_key is not None:
+            # DA-008: make the read-compare-upsert atomic against any worker currently syncing the
+            # same slice by re-acquiring the same distributed lock key with zero wait. Contention
+            # means another worker owns the slice outcome, so the state write is skipped while the
+            # failure stays visible in `failed_domains` and the emitted `DomainSyncFailedEvent`.
+            try:
+                async with self._lock_port.lock(distributed_lock_key, ttl_seconds=_FAILURE_RECORD_LOCK_TTL_SECONDS):
+                    await _persist_failed_slices()
+            except LockAcquisitionError as lock_exc:
+                logger.debug(
+                    f"Skipping failed sync-state persistence for {dom_label}/{scope}: "
+                    f"distributed lock {distributed_lock_key!r} is held by another worker ({lock_exc}).",
+                    mgmt_name=dom.mgmt_name,
+                    domain=dom.name,
+                    scope=scope,
+                )
+        else:
+            await _persist_failed_slices()
         await emit(
             DomainSyncFailedEvent(
                 scope=scope,
@@ -429,6 +499,8 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
         state_lock: asyncio.Lock,
         failed_domains: dict[str, str],
         emit: Callable[[SyncProgressEvent], Awaitable[None]],
+        failure_run_started_at: datetime | None = None,
+        distributed_lock_key: str | None = None,
     ) -> None:
         """Extract affected slice types and record a domain sync failure."""
         failed_types = list(probe.stale_types) if (probe is not None and probe.stale_types) else type_list
@@ -440,6 +512,8 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
             state_lock=state_lock,
             failed_domains=failed_domains,
             emit=emit,
+            failure_run_started_at=failure_run_started_at,
+            distributed_lock_key=distributed_lock_key,
         )
 
     async def _poll_cross_worker_lock(
@@ -537,6 +611,10 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
         """Synchronize one domain with single-flight coalescing, MDS permit gating, and failure recording."""
         dom_label = f"{dom.mgmt_name}:{dom.name}"
         lock_key = f"sync:{dom.mgmt_name}:{dom.name}:{scope}"
+        # DA-008 (SCN-CACHE-024-4): run start anchors the "newer ok survives" guard, and `failure_ctx`
+        # tracks whether the failure was already recorded while still holding the distributed lock.
+        run_started_at = self._now()
+        failure_ctx: dict[str, bool] = {}
 
         my_flight: _InFlightDomainSync | None = None
         if mode != "cache":
@@ -629,6 +707,23 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                             if probe.probe_error is not None:
                                 raise probe.probe_error
 
+                            async def _record_in_lock_failure(
+                                exc: Exception,
+                                _probe: DomainProbeResult | None = probe,
+                            ) -> None:
+                                await self._record_sync_exception(
+                                    dom=dom,
+                                    scope=scope,
+                                    probe=_probe,
+                                    type_list=type_list,
+                                    exc=exc,
+                                    state_lock=state_lock,
+                                    failed_domains=failed_domains,
+                                    emit=emit,
+                                    failure_run_started_at=run_started_at,
+                                    distributed_lock_key=None,
+                                )
+
                             count = await self._run_locked_domain_sync(
                                 dom=dom,
                                 scope=scope,
@@ -637,6 +732,8 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                                 probe=probe,
                                 handler=handler,
                                 emit=emit,
+                                record_failure=_record_in_lock_failure,
+                                failure_ctx=failure_ctx,
                             )
 
                             if self._effective_invalidation(dom.mgmt_name, dom.name) == probe.invalidation_at_start:
@@ -679,6 +776,8 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                                 state_lock=state_lock,
                                 failed_domains=failed_domains,
                                 emit=emit,
+                                failure_run_started_at=run_started_at,
+                                distributed_lock_key=lock_key,
                             )
                             return
                         except LockAcquisitionError as exc:
@@ -711,16 +810,19 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                                 )
                                 return
                         except Exception as exc:
-                            await self._record_sync_exception(
-                                dom=dom,
-                                scope=scope,
-                                probe=probe,
-                                type_list=type_list,
-                                exc=exc,
-                                state_lock=state_lock,
-                                failed_domains=failed_domains,
-                                emit=emit,
-                            )
+                            if not failure_ctx.get("recorded"):
+                                await self._record_sync_exception(
+                                    dom=dom,
+                                    scope=scope,
+                                    probe=probe,
+                                    type_list=type_list,
+                                    exc=exc,
+                                    state_lock=state_lock,
+                                    failed_domains=failed_domains,
+                                    emit=emit,
+                                    failure_run_started_at=run_started_at,
+                                    distributed_lock_key=lock_key,
+                                )
                             return
                     finally:
                         if permit_token is not None:
@@ -762,6 +864,8 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
                         state_lock=state_lock,
                         failed_domains=failed_domains,
                         emit=emit,
+                        failure_run_started_at=run_started_at,
+                        distributed_lock_key=lock_key,
                     )
                     return
 

@@ -1571,3 +1571,75 @@ async def test_discovery_and_login_agree_on_server_kind_for_standalone_and_mds()
 
     await _run_kind("sms1", FileReplayApiMock(profile=STANDALONE_SMS))
     await _run_kind("mds1", FileReplayApiMock(profile=MDSM_DEFAULT))
+
+
+@pytest.mark.spec("SCN-SESS-021-4")
+async def test_malformed_or_contradictory_first_page_total_marks_discovery_partial() -> None:
+    """SCN-SESS-021-4 (DA-003): malformed, contradictory, or marker-carrying totals without total mark show-domains partial."""
+    from arodonata.core.services._domain_discovery import discover_mds_domains
+
+    one_domain = {"uid": "d1", "name": "Corp", "type": "domain"}
+    cases: list[tuple[str, dict[str, Any]]] = [
+        ("non-integer total", {"total": "lots", "objects": [one_domain]}),
+        ("bool total", {"total": True, "objects": [one_domain]}),
+        ("negative total", {"total": -2, "objects": [one_domain]}),
+        ("positive total with empty objects", {"total": 5, "objects": []}),
+        ("zero total with objects", {"total": 0, "objects": [one_domain]}),
+        ("missing total with from/to markers", {"objects": [one_domain], "from": 1, "to": 1}),
+    ]
+    for label, data in cases:
+
+        async def _exec(_cmd: str, _payload: dict[str, Any], _data: dict[str, Any] = data) -> ApiCallResult:
+            if _cmd == "show-domains":
+                return ApiCallResult(success=True, data=_data)
+            return ApiCallResult(success=True, data={"objects": []})
+
+        disc = await discover_mds_domains("mds1", _exec, existing_domains=[])
+        assert disc.is_partial is True, label
+        assert disc.partial_error, label
+
+
+@pytest.mark.spec("SCN-SESS-021-4")
+async def test_full_first_page_without_total_marks_discovery_partial() -> None:
+    """SCN-SESS-021-4 (DA-006): a full 500-entry first page without total is indistinguishable from truncation."""
+    from arodonata.core.services._domain_discovery import discover_mds_domains
+
+    full_page = [{"uid": f"d{i}", "name": f"Dom{i}", "type": "domain"} for i in range(500)]
+
+    async def _exec(cmd: str, _payload: dict[str, Any]) -> ApiCallResult:
+        if cmd == "show-domains":
+            return ApiCallResult(success=True, data={"objects": full_page})
+        return ApiCallResult(success=True, data={"objects": []})
+
+    disc = await discover_mds_domains("mds1", _exec, existing_domains=[])
+    assert disc.is_partial is True
+    assert disc.partial_error is not None and "full page" in disc.partial_error
+
+
+@pytest.mark.spec("SCN-SESS-021-5")
+async def test_domain_pagination_terminating_below_advertised_total_is_partial() -> None:
+    """SCN-SESS-021-5 (DA-003): unique (uid, name) coverage below the advertised total ends pagination partial."""
+    from arodonata.core.services._domain_discovery import discover_mds_domains
+
+    async def _exec(cmd: str, payload: dict[str, Any]) -> ApiCallResult:
+        if cmd != "show-domains":
+            return ApiCallResult(success=True, data={"objects": []})
+        offset = int(payload.get("offset", 0))
+        if offset == 0:
+            return ApiCallResult(
+                success=True,
+                data={
+                    "total": 4,
+                    "objects": [
+                        {"uid": "d1", "name": "Dom1", "type": "domain"},
+                        {"uid": "d2", "name": "Dom2", "type": "domain"},
+                        {"uid": "d3", "name": "Dom3", "type": "domain"},
+                    ],
+                },
+            )
+        return ApiCallResult(success=True, data={"total": 4, "objects": ["not-a-dict"]})
+
+    disc = await discover_mds_domains("mds1", _exec, existing_domains=[])
+    assert disc.is_partial is True
+    assert disc.partial_error is not None and "below the advertised total" in disc.partial_error
+    assert len(disc.domains) == 3

@@ -382,6 +382,7 @@ class ServiceCacheService:
         types: Sequence[str] | None = None,
         names: Sequence[str] | None = None,
         uids: Sequence[str] | None = None,
+        case_insensitive: bool = False,
     ) -> list[CPService]:
         """Merge active `WriteSession` overlay from `contextvars` onto `cached_services`."""
         return apply_typed_context_overlay(
@@ -394,6 +395,7 @@ class ServiceCacheService:
             types=types,
             names=names,
             uids=uids,
+            case_insensitive=case_insensitive,
         )
 
 
