@@ -12,7 +12,7 @@ import pytest
 from hypothesis import HealthCheck, settings
 
 from arodonata.api_reference.engine import DEFAULT_API_VERSION
-from arodonata.testing.contract import ApiContractChecker, ContractCheckingApiPort
+from arodonata.testing.contract import ApiContractChecker, ContractCheckingApiPort, active_contract_ports
 
 SID_CANARY_PREFIXES: tuple[str, ...] = ("mock-sid-",)
 
@@ -56,9 +56,14 @@ else:
 
 
 @pytest.fixture
-def contract_checked() -> Iterator[Callable[..., ContractCheckingApiPort]]:
-    """Wrap hand-written `ApiPort` test doubles and fail at teardown on any contract violation."""
-    wrapped: list[ContractCheckingApiPort] = []
+def contract_checked() -> Callable[..., ContractCheckingApiPort]:
+    """Wrap hand-written `ApiPort` test doubles with schema validation.
+
+    Failure reporting is owned solely by the autouse `contract_violation_teardown_guard` (every
+    `ContractCheckingApiPort` registers itself process-wide at construction), so this fixture is a
+    pure constructor wrapper with no teardown assertion of its own (REQ-ITEST-037 /
+    SCN-ITEST-037-1).
+    """
 
     def _wrap(
         double: Any,
@@ -66,19 +71,37 @@ def contract_checked() -> Iterator[Callable[..., ContractCheckingApiPort]]:
         api_version: str = DEFAULT_API_VERSION,
         checker: ApiContractChecker | None = None,
     ) -> ContractCheckingApiPort:
-        port = ContractCheckingApiPort(double, checker=checker, api_version=api_version)
-        wrapped.append(port)
-        return port
+        return ContractCheckingApiPort(double, checker=checker, api_version=api_version)
 
-    yield _wrap
+    return _wrap
 
-    all_violations = [v for port in wrapped for v in port.violations]
-    if all_violations:
-        formatted = "\n".join(
-            f"- [{v.api_version}] {v.command}" + (f".{v.field}" if v.field else "") + f" ({v.code}): {v.message}"
-            for v in all_violations
-        )
-        pytest.fail(f"API contract violation(s) recorded during test:\n{formatted}")
+
+@pytest.fixture(autouse=True)
+def contract_violation_teardown_guard() -> Iterator[None]:
+    """Fail the owning test when any `ContractCheckingApiPort` records unacknowledged violations.
+
+    Covers directly constructed instances whose `ApiContractViolationError` the SDK under test may
+    swallow (REQ-ITEST-037 / SCN-ITEST-037-1). Ports that already existed at fixture setup keep
+    their baseline violation counts so leaked ports from earlier tests never cascade failures;
+    intentional violations must be drained via `acknowledge_violations()` or `violations.clear()`.
+    """
+    before = {port: len(port.violations) for port in active_contract_ports()}
+    yield
+    offenders: list[ContractCheckingApiPort] = []
+    for port in active_contract_ports():
+        if port not in before:
+            if port.violations:
+                offenders.append(port)
+        elif len(port.violations) > before[port]:
+            offenders.append(port)
+    if not offenders:
+        return
+    formatted = "\n".join(
+        f"- [{v.api_version}] {v.command}" + (f".{v.field}" if v.field else "") + f" ({v.code}): {v.message}"
+        for port in offenders
+        for v in port.violations
+    )
+    pytest.fail(f"API contract violation(s) recorded during test:\n{formatted}")
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:

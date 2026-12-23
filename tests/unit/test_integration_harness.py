@@ -286,13 +286,28 @@ class TestReadOnlyLabHarness:
 
     @pytest.mark.spec("SCN-ITEST-004-3")
     def test_resolve_lock_file_per_lab_profile(self, tmp_path: Path) -> None:
+        import hashlib
+
         from tests.integration.lab_env import resolve_lock_file
+
+        def _digest(lab: str) -> str:
+            return hashlib.sha256(lab.encode("utf-8")).hexdigest()[:8]
 
         assert resolve_lock_file(None, tmp_path) == tmp_path / "_tmp" / "integration.lock"
         assert resolve_lock_file("", tmp_path) == tmp_path / "_tmp" / "integration.lock"
-        assert resolve_lock_file("home", tmp_path) == tmp_path / "_tmp" / "integration.home.lock"
-        assert resolve_lock_file("ipv6", tmp_path) == tmp_path / "_tmp" / "integration.ipv6.lock"
-        assert resolve_lock_file("lab/with spaces", tmp_path) == tmp_path / "_tmp" / "integration.lab_with_spaces.lock"
+        assert resolve_lock_file("home", tmp_path) == tmp_path / "_tmp" / f"integration.home.{_digest('home')}.lock"
+        assert resolve_lock_file("ipv6", tmp_path) == tmp_path / "_tmp" / f"integration.ipv6.{_digest('ipv6')}.lock"
+        assert resolve_lock_file("lab/with spaces", tmp_path) == tmp_path / "_tmp" / (
+            f"integration.lab_with_spaces.{_digest('lab/with spaces')}.lock"
+        )
+
+        # Collision resistance: profiles sanitizing to the same name but differing raw keep distinct locks
+        spaced = resolve_lock_file("lab with spaces", tmp_path)
+        underscored = resolve_lock_file("lab_with_spaces", tmp_path)
+        assert spaced != underscored
+        # Determinism: the same profile always resolves to the same lock path
+        assert resolve_lock_file("lab with spaces", tmp_path) == spaced
+        assert resolve_lock_file("lab_with_spaces", tmp_path) == underscored
 
     @pytest.mark.spec("SCN-ITEST-005-3")
     async def test_readonly_lab_skips_baseline_snapshot_and_revert(

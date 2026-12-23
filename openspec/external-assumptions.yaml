@@ -599,6 +599,6 @@
   status: unverified
   evidence:
     none: true
-    note: "Observed on live R82.10/R82.20 MDSM mds6 (Cross-Repo Ripple Brief Wave A); `GatewayExecutionService` already marks `log_server` targets `is_sic_managed=False` and dispatches them as single-target calls, so only direct multi-target callers are exposed. Deferred live-lab verification task tracked in openspec/changes/audit-wave2-testing-and-quirks/tasks.md."
+    note: "Observed on live R82.10/R82.20 MDSM mds6 (Cross-Repo Ripple Brief Wave A); `GatewayExecutionService` already marks `log_server` targets `is_sic_managed=False` and dispatches them as single-target calls, so only direct multi-target callers are exposed. Deferred live-lab verification task tracked in openspec/changes/archive/2026-12-20-audit-wave2-testing-and-quirks/tasks.md (task 6.1, still unchecked)."
   quirks_doc: "4. MDSM Global Domain & Failover Semantics"
   refs: [REQ-GWEXEC-004, REQ-GWEXEC-015, REQ-ITEST-051]

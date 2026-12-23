@@ -13746,6 +13746,22 @@ Create a deterministic default scenario with distinct trusted and mismatched Ope
 
 Check Point Management API request-contract validation for replay mocks and `ApiPort` doubles (`contract.py`).
 
+#### Module-Level Functions
+
+##### `def register_active_contract_port(port: ContractCheckingApiPort) -> None`
+
+Track `port` process-wide so teardown guards can audit unacknowledged violations (REQ-ITEST-037).
+
+The registry holds strong references on purpose: function-local ports are garbage collected
+before fixture teardown runs, and weak references would make swallowed violations on such
+ports invisible to the audit (proven by the SCN-ITEST-037-1 subprocess drill). Retention is
+bounded by the number of contract ports created during the process lifetime (test
+infrastructure only – `arodonata.testing` never ships into production runtimes).
+
+##### `def active_contract_ports() -> tuple[ContractCheckingApiPort, ...]`
+
+Return all registered `ContractCheckingApiPort` instances in registration order.
+
 #### class `ApiContractViolation`
 
 ```python
@@ -13845,6 +13861,14 @@ Wrapped `ApiPort` test double.
 @property
 ```
 Schema checker used by this wrapper.
+
+###### `def acknowledge_violations(self) -> list[ApiContractViolation]`
+
+Drain and return recorded violations.
+
+Escape hatch for the wrapper's own intentional-violation self-tests: acknowledged
+violations no longer trip the process-wide teardown guard (REQ-ITEST-037 /
+SCN-ITEST-037-1), while enforcement for SDK-under-test traffic is unchanged.
 
 ###### `async def api_call(self, mgmt_name: str, command: str, *args: Any, **kwargs: Any) -> ApiCallResult`
 

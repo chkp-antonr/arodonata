@@ -54,6 +54,27 @@ _DEFAULT_SUPPORTED_VERSIONS: Final[tuple[str, ...]] = ("v1.9", "v2", "v2.1", "v2
 _UNKNOWN_COMMAND_CODES: Final[frozenset[str]] = frozenset({"unknown_command", "unsupported_command_version"})
 _UNKNOWN_FIELD_CODES: Final[frozenset[str]] = frozenset({"unknown_field", "unsupported_field_version"})
 _MISSING_REQUIRED_CODES: Final[frozenset[str]] = frozenset({"missing_required_field", "missing_alternative_group"})
+_ACTIVE_CONTRACT_PORTS_LOCK = threading.Lock()
+_ACTIVE_CONTRACT_PORTS: list[ContractCheckingApiPort] = []
+
+
+def register_active_contract_port(port: ContractCheckingApiPort) -> None:
+    """Track `port` process-wide so teardown guards can audit unacknowledged violations (REQ-ITEST-037).
+
+    The registry holds strong references on purpose: function-local ports are garbage collected
+    before fixture teardown runs, and weak references would make swallowed violations on such
+    ports invisible to the audit (proven by the SCN-ITEST-037-1 subprocess drill). Retention is
+    bounded by the number of contract ports created during the process lifetime (test
+    infrastructure only – `arodonata.testing` never ships into production runtimes).
+    """
+    with _ACTIVE_CONTRACT_PORTS_LOCK:
+        _ACTIVE_CONTRACT_PORTS.append(port)
+
+
+def active_contract_ports() -> tuple[ContractCheckingApiPort, ...]:
+    """Return all registered `ContractCheckingApiPort` instances in registration order."""
+    with _ACTIVE_CONTRACT_PORTS_LOCK:
+        return tuple(_ACTIVE_CONTRACT_PORTS)
 
 
 def _normalize_command(command: str) -> str:
@@ -264,6 +285,7 @@ class ContractCheckingApiPort(ApiPort):
         self._inner = inner
         self._checker = checker or ApiContractChecker(api_version=api_version)
         self.violations: list[ApiContractViolation] = []
+        register_active_contract_port(self)
 
     @property
     def inner(self) -> Any:
@@ -274,6 +296,17 @@ class ContractCheckingApiPort(ApiPort):
     def checker(self) -> ApiContractChecker:
         """Schema checker used by this wrapper."""
         return self._checker
+
+    def acknowledge_violations(self) -> list[ApiContractViolation]:
+        """Drain and return recorded violations.
+
+        Escape hatch for the wrapper's own intentional-violation self-tests: acknowledged
+        violations no longer trip the process-wide teardown guard (REQ-ITEST-037 /
+        SCN-ITEST-037-1), while enforcement for SDK-under-test traffic is unchanged.
+        """
+        drained = list(self.violations)
+        self.violations.clear()
+        return drained
 
     async def api_call(
         self,
@@ -364,4 +397,5 @@ __all__ = [
     "ApiContractViolation",
     "ApiContractViolationError",
     "ContractCheckingApiPort",
+    "active_contract_ports",
 ]

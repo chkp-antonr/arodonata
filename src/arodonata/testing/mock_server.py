@@ -25,7 +25,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +62,25 @@ from arodonata.testing.profiles import ServerProfile, TransportProfile
 from arodonata.testing.replay_mock import FileReplayApiMock, ReplayStateSnapshot
 
 logger = arlogi.get_logger(__name__)
+
+
+class _InvalidJsonBodyError(Exception):
+    """Raised when a request body is undecodable or not a JSON object; mapped to HTTP 400 by the middleware below."""
+
+
+@web.middleware
+async def _invalid_json_body_middleware(
+    request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+) -> web.StreamResponse:
+    """Fail closed on malformed/non-object JSON bodies before dispatch (REQ-ITEST-008 / SCN-ITEST-008-3).
+
+    Runs after in-handler authorization (so 401s keep precedence) and before any emulator
+    mutation. Error text carries parser details only – never the request body content.
+    """
+    try:
+        return await handler(request)
+    except _InvalidJsonBodyError as exc:
+        return web.json_response({"code": "generic_err_invalid_parameter", "message": str(exc)}, status=400)
 
 
 def _load_cli_extensions(specs: Sequence[str]) -> tuple[MockExtension, ...]:
@@ -227,6 +246,7 @@ class CheckPointReplayHttpServer:
         self._named_snapshots: dict[str, ReplayStateSnapshot] = {}
 
         self._app = web.Application()
+        self._app.middlewares.append(_invalid_json_body_middleware)
         self._app.router.add_post("/web_api/{command}", self._handle_web_api)
         if self._enable_test_control:
             self._app.router.add_post("/__testing__/reset", self._handle_testing_reset)
@@ -284,12 +304,22 @@ class CheckPointReplayHttpServer:
         return self._test_control_token
 
     async def _read_json_dict(self, request: web.Request) -> dict[str, Any]:
-        try:
-            raw_text = await request.text()
-            payload: Any = json.loads(raw_text) if raw_text.strip() else {}
-            return payload if isinstance(payload, dict) else {}
-        except Exception:
+        """Parse the request body as a JSON object; genuinely empty bodies normalize to `{}`.
+
+        Undecodable text, malformed JSON, or non-object payloads raise `_InvalidJsonBodyError`
+        (mapped to HTTP 400 by `_invalid_json_body_middleware`) instead of silently dispatching
+        `{}` (REQ-ITEST-008 / SCN-ITEST-008-3). Error text never includes the body content.
+        """
+        raw_text = await request.text()
+        if not raw_text.strip():
             return {}
+        try:
+            payload: Any = json.loads(raw_text)
+        except ValueError as exc:
+            raise _InvalidJsonBodyError(f"Malformed JSON request body: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise _InvalidJsonBodyError(f"Request body must be a JSON object, got {type(payload).__name__}")
+        return payload
 
     def _authorize_testing_request(self, request: web.Request) -> web.Response | None:
         token = request.headers.get("X-Arodonata-Test-Token", "").strip()
@@ -400,11 +430,11 @@ class CheckPointReplayHttpServer:
     @traced
     async def _handle_web_api(self, request: web.Request) -> web.Response:
         command = request.match_info.get("command", "").strip()
-        payload = await self._read_json_dict(request)
         sid = request.headers.get("X-chkp-sid", "").strip() or None
-        explicit_domain = payload.get("domain")
 
         if command == "login":
+            payload = await self._read_json_dict(request)
+            explicit_domain = payload.get("domain")
             has_key = bool(str(payload.get("api-key") or "").strip())
             has_user_pass = bool(str(payload.get("user") or "").strip() and str(payload.get("password") or "").strip())
             if not (has_key or has_user_pass):
@@ -441,6 +471,9 @@ class CheckPointReplayHttpServer:
                     },
                     status=401,
                 )
+            # Parse the body only after session authorization so malformed bodies cannot bypass 401 precedence.
+            payload = await self._read_json_dict(request)
+            explicit_domain = payload.get("domain")
             if binding.domain != "System Data":
                 if explicit_domain is not None and str(explicit_domain).strip():
                     norm_explicit = self._api_mock._normalize_domain(str(explicit_domain))

@@ -2085,6 +2085,13 @@ persisted to ``examples/_tmp/session_guard_state.json`` so that if a run crashes
 revert, the *next* run recovers by restoring that same recorded baseline first rather than
 snapshotting an already-drifted state.
 
+Baseline capture and restore fail closed (REQ-ITEST-025 / SCN-ITEST-025-3): an unsuccessful
+``show-last-published-session``, a non-object payload, or a missing/empty ``uid`` aborts before
+any state is persisted or example code runs, and recovery state is never unlinked without a
+valid baseline. A deterministically refused legacy baseline (empty ``uid`` entry) is quarantined
+by renaming it aside – never deleted – so the next run captures a fresh baseline instead of
+deadlocking on the corrupt record.
+
 Library usage (scripted, e.g. ``08_cpcrud_operations.py``):
     from _session_guard import guarded_session
 
@@ -2108,6 +2115,7 @@ import secrets
 import sys
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -2117,6 +2125,14 @@ log = logging.getLogger(__name__)
 
 STATE_FILE = Path(__file__).parent / "_tmp" / "session_guard_state.json"
 STATE_VERSION = 1
+
+
+class BaselineRestoreRefused(RuntimeError):
+    """Raised when a baseline entry is deterministically unusable (e.g. empty ``uid``).
+
+    Recovery call sites quarantine the state file aside on this refusal instead of unlinking it,
+    so a corrupt legacy baseline cannot wedge every future guarded run.
+    """
 
 
 def _ensure_state_dir(state_file: Path) -> Path:
@@ -2246,13 +2262,46 @@ def _load_and_validate_state(
     return raw["baseline"]
 
 
+def _quarantine_state_file(reason: str) -> Path:
+    """Rename ``STATE_FILE`` aside (never unlink) so a refused legacy baseline cannot wedge recovery.
+
+    The quarantined file preserves forensic content for manual inspection; the next run starts
+    from a fresh fail-closed baseline capture (REQ-ITEST-025 / SCN-ITEST-025-3).
+    """
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    quarantined = STATE_FILE.with_name(f"{STATE_FILE.stem}.failed-{stamp}-{os.getpid()}{STATE_FILE.suffix}")
+    STATE_FILE.replace(quarantined)
+    log.error("Quarantined unusable session guard state file to %s (%s)", quarantined, reason)
+    return quarantined
+
+
 async def _last_published_session(client: ArodonataClient, mgmt_name: str, domain: str) -> dict[str, Any]:
-    """Query ``show-last-published-session`` for ``(mgmt_name, domain)``."""
+    """Query ``show-last-published-session`` for ``(mgmt_name, domain)``, failing closed on unusable results.
+
+    Raises ``RuntimeError`` when the call is unsuccessful, the payload is not a JSON object, or the
+    ``uid`` is missing/empty, so guarded work never starts without a valid baseline
+    (REQ-ITEST-025 / SCN-ITEST-025-3).
+    """
     result = await client.api_call(mgmt_name, "show-last-published-session", {}, domain=domain)
-    if not result.success or not isinstance(result.data, dict):
-        return {"uid": "", "name": "", "publish_time": ""}
+    if not result.success:
+        raise RuntimeError(
+            f"show-last-published-session failed for domain {domain!r} on {mgmt_name!r}: "
+            f"{result.error_message} (code={result.error_code}); "
+            "refusing to run guarded work without a valid baseline."
+        )
+    if not isinstance(result.data, dict):
+        raise RuntimeError(
+            f"show-last-published-session returned a non-object payload for domain {domain!r} on "
+            f"{mgmt_name!r} ({type(result.data).__name__}); refusing to run guarded work without a valid baseline."
+        )
+    uid = str(result.data.get("uid") or "")
+    if not uid:
+        raise RuntimeError(
+            f"show-last-published-session for domain {domain!r} on {mgmt_name!r} lacks a non-empty uid; "
+            "refusing to run guarded work without a valid baseline."
+        )
     return {
-        "uid": str(result.data.get("uid") or ""),
+        "uid": uid,
         "name": str(result.data.get("name") or ""),
         "publish_time": result.data.get("publish-time") or "",
     }
@@ -2333,12 +2382,21 @@ async def _restore_to_baseline(
     mgmt_name: str,
     baseline: dict[str, dict[str, Any]],
 ) -> list[str]:
-    """Revert every domain whose last-published revision drifted from ``baseline``."""
+    """Revert every domain whose last-published revision drifted from ``baseline``.
+
+    Raises ``BaselineRestoreRefused`` on a baseline entry without a usable ``uid`` instead of
+    silently skipping it, so callers can quarantine the unusable record (REQ-ITEST-025 /
+    SCN-ITEST-025-3). Transient ``_last_published_session`` capture failures propagate as plain
+    ``RuntimeError`` without quarantine: recovery state is preserved and the next run retries.
+    """
     reverted: list[str] = []
     for domain, rev in baseline.items():
         target_uid = str(rev.get("uid") or "")
         if not target_uid:
-            continue
+            raise BaselineRestoreRefused(
+                f"Baseline entry for domain {domain!r} lacks a non-empty uid; "
+                "refusing to restore without a valid baseline."
+            )
         await _discard_open_sessions(client, mgmt_name, domain)
         current = await _last_published_session(client, mgmt_name, domain)
         if current["uid"] == target_uid:
@@ -2388,7 +2446,14 @@ async def guarded_session(
                 "Recovered baseline from previous unclean run (%s) -- restoring before continuing.",
                 STATE_FILE,
             )
-            await _restore_to_baseline(client, mgmt_name, recovered_baseline)
+            try:
+                await _restore_to_baseline(client, mgmt_name, recovered_baseline)
+            except BaselineRestoreRefused as exc:
+                quarantined = _quarantine_state_file(str(exc))
+                raise BaselineRestoreRefused(
+                    f"{exc} Quarantined unusable recovery state to {quarantined}; "
+                    "the next run will capture a fresh fail-closed baseline."
+                ) from exc
             baseline = {domain: await _last_published_session(client, mgmt_name, domain) for domain in domains}
             _write_state_file(mgmt_name, domains, baseline)
         else:
@@ -2422,7 +2487,14 @@ async def _main() -> None:
             if STATE_FILE.exists() or STATE_FILE.is_symlink():
                 baseline = _load_and_validate_state(mgmt_name, domains)
                 print(f"Found saved baseline in {STATE_FILE} -- reverting {list(baseline)} to it now.")
-                reverted = await _restore_to_baseline(client, mgmt_name, baseline)
+                try:
+                    reverted = await _restore_to_baseline(client, mgmt_name, baseline)
+                except BaselineRestoreRefused as exc:
+                    quarantined = _quarantine_state_file(str(exc))
+                    raise BaselineRestoreRefused(
+                        f"{exc} Quarantined unusable recovery state to {quarantined}; "
+                        "the next run will capture a fresh fail-closed baseline."
+                    ) from exc
                 print(f"Reverted domains: {reverted or 'none (no drift)'}")
                 STATE_FILE.unlink(missing_ok=True)
                 print("Baseline file removed. Guard cycle complete.")

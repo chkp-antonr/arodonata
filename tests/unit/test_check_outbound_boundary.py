@@ -48,6 +48,8 @@ def test_outbound_boundary_passes_on_clean_repository() -> None:
         ("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import aiohttp\n", "aiohttp"),
         ("import os\nos.system('true')\n", "os.system"),
         ("import os\nos.fork()\n", "os.fork"),
+        ("from os import *\nsystem('id')\n", "star import"),
+        ("from subprocess import *\nrun(['id'])\n", "star import"),
         ("def broken(:\n", "failed to parse"),
     ],
 )

@@ -284,3 +284,182 @@ async def test_session_guard_sweep_interrupt_during_uid_lookup_still_logs_out(co
             await client.close(logout=False)
         assert fake.logged_out == ["sid-guard-1"]
         assert fake.discarded == []
+
+
+class _BaselineFakeClient:
+    """Configurable fake client for the fail-closed baseline drills (SCN-ITEST-025-3)."""
+
+    def __init__(self, *, fail_baseline: bool = False) -> None:
+        self.fail_baseline = fail_baseline
+        self.reverted: list[str] = []
+        self.baseline_uids: dict[str, str] = {}
+
+    def invalidate_domain(self, _mgmt: str, _domain: str) -> None:
+        return None
+
+    async def api_call(
+        self, mgmt: str, cmd: str, payload: dict[str, Any] | None = None, **kwargs: Any
+    ) -> ApiCallResult:
+        if cmd == "show-last-published-session":
+            domain = str(kwargs.get("domain") or "")
+            if self.fail_baseline:
+                return ApiCallResult(success=False, error_code="generic_err_generic", error_message="boom")
+            uid = self.baseline_uids.get(domain, "u-current")
+            return ApiCallResult(success=True, data={"uid": uid, "name": f"rev-{domain}"})
+        if cmd == "show-sessions":
+            return ApiCallResult(success=True, data={"objects": []})
+        if cmd == "revert-to-revision":
+            self.reverted.append(str((payload or {}).get("to-session") or ""))
+            return ApiCallResult(success=True, data={"task-name": "task-1"})
+        return ApiCallResult(success=True, data={})
+
+    async def create_dedicated_session(self, *_args: Any, **_kwargs: Any) -> tuple[str, str]:
+        return ("sid-1", "10.0.0.1")
+
+    async def logout_sid(self, *_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+
+@pytest.mark.spec("SCN-ITEST-025-3")
+@pytest.mark.asyncio
+async def test_last_published_session_fails_closed_on_unusable_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-ITEST-025-3: baseline capture raises on unsuccessful calls, non-object payloads, and missing/empty uids."""
+    guard = _load_example_module("_session_guard_failclosed", "examples/_session_guard.py")
+    monkeypatch.setattr(guard, "STATE_FILE", tmp_path / "guard" / "session_guard_state.json")
+
+    settings = ArodonataSettings(
+        mgmt_names=["mds1"],
+        mgmt_servers=["10.0.0.1"],
+        api_key="secret",
+        tls_trust="lab-memory",
+        database_url="sqlite+aiosqlite:///:memory:",
+    )
+
+    # Unsuccessful call -> RuntimeError naming the domain and Check Point error code
+    failing = _BaselineFakeClient(fail_baseline=True)
+    client = ArodonataClient(settings, api=failing)  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match=r"show-last-published-session failed for domain 'Corp'"):
+        await guard._last_published_session(client, "mds1", "Corp")
+
+    # Non-object payload (bypassing pydantic validation, as the guard treats port results as untrusted)
+    class _NonDictResultClient:
+        async def api_call(self, *_a: Any, **_kw: Any) -> ApiCallResult:
+            return ApiCallResult.model_construct(success=True, data=["not", "a", "dict"])  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="non-object payload"):
+        await guard._last_published_session(_NonDictResultClient(), "mds1", "Corp")  # type: ignore[arg-type]
+
+    # Missing and empty uid both fail closed
+    def _make_empty_uid_client(payload: dict[str, Any]) -> Any:
+        class _EmptyUidClient:
+            async def api_call(self, *_a: Any, **_kw: Any) -> ApiCallResult:
+                return ApiCallResult(success=True, data=dict(payload))
+
+        return _EmptyUidClient()
+
+    for uid_payload in ({}, {"uid": ""}, {"uid": None}):
+        with pytest.raises(RuntimeError, match="lacks a non-empty uid"):
+            await guard._last_published_session(_make_empty_uid_client(uid_payload), "mds1", "Corp")  # type: ignore[arg-type]
+
+    # Valid payload still normalizes to the baseline record
+    ok = _BaselineFakeClient()
+    ok.baseline_uids["Corp"] = "u-ok"
+    ok_client = ArodonataClient(settings, api=ok)  # type: ignore[arg-type]
+    record = await guard._last_published_session(ok_client, "mds1", "Corp")
+    assert record["uid"] == "u-ok"
+
+
+@pytest.mark.spec("SCN-ITEST-025-3")
+@pytest.mark.asyncio
+async def test_guarded_session_aborts_before_yield_when_baseline_capture_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-ITEST-025-3: a failed baseline capture aborts before yield and never persists STATE_FILE."""
+    guard = _load_example_module("_session_guard_abort", "examples/_session_guard.py")
+    state_file = tmp_path / "guard" / "session_guard_state.json"
+    monkeypatch.setattr(guard, "STATE_FILE", state_file)
+
+    client = _BaselineFakeClient(fail_baseline=True)
+    with pytest.raises(RuntimeError, match="show-last-published-session failed"):
+        async with guard.guarded_session(client, "mds1", ["Corp"]):  # type: ignore[arg-type]
+            pytest.fail("guarded_session must not yield without a valid baseline")
+    assert not state_file.exists()
+
+
+@pytest.mark.spec("SCN-ITEST-025-3")
+@pytest.mark.asyncio
+async def test_restore_refusal_quarantines_legacy_state_file_and_next_run_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-ITEST-025-3: a deterministically refused legacy baseline is quarantined (never unlinked) and the next run recovers."""
+    guard = _load_example_module("_session_guard_quarantine", "examples/_session_guard.py")
+    guard_dir = tmp_path / "guard"
+    state_file = guard_dir / "session_guard_state.json"
+    monkeypatch.setattr(guard, "STATE_FILE", state_file)
+
+    # Legacy state file written by a pre-fix guard version with an empty-uid baseline entry
+    guard._write_state_file("mds1", ["Corp"], {"Corp": {"uid": "", "name": ""}})
+
+    failing = _BaselineFakeClient(fail_baseline=True)
+    with pytest.raises(guard.BaselineRestoreRefused, match="Quarantined unusable recovery state"):
+        async with guard.guarded_session(failing, "mds1", ["Corp"]):  # type: ignore[arg-type]
+            pytest.fail("guarded_session must not yield after a refused restore")
+
+    # STATE_FILE is gone from its canonical path but preserved under a quarantine name
+    assert not state_file.exists()
+    quarantined = sorted(guard_dir.glob("session_guard_state.failed-*.json"))
+    assert len(quarantined) == 1
+    preserved = json.loads(quarantined[0].read_text(encoding="utf-8"))
+    assert preserved["baseline"] == {"Corp": {"uid": "", "name": ""}}
+
+    # The next run starts fresh: valid capture, clean yield, and normal unlink at teardown
+    healthy = _BaselineFakeClient()
+    healthy.baseline_uids["Corp"] = "u-fresh"
+    async with guard.guarded_session(healthy, "mds1", ["Corp"]):  # type: ignore[arg-type]
+        pass
+    assert not state_file.exists()
+    assert len(list(guard_dir.glob("session_guard_state.failed-*.json"))) == 1
+
+
+@pytest.mark.spec("SCN-ITEST-025-3")
+@pytest.mark.asyncio
+async def test_partial_restore_abort_preserves_state_file_without_quarantine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-ITEST-025-3: a transient capture failure mid-restore keeps already-reverted domains reverted but preserves STATE_FILE for retry."""
+    guard = _load_example_module("_session_guard_partial", "examples/_session_guard.py")
+    guard_dir = tmp_path / "guard"
+    state_file = guard_dir / "session_guard_state.json"
+    monkeypatch.setattr(guard, "STATE_FILE", state_file)
+
+    legacy_baseline = {"D1": {"uid": "u-old-1", "name": "rev-1"}, "D2": {"uid": "u-old-2", "name": "rev-2"}}
+    guard._write_state_file("mds1", ["D1", "D2"], legacy_baseline)
+
+    client = _BaselineFakeClient()
+    # D1 drifted (revert expected); D2's drift-check capture fails transiently -> plain RuntimeError
+    client.baseline_uids = {"D1": "u-new-1"}
+    original_api_call = client.api_call
+
+    async def _d2_failing(mgmt: str, cmd: str, payload: dict[str, Any] | None = None, **kwargs: Any) -> ApiCallResult:
+        if cmd == "show-last-published-session" and str(kwargs.get("domain") or "") == "D2":
+            return ApiCallResult(success=False, error_code="generic_err_generic", error_message="timeout")
+        return await original_api_call(mgmt, cmd, payload, **kwargs)
+
+    client.api_call = _d2_failing  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="show-last-published-session failed for domain 'D2'"):
+        async with guard.guarded_session(client, "mds1", ["D1", "D2"]):  # type: ignore[arg-type]
+            pytest.fail("guarded_session must not yield after a failed restore")
+
+    # D1 was reverted before the abort; STATE_FILE is preserved untouched and never quarantined
+    assert client.reverted == ["u-old-1"]
+    assert state_file.exists()
+    preserved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert preserved["baseline"] == legacy_baseline
+    assert list(guard_dir.glob("session_guard_state.failed-*.json")) == []

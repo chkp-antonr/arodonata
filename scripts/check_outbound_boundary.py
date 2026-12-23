@@ -190,6 +190,11 @@ def _scan_file(root: Path, src_root: Path, py_file: Path) -> list[str]:
                     )
             for alias in node.names:
                 if alias.name == "*":
+                    source = base_mod if base_mod else f"{'.' * (node.level or 0)}{node.module or ''}"
+                    findings.append(
+                        f"{rel_posix}:{node.lineno}: star import from {source!r} is forbidden; "
+                        "list imported names explicitly (REQ-ITEST-050)"
+                    )
                     continue
                 resolved = f"{base_mod}.{alias.name}" if base_mod else alias.name
                 matched_sym = _is_forbidden_dotted(resolved)
