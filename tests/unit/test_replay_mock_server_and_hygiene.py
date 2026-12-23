@@ -514,3 +514,94 @@ async def test_mock_server_nonascii_test_token_returns_401_never_500() -> None:
     assert resp is not None
     assert resp.status == 401
     assert json.loads(resp.body)["code"] == "generic_err_invalid_credentials"
+
+
+@pytest.mark.spec("SCN-ITEST-008-3")
+@pytest.mark.asyncio
+async def test_mock_server_rejects_malformed_and_non_object_json_bodies_with_400() -> None:
+    """SCN-ITEST-008-3: malformed/non-object JSON bodies get HTTP 400 before dispatch with zero state mutation."""
+    async with CheckPointReplayHttpServer(host="127.0.0.1", port=0, enable_test_control=True) as srv:
+        root_url = f"https://127.0.0.1:{srv.port}"
+        token_headers = {"X-Arodonata-Test-Token": srv.test_control_token}
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as http:
+            async with http.post(
+                f"{srv.base_url}/login",
+                json={"user": "admin", "password": "SuperSecretPassword!99", "domain": "Branch"},
+            ) as resp:
+                assert resp.status == 200
+                sid = str((await resp.json())["sid"])
+
+            before = srv.snapshot_state()
+
+            # Malformed JSON, JSON arrays, and JSON scalars are rejected with 400 before dispatch
+            malformed_bodies = (
+                b'{"name": "SENTINEL-LEAK-CHECK"',  # truncated object carrying a sentinel secret
+                b"[]",
+                b'"str"',
+                b"123",
+                b"true",
+            )
+            for raw_body in malformed_bodies:
+                async with http.post(
+                    f"{srv.base_url}/publish",
+                    headers={"X-chkp-sid": sid, "Content-Type": "application/json"},
+                    data=raw_body,
+                ) as resp:
+                    assert resp.status == 400, raw_body
+                    body = await resp.json()
+                    assert body["code"] == "generic_err_invalid_parameter"
+                    assert b"SENTINEL-LEAK-CHECK" not in json.dumps(body).encode()
+
+            # Non-object bodies on /__testing__/* endpoints are rejected too (authorized via token)
+            async with http.post(
+                f"{root_url}/__testing__/snapshot",
+                headers=token_headers,
+                data=b"[1, 2, 3]",
+            ) as resp:
+                assert resp.status == 400
+                assert (await resp.json())["code"] == "generic_err_invalid_parameter"
+
+            # 401 keeps precedence: unauthenticated + malformed body never reaches body parsing
+            async with http.post(f"{srv.base_url}/show-hosts", data=b"{bad") as resp:
+                assert resp.status == 401
+                assert (await resp.json())["code"] == "generic_err_missing_required_header"
+            async with http.post(
+                f"{srv.base_url}/show-hosts",
+                headers={"X-chkp-sid": "bogus-sid"},
+                data=b"{bad",
+            ) as resp:
+                assert resp.status == 401
+                assert (await resp.json())["code"] == "generic_err_invalid_session_id"
+            # Malformed login body (credentials live in the body itself) is a 400 parse failure
+            async with http.post(f"{srv.base_url}/login", data=b'{"user": "admin"') as resp:
+                assert resp.status == 400
+                assert (await resp.json())["code"] == "generic_err_invalid_parameter"
+
+            # Zero state mutation: no dispatch entries, no published deltas, no object changes
+            after = srv.snapshot_state()
+            assert after.call_log == before.call_log
+            assert after.published_session_by_domain == before.published_session_by_domain
+            assert after.domain_copies == before.domain_copies
+            assert after.published_deltas == before.published_deltas
+
+            # Valid flows keep working: `{}` and genuinely empty bodies still commit publish
+            async with http.post(f"{srv.base_url}/publish", headers={"X-chkp-sid": sid}, json={}) as resp:
+                assert resp.status == 200
+                assert "task-id" in (await resp.json())
+            async with http.post(
+                f"{srv.base_url}/publish",
+                headers={"X-chkp-sid": sid, "Content-Type": "application/json"},
+                data=b"",
+            ) as resp:
+                assert resp.status == 200
+                assert "task-id" in (await resp.json())
+            async with http.post(
+                f"{srv.base_url}/add-host",
+                headers={"X-chkp-sid": sid, "Content-Type": "application/json"},
+                data=b'{"name": "H_Json_Ok", "ipv4-address": "10.220.9.9"}',
+            ) as resp:
+                assert resp.status == 200
+
+            mutated = srv.snapshot_state()
+            assert len(mutated.call_log) > len(before.call_log)
+            assert mutated.domain_copies != before.domain_copies

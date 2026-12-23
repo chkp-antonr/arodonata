@@ -18,6 +18,7 @@ from arodonata.testing import (
     ApiContractViolationError,
     ContractCheckingApiPort,
 )
+from arodonata.testing.contract import active_contract_ports, prune_active_contract_ports
 
 
 class _CannedApiDouble:
@@ -191,7 +192,40 @@ async def test_contract_checking_wrapper_passes_valid_traffic_unchanged(contract
     with pytest.raises(ApiContractViolationError, match="show-sessions.from"):
         await wrapped.api_call("mds1", "show-sessions", {"from": "2026-01-01T00:00:00Z"})
     assert len(wrapped.violations) == 1
-    wrapped.violations.clear()
+
+    # D4 regression: unknown attribute writes still delegate to the inner double while the
+    # process-wide registry keeps the wrapper intact.
+    wrapped.any_attr = "delegated"
+    assert double.any_attr == "delegated"
+    assert wrapped in active_contract_ports()
+
+    # The intentional-violation self-test escape hatch drains recorded violations cleanly.
+    drained = wrapped.acknowledge_violations()
+    assert len(drained) == 1
+    assert drained[0].command == "show-sessions"
+    assert wrapped.violations == []
+
+
+# Registry lifetime: pytest runs tests in definition order, so the observer executes right after
+# the producer's teardown guard has audited and pruned its ports.
+_PRUNE_PROBE_PORTS: list[ContractCheckingApiPort] = []
+
+
+@pytest.mark.spec("SCN-ITEST-037-1")
+async def test_registry_holds_test_owned_ports_during_test() -> None:
+    """SCN-ITEST-037-1 companion: ports self-register and stay auditable until their audit runs."""
+    port = ContractCheckingApiPort(_CannedApiDouble())
+    _PRUNE_PROBE_PORTS.append(port)
+    assert port in active_contract_ports()
+
+
+@pytest.mark.spec("SCN-ITEST-037-1")
+def test_registry_prunes_test_owned_ports_after_audit() -> None:
+    """SCN-ITEST-037-1 companion: the teardown guard prunes audited ports so the registry stays bounded."""
+    assert _PRUNE_PROBE_PORTS, "producer test must run first (definition order)"
+    assert all(port not in active_contract_ports() for port in _PRUNE_PROBE_PORTS)
+    # Pruning is idempotent and tolerant of unknown ports.
+    prune_active_contract_ports(_PRUNE_PROBE_PORTS)
 
 
 @pytest.mark.spec("SCN-ITEST-037-1")
@@ -423,28 +457,29 @@ async def test_replay_mock_lenient_mode_emits_deprecation_warning_and_dispatches
 
 
 @pytest.mark.spec("SCN-ITEST-037-3")
-def test_contract_double_ratchet_rejects_new_unwrapped_double(tmp_path: Path) -> None:
-    """SCN-ITEST-037-3: A new test module defining an unwrapped `api_call` double fails the gate."""
+def test_contract_double_ratchet_rejects_new_unwrapped_double_class(tmp_path: Path) -> None:
+    """SCN-ITEST-037-3: Per-class gate rejects an unwrapped double even when sibling doubles are wrapped."""
+    from scripts.check_api_contract_doubles import BaselineEntry, write_baseline
     from scripts.check_api_contract_doubles import main as ratchet_main
-    from scripts.check_api_contract_doubles import write_baseline
 
     tests_dir = tmp_path / "tests"
     tests_dir.mkdir()
-    (tests_dir / "test_existing.py").write_text(
-        "class ExistingDouble:\n    async def api_call(self, m, c, p=None): ...\n",
+    # Mixed module: WrappedDouble is wrapped via the fixture; BareDouble has no wrapper evidence anywhere.
+    (tests_dir / "test_mixed.py").write_text(
+        "class WrappedDouble:\n"
+        "    async def api_call(self, m, c, p=None, **kw): ...\n"
+        "\n"
+        "class BareDouble:\n"
+        "    async def api_call(self, m, c, p=None, **kw): ...\n"
+        "\n"
+        "async def test_wrapped(contract_checked):\n"
+        "    api = contract_checked(WrappedDouble())\n"
+        "    assert api is not None\n",
         encoding="utf-8",
     )
     baseline = tmp_path / "baseline.json"
-    write_baseline(baseline, ["tests/test_existing.py"])
+    write_baseline(baseline, [])
 
-    assert (
-        ratchet_main(["--tests-root", str(tests_dir), "--baseline", str(baseline), "--repo-root", str(tmp_path)]) == 0
-    )
-
-    (tests_dir / "test_new_unwrapped.py").write_text(
-        "class NewDouble:\n    async def api_call(self, m, c, p=None): ...\n",
-        encoding="utf-8",
-    )
     proc = subprocess.run(
         [
             sys.executable,
@@ -461,13 +496,50 @@ def test_contract_double_ratchet_rejects_new_unwrapped_double(tmp_path: Path) ->
         check=False,
     )
     assert proc.returncode != 0
-    assert "tests/test_new_unwrapped.py" in proc.stderr
+    assert "tests/test_mixed.py::BareDouble" in proc.stderr
+    assert "WrappedDouble" not in proc.stderr
+
+    # Baselining the unwrapped class with a written justification satisfies the gate.
+    write_baseline(
+        baseline,
+        [BaselineEntry(module="tests/test_mixed.py", double="BareDouble", justification="fault-injection fake")],
+    )
+    assert (
+        ratchet_main(["--tests-root", str(tests_dir), "--baseline", str(baseline), "--repo-root", str(tmp_path)]) == 0
+    )
+
+
+@pytest.mark.spec("SCN-ITEST-037-3")
+def test_contract_double_ratchet_does_not_track_helper_indirection(tmp_path: Path) -> None:
+    """SCN-ITEST-037-3: Return-value indirection through a helper function stays a finding (fail-closed)."""
+    from scripts.check_api_contract_doubles import scan_unwrapped_double_classes
+
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_helper.py").write_text(
+        "class HelperDouble:\n"
+        "    async def api_call(self, m, c, p=None, **kw): ...\n"
+        "\n"
+        "def _make_double():\n"
+        "    return HelperDouble()\n"
+        "\n"
+        "async def test_uses_helper(contract_checked):\n"
+        "    return contract_checked(_make_double())\n",
+        encoding="utf-8",
+    )
+    findings = scan_unwrapped_double_classes(tests_dir, repo_root=tmp_path)
+    assert findings == ["tests/test_helper.py::HelperDouble"]
 
 
 @pytest.mark.spec("SCN-ITEST-037-4")
-def test_contract_double_ratchet_fails_on_stale_baseline_entry(tmp_path: Path) -> None:
-    """SCN-ITEST-037-4: Wrapping or removing a baseline module fails the gate until baseline shrinks."""
-    from scripts.check_api_contract_doubles import write_baseline
+def test_contract_double_ratchet_fails_on_stale_or_unjustified_baseline_entry(tmp_path: Path) -> None:
+    """SCN-ITEST-037-4: Stale per-class entries and placeholder justifications fail the gate until fixed."""
+    from scripts.check_api_contract_doubles import (
+        PLACEHOLDER_JUSTIFICATION,
+        BaselineEntry,
+        load_baseline,
+        write_baseline,
+    )
 
     tests_dir = tmp_path / "tests"
     tests_dir.mkdir()
@@ -480,8 +552,9 @@ def test_contract_double_ratchet_fails_on_stale_baseline_entry(tmp_path: Path) -
         encoding="utf-8",
     )
     baseline = tmp_path / "baseline.json"
-    write_baseline(baseline, ["tests/test_wrapped_now.py"])
+    write_baseline(baseline, [BaselineEntry(module="tests/test_wrapped_now.py", double="Double", justification="old")])
 
+    # The double is now wrapped, so the per-class entry is stale and must shrink.
     proc = subprocess.run(
         [
             sys.executable,
@@ -498,8 +571,44 @@ def test_contract_double_ratchet_fails_on_stale_baseline_entry(tmp_path: Path) -
         check=False,
     )
     assert proc.returncode != 0
-    assert "tests/test_wrapped_now.py" in proc.stderr
+    assert "tests/test_wrapped_now.py::Double" in proc.stderr
+    assert "Stale baseline entries" in proc.stderr
 
+    # A baseline entry without a written justification fails closed even while the class is unwrapped.
+    (tests_dir / "test_wrapped_now.py").write_text(
+        "class Double:\n    async def api_call(self, m, c, p=None): ...\n",
+        encoding="utf-8",
+    )
+    write_baseline(
+        baseline,
+        [BaselineEntry(module="tests/test_wrapped_now.py", double="Double", justification=PLACEHOLDER_JUSTIFICATION)],
+    )
+    proc_placeholder = subprocess.run(
+        [
+            sys.executable,
+            "scripts/check_api_contract_doubles.py",
+            "--tests-root",
+            str(tests_dir),
+            "--baseline",
+            str(baseline),
+            "--repo-root",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_placeholder.returncode != 0
+    assert "missing a written justification" in proc_placeholder.stderr
+
+    # An empty baseline passes cleanly once no unwrapped doubles remain.
+    mod_file.write_text(
+        "async def test_ok(contract_checked):\n"
+        "    class Double:\n"
+        "        async def api_call(self, m, c, p=None): ...\n"
+        "    _ = contract_checked(Double())\n",
+        encoding="utf-8",
+    )
     write_baseline(baseline, [])
     proc_clean = subprocess.run(
         [
@@ -517,3 +626,4 @@ def test_contract_double_ratchet_fails_on_stale_baseline_entry(tmp_path: Path) -
         check=False,
     )
     assert proc_clean.returncode == 0
+    assert [entry.finding for entry in load_baseline(baseline)] == []

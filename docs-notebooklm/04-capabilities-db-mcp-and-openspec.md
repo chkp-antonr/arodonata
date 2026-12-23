@@ -7122,7 +7122,7 @@ The integration harness and diagnostic scripts SHALL load lab configuration dete
 **Intent**: Prevent parallel integration runs from colliding on a live lab and verify API readiness without wasting login rate-limit slots.\
 **Non-goals**: Domain revision baseline capture and restore (`REQ-ITEST-005`).
 
-Each integration session SHALL acquire a non-blocking exclusive OS file lock (`_tmp/integration.<lab>.lock` for named `ARODONATA_LAB` profiles, or `_tmp/integration.lock` when unset) and verify that the target Check Point API server is responsive before touching the SQLite cache database or logging in.
+Each integration session SHALL acquire a non-blocking exclusive OS file lock (for named `ARODONATA_LAB` profiles `_tmp/integration.<sanitized_lab>.<digest>.lock`, where `<digest>` is the first 8 hex characters of the SHA-256 digest of the raw normalized profile name so distinct profiles that sanitize identically never collide, or `_tmp/integration.lock` when unset) and verify that the target Check Point API server is responsive before touching the SQLite cache database or logging in.
 
 #### Scenario: SCN-ITEST-004-1 — Concurrent integration run fails fast on lock contention
 
@@ -7138,9 +7138,10 @@ Each integration session SHALL acquire a non-blocking exclusive OS file lock (`_
 
 #### Scenario: SCN-ITEST-004-3 — Named lab profiles isolate lock files per lab
 
-- **GIVEN** two integration sessions targeting distinct `ARODONATA_LAB` profiles (e.g., `home` and `ipv6`)
+- **GIVEN** two integration sessions targeting distinct `ARODONATA_LAB` profiles (e.g., `home` and `ipv6`), and separately two profiles whose names sanitize identically (e.g., `lab with spaces` and `lab_with_spaces`)
 - **WHEN** lock paths are resolved for each session
-- **THEN** each session SHALL acquire `_tmp/integration.<sanitized_lab>.lock` independently without blocking runs against a different lab
+- **THEN** each session SHALL acquire `_tmp/integration.<sanitized_lab>.<digest>.lock` independently without blocking runs against a different lab
+- **AND** profiles that sanitize identically SHALL resolve to distinct lock paths via the deterministic SHA-256 digest suffix of the raw normalized profile name, and resolution SHALL remain deterministic across runs
 
 ### Requirement: Automatic Revision Baseline Snapshot and Teardown Revert
 
@@ -7225,7 +7226,7 @@ The testing package SHALL provide `FileReplayApiMock` (`ApiPort`) and `FileRepla
 **Intent**: Allow downstream services and tests to run full real-HTTPS Check Point read/write workflows locally without a live lab.\
 **Non-goals**: In-memory replay state isolation semantics (`REQ-ITEST-009`..`REQ-ITEST-014`).
 
-The testing package SHALL provide an embeddable and CLI-runnable HTTPS server (`python -m arodonata.testing.mock_server`) sharing unified session, async task, and mutation state with `FileReplayApiMock`, serving `/web_api/{cmd}` with host-rewritten `show-domains`, `X-chkp-sid` session enforcement, and fast state reset controls so downstream applications can run full read and write workflows against `localhost:<port>`.
+The testing package SHALL provide an embeddable, CLI-runnable HTTPS mock server (`python -m arodonata.testing.mock_server`) sharing unified state with `FileReplayApiMock`, serving `/web_api/{cmd}` and `/__testing__/*` with `X-chkp-sid` enforcement and reset controls. It SHALL reject malformed or non-object JSON bodies with HTTP `400` (`generic_err_invalid_parameter`) before dispatch; empty bodies and valid JSON objects (including `publish` `{}`) keep existing semantics.
 
 #### Scenario: SCN-ITEST-008-1 — Downstream application connects over HTTPS to localhost and syncs multi-domain dataset
 
@@ -7240,6 +7241,13 @@ The testing package SHALL provide an embeddable and CLI-runnable HTTPS server (`
 - **AND** the client subsequently resets server state between test scenarios
 - **THEN** `/web_api/{cmd}` SHALL enforce HTTP `401` (`generic_err_missing_required_header` or `generic_err_invalid_session_id`) on missing or invalid `X-chkp-sid`
 - **AND** committed writes SHALL appear immediately across subsequent requests, and `snapshot_state()`, `restore_state()`, `reset()`, or opt-in `/__testing__/*` endpoints SHALL restore clean state
+
+#### Scenario: SCN-ITEST-008-3 — Malformed and non-object JSON bodies are rejected with HTTP 400 without state mutation
+
+- **GIVEN** an authenticated write session (valid `X-chkp-sid` binding) on `CheckPointReplayHttpServer`
+- **WHEN** the client posts malformed JSON (e.g. `"{bad"`), a JSON array, or a JSON scalar (e.g. `[]`, `"str"`, `123`, `true`) to any `/web_api/{cmd}` (including `publish`) or `/__testing__/*` endpoint
+- **THEN** the server SHALL respond with HTTP `400` (`generic_err_invalid_parameter`) without dispatching the command and without mutating replay state
+- **AND** genuinely empty bodies (`""` or whitespace-only) and valid JSON object bodies (including `publish` with `{}`) SHALL continue to work exactly as before
 
 ### Requirement: Per-Session Staging Overlay and Read-Your-Own-Writes Isolation
 
@@ -7561,7 +7569,7 @@ When computing `show-changes(to-session=<uid>)` for an uncommitted staged write 
 **Intent**: Ensure pull requests and pushes to `master_v2` execute all mandatory code, coverage, and doc-sync quality gates and that crash-recovery lab guards never revert an unintended management server or domain scope.\
 **Non-goals**: Local integration lock serialization (`REQ-ITEST-004`) or baseline revision error-code parsing (`REQ-ITEST-023`).
 
-Continuous integration on `master_v2` pushes and pull requests SHALL run ruff lint/format checks, strict mypy, unit tests, coverage gates (90% combined and 85% pure-branch floors), and NotebookLM/plugin reference determinism checks alongside OpenSpec validation. `guarded_session()` SHALL persist its `(mgmt_name, domains)` scope inside the crash-recovery state file and reject mismatched or untagged recovery records rather than reverting a foreign scope.
+CI SHALL run ruff, strict mypy, unit tests, coverage floors (90%/85%), NotebookLM/plugin determinism, and OpenSpec validation. `guarded_session()` SHALL persist its `(mgmt_name, domains)` scope in recovery state, reject mismatched or untagged records, and fail closed on baseline-capture failure: a failed `show-last-published-session`, non-object payload, or missing/empty `uid` SHALL abort before yield or state persistence; teardown never deletes recovery state without a valid baseline.
 
 #### Scenario: SCN-ITEST-025-1 — CI workflow executes lint, typecheck, unit, coverage, and doc-sync determinism gates
 
@@ -7576,6 +7584,14 @@ Continuous integration on `master_v2` pushes and pull requests SHALL run ruff li
 - **WHEN** `guarded_session()` or its CLI entry point starts for `(mgmt_b, ["DomainB"])` or `(mgmt_a, ["DomainC"])`
 - **THEN** recovery SHALL refuse with an error naming the recorded scope instead of reverting foreign domains against the wrong management server
 - **AND** when the recorded scope matches the requested `(mgmt_name, domains)`, recovery SHALL restore the baseline and keep protecting the requested domains through exit
+
+#### Scenario: SCN-ITEST-025-3 — Guarded-session baseline capture fails closed before yield and state removal
+
+- **GIVEN** `examples/_session_guard.py` running for `(mgmt_name, domains)` where `show-last-published-session` fails, returns a non-object payload, or omits a non-empty `uid`
+- **WHEN** `guarded_session()` or the CLI entry point captures the baseline
+- **THEN** it SHALL raise `RuntimeError` aborting before yielding control to example code and before persisting `STATE_FILE`
+- **AND** `_restore_to_baseline()` SHALL refuse to silently skip a baseline entry with an empty `uid`, and the recovery state file SHALL never be unlinked unless every baseline `uid` is valid and restoration completed
+- **AND** a deterministically refused legacy baseline (empty `uid` entry) SHALL be quarantined by renaming `STATE_FILE` aside – never deleted – before re-raising, so the next run captures a fresh baseline instead of deadlocking, while transient capture failures during restore preserve `STATE_FILE` for retry
 
 ### Requirement: Replay Application-Site Group Parity and Documentation-to-Code Synchronization
 
@@ -7886,14 +7902,14 @@ Live read-write suites (`b2` and `b4`) SHALL verify IPv6 and dual-stack CPCRUD (
 **Intent**: Extend request-contract validation to hand-written `ApiPort` doubles, which carry most SDK-to-API traffic in the unit suite, and stop new unchecked doubles from appearing.\
 **Non-goals**: Rewriting every existing double in one change; grandfathered doubles are tracked by the baseline.
 
-`arodonata.testing` SHALL provide a wrapper that validates every `api_call` and `api_query` request passed to any wrapped `ApiPort` against the versioned schema, records each violation, and fails the owning test at teardown when violations exist. A repository gate SHALL fail when a test module defines an unwrapped `ApiPort` double that is not in the shrink-only baseline, or when the baseline lists a module that no longer needs it.
+`arodonata.testing` SHALL validate every wrapped `api_call`/`api_query` against the versioned schema, record violations and fail the owning test at teardown; direct `ContractCheckingApiPort` instances self-register process-wide (self-tests drain via `acknowledge_violations()`). The gate SHALL fail any `api_call` double class not verifiably wrapped via `contract_checked(...)`/`ContractCheckingApiPort(...)`/an approved helper and not per-class baselined with justification, or on stale entries.
 
 #### Scenario: SCN-ITEST-037-1 — Violation fails the test even when the SDK swallows the error
 
-- **GIVEN** a hand-written `ApiPort` double wrapped by the contract-checking wrapper
+- **GIVEN** a hand-written `ApiPort` double wrapped by the contract-checking wrapper, whether via the `contract_checked` fixture or by directly constructing `ContractCheckingApiPort(...)`
 - **WHEN** SDK code under test sends a schema-invalid request and catches the resulting error
 - **THEN** the violation SHALL be recorded with command, field, issue code, and API version
-- **AND** the test SHALL fail at teardown listing every recorded violation
+- **AND** the test SHALL fail at teardown listing every recorded violation, including violations on directly constructed instances that the SDK swallowed
 
 #### Scenario: SCN-ITEST-037-2 — Valid traffic passes through unchanged
 
@@ -7904,9 +7920,9 @@ Live read-write suites (`b2` and `b4`) SHALL verify IPv6 and dual-stack CPCRUD (
 
 #### Scenario: SCN-ITEST-037-3 — New unwrapped double fails the repository gate
 
-- **GIVEN** a new test module defining a class with an `api_call` coroutine that is not wrapped and not in the baseline
+- **GIVEN** a new test module defining one or more classes with an `api_call` coroutine that are not verifiably wrapped (even when other doubles in the same module are wrapped or the module imports the wrapper anywhere) and are not listed per-class in the baseline
 - **WHEN** the contract-double gate runs
-- **THEN** it SHALL exit non-zero naming the module
+- **THEN** it SHALL exit non-zero naming each unwrapped module and double class
 
 #### Scenario: SCN-ITEST-037-4 — Baseline can only shrink
 
@@ -8291,7 +8307,7 @@ Every library model that carries a secret, identified by secret field markers or
 **Intent**: Enforce the hexagonal outbound-network and subprocess boundary across `src/arodonata/` in CI.\
 **Non-goals**: Scanning `tests/` or ASGI servers (`starlette`/`uvicorn`).
 
-`scripts/check_outbound_boundary.py` (in `.github/workflows/specs.yml`) SHALL AST-scan `src/arodonata/` (resolving aliases, dotted chains, and `TYPE_CHECKING`) and fail closed on outbound network, SSH, RPC, subprocess, or dynamic-import primitives (allowing `urllib.parse` and `importlib.resources`) outside `adapters/checkpoint/`, `adapters/ssh/`, and `testing/mock_server.py`.
+`scripts/check_outbound_boundary.py` SHALL AST-scan `src/arodonata/` (resolving aliases, dotted chains, `TYPE_CHECKING`) and fail closed on outbound-network, SSH, RPC, subprocess, dynamic-import, or star-import primitives (allowing `urllib.parse`/`importlib.resources`) outside `adapters/checkpoint/`, `adapters/ssh/`, and `testing/mock_server.py`. Star imports SHALL be rejected in every non-allowlisted file regardless of source module, as they can smuggle forbidden symbols past alias resolution.
 
 #### Scenario: SCN-ITEST-050-1 — Outbound boundary gate passes on clean repository with zero baseline violations
 
@@ -8301,7 +8317,7 @@ Every library model that carries a secret, identified by secret field markers or
 
 #### Scenario: SCN-ITEST-050-2 — Smoke-drill self-test proves gate rejects injected outbound primitives and aliases in core
 
-- **GIVEN** synthetic source trees injecting `import socket`, aliased `asyncio` calls, `from http import client`, `import urllib; urllib.request.urlopen(...)`, `loop.create_connection(...)`, `importlib.import_module("socket")`, or `TYPE_CHECKING` outbound imports inside `src/arodonata/core/`
+- **GIVEN** synthetic source trees injecting `import socket`, aliased `asyncio` calls, `from http import client`, `import urllib; urllib.request.urlopen(...)`, `loop.create_connection(...)`, `importlib.import_module("socket")`, `TYPE_CHECKING` outbound imports, `from os import *` followed by `system("id")`, or `from subprocess import *` followed by `run(["id"])` inside `src/arodonata/core/`
 - **WHEN** `scripts/check_outbound_boundary.py` scans those synthetic trees
 - **THEN** the gate SHALL exit non-zero with exact file, line, and primitive diagnostics while allowing `urllib.parse` and `importlib.resources`
 
@@ -13166,7 +13182,7 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
   status: unverified
   evidence:
     none: true
-    note: "Observed on live R82.10/R82.20 MDSM mds6 (Cross-Repo Ripple Brief Wave A); `GatewayExecutionService` already marks `log_server` targets `is_sic_managed=False` and dispatches them as single-target calls, so only direct multi-target callers are exposed. Deferred live-lab verification task tracked in openspec/changes/audit-wave2-testing-and-quirks/tasks.md."
+    note: "Observed on live R82.10/R82.20 MDSM mds6 (Cross-Repo Ripple Brief Wave A); `GatewayExecutionService` already marks `log_server` targets `is_sic_managed=False` and dispatches them as single-target calls, so only direct multi-target callers are exposed. Deferred live-lab verification task tracked in openspec/changes/archive/2026-12-20-audit-wave2-testing-and-quirks/tasks.md (task 6.1, still unchecked)."
   quirks_doc: "4. MDSM Global Domain & Failover Semantics"
   refs: [REQ-GWEXEC-004, REQ-GWEXEC-015, REQ-ITEST-051]
 ```

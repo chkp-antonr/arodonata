@@ -1,41 +1,575 @@
 {
-  "schema_version": 1,
-  "unwrapped_modules": [
-    "tests/spec/test_spec_cache_and_sync.py",
-    "tests/spec/test_spec_client_and_config.py",
-    "tests/spec/test_spec_cpcrud_reports_rulebase.py",
-    "tests/spec/test_spec_integration_harness_and_emulator.py",
-    "tests/spec/test_spec_mcp_and_topology.py",
-    "tests/spec/test_spec_sessions_and_mdm.py",
-    "tests/unit/test_application_site_search.py",
-    "tests/unit/test_asset_classification.py",
-    "tests/unit/test_asset_service.py",
-    "tests/unit/test_asyncssh_adapter.py",
-    "tests/unit/test_change_report_pdf.py",
-    "tests/unit/test_client.py",
-    "tests/unit/test_cpcrud_executor.py",
-    "tests/unit/test_cpcrud_planner.py",
-    "tests/unit/test_cpcrud_state_reader.py",
-    "tests/unit/test_cpcrud_validator.py",
-    "tests/unit/test_gateway_exec_lifecycle.py",
-    "tests/unit/test_gateway_exec_orchestrator.py",
-    "tests/unit/test_mcp_security.py",
-    "tests/unit/test_mcp_tools.py",
-    "tests/unit/test_object_service.py",
-    "tests/unit/test_replay_mock_sessions_and_changes.py",
-    "tests/unit/test_reports_plan_report.py",
-    "tests/unit/test_rulebase_numbering.py",
-    "tests/unit/test_rulebase_pager.py",
-    "tests/unit/test_rulebase_refresh.py",
-    "tests/unit/test_script_repository.py",
-    "tests/unit/test_search_service.py",
-    "tests/unit/test_service_cache.py",
-    "tests/unit/test_sync_coordinator.py",
-    "tests/unit/test_topology_compat_and_security.py",
-    "tests/unit/test_topology_gateway_exec.py",
-    "tests/unit/test_topology_scale_scenarios.py",
-    "tests/unit/test_topology_service.py",
-    "tests/unit/test_wave3_compat_and_fixes.py",
-    "tests/unit/test_wave5_domain_engines.py"
+  "schema_version": 2,
+  "entries": [
+    {
+      "module": "tests/property/test_persist_sid_cache_parity.py",
+      "double": "_ControllableAuthMock",
+      "justification": "Subclass of FileReplayApiMock, which carries the emulator's built-in schema enforcement (enforce_api_contract); the subclass only adds a forced invalid-credential flag and inherits request validation from the replay mock."
+    },
+    {
+      "module": "tests/spec/test_spec_cache_and_sync.py",
+      "double": "_CacheSyncFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/spec/test_spec_client_and_config.py",
+      "double": "_CounterApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/spec/test_spec_client_and_config.py",
+      "double": "_FailingWarmupApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/spec/test_spec_client_and_config.py",
+      "double": "_PermErrorApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/spec/test_spec_client_and_config.py",
+      "double": "_R82ShowScriptApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/spec/test_spec_cpcrud_reports_rulebase.py",
+      "double": "_SpecFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/spec/test_spec_integration_harness_and_emulator.py",
+      "double": "_FakeGuardClient",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/spec/test_spec_integration_harness_and_emulator.py",
+      "double": "_RevClient",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/spec/test_spec_mcp_and_topology.py",
+      "double": "_McpTopoFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/spec/test_spec_sessions_and_mdm.py",
+      "double": "_FakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/spec/test_spec_sessions_and_mdm.py",
+      "double": "_GlobalBackMapApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/_mock_helpers.py",
+      "double": "FailureInjectingApiPort",
+      "justification": "Harness wrapper that constructs ContractCheckingApiPort around its injected inner double by default (wrap_contract=True), so all api_call traffic it forwards is schema-checked; it is itself the enforcement seam for fault-injection tests."
+    },
+    {
+      "module": "tests/unit/test_application_site_search.py",
+      "double": "_AppSiteFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_asset_classification.py",
+      "double": "_AssetScopeMcpApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_asset_classification.py",
+      "double": "_DummyApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_asset_classification.py",
+      "double": "_NoopApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_asset_service.py",
+      "double": "AssetFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_asyncssh_adapter.py",
+      "double": "_SpyApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_change_report_pdf.py",
+      "double": "_MiniPdfApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_change_reports.py",
+      "double": "_LeakyApi",
+      "justification": "Redaction-test fake returning SID-leaking error and change payloads to exercise response redaction; it models a misbehaving server, and the contract checker validates request shapes only, so wrapping would add no enforcement for the response-side behaviour under test."
+    },
+    {
+      "module": "tests/unit/test_client.py",
+      "double": "FacadeFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_context_and_models.py",
+      "double": "_HangingUidApi",
+      "justification": "Cancellation/timeout fake whose show-session call intentionally hangs until the caller cancels; it drives SDK cancellation paths rather than schema-valid request traffic."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_executor.py",
+      "double": "ExecutorFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_executor.py",
+      "double": "_AbortMidBatchApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_executor.py",
+      "double": "_CancelApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_executor.py",
+      "double": "_ConcurrentApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_executor.py",
+      "double": "_DirectSidApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_executor.py",
+      "double": "_FailDiscardApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_executor.py",
+      "double": "_FailDiscardApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_executor.py",
+      "double": "_NoUidApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_executor.py",
+      "double": "_OwnershipApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_executor.py",
+      "double": "_PeerCapApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_executor.py",
+      "double": "_ShowSelfErrApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_executor.py",
+      "double": "_TrackingApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_planner.py",
+      "double": "PlannerFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_planner.py",
+      "double": "_MinApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_planner.py",
+      "double": "_OverlayApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_state_reader.py",
+      "double": "ReaderFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_state_reader.py",
+      "double": "_GlobalAwareApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_state_reader.py",
+      "double": "_StagedFailApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_cpcrud_validator.py",
+      "double": "NeverCalledApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_examples_and_guard.py",
+      "double": "_BaselineFakeClient",
+      "justification": "DA-001 fail-closed drill fake simulating baseline-capture failure and empty-uid results for examples/_session_guard.py; the degraded results are the test input and a contract wrapper cannot add enforcement to response-side faults."
+    },
+    {
+      "module": "tests/unit/test_examples_and_guard.py",
+      "double": "_EmptyUidClient",
+      "justification": "DA-001 fail-closed drill fake returning empty-uid session results for examples/_session_guard.py; degraded results are the test input and a contract wrapper cannot add enforcement to response-side faults."
+    },
+    {
+      "module": "tests/unit/test_examples_and_guard.py",
+      "double": "_FakeGuardClient",
+      "justification": "Guard-driven fake client emitting fixed revision/session results to exercise the recovery paths of examples/_session_guard.py; models degraded server behaviour, not schema-checked SDK traffic."
+    },
+    {
+      "module": "tests/unit/test_examples_and_guard.py",
+      "double": "_NonDictResultClient",
+      "justification": "DA-001 fail-closed drill fake returning non-dict api_call results for examples/_session_guard.py; degraded results are the test input and a contract wrapper cannot add enforcement to response-side faults."
+    },
+    {
+      "module": "tests/unit/test_examples_and_guard.py",
+      "double": "_NoopApi",
+      "justification": "No-op API fake for the examples/_session_guard.py drill returning canned success results so the guard publish/baseline flow runs; no schema-invalid traffic exists to validate."
+    },
+    {
+      "module": "tests/unit/test_gateway_exec_lifecycle.py",
+      "double": "_FakeRepoApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_gateway_exec_orchestrator.py",
+      "double": "_FakeExecApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_gateway_exec_orchestrator.py",
+      "double": "_FallbackCpridApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_gateway_exec_orchestrator.py",
+      "double": "_ReadOnlyDomainApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_gateway_exec_orchestrator.py",
+      "double": "_RetryApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_mcp_security.py",
+      "double": "_CountingDomainApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_mcp_security.py",
+      "double": "_QuotaDummyApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_mcp_security.py",
+      "double": "_SmartQuotaFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_mcp_security.py",
+      "double": "_TrackingQuotaApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_mcp_tools.py",
+      "double": "MCPFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_mcp_tools.py",
+      "double": "_LogoutTestApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_object_service.py",
+      "double": "ObjectFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_replay_mock_sessions_and_changes.py",
+      "double": "_StubClient",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_reports_plan_report.py",
+      "double": "_NeverCalledApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_rulebase_numbering.py",
+      "double": "_ControllableApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_rulebase_numbering.py",
+      "double": "_DriftPagerApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_rulebase_numbering.py",
+      "double": "_PhPagerApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_rulebase_pager.py",
+      "double": "PagerFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_rulebase_pager.py",
+      "double": "_LeakApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_rulebase_pager.py",
+      "double": "_NoFallbackApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_rulebase_pager.py",
+      "double": "_NonDictApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_rulebase_refresh.py",
+      "double": "RulebaseRefreshFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_rulebase_refresh.py",
+      "double": "_FailFallbackApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_rulebase_refresh.py",
+      "double": "_RbacPartialApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_script_repository.py",
+      "double": "_ExcApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_script_repository.py",
+      "double": "_ForwardingApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_script_repository.py",
+      "double": "_HelperApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_script_repository.py",
+      "double": "_IdentityApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_script_repository.py",
+      "double": "_LeakOutputApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_script_repository.py",
+      "double": "_MockApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_script_repository.py",
+      "double": "_PermApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_script_repository.py",
+      "double": "_ScriptApiStub",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_script_repository.py",
+      "double": "_StageApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_script_repository.py",
+      "double": "_TaskFailApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_search_service.py",
+      "double": "CountingSearchApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_search_service.py",
+      "double": "SearchFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_search_service.py",
+      "double": "_NoopApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_search_service.py",
+      "double": "_TrackingApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_service_cache.py",
+      "double": "ServiceFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_service_cache.py",
+      "double": "_ThresholdApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_sync_coordinator.py",
+      "double": "CoordinatorFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_sync_coordinator.py",
+      "double": "MultiServerApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_sync_coordinator.py",
+      "double": "_InvalidatingApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_sync_coordinator.py",
+      "double": "_RaceApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_sync_coordinator.py",
+      "double": "_UnsupportedShowSessionApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_compat_and_security.py",
+      "double": "_ApiWithReadonly",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_compat_and_security.py",
+      "double": "_FakeObjApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_compat_and_security.py",
+      "double": "_RepoVsLeakApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_compat_and_security.py",
+      "double": "_SecurityTestApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_gateway_exec.py",
+      "double": "_CrossDomainCpridApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_gateway_exec.py",
+      "double": "_EmptyPayloadApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_gateway_exec.py",
+      "double": "_FleetFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_gateway_exec.py",
+      "double": "_InlineFallbackApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_gateway_exec.py",
+      "double": "_RoutingApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_scale_scenarios.py",
+      "double": "EnterpriseScaleFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_service.py",
+      "double": "TopologyFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_service.py",
+      "double": "_ConcurrentAutoApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_service.py",
+      "double": "_CpridFailApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_service.py",
+      "double": "_CpridOkApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_service.py",
+      "double": "_FakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_service.py",
+      "double": "_IdentityFailApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_topology_service.py",
+      "double": "_IsolationApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_wave3_compat_and_fixes.py",
+      "double": "_CustomApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_wave5_domain_engines.py",
+      "double": "_ApplyFailFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_wave5_domain_engines.py",
+      "double": "_BfsParityFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_wave5_domain_engines.py",
+      "double": "_LeakySessionsApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    },
+    {
+      "module": "tests/unit/test_wave5_domain_engines.py",
+      "double": "_OverlayFakeApi",
+      "justification": "Grandfathered by the v1 module-level baseline (migrated by audit-261222-wave3-rails-and-hygiene): this double predates per-class contract enforcement; the shrink-only ratchet requires wrapping it or replacing this entry with a class-specific justification in a follow-up audit wave."
+    }
   ]
 }

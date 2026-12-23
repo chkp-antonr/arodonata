@@ -22,6 +22,7 @@ even if ``.env.test`` sets one.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -108,12 +109,18 @@ def allow_ro_cprid() -> bool:
 
 
 def resolve_lock_file(active_lab: str | None, repo_root: Path = REPO_ROOT) -> Path:
-    """Return the exclusive OS lock file path isolated per active ``ARODONATA_LAB`` profile."""
+    """Return the exclusive OS lock file path isolated per active ``ARODONATA_LAB`` profile.
+
+    Profiles whose sanitized names collide (``"lab with spaces"`` vs ``"lab_with_spaces"``) stay
+    distinct via an 8-char SHA-256 digest of the raw profile name, so concurrently running checkouts
+    under differently punctuated profiles never share one lock file (REQ-ITEST-004).
+    """
     lab = (active_lab or "").strip()
     if not lab:
         return repo_root / "_tmp" / "integration.lock"
     sanitized = _LOCK_SAFE_CHARS_RE.sub("_", lab).strip("._") or "lab"
-    return repo_root / "_tmp" / f"integration.{sanitized}.lock"
+    digest = hashlib.sha256(lab.encode("utf-8")).hexdigest()[:8]
+    return repo_root / "_tmp" / f"integration.{sanitized}.{digest}.lock"
 
 
 def configured_test_gateways() -> list[str] | None:
