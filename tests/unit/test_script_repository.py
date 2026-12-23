@@ -1684,3 +1684,32 @@ def test_bare_explicit_sid_scrubbed_from_outcome_args_on_every_decode_path() -> 
             assert REDACTED_PLACEHOLDER in outcome.args
             if "--sid" in args_variant:
                 assert "--sid" in outcome.args
+
+
+@pytest.mark.spec("SCN-GWEXEC-012-3")
+def test_decode_run_script_tasks_present_invalid_tasks_never_synthesizes_top_level_success() -> None:
+    """SCN-GWEXEC-012-3 (DA-009): present-but-invalid `tasks` in `run-script` data fails closed before top-level synthesis."""
+    from base64 import b64encode
+
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.core.services.scripts.execution import _decode_run_script_tasks
+
+    b64_msg = b64encode(b"b2s=").decode("ascii")
+    for data in (
+        {"tasks": [], "responseMessage": b64_msg},
+        {"tasks": [], "output": b64_msg},
+        {"tasks": None, "output": b64_msg},
+        {"tasks": "b2s=", "responseMessage": b64_msg},
+    ):
+        outcome = _decode_run_script_tasks(
+            ApiCallResult(success=True, status_code=200, data=data),
+            mgmt_name="mds1",
+            dom_key="Corp",
+            ref="demo",
+            args_str="",
+            target_list=["gw1"],
+            known_sids=None,
+        )
+        assert outcome.success is False, data
+        assert outcome.error_code == "cprid_empty_payload", data
+        assert outcome.targets == [], data

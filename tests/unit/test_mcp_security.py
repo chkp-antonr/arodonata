@@ -1368,3 +1368,187 @@ def test_asgi_host_mode_rejects_unbound_principal_with_401_and_docs_match_allowl
 
     docs_text = Path("docs/mcp/index.md").read_text(encoding="utf-8")
     assert "verify-policy" not in docs_text
+
+
+@pytest.mark.spec("SCN-MCP-014-3")
+def test_quota_owner_token_rollback_removes_only_the_owning_invocation_slots() -> None:
+    """SCN-MCP-014-3 (DA-015): owner-scoped rollback never evicts a concurrent same-client invocation's slots."""
+    clock = [100.0]
+    qm = MCPToolQuotaManager(
+        rate_limit_per_minute=5,
+        live_rate_limit_per_minute=5,
+        monotonic_fn=lambda: clock[0],
+    )
+
+    assert qm.check_and_consume("C1", is_live=True, owner_token="tok-a").allowed is True  # invocation A (live+general)
+    assert qm.check_and_consume("C1", is_live=True, owner_token="tok-b").allowed is True  # invocation B
+    assert qm.live_bucket_count("C1") == 2
+
+    # Invocation A rolls back its warm-hit live slot (and general slot) with its own token only.
+    qm.rollback_consumed("C1", general=1, live=1, owner_token="tok-a")
+    assert qm.live_bucket_count("C1") == 1  # B's newer slot survives untouched
+
+    # A second owner-scoped rollback for A removes nothing further (no owned entries left).
+    qm.rollback_consumed("C1", general=1, live=1, owner_token="tok-a")
+    assert qm.live_bucket_count("C1") == 1
+
+    # Legacy unowned rollback keeps newest-first-by-count semantics and removes B's slot.
+    qm.rollback_consumed("C1", general=0, live=1)
+    assert qm.live_bucket_count("C1") == 0
+
+    general_dq, _live_dq = qm._get_buckets("C1")
+    assert len(general_dq) == 1  # only A's general slot was owner-removed; B's general slot survives
+    qm.rollback_consumed("C1", general=1, live=0)  # legacy unowned rollback pops B's newest general slot
+    assert len(qm._get_buckets("C1")[0]) == 0
+
+
+class _TrackingQuotaApi(_SmartQuotaFakeApi):
+    """`_SmartQuotaFakeApi` variant recording api_call commands for show-domains leak assertions."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    async def api_call(  # type: ignore[override]
+        self,
+        mgmt_name: str,
+        command: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        domain: str | None = None,
+        **kwargs: Any,
+    ) -> ApiCallResult:
+        self.calls.append((mgmt_name, command))
+        return await super().api_call(mgmt_name, command, payload, domain=domain, **kwargs)
+
+
+@pytest.mark.spec("SCN-MCP-014-3")
+@pytest.mark.asyncio
+async def test_guard_owner_token_rolls_back_only_own_slot_under_same_client_id() -> None:
+    """SCN-MCP-014-3 (DA-015): two guarded invocations sharing one client_id roll back only their own slots."""
+    clock = [200.0]
+    mcp_cfg = ArodonataMCPSettings(
+        auth_mode="host",
+        tool_rate_limit_per_minute=10,
+        live_tool_rate_limit_per_minute=2,
+    )
+    qm = MCPToolQuotaManager.from_settings(mcp_cfg, monotonic_fn=lambda: clock[0])
+    fake_api = _TrackingQuotaApi()
+
+    async with ArodonataClient(
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1", cache_ttl=300), api=fake_api
+    ) as client:
+        srv = create_mcp_server(client, mcp_settings=mcp_cfg, quota_manager=qm)
+        cid = "CLIENT_SHARED:u-share"
+
+        # Invocation A: force refresh consumes its live slot, then fails offline in the domains pipeline
+        # (unknown selector); its owner-token warm-hit rollback must leave the bucket idle for B. Invocation B
+        # then caps its implicit force refresh at the per-minute limit on that idle bucket.
+        with user_context(user_id="u-share", client_id="CLIENT_SHARED"):
+            fail_a = await srv.call_tool(
+                "cache_control",
+                {"action": "refresh", "mgmt_name": "mds1", "scope": "domains", "domain": "Nope", "mode": "force"},
+            )
+            assert fail_a.is_error is True
+            fake_api.calls.clear()
+            ok_b = await srv.call_tool(
+                "cache_control",
+                {"action": "refresh", "mgmt_name": "mds1", "scope": "objects", "mode": "force"},
+            )
+            assert ok_b.is_error is False, ok_b
+            _general_dq, live_dq = qm._get_buckets(cid)
+            assert len(live_dq) >= 1  # B's slot (and only B's) remains charged
+            # A foreign owner token cannot evict B's live slot even with a large rollback count.
+            qm.rollback_consumed(cid, live=len(live_dq) + 3, owner_token="tok-intruder")
+            assert len(qm._get_buckets(cid)[1]) == len(live_dq)
+
+
+@pytest.mark.spec("SCN-MCP-005-2")
+@pytest.mark.asyncio
+async def test_cache_control_domains_scope_validates_selectors_and_charges_proportional_quota() -> None:
+    """SCN-MCP-005-2 (DA-010): scope='domains' shares the selector pipeline: dedup, offline validation, C>L reject, quota."""
+    clock = [400.0]
+    mcp_cfg = ArodonataMCPSettings(
+        auth_mode="host",
+        tool_rate_limit_per_minute=10,
+        live_tool_rate_limit_per_minute=2,
+    )
+    qm = MCPToolQuotaManager.from_settings(mcp_cfg, monotonic_fn=lambda: clock[0])
+    fake_api = _TrackingQuotaApi()
+
+    async with ArodonataClient(
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1", cache_ttl=300), api=fake_api
+    ) as client:
+        await client.cache.upsert_domains(
+            [
+                DomainInfo(
+                    id=f"mds1:D{i}",
+                    mgmt_name="mds1",
+                    uid=f"uid-{i}",
+                    name=f"D{i}",
+                    active_ip=f"10.1.0.{i + 1}",
+                    active_mds_ip="10.0.0.1",
+                )
+                for i in range(4)
+            ]
+        )
+        srv = create_mcp_server(client, mcp_settings=mcp_cfg, quota_manager=qm)
+        cid = "CLIENT_DOM:u-dom"
+
+        with user_context(user_id="u-dom", client_id="CLIENT_DOM"):
+            # 1. mode='cache': unknown selector rejected offline, zero live show-domains calls.
+            fake_api.calls.clear()
+            bad = await srv.call_tool(
+                "cache_control",
+                {"action": "refresh", "mgmt_name": "mds1", "scope": "domains", "domain": "Nope", "mode": "cache"},
+            )
+            assert bad.is_error is True
+            assert not any(c[1] == "show-domains" for c in fake_api.calls)
+            _g, live_dq = qm._get_buckets(cid)
+            assert len(live_dq) == 0  # mode='cache' charges and leaks nothing
+
+            # 2. Selector dedup + filtered response across singular/plural inputs (still offline).
+            dedup = await srv.call_tool(
+                "cache_control",
+                {
+                    "action": "refresh",
+                    "mgmt_name": "mds1",
+                    "scope": "domains",
+                    "domains": ["D0", " D0", "D1", "D1", "D0"],
+                    "mode": "cache",
+                },
+            )
+            assert dedup.is_error is False
+            payload = json.loads(dedup.content[0].text)  # type: ignore[union-attr]
+            assert payload["scope"] == "domains"
+            assert sorted(payload["domains"]) == ["D0", "D1"]
+            assert payload["refreshed_count"] == 2
+
+            # 3. Explicit C > L with mode='force': upfront rejection, zero leaked slots, no show-domains.
+            fake_api.calls.clear()
+            oversize = await srv.call_tool(
+                "cache_control",
+                {
+                    "action": "refresh",
+                    "mgmt_name": "mds1",
+                    "scope": "domains",
+                    "domains": ["D0", "D1", "D2"],
+                    "mode": "force",
+                },
+            )
+            assert oversize.is_error is True
+            payload_r = json.loads(oversize.content[0].text)  # type: ignore[union-attr]
+            assert payload_r["error_code"] == "rate_limit_exceeded"
+            assert payload_r["retry_after_seconds"] == 0.0
+            assert payload_r["exceeds_per_minute_limit"] is True
+            _g2, live_dq2 = qm._get_buckets(cid)
+            assert len(live_dq2) == 0
+            assert not any(c[1] == "show-domains" for c in fake_api.calls)
+
+            # 4. Implicit force refresh: proportional charge caps at the per-minute limit on the idle bucket.
+            implicit = await srv.call_tool(
+                "cache_control",
+                {"action": "refresh", "mgmt_name": "mds1", "scope": "domains", "mode": "force"},
+            )
+            assert implicit.is_error is False, implicit
+            _g3, live_dq3 = qm._get_buckets(cid)
+            assert len(live_dq3) == mcp_cfg.live_tool_rate_limit_per_minute

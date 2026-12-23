@@ -26,15 +26,15 @@ invariants:
     statement: Host tokens, key types, and Strict/KnownHosts/Tofu trust stores reject whitespace/newline/control/NUL injection, symlinks via lstat and O_NOFOLLOW + fstat(fd), unsafe directory/file permissions, and lock-open OSErrors with TrustStoreError.
     check_kind: property
   - id: INV-SSH-003
-    statement: Signal-terminated processes (exit_status is None) return success=False with ssh_signal_terminated and non-zero exit code; TimeoutError maps to ssh_timeout; max_output_bytes truncates boundedly fail-closed; post-dispatch stale retries happen only for declarative bundles or allow_stale_retry=True (never ad-hoc bundle=None unless pre-exec ChannelOpenError).
+    statement: Signal-terminated processes (exit_status is None) return success=False with ssh_signal_terminated and non-zero exit code; TimeoutError maps to ssh_timeout; max_output_bytes is enforced only via the streaming create_process path and connections lacking it fail closed pre-dispatch with ssh_bounded_streaming_unsupported instead of buffering; every failure classifies dispatch_phase (pre_dispatch/post_dispatch/unknown) and post-dispatch stale retries happen only for declarative bundles or allow_stale_retry=True (never ad-hoc bundle=None unless pre-exec ChannelOpenError).
     check_kind: property
   - id: INV-SSH-004
     statement: Safe __repr__/__str__ never expose _password/_passphrase while preserving credentials attributes for compatibility; close() closes all pooled connections deterministically across cancellation and rejects subsequent calls fail-closed.
     check_kind: property
 public_contracts:
   - method: execute
-    forbids: [retaining exit_code=0 when exit_status is None, blindly retrying ad-hoc post-dispatch BrokenPipeError, following known_hosts symlinks, leaking SSH password/passphrase in errors or repr]
-    guarantees: [PeerAddressPolicy IP pinning before connect, fail-closed TrustStoreError/ServerIdentityError propagation, ssh_signal_terminated/ssh_timeout classification, bounded stream capture]
+    forbids: [retaining exit_code=0 when exit_status is None, blindly retrying ad-hoc post-dispatch BrokenPipeError, buffering over-cap output on run-only connections, following known_hosts symlinks, leaking SSH password/passphrase in errors or repr]
+    guarantees: [PeerAddressPolicy IP pinning before connect, fail-closed TrustStoreError/ServerIdentityError propagation, ssh_signal_terminated/ssh_timeout/ssh_bounded_streaming_unsupported classification, dispatch_phase pre_dispatch/post_dispatch/unknown classification, bounded stream capture]
     enforces: [INV-SSH-001, INV-SSH-002, INV-SSH-003, INV-SSH-004]
     fail_mode: raise
   - method: execute_command

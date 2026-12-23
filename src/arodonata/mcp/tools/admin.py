@@ -99,11 +99,42 @@ async def _cache_control_impl(
         dom_cache_mode: Literal["cache", "smart", "force"] = (
             "force" if mode == "force" else ("cache" if mode == "cache" else "smart")
         )
+        # DA-010 / SCN-MCP-005-2: `scope='domains'` no longer bypasses the shared refresh pipeline. Explicit
+        # selectors are deduplicated and capped (rollback on >50), non-cache modes pay proportional live quota
+        # upfront (implicit refresh caps at the per-minute limit on an empty bucket, explicit `C > L` rejects
+        # with a full rollback), and selectors are validated before the scoped `get_domains` refresh executes.
+        pre_domains, _ = _validate_explicit_fanout_caps(
+            domains=domains,
+            types=None,
+            tool_name="cache_control(action='refresh')",
+            mgmt_name=eff_mgmt,
+            domain=domain,
+        )
+        if mode != "cache":
+            await _charge_force_fanout_quota(
+                client,
+                mgmt_name=eff_mgmt,
+                domain=domain,
+                domains=pre_domains,
+                type_count=1,
+                include_global=include_global,
+            )
+        eff_mgmt, eff_domain, clean_domains = await resolve_and_validate_scope(
+            client,
+            mgmt_name,
+            domain=domain,
+            domains=domains,
+            cache_mode=mode,
+        )
         refreshed_domains = await client.get_domains(
             mgmt_name=eff_mgmt,
             include_global=include_global,
             cache_mode=dom_cache_mode,
         )
+        selector_names = ([eff_domain] if eff_domain else []) + list(clean_domains or [])
+        if selector_names:
+            wanted = set(selector_names)
+            refreshed_domains = [d for d in refreshed_domains if d.name in wanted]
         known_sids = await collect_known_sids(client, eff_mgmt)
         return json_tool_result(
             {

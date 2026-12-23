@@ -2679,6 +2679,7 @@ executor: str = 'ssh'
 error_code: str | None = None
 error_message: str | None = None
 bundle_stdout: str | None = None
+dispatch_phase: Literal['pre_dispatch', 'post_dispatch', 'unknown'] = 'unknown'
 ```
 ##### Methods
 
@@ -4010,6 +4011,10 @@ Built-in `GatewayTransportPort` adapters and registry builder for gateway CLI ex
 
 #### Module-Level Functions
 
+##### `def is_verified_pre_dispatch_failure(res: GatewayCliResult) -> bool`
+
+Return True only when an unsuccessful result provably occurred before the script was dispatched.
+
 ##### `def build_transport_registry(base_transports: Mapping[str, GatewayTransportPort], *, registered_cli: GatewayCliPort | GatewayCliCallable | None, eff_cli: GatewayCliPort | GatewayCliCallable | None, api: ApiPort, script_service: ScriptRepositoryService, eff_cprid_mode: CpridScriptMode, eff_repo_name: str | None, cprid_session_getter: Callable[[str, str], Awaitable[tuple[str, str]]], auto_mode_resolver: AutoScriptModeResolver, transports_arg: Sequence[str | GatewayTransportPort] | None) -> tuple[list[str], dict[str, GatewayTransportPort]]`
 
 Resolve ordered transport names and transport map for an execution run.
@@ -4025,7 +4030,7 @@ Acquire per-call narrowing semaphore outer-first before the shared ceiling semap
 
 Invoke a transport passing optional adapter-specific `allow_stale_retry` only when supported.
 
-##### `async def execute_over_chain(target: GatewayCliTarget, script: str, *, transport_order: Sequence[str], registry: Mapping[str, GatewayTransportPort], fallback: bool, timeout: float, bundle: GatewayCommandBundle | None, repository_script_name: str | None, shared_ssh_sem: asyncio.Semaphore, call_ssh_sem: asyncio.Semaphore | None, shared_cprid_sem_fn: Callable[[str], asyncio.Semaphore], call_cprid_sems: dict[str, asyncio.Semaphore] | None, cprid_concurrency: int, cprid_ceiling: int, skip_transports: Collection[str] | None = None, allow_stale_retry: bool | None = None) -> GatewayCliResult`
+##### `async def execute_over_chain(target: GatewayCliTarget, script: str, *, transport_order: Sequence[str], registry: Mapping[str, GatewayTransportPort], fallback: bool, timeout: float, bundle: GatewayCommandBundle | None, repository_script_name: str | None, shared_ssh_sem: asyncio.Semaphore, call_ssh_sem: asyncio.Semaphore | None, shared_cprid_sem_fn: Callable[[str], asyncio.Semaphore], call_cprid_sems: dict[str, asyncio.Semaphore] | None, cprid_concurrency: int, cprid_ceiling: int, skip_transports: Collection[str] | None = None, allow_stale_retry: bool | None = None, vs_wrapped: bool = False) -> GatewayCliResult`
 
 Execute `script` across ordered transports with split SSH/CPRID ceilings and fail-closed checks.
 
@@ -10536,11 +10541,11 @@ Configured per-client live/mutating tool calls allowed per window (`0` = unlimit
 ```
 Sliding window length in seconds.
 
-###### `def check_and_consume(self, client_id: str | None, *, is_live: bool = False) -> QuotaDecision`
+###### `def check_and_consume(self, client_id: str | None, *, is_live: bool = False, owner_token: str | None = None) -> QuotaDecision`
 
 Check per-client quotas and consume a slot if permitted.
 
-###### `def check_and_consume_live_only(self, client_id: str | None, *, cost: int = 1) -> QuotaDecision`
+###### `def check_and_consume_live_only(self, client_id: str | None, *, cost: int = 1, owner_token: str | None = None) -> QuotaDecision`
 
 Check and consume `cost` slots from the `live` quota bucket after `general` was already charged.
 
@@ -10548,9 +10553,12 @@ Check and consume `cost` slots from the `live` quota bucket after `general` was 
 
 Return the number of active (non-expired) slots in `client_id`'s `live` quota bucket.
 
-###### `def rollback_consumed(self, client_id: str | None, *, general: int = 0, live: int = 0) -> None`
+###### `def rollback_consumed(self, client_id: str | None, *, general: int = 0, live: int = 0, owner_token: str | None = None) -> None`
 
-Roll back up to `general` and `live` most-recently consumed slots for `client_id`.
+Roll back consumed slots for `client_id`.
+
+With `owner_token`, removes up to `general`/`live` slots owned by that invocation only (never slots of a
+concurrent same-client invocation). Without it, keeps the legacy newest-first-by-count behavior.
 
 ### `arodonata/mcp/security.py`
 

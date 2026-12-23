@@ -647,22 +647,24 @@ async def test_ssh_adapter_closed_state_trust_store_symlink_and_mode_hygiene(
     await adapter_ok.close()
 
 
-@pytest.mark.spec("SCN-GWEXEC-011-1", "SCN-GWEXEC-011-4")
+@pytest.mark.spec("SCN-GWEXEC-011-1", "SCN-GWEXEC-011-4", "SCN-GWEXEC-011-5")
 @pytest.mark.asyncio
 async def test_ssh_signal_exit_timeout_max_output_and_cancellation_safe_close() -> None:
-    """SCN-GWEXEC-011-1/4: exit_status=None fails closed, TimeoutError -> ssh_timeout, output cap, cancel-safe close."""
+    """SCN-GWEXEC-011-1/4/5: fail-closed signal/timeout, bounded cap, run-only refusal, cancel-safe close."""
     from arodonata.core.errors import ValidationError
 
     class _FakeConn:
         def __init__(self, mode: str) -> None:
             self.mode = mode
             self.closed = False
+            self.run_calls = 0
 
         def is_closed(self) -> bool:
             return self.closed
 
         async def run(self, cmd: str, *, input: str = "") -> SimpleNamespace:  # noqa: A002
             _ = (cmd, input)
+            self.run_calls += 1
             if self.mode == "signal":
                 return SimpleNamespace(
                     exit_status=None, exit_signal=("TERM", False, "killed", ""), stdout="part", stderr=""
@@ -720,13 +722,26 @@ async def test_ssh_signal_exit_timeout_max_output_and_cancellation_safe_close() 
     assert (res_tmo.error_message or "").strip() != ""
     await adapter_tmo.close()
 
-    # 3. max_output_bytes cap fails closed immediately even if sibling stream stays open
+    # 3a. SCN-GWEXEC-011-5: a run-only connection (no create_process) with max_output_bytes configured refuses
+    #     the bounded work pre-dispatch fail-closed, without ever invoking conn.run (DA-013).
     modes[0] = "big"
     adapter_cap = AsyncSshGatewayCliAdapter(username="admin", max_output_bytes=32, connect_fn=_connect_fn)
     res_cap = await adapter_cap.execute(target, "cat big")
     assert res_cap.success is False
-    assert res_cap.error_code == "ssh_output_limit_exceeded"
-    assert len(res_cap.stdout.encode("utf-8")) <= 32
+    assert res_cap.error_code == "ssh_bounded_streaming_unsupported"
+    assert res_cap.dispatch_phase == "pre_dispatch"
+    assert created[-1].run_calls == 0
+    assert res_cap.stdout == ""
+    assert (res_cap.error_message or "").strip() != ""
+
+    # 3b. The same run-only connection without a configured cap still executes via conn.run.
+    adapter_nocap = AsyncSshGatewayCliAdapter(username="admin", connect_fn=_connect_fn)
+    res_big_free = await adapter_nocap.execute(target, "cat big")
+    assert res_big_free.success is True
+    assert res_big_free.stdout == "X" * 200
+    await adapter_nocap.close()
+
+    # 3c. create_process connections still fail closed on the byte cap even if a sibling stream stalls open.
 
     class _HangingStderrStream:
         async def read(self, _n: int) -> str:
@@ -767,6 +782,46 @@ async def test_ssh_signal_exit_timeout_max_output_and_cancellation_safe_close() 
     assert res_stall.error_code == "ssh_output_limit_exceeded"
     assert stall_proc.closed is True
     await adapter_stall.close()
+
+    # 3d. The cap also fails closed when both stream readers complete in the same wait batch (empty `pending`):
+    #     the truncation return must not sit inside `if pending:` or the result would fall through to success.
+
+    class _ClosedStderrStream:
+        async def read(self, _n: int) -> str:
+            return ""
+
+    class _BothDoneProc:
+        def __init__(self) -> None:
+            self.stdin = SimpleNamespace(write=lambda _s: None, write_eof=lambda: None)
+            self.stdout = _OverflowStdoutStream()
+            self.stderr = _ClosedStderrStream()
+            self.exit_status = 0
+            self.closed = False
+
+        async def wait(self) -> None:
+            await asyncio.sleep(0)
+
+        def close(self) -> None:
+            self.closed = True
+
+    both_proc = _BothDoneProc()
+
+    async def _both_conn_fn(*_a: Any, **_kw: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            is_closed=lambda: False,
+            create_process=lambda _cmd: asyncio.sleep(0, result=both_proc),
+            close=lambda: None,
+            wait_closed=lambda: asyncio.sleep(0),
+        )
+
+    adapter_both = AsyncSshGatewayCliAdapter(username="admin", max_output_bytes=16, connect_fn=_both_conn_fn)
+    res_both = await asyncio.wait_for(adapter_both.execute(target, "yes", timeout=2.0), timeout=1.0)
+    assert res_both.success is False
+    assert res_both.error_code == "ssh_output_limit_exceeded"
+    assert res_both.dispatch_phase == "post_dispatch"
+    assert res_both.exit_code == 1
+    assert "max_output_bytes=16" in (res_both.error_message or "")
+    await adapter_both.close()
     await adapter_cap.close()
 
     # 4. Constructor & execute validation checks (bool/bounds/NUL)

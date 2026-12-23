@@ -430,6 +430,7 @@ class GatewayCliResult(BaseModel):
     error_code: str | None = None
     error_message: str | None = None
     bundle_stdout: str | None = None
+    dispatch_phase: Literal["pre_dispatch", "post_dispatch", "unknown"] = "unknown"
 
     def model_post_init(self, __context: Any) -> None:
         if self.stdout:

@@ -41,8 +41,8 @@ public_contracts:
     enforces: [INV-GWEXEC-001, INV-GWEXEC-002, INV-GWEXEC-003, INV-GWEXEC-004, INV-GWEXEC-005]
     fail_mode: raise
   - method: run_gateway_script
-    forbids: [writing ad-hoc scripts to ScriptRepositoryService, retrying post-dispatch stale SSH failures, parsing raw wrap_vs_context=False stdout as bundle output, executing after close()]
-    guarantees: [strict VS token and script validation, allow_stale_retry=False propagation where supported, full SgmExecutionResult + VsExecutionResult error surfacing when wrapped]
+    forbids: [writing ad-hoc scripts to ScriptRepositoryService, retrying post-dispatch stale SSH failures, re-executing an ad-hoc script that already failed post-dispatch or with unknown dispatch phase via CPRID fallback, accepting wrap_vs_context=True stdout lacking VS markers, parsing raw wrap_vs_context=False stdout as bundle output, executing after close()]
+    guarantees: [strict VS token and script validation, allow_stale_retry=False propagation where supported, dispatch_phase-gated ad-hoc fallback (verified pre-dispatch failures only), wrapped stdout validated against the shared bundle pipeline with fail-closed bundle_output_malformed, full SgmExecutionResult + VsExecutionResult error surfacing when wrapped]
     enforces: [INV-GWEXEC-001, INV-GWEXEC-004, INV-GWEXEC-005]
     fail_mode: raise
   - method: set_gateway_cli

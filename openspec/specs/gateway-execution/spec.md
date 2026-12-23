@@ -113,7 +113,7 @@ Unified target resolution SHALL map gateways, cluster members, cross-domain VSX 
 **Intent**: Maximize SSH throughput without saturating MDS CPRID queues, keep transport ordering extensible for future Gaia API adapters, and support ad-hoc scripts cleanly.\
 **Non-goals**: Implementing a built-in HTTP Gaia API adapter in this change.
 
-Gateway execution SHALL support an ordered pluggable transport chain (default `["ssh", "cprid"]`, extensible via `GatewayTransportPort`) with independent SSH (`gateway_ssh_concurrency`) and CPRID (`gateway_cprid_concurrency`) semaphores, zero-arg CPRID `repository`/`inline`/`auto` fallback, and `run_gateway_script()` one-time execution with optional `wrap_vs_context=True`.
+Gateway execution SHALL support an ordered pluggable transport chain (default `["ssh", "cprid"]`, extensible via `GatewayTransportPort`) with independent SSH (`gateway_ssh_concurrency`) and CPRID (`gateway_cprid_concurrency`) semaphores, zero-arg CPRID `repository`/`inline`/`auto` fallback, and `run_gateway_script()` one-time execution with optional `wrap_vs_context=True`. Ad-hoc (`bundle is None`) fallback advances on verified pre-dispatch failures only (`SCN-GWEXEC-005-4`).
 
 #### Scenario: SCN-GWEXEC-005-1 — Independent SSH and CPRID semaphores avoid MDS API starvation
 
@@ -132,6 +132,13 @@ Gateway execution SHALL support an ordered pluggable transport chain (default `[
 - **GIVEN** an ad-hoc shell script passed to `run_gateway_script(..., wrap_vs_context=True)`
 - **WHEN** executed over SSH or `cprid` inline mode
 - **THEN** the script SHALL execute wrapped in `CP.sh`/`vsenv.sh` VS context switching without writing any entry to Check Point Script Repository
+
+#### Scenario: SCN-GWEXEC-005-4 — Ad-hoc post-dispatch transport failures block CPRID re-execution while verified pre-dispatch failures still fall back
+
+- **GIVEN** `run_gateway_script(..., fallback=True)` where the SSH transport first returns an unsuccessful `GatewayCliResult` marked `dispatch_phase="post_dispatch"` (nonzero exit, `ssh_timeout`, or `ssh_output_limit_exceeded`), and separately one marked `dispatch_phase="pre_dispatch"` (connect/auth failure) or carrying an allow-listed unconfigured `error_code`
+- **WHEN** the transport chain evaluates fallback to `cprid`
+- **THEN** post-dispatch or `unknown`-phase failures SHALL terminate the chain with the original failed result and SHALL NOT invoke any CPRID `run-script` call for the ad-hoc script
+- **AND** verified pre-dispatch failures SHALL still fall back to the next transport exactly once, and declarative-bundle (`bundle is not None`) fallback SHALL remain unchanged
 
 ### Requirement: Fixed Bundle Repository Script Lifecycle and Offline `mgmt_cli` Bootstrap
 
@@ -181,6 +188,7 @@ Gateway execution SHALL support an ordered pluggable transport chain (default `[
 - **GIVEN** an active pooled SSH connection to an ElasticXL SMO VIP whose underlying peer fails over on reuse
 - **WHEN** `AsyncSshGatewayCliAdapter` executes a declarative bundle (`bundle is not None`) or hits pre-exec `ChannelOpenError` vs. an ad-hoc script (`bundle is None` / `allow_stale_retry=False`) encountering post-dispatch `BrokenPipeError`
 - **THEN** declarative bundles and pre-exec `ChannelOpenError` SHALL evict the dead connection and retry once on a fresh connection, whereas ad-hoc scripts SHALL evict without re-executing
+- **AND** every unsuccessful `GatewayCliResult` returned by the adapter SHALL carry `dispatch_phase` classification (`pre_dispatch` before the script reached the gateway, `post_dispatch` after command dispatch, `unknown` when unclassified)
 
 ### Requirement: Gateway Execution Shell Safety, Fail-Closed Outcomes, Transport Isolation, and SSH Hardening
 
@@ -217,6 +225,13 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 - **WHEN** SSH connections open, verify host keys, retry, or close concurrently
 - **THEN** `close()` SHALL synchronize with connect locks via `_closed`, failed retry entries SHALL be evicted from the pool, and `asyncssh.HostKeyNotVerifiable` or key-extraction errors SHALL raise `ServerIdentityError` or `TrustStoreError` fail-closed
 - **AND** `known_hosts` and TOFU lock paths SHALL reject symlinks (`O_NOFOLLOW`), unsafe ownership, and group/world-writable permissions (`0o700` dirs / `0o600` lock files)
+
+#### Scenario: SCN-GWEXEC-008-5 — Empty or marker-less VS-wrapped ad-hoc stdout fails closed as bundle_output_malformed without duplicate execution
+
+- **GIVEN** `run_gateway_script(..., wrap_vs_context=True, fallback=True)` whose transport reports `success=True` with empty stdout, or with non-empty stdout that contains no VS/command/error markers and therefore parses to an SGM map without any command, VS result, or error
+- **WHEN** the transport chain validates the successful wrapped result
+- **THEN** the result SHALL be replaced by `success=False`, `error_code="bundle_output_malformed"`, non-zero `exit_code`, and `dispatch_phase="post_dispatch"`
+- **AND** because the wrapper already executed on the gateway, the `REQ-GWEXEC-005` ad-hoc gate SHALL block any next-transport re-execution of the same script
 
 ### Requirement: Allow-List Validation of Virtual System Names and Scope Tokens
 
@@ -311,6 +326,13 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 - **WHEN** `execute()` or `close()` runs
 - **THEN** oversized output SHALL be bounded fail-closed without unbounded memory growth, and `close()` SHALL finish closing every pooled connection before re-raising `CancelledError`
 
+#### Scenario: SCN-GWEXEC-011-5 — Run-only SSH connections under max_output_bytes fail closed pre-dispatch without buffering or dispatching
+
+- **GIVEN** an `AsyncSshGatewayCliAdapter(..., max_output_bytes=N)` whose pooled connection exposes only `run()` and lacks `create_process`
+- **WHEN** `execute()` selects the execution path
+- **THEN** the adapter SHALL return `success=False`, `error_code="ssh_bounded_streaming_unsupported"`, and `dispatch_phase="pre_dispatch"` without invoking `conn.run` and without materializing any remote output in memory
+- **AND** the same connection without `max_output_bytes` SHALL keep the existing unrestricted `run()` behavior, and connections with `create_process` SHALL keep bounded streaming with `ssh_output_limit_exceeded`
+
 ### Requirement: Lifecycle, Coalescer Slot Reclamation, Unified Semaphores, and Fail-Closed CPRID/Bootstrap
 
 **ID**: REQ-GWEXEC-012\
@@ -333,9 +355,11 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 
 #### Scenario: SCN-GWEXEC-012-3 — CPRID and ScriptRepositoryService task decoders fail closed on empty or contradictory statuses
 
-- **GIVEN** a `run-script` response with `{"tasks": []}`, a task entry lacking `"status"`, or an outer `task["status"] == "failed"` paired with `detail["statusCode"] == "succeeded"`
+- **GIVEN** a `run-script` response with `{"tasks": []}` (including `{"tasks": [], "responseMessage": "b2s="}` and `{"tasks": [], "output": "ok"}` shapes), a present `tasks` value that is not a list, a task entry lacking `"status"`, or an outer `task["status"] == "failed"` paired with `detail["statusCode"] == "succeeded"`
 - **WHEN** `decode_cprid_task_output()` or `_decode_run_script_tasks()` decodes the response
-- **THEN** decoding SHALL return `success=False` (`cprid_empty_payload` / `task_failed`) and never allow an inner `"succeeded"` detail to override a failed outer `task_status`
+- **THEN** a present `tasks` value that is not a list, or a list containing no valid task dicts, SHALL fail closed with `cprid_empty_payload` before any top-level `responseMessage`/`response-message`/`output` is considered
+- **AND** decoding SHALL return `success=False` (`cprid_empty_payload` / `task_failed`) and never allow an inner `"succeeded"` detail to override a failed outer `task_status`
+- **AND** payloads where the `"tasks"` key is entirely absent SHALL keep their legacy top-level decoding behavior
 
 #### Scenario: SCN-GWEXEC-012-4 — Offline mgmt_cli bootstrap fails closed on errored RepositoryScriptStatus
 

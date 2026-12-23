@@ -406,13 +406,15 @@
   refs: [REQ-GWEXEC-006, REQ-GWEXEC-012]
 
 - id: EA-031
-  statement: Standard Gaia OS (R81.x / R82+) runs non-interactive scripts via /bin/bash -s over stdin (so redirecting </dev/null on the bash consumer of a pipe truncates piped stdin to 0 bytes), and asyncssh sets SSHCompletedProcess.exit_status = None (populating exit_signal) when a remote process terminates via signal or abrupt channel drop.
+  statement: Standard Gaia OS (R81.x / R82+) runs non-interactive scripts via /bin/bash -s over stdin (so redirecting </dev/null on the bash consumer of a pipe truncates piped stdin to 0 bytes), asyncssh sets SSHCompletedProcess.exit_status = None (populating exit_signal) when a remote process terminates via signal or abrupt channel drop, and the AsyncSSH API exposes incremental stdout/stderr reads (and thus bounded stream capture) only on the SSHClientConnection.create_process() path, while run() returns a completed process result only after full output materialization.
   status: docs-verified
   evidence:
     docs:
       - https://asyncssh.readthedocs.io/en/latest/api.html#asyncssh.SSHCompletedProcess
+      - https://asyncssh.readthedocs.io/en/latest/api.html#asyncssh.SSHClientConnection.run
+      - https://asyncssh.readthedocs.io/en/latest/api.html#asyncssh.SSHClientConnection.create_process
       - https://www.gnu.org/software/bash/manual/html_node/Redirections.html
-    note: "Official AsyncSSH SSHCompletedProcess documentation specifies exit_status=None on signal termination (exit_signal set), GNU Bash redirection semantics confirm stdin pipe override by </dev/null, and live Gaia /bin/bash -s execution is exercised in tests/integration/b8/test_gateway_exec_readonly.py::test_gateway_command_bundle_over_ssh."
+    note: "Official AsyncSSH SSHCompletedProcess documentation specifies exit_status=None on signal termination (exit_signal set), the run()/create_process() API documentation distinguishes the completed-result-only run() seam from the incrementally readable process streams used for bounded capture, GNU Bash redirection semantics confirm stdin pipe override by </dev/null, and live Gaia /bin/bash -s execution is exercised in tests/integration/b8/test_gateway_exec_readonly.py::test_gateway_command_bundle_over_ssh."
   refs: [REQ-GWEXEC-010, REQ-GWEXEC-011]
 
 - id: EA-032
