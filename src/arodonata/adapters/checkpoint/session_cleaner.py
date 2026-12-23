@@ -39,7 +39,9 @@ def _safe_int(value: Any) -> int | None:
     if isinstance(value, str):
         cleaned = value.strip()
         if not cleaned:
-            return 0
+            # DA-012 (SCN-SESS-022-4): a blank counter is unknown, not zero; unknown counters must
+            # never qualify a session as discardable.
+            return None
         try:
             return int(cleaned)
         except ValueError:
@@ -146,8 +148,10 @@ class SessionCleaner:
         sess_name = str(sess_obj.get("session-name") or "").strip().lower()
         if not (app_name == "arodonata" or sess_name.startswith("arodonata")):
             return False, None
-        changes = _safe_int(sess_obj.get("changes", 0))
-        locks = _safe_int(sess_obj.get("locks", 0))
+        # DA-012 (SCN-SESS-022-4): missing, `bool`, or malformed `changes`/`locks` are treated as
+        # unknown (`None`) and therefore NOT discardable; only explicit integer `0` qualifies.
+        changes = _safe_int(sess_obj.get("changes"))
+        locks = _safe_int(sess_obj.get("locks"))
         if changes != 0 or locks != 0:
             return False, None
         cached_entry = cached_by_uid.get(target_uid)
@@ -382,9 +386,28 @@ class SessionCleaner:
                     truncated = True
                     break
 
+                raw_total = res.data.get("total")
+                total_sessions = (
+                    int(raw_total)
+                    if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0
+                    else None
+                )
                 sessions_list = res.data.get("objects")
                 if not isinstance(sessions_list, list) or not sessions_list:
-                    completed_pages = True
+                    # DA-012 (SCN-SESS-024-4): an empty page terminates discovery legitimately only
+                    # when no server total is known or unique coverage already reached it; an empty
+                    # page below the advertised total is truncation, not completion.
+                    if total_sessions is None or len(seen_uids) >= total_sessions:
+                        completed_pages = True
+                    else:
+                        logger.warning(
+                            f"Session cleanup truncated on '{mgmt_name}:{dom_key}': empty show-sessions page "
+                            f"at offset {offset} with only {len(seen_uids)} of total {total_sessions} sessions seen.",
+                            mgmt_name=mgmt_name,
+                            domain=dom_key,
+                            offset=offset,
+                        )
+                        truncated = True
                     break
 
                 new_unique = 0
@@ -420,32 +443,50 @@ class SessionCleaner:
                     break
 
                 offset += len(sessions_list)
-                raw_total = res.data.get("total")
-                total_sessions = (
-                    int(raw_total)
-                    if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0
-                    else None
-                )
                 if total_sessions is not None:
                     if offset >= total_sessions:
-                        completed_pages = True
+                        # DA-012 (SCN-SESS-024-4): offset-based termination must still reconcile unique
+                        # UID coverage against the advertised total before declaring completion.
+                        if len(seen_uids) >= total_sessions:
+                            completed_pages = True
+                        else:
+                            logger.warning(
+                                f"Session cleanup truncated on '{mgmt_name}:{dom_key}': pagination reached offset "
+                                f"{offset} but only {len(seen_uids)} unique of total {total_sessions} sessions were seen.",
+                                mgmt_name=mgmt_name,
+                                domain=dom_key,
+                                offset=offset,
+                            )
+                            truncated = True
                         break
                 elif len(sessions_list) < page_limit:
                     completed_pages = True
                     break
 
-            for target_uid, cached_entry in discard_targets:
-                await self._discard_and_evict(
+            if truncated and discard_targets:
+                # DA-012 (SCN-SESS-024-4): discards are the dangerous direction — when session
+                # discovery was incomplete, skip every discard so partially observed ownership can
+                # never lead to discarding a session whose full context was missed.
+                logger.warning(
+                    f"Suppressing {len(discard_targets)} session discard(s) on '{mgmt_name}:{dom_key}': "
+                    "show-sessions discovery was incomplete.",
                     mgmt_name=mgmt_name,
-                    dom_key=dom_key,
-                    pinned_ip=pinned_ip,
-                    mds_ip=mds_ip,
-                    port=port,
-                    sid=sid,
-                    tls_identity_host=tls_identity_host,
-                    target_uid=target_uid,
-                    cached_entry=cached_entry,
+                    domain=dom_key,
+                    suppressed_discards=len(discard_targets),
                 )
+            else:
+                for target_uid, cached_entry in discard_targets:
+                    await self._discard_and_evict(
+                        mgmt_name=mgmt_name,
+                        dom_key=dom_key,
+                        pinned_ip=pinned_ip,
+                        mds_ip=mds_ip,
+                        port=port,
+                        sid=sid,
+                        tls_identity_host=tls_identity_host,
+                        target_uid=target_uid,
+                        cached_entry=cached_entry,
+                    )
 
             if completed_pages:
                 return True

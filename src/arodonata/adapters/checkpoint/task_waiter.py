@@ -333,7 +333,23 @@ class TaskWaiter:
                     task_id=primary_task_id,
                 )
 
-            if len(task_dicts) < len(ids):
+            # DA-002: a success-count match is not sufficient coverage. Require every requested ID to be
+            # explicitly present among the succeeded entries so duplicate entries for one ID or unrelated
+            # task IDs cannot fake completion (SCN-TRANS-005-4). Missing coverage keeps polling with
+            # backoff and fails closed via TaskTimeoutError; INV-TASK-001 fast-fail/indeterminate paths above
+            # stay unchanged.
+            succeeded_ids = {
+                str(t.get("task-id")).strip()
+                for t in task_dicts
+                if isinstance(t.get("task-id"), str) and str(t.get("task-id")).strip()
+            }
+            if len(ids) > 1:
+                uncovered_ids = [tid for tid in ids if tid not in succeeded_ids]
+            else:
+                # Single requested ID: a returned entry carrying a `task-id` must match the request;
+                # legacy single-item responses omitting `task-id` stay accepted for compatibility.
+                uncovered_ids = [ids[0]] if succeeded_ids and succeeded_ids != {ids[0]} else []
+            if uncovered_ids or len(task_dicts) < len(ids):
                 delay = min(self._max_delay, delay * self._backoff_factor)
                 continue
 

@@ -461,6 +461,7 @@ def apply_typed_context_overlay[TEntity: _ScopedEntity](
     types: Sequence[str] | None = None,
     names: Sequence[str] | None = None,
     uids: Sequence[str] | None = None,
+    case_insensitive: bool = False,
 ) -> list[TEntity]:
     """Merge active `WriteSession` overlay from `contextvars` onto `cached_items`."""
     ws = get_write_session()
@@ -486,11 +487,21 @@ def apply_typed_context_overlay[TEntity: _ScopedEntity](
             out_of_scope.append(item)
 
     merged_scope = overlay_apply_fn(ws.overlay, in_scope, types)
+    # DA-016 (SCN-CACHE-036-4): mirror the Python matcher's `str.lower()` folding in
+    # `_matches_base_query` so the overlay prefilter can never drop a row the matcher would match.
     if names is not None:
-        name_set = set(names)
-        merged_scope = [item for item in merged_scope if item.name in name_set]
+        if case_insensitive:
+            name_set = {n.lower() for n in names}
+            merged_scope = [item for item in merged_scope if item.name.lower() in name_set]
+        else:
+            name_set_exact = set(names)
+            merged_scope = [item for item in merged_scope if item.name in name_set_exact]
     if uids is not None:
-        uid_set = set(uids)
-        merged_scope = [item for item in merged_scope if item.uid in uid_set]
+        if case_insensitive:
+            uid_set = {u.lower() for u in uids}
+            merged_scope = [item for item in merged_scope if item.uid.lower() in uid_set]
+        else:
+            uid_set_exact = set(uids)
+            merged_scope = [item for item in merged_scope if item.uid in uid_set_exact]
 
     return out_of_scope + merged_scope

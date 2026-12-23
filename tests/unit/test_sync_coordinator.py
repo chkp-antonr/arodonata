@@ -2325,3 +2325,172 @@ async def test_collect_discovery_failures_reports_failed_system_state_even_with_
         assert events[0].domain == SYSTEM_DOMAIN_KEY
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-024-4")
+@pytest.mark.asyncio
+async def test_delayed_failure_recording_never_regresses_newer_cross_worker_ok_state() -> None:
+    """SCN-CACHE-024-4 (DA-008): in-lock guarded recording and lock-reacquired post-release writes preserve Worker B's newer ok slice."""
+    from datetime import timedelta
+
+    from arodonata.core.models.common import utc_now
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db, default_owner_id="worker-A")
+    other_worker_lock = SqlLockAdapter(db, default_owner_id="worker-B")
+    api = CoordinatorFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret", cache_ttl=0)
+    dom = DomainInfo(mgmt_name="mds1", uid="d1", name="Corp", active_ip="10.1.0.1", active_mds_ip="10.0.0.1")
+    dom_guard = DomainInfo(mgmt_name="mds1", uid="d2", name="DomGuard", active_ip="10.1.0.2", active_mds_ip="10.0.0.1")
+    await cache.upsert_domains([dom, dom_guard])
+    ds = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+    ds.tracker.mark_refreshed("mds1")
+    coord = DomainSyncCoordinator(settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=ds)
+
+    # Phase 1: Worker B commits a newer `ok` slice inside Worker A's locked handler; A's in-lock failure
+    # recording must skip the regression and keep B's successful state while still reporting the failure.
+    async def _handler_with_late_ok(_probe: DomainProbeResult, _emit: Any) -> int:
+        await cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                scope="objects",
+                item_type="host",
+                synced_at=utc_now(),
+                status="ok",
+                object_count=7,
+                last_error=None,
+            )
+        )
+        raise RuntimeError("boom after a concurrent worker committed ok")
+
+    events: list[SyncProgressEvent] = []
+    async for ev in coord.stream_ensure(
+        scope="objects",
+        item_types=["host"],
+        handler=_handler_with_late_ok,
+        mgmt_name="mds1",
+        domains=["Corp"],
+        mode="force",
+    ):
+        events.append(ev)
+    st_ok = await cache.get_sync_state("mds1", "Corp", "objects", "host")
+    assert st_ok is not None and st_ok.status == "ok" and st_ok.object_count == 7 and st_ok.last_error is None
+    failed_events = [e for e in events if isinstance(e, DomainSyncFailedEvent)]
+    assert len(failed_events) == 1  # recorded once, inside the lock; outer path skipped via the flag
+    completed = next(e for e in events if e.event_type == "sync_completed")
+    assert "mds1:Corp" in completed.details["failed_domains"]
+
+    # Phase 2: single-worker failure with no newer `ok` row still records `status="failed"` exactly as before.
+    async def _failing_handler(_probe: DomainProbeResult, _emit: Any) -> int:
+        raise RuntimeError("solo failure")
+
+    events_solo: list[SyncProgressEvent] = []
+    async for ev in coord.stream_ensure(
+        scope="objects",
+        item_types=["host"],
+        handler=_failing_handler,
+        mgmt_name="mds1",
+        domains=["DomGuard"],
+        mode="force",
+    ):
+        events_solo.append(ev)
+    st_failed = await cache.get_sync_state("mds1", "DomGuard", "objects", "host")
+    assert st_failed is not None and st_failed.status == "failed" and "solo failure" in (st_failed.last_error or "")
+    assert len([e for e in events_solo if isinstance(e, DomainSyncFailedEvent)]) == 1
+
+    # Phase 3: a post-release guarded write while another worker HOLDS the slice lock skips persistence
+    # entirely (the competing worker owns the outcome), keeping failed bookkeeping and the event.
+    await cache.upsert_sync_state(
+        DomainSyncState(
+            mgmt_name="mds1",
+            domain_name="DomGuard",
+            scope="services",
+            item_type="tcp",
+            synced_at=utc_now(),
+            status="ok",
+            object_count=3,
+        )
+    )
+    held = await other_worker_lock.acquire("sync:mds1:DomGuard:services", ttl_seconds=120.0, owner_id="worker-B")
+    assert held is True
+    late_events: list[SyncProgressEvent] = []
+
+    async def _emit(ev: SyncProgressEvent) -> None:
+        late_events.append(ev)
+
+    late_failed: dict[str, str] = {}
+    await coord._record_domain_failure(
+        dom=dom_guard,
+        scope="services",
+        failed_types=["tcp"],
+        exc=RuntimeError("late lock-lost failure"),
+        state_lock=asyncio.Lock(),
+        failed_domains=late_failed,
+        emit=_emit,
+        failure_run_started_at=utc_now() - timedelta(minutes=5),
+        distributed_lock_key="sync:mds1:DomGuard:services",
+    )
+    st_guard = await cache.get_sync_state("mds1", "DomGuard", "services", "tcp")
+    assert st_guard is not None and st_guard.status == "ok"  # contention skipped the regression entirely
+    assert "mds1:DomGuard" in late_failed
+    assert len([e for e in late_events if isinstance(e, DomainSyncFailedEvent)]) == 1
+    await other_worker_lock.release("sync:mds1:DomGuard:services", owner_id="worker-B")
+
+    # Phase 4: same post-release call while the key is free applies the timestamp guard and preserves
+    # the newer `ok` row via the `synced_at >= failure_run_started_at` comparison.
+    await coord._record_domain_failure(
+        dom=dom_guard,
+        scope="services",
+        failed_types=["tcp"],
+        exc=RuntimeError("late post-release failure"),
+        state_lock=asyncio.Lock(),
+        failed_domains=late_failed,
+        emit=_emit,
+        failure_run_started_at=utc_now() - timedelta(minutes=5),
+        distributed_lock_key="sync:mds1:DomGuard:services",
+    )
+    st_guard2 = await cache.get_sync_state("mds1", "DomGuard", "services", "tcp")
+    assert st_guard2 is not None and st_guard2.status == "ok" and st_guard2.object_count == 3
+    await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-024-4")
+@pytest.mark.asyncio
+async def test_server_identity_error_propagates_without_failure_recording() -> None:
+    """ADR-011: a handler `ServerIdentityError` propagates out of the sync entry point without persisting `status="failed"` or emitting `DomainSyncFailedEvent`."""
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db, default_owner_id="worker-A")
+    api = CoordinatorFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret", cache_ttl=0)
+    dom = DomainInfo(mgmt_name="mds1", uid="d1", name="DomIdent", active_ip="10.1.0.1", active_mds_ip="10.0.0.1")
+    await cache.upsert_domains([dom])
+    ds = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+    ds.tracker.mark_refreshed("mds1")
+    coord = DomainSyncCoordinator(settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=ds)
+
+    async def _identity_failing_handler(_probe: DomainProbeResult, _emit: Any) -> int:
+        raise ServerIdentityError("certificate fingerprint mismatch sid=never-log-this")
+
+    events: list[SyncProgressEvent] = []
+    with pytest.raises(ServerIdentityError, match="certificate fingerprint mismatch"):
+        async for ev in coord.stream_ensure(
+            scope="objects",
+            item_types=["host"],
+            handler=_identity_failing_handler,
+            mgmt_name="mds1",
+            domains=["DomIdent"],
+            mode="force",
+        ):
+            events.append(ev)
+
+    # No `status="failed"` slice was persisted and no DomainSyncFailedEvent was emitted: the identity
+    # failure propagates immediately, before any in-lock or post-release failure recording runs.
+    assert not any(isinstance(e, DomainSyncFailedEvent) for e in events)
+    st = await cache.get_sync_state("mds1", "DomIdent", "objects", "host")
+    assert st is None
+    await db.close()

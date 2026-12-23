@@ -2648,6 +2648,14 @@ The sync coordinator SHALL cancel an in-flight domain sync immediately when lock
 - **THEN** reconciliation SHALL acquire the explicit `LockPort` without private-attribute `getattr` duck-typing and invoke `update_assets_vsx_links`
 - **AND** if conditional VSX updating is unavailable, reconciliation SHALL fail closed by skipping the write with a warning instead of falling back to full-row `upsert_assets()`
 
+#### Scenario: SCN-CACHE-024-4 — Delayed post-lock failure recording never regresses a newer cross-worker ok sync state
+
+- **GIVEN** two workers syncing the same domain slice where Worker A loses or releases its distributed lock and records its failure late, while Worker B commits a newer `status="ok"` `DomainSyncState` in between
+- **WHEN** Worker A persists its `status="failed"` slice metadata after the lock was released or lost
+- **THEN** failures observed while still holding the distributed lock SHALL be recorded inside the lock before release
+- **AND** any post-release or lock-lost failure upsert SHALL skip overwriting a persisted slice whose `status="ok"` carries a `synced_at` at or after the failing run's start timestamp, preserving Worker B's newer successful state
+- **AND** the failing worker SHALL still report the domain as failed in its own event stream and result bookkeeping, and single-worker failure recording for slices without a newer `ok` state SHALL behave exactly as before
+
 ### Requirement: Accurate Distributed Lock Holder Diagnostics and Deadlock-Free Cross-Worker Sync Contention Handling
 
 **ID**: REQ-CACHE-025\
@@ -2977,6 +2985,13 @@ When operating on a caller-supplied external SQLite WAL `AsyncEngine` with forei
 - **GIVEN** `2,500+` cached services (including shared `data domain` and local services) queried with `get_services()`
 - **WHEN** `get_services()` streams results in `1,000`-row partitions with `tags` / `raw_filters`, `offset`, `limit`, or mid-stream `CancelledError`
 - **THEN** each ORM record SHALL be expunged individually so `session.identity_map` stays empty, `stream.close()` SHALL execute inside `shielded_best_effort(...)`, and post-filtered `offset`/`limit` results SHALL match unlimited hydration sliced identically
+
+#### Scenario: SCN-CACHE-036-4 — Active WriteSession overlay prefilter honors case_insensitive names and uids
+
+- **GIVEN** an active `WriteSession` in the query scope with a cached object or service named `web` (or UID `AbC-1`) and a typed query passing `names=["Web"]` (or `uids=["ABC-1"]`) with `case_insensitive=True`
+- **WHEN** `ObjectService.get_objects(query=...)` or `ServiceCacheService.get_services(query=...)` merges the `WriteSession` overlay before filtering
+- **THEN** the overlay `names`/`uids` prefilter SHALL match case-insensitively so mixed-case rows survive the merge and the case-aware matcher evaluates them
+- **AND** with `case_insensitive=False` (including flat-kwarg callers) the prefilter SHALL keep exact case-sensitive matching unchanged
 
 ### Requirement: Cross-CMA Shared Object and Service Deduplication Storage
 
@@ -5876,6 +5891,13 @@ Numeric, boolean, and string inputs across gateway execution, `ScriptRepositoryS
 - **GIVEN** regex-patterned SIDs when `known_sids` is `None`/empty, SSH secrets on an `AsyncSshGatewayCliAdapter` instance, sensitive tokens in `vs_name`/`sgm_id`/`RepositoryScriptExecutionOutcome.args`/`TaskGroup` errors, or `repr(adapter)` / `str(adapter)`
 - **WHEN** scrubbers, orchestrator error propagation, or `test_secret_canary.py` run
 - **THEN** regex `redact_sid()` SHALL redact patterned SIDs unconditionally, `_collect_known_secrets()` SHALL include adapter secrets, `vs_name`/`sgm_id`/`args`/`TaskGroup` exceptions SHALL be scrubbed, and `AsyncSshGatewayCliAdapter` SHALL pass `test_secret_canary.py` leak checks
+
+#### Scenario: SCN-GWEXEC-013-3 — Bare explicit SIDs are scrubbed from RepositoryScriptExecutionOutcome.args on every decode path
+
+- **GIVEN** a `run-script` invocation whose formatted `args` string embeds a bare explicit session identifier from `known_sids` that matches no `redact_sid()` regex pattern, passed positionally or as `--sid <explicit>`
+- **WHEN** `_decode_run_script_tasks()` builds `RepositoryScriptExecutionOutcome` on the empty-`target_results` path or the normal path
+- **THEN** the `args` value SHALL be scrubbed with `redact_sid(args, known_sids=known_sids)` before construction so `outcome.args`, its `repr()`, and any report derived from it never contain the raw SID
+- **AND** every other `RepositoryScriptExecutionOutcome` construction site SHALL pass only pre-scrubbed `args`
 
 ### Requirement: Modular Decomposition Under 700 LOC and v2 Class Contracts with Property Oracles
 
@@ -10143,7 +10165,7 @@ HTTP-response domain failover during login MUST resolve switched targets through
 **Intent**: Eliminate post-send credential re-transmission, silent multi-page domain truncation, keepalive misrouting, and 100-session cleanup truncation.\
 **Non-goals**: Changing pre-send connect-phase login failover or adding new Check Point API login parameters.
 
-Post-send login failures SHALL fail closed without CMA failover or credential re-transmission, incomplete multi-page `show-domains` discovery SHALL record a failed discovery state without suppressing smart retries, explicit customer-domain `keepalive` calls SHALL route via cached domain active IPs, and automated session cleanup SHALL paginate beyond 100 sessions.
+Post-send login failures SHALL fail closed without CMA failover or credential re-transmission, incomplete multi-page `show-domains` discovery SHALL record a failed discovery state without suppressing smart retries, explicit customer-domain `keepalive` calls SHALL route via cached domain active IPs, and automated session cleanup SHALL paginate beyond 100 sessions and skip live discards when pagination coverage is incomplete.
 
 #### Scenario: SCN-SESS-021-1 — Post-send login transport errors and read timeouts fail closed without failover or credential re-transmission
 
@@ -10163,6 +10185,20 @@ Post-send login failures SHALL fail closed without CMA failover or credential re
 - **WHEN** `keepalive` executes or automated session cleanup runs
 - **THEN** `keepalive` SHALL resolve the domain's cached active IP rather than the MDS system IP
 - **AND** session cleanup SHALL paginate `show-sessions` beyond 100 entries and log a warning and return `False` if bounded pagination truncates
+
+#### Scenario: SCN-SESS-021-4 — Malformed or contradictory first-page show-domains total marks discovery partial and preserves cached domains
+
+- **GIVEN** a successful first `show-domains` page whose `total` is non-integer, `bool`, negative, `total > 0` with an empty `objects` list, `total == 0` with a non-empty `objects` list, or absent while `from`/`to` pagination markers are present or the page is full (`len(objects) == limit`)
+- **WHEN** `discover_mds_domains()` evaluates the first page
+- **THEN** discovery SHALL be marked `is_partial=True` with a descriptive `partial_error`
+- **AND** `DomainService._discover_server_domains()` SHALL persist discovered rows upsert-only, record a `failed` sync state, and never invoke `replace_domains` pruning so cached domains absent from the incomplete listing survive
+
+#### Scenario: SCN-SESS-021-5 — Duplicate-heavy show-domains pages reconcile unique coverage against the advertised total
+
+- **GIVEN** an MDS server whose remaining `show-domains` pages mix new and duplicate entries so the raw page offset reaches the advertised `total` while unique `(uid, name)` coverage stays below it
+- **WHEN** `_paginate_remaining_domains()` terminates
+- **THEN** it SHALL return `is_partial=True` with a coverage-shortfall error whenever the count of unique discovered domains is below the advertised `total`
+- **AND** `DomainService` SHALL keep existing cached domain rows (upsert-only) instead of pruning against the incomplete set
 
 ### Requirement: Hardened Auth Identity Derivation, Domain Pruning, and Safe Keepalive and Cleanup Handling
 
@@ -10192,6 +10228,13 @@ Post-send login failures SHALL fail closed without CMA failover or credential re
 - **WHEN** keepalive or cleanup executes
 - **THEN** `keepalive_sid()` SHALL return `False` without evicting the cached SID row on local slot timeout or unsent transport errors
 - **AND** failed `shielded_best_effort`, `logout_sid`, or `SessionCleaner` `discard` calls SHALL log SID-redacted `WARNING` messages (skipping cleaner eviction on failed discard), while non-numeric `changes`/`locks` rows SHALL be treated safely as non-discardable rather than aborting cleanup
+
+#### Scenario: SCN-SESS-022-4 — Blank, omitted, bool, or malformed session counters are non-discardable and never coerced to zero
+
+- **GIVEN** an Arodonata-owned `show-sessions` row with `changes=""` or a whitespace-only counter, an omitted `changes` or `locks` key, or a `bool` counter value
+- **WHEN** `SessionCleaner._is_discardable()` evaluates the row
+- **THEN** `_safe_int()` SHALL return `None` for blank or whitespace-only strings (never `0`)
+- **AND** the row SHALL be classified non-discardable (`(False, None)`) without issuing `discard`, while explicit valid numeric `0` counters on both fields remain discardable
 
 ### Requirement: HA Multi-MDS Peer Deduplication and Explicit `show-global-domain` Payload Contract
 
@@ -10246,6 +10289,13 @@ When `persist_sid_cache=False`, invalid-credential eviction, MDS topology SID lo
 - **WHEN** cleanup executes and logs failures
 - **THEN** `run_write_session_lifecycle()` SHALL set `ws.discarded = True` only when `discard` returns `success=True` and log a SID-redacted `WARNING` on failure
 - **AND** every `shielded_best_effort()` `logout_sid` / `discard` caller SHALL pass `known_sids` and a descriptive `label` so bare SIDs are scrubbed before logging
+
+#### Scenario: SCN-SESS-024-4 — Incomplete or duplicate-inflated show-sessions pagination suppresses all discard execution
+
+- **GIVEN** a `show-sessions` pagination run that terminates on an empty page or on `offset >= total` while the count of unique session UIDs seen stays below the advertised `total` (duplicate-heavy pages), or that truncates on a fetch failure or page ceiling
+- **WHEN** `SessionCleaner.cleanup_server_sessions()` reaches its termination decision
+- **THEN** it SHALL treat the run as truncated: log a redacted warning, skip executing any collected `discard_targets` against live sessions, and return `False`
+- **AND** pagination completes (`completed_pages=True` with discards executed) only when unique UID coverage is consistent with the advertised `total` or no `total` was reported and the final page was short
 
 ### Requirement: Standalone SmartCenter (SMS) Domain Synthesis and Domainless Login
 
@@ -10522,7 +10572,7 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 **Intent**: Handle long-running Check Point async operations reliably without blocking event loops or misclassifying partial task failures as success.\
 **Non-goals**: Paging over task-based query results (`REQ-TRANS-006`).
 
-`AMgmtClient` SHALL execute Check Point Web API commands asynchronously without blocking worker threads and poll any returned `task-id` / `tasks` entries via `show-task` using exponential backoff (`2s` up to `10s`) under the separate `task_timeout` budget.
+`AMgmtClient` SHALL execute Check Point Web API commands asynchronously without blocking worker threads and poll any returned `task-id` / `tasks` entries via `show-task` using exponential backoff (`2s` up to `10s`) under the separate `task_timeout` budget. Success requires exact coverage of every requested task ID.
 
 #### Scenario: SCN-TRANS-005-1 — Successful task completion returns final show-task response
 
@@ -10539,11 +10589,20 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 - **WHEN** individual `show-task` polls fail or time out transiently fewer than 5 consecutive times within `task_timeout`
 - **THEN** polling SHALL continue until completion, or raise `TaskPollError` on 5 consecutive poll failures or `TaskTimeoutError` (`TimeoutError` subclass) if `task_timeout` expires
 
+#### Scenario: SCN-TRANS-005-4 — All-succeeded responses without exact requested task-ID coverage never return success
+
+- **GIVEN** requested task IDs `[a, b]` and a `show-task` response whose entries all carry `status="succeeded"` but omit one requested ID (duplicate entries for one ID, or unrelated task IDs)
+- **WHEN** `TaskWaiter.wait_for_tasks()` evaluates the response
+- **THEN** it SHALL NOT return `success=True` while any requested ID is missing from the succeeded entries, continuing to poll and failing closed via `TaskTimeoutError` when coverage never materializes
+- **AND** for a single requested ID, a returned entry carrying a `task-id` that differs from the requested ID SHALL NOT satisfy the wait, while legacy single-item responses omitting `task-id` remain accepted
+- **AND** the 404 fast-fail and `task_partial_failure_indeterminate` semantics of `INV-TASK-001` remain unchanged
+
 ### Requirement: Continuity-Verified Object Listing Pagination
 
 **ID**: REQ-TRANS-006\
 **Intent**: Guarantee gap-free and duplicate-free multi-page Check Point object listings even under concurrent SmartConsole mutations.\
 **Non-goals**: Rulebase section-merge pagination (`REQ-RULE-001`).
+
 `AMgmtClient.api_query()` SHALL page object listings in chunks (default 300/max 500), taking a per-MDS slot per page, verifying `from`/`to`/`total` continuity and UID uniqueness. For task queries lacking stable `uid`/`id`, dedup identity SHALL use positional identity from each item's absolute server-side offset (`__idx_{absolute_offset+idx}`, consistent across both passes) instead of `(type, name)`, so duplicated `(type, name)` entries cannot cause false `paging_inconsistent` failures.
 
 #### Scenario: SCN-TRANS-006-1 — Boundary swap duplicate UID recovery
@@ -10572,6 +10631,14 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 - **WHEN** `paginate_objects()` deduplicates items across pages
 - **THEN** both entries SHALL be collected under distinct positional identities derived from each item's absolute server-side offset (`__idx_{absolute_offset+idx}` at both the main pass and any boundary-window re-read) and the final distinct count SHALL match `total` without raising `paging_inconsistent`
 - **AND** an overlapping boundary-window re-read SHALL reproduce the same positional identity for already-collected rows (never double-counting), and entries carrying stable `uid`/`id` SHALL keep UID-based deduplication and boundary-window recovery unchanged
+
+#### Scenario: SCN-TRANS-006-6 — Malformed, contradictory, or missing pagination metadata fails closed
+
+- **GIVEN** a page payload with `total` present but non-integer, `bool`, or negative, or with `total == 0` alongside a non-empty `objects` list, or with `total` absent while `from`/`to` markers are present, pagination is mid-listing, or the first page is full (`len(objects) == limit`)
+- **WHEN** `paginate_objects()` inspects the page metadata
+- **THEN** it SHALL treat the page as a continuity violation (restart once, then `code="paging_inconsistent"`) instead of returning `success=True` with an empty or truncated object list
+- **AND** the non-paginated single-shot fast return SHALL apply only on the first page with no established expected total, no `from`/`to` markers present, and a non-full page
+- **AND** a legitimate empty listing (`total == 0` with no items) SHALL still return `success=True, objects=[], total=0`, and typed full cache reloads SHALL never receive a successful incomplete set that could prune valid cache rows
 
 ### Requirement: Socket-Level Connect and Read Timeouts Without Automatic Resend
 

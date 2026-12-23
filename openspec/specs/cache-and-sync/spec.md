@@ -562,6 +562,14 @@ The sync coordinator SHALL cancel an in-flight domain sync immediately when lock
 - **THEN** reconciliation SHALL acquire the explicit `LockPort` without private-attribute `getattr` duck-typing and invoke `update_assets_vsx_links`
 - **AND** if conditional VSX updating is unavailable, reconciliation SHALL fail closed by skipping the write with a warning instead of falling back to full-row `upsert_assets()`
 
+#### Scenario: SCN-CACHE-024-4 — Delayed post-lock failure recording never regresses a newer cross-worker ok sync state
+
+- **GIVEN** two workers syncing the same domain slice where Worker A loses or releases its distributed lock and records its failure late, while Worker B commits a newer `status="ok"` `DomainSyncState` in between
+- **WHEN** Worker A persists its `status="failed"` slice metadata after the lock was released or lost
+- **THEN** failures observed while still holding the distributed lock SHALL be recorded inside the lock before release
+- **AND** any post-release or lock-lost failure upsert SHALL skip overwriting a persisted slice whose `status="ok"` carries a `synced_at` at or after the failing run's start timestamp, preserving Worker B's newer successful state
+- **AND** the failing worker SHALL still report the domain as failed in its own event stream and result bookkeeping, and single-worker failure recording for slices without a newer `ok` state SHALL behave exactly as before
+
 ### Requirement: Accurate Distributed Lock Holder Diagnostics and Deadlock-Free Cross-Worker Sync Contention Handling
 
 **ID**: REQ-CACHE-025\
@@ -891,6 +899,13 @@ When operating on a caller-supplied external SQLite WAL `AsyncEngine` with forei
 - **GIVEN** `2,500+` cached services (including shared `data domain` and local services) queried with `get_services()`
 - **WHEN** `get_services()` streams results in `1,000`-row partitions with `tags` / `raw_filters`, `offset`, `limit`, or mid-stream `CancelledError`
 - **THEN** each ORM record SHALL be expunged individually so `session.identity_map` stays empty, `stream.close()` SHALL execute inside `shielded_best_effort(...)`, and post-filtered `offset`/`limit` results SHALL match unlimited hydration sliced identically
+
+#### Scenario: SCN-CACHE-036-4 — Active WriteSession overlay prefilter honors case_insensitive names and uids
+
+- **GIVEN** an active `WriteSession` in the query scope with a cached object or service named `web` (or UID `AbC-1`) and a typed query passing `names=["Web"]` (or `uids=["ABC-1"]`) with `case_insensitive=True`
+- **WHEN** `ObjectService.get_objects(query=...)` or `ServiceCacheService.get_services(query=...)` merges the `WriteSession` overlay before filtering
+- **THEN** the overlay `names`/`uids` prefilter SHALL match case-insensitively so mixed-case rows survive the merge and the case-aware matcher evaluates them
+- **AND** with `case_insensitive=False` (including flat-kwarg callers) the prefilter SHALL keep exact case-sensitive matching unchanged
 
 ### Requirement: Cross-CMA Shared Object and Service Deduplication Storage
 

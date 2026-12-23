@@ -363,6 +363,13 @@ Numeric, boolean, and string inputs across gateway execution, `ScriptRepositoryS
 - **WHEN** scrubbers, orchestrator error propagation, or `test_secret_canary.py` run
 - **THEN** regex `redact_sid()` SHALL redact patterned SIDs unconditionally, `_collect_known_secrets()` SHALL include adapter secrets, `vs_name`/`sgm_id`/`args`/`TaskGroup` exceptions SHALL be scrubbed, and `AsyncSshGatewayCliAdapter` SHALL pass `test_secret_canary.py` leak checks
 
+#### Scenario: SCN-GWEXEC-013-3 — Bare explicit SIDs are scrubbed from RepositoryScriptExecutionOutcome.args on every decode path
+
+- **GIVEN** a `run-script` invocation whose formatted `args` string embeds a bare explicit session identifier from `known_sids` that matches no `redact_sid()` regex pattern, passed positionally or as `--sid <explicit>`
+- **WHEN** `_decode_run_script_tasks()` builds `RepositoryScriptExecutionOutcome` on the empty-`target_results` path or the normal path
+- **THEN** the `args` value SHALL be scrubbed with `redact_sid(args, known_sids=known_sids)` before construction so `outcome.args`, its `repr()`, and any report derived from it never contain the raw SID
+- **AND** every other `RepositoryScriptExecutionOutcome` construction site SHALL pass only pre-scrubbed `args`
+
 ### Requirement: Modular Decomposition Under 700 LOC and v2 Class Contracts with Property Oracles
 
 **ID**: REQ-GWEXEC-014\

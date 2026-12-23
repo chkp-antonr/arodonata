@@ -2946,3 +2946,87 @@ async def test_login_coordinator_fails_fast_on_2xx_invalid_json_response(tmp_pat
         assert rig.sleeps == []
     finally:
         await client.close(logout=False)
+
+
+@pytest.mark.spec("SCN-SESS-022-4")
+async def test_session_cleaner_blank_missing_or_bool_counters_are_non_discardable(tmp_path: Path) -> None:
+    """SCN-SESS-022-4 (DA-012): blank/omitted/bool changes|locks are unknown, never coerced to 0; only explicit 0+0 discards."""
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    await client._db.initialize()
+    try:
+        rows = [
+            {"uid": "stale-blank", "application": "arodonata", "changes": "", "locks": 0},
+            {"uid": "stale-space", "application": "arodonata", "changes": "   ", "locks": 0},
+            {"uid": "stale-no-changes", "application": "arodonata", "locks": 0},
+            {"uid": "stale-no-locks", "application": "arodonata", "changes": 0},
+            {"uid": "stale-bool", "application": "arodonata", "changes": True, "locks": False},
+            {"uid": "clean-zero", "application": "arodonata", "changes": 0, "locks": 0},
+        ]
+        server.handlers.extend(
+            [
+                (200, {"sid": "counters-sid", "uid": "counters-self-uid"}),
+                (200, {"total": 6, "objects": rows}),
+                (200, {"message": "ok"}),
+                (200, {"message": "ok"}),
+            ]
+        )
+        ok = await client.session_cleaner.cleanup_server_sessions("mds1")
+        assert ok is True
+        discard_uids = [c["payload"]["uid"] for c in server.calls if c["command"] == "discard"]
+        assert discard_uids == ["clean-zero"]
+    finally:
+        await client.close()
+
+
+@pytest.mark.spec("SCN-SESS-024-4")
+async def test_session_cleaner_truncated_discovery_suppresses_all_discards(tmp_path: Path) -> None:
+    """SCN-SESS-024-4 (DA-012): empty page below total or unique coverage shortfall suppresses every discard and returns False."""
+    # Case 1: empty page arrives while `total` promises more sessions than unique UIDs seen.
+    server = FakeCheckpointServer()
+    rig = FakeTimeRig()
+    client = _build_client(tmp_path, server, rig)
+    await client._db.initialize()
+    try:
+        page1 = {
+            "total": 250,
+            "objects": [
+                {"uid": f"stale-p-{i}", "application": "arodonata", "changes": 0, "locks": 0} for i in range(100)
+            ],
+        }
+        server.handlers.extend(
+            [
+                (200, {"sid": "trunc-sid", "uid": "trunc-self-uid"}),
+                (200, page1),
+                (200, {"total": 250, "objects": []}),
+            ]
+        )
+        ok = await client.session_cleaner.cleanup_server_sessions("mds1")
+        assert ok is False
+        assert [c for c in server.calls if c["command"] == "discard"] == []
+    finally:
+        await client.close()
+
+    # Case 2: `offset >= total` reached but unique UID coverage stays below total (uid-less rows).
+    server2 = FakeCheckpointServer()
+    rig2 = FakeTimeRig()
+    client2 = _build_client(tmp_path, server2, rig2)
+    await client2._db.initialize()
+    try:
+        rows2 = [
+            {"uid": "stale-x", "application": "arodonata", "changes": 0, "locks": 0},
+            {"application": "arodonata", "changes": 0, "locks": 0},
+        ]
+        server2.handlers.extend(
+            [
+                (200, {"sid": "cover-sid", "uid": "cover-self-uid"}),
+                (200, {"total": 2, "objects": rows2}),
+                (200, {"message": "ok"}),
+            ]
+        )
+        ok2 = await client2.session_cleaner.cleanup_server_sessions("mds1")
+        assert ok2 is False
+        assert [c for c in server2.calls if c["command"] == "discard"] == []
+    finally:
+        await client2.close()

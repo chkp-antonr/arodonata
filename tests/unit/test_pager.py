@@ -466,3 +466,73 @@ async def test_task_query_total_change_mid_listing_fails_closed() -> None:
     assert res.success is False
     assert res.code == "paging_inconsistent"
     assert calls == [0, 2, 0, 2]
+
+
+@pytest.mark.spec("SCN-TRANS-006-6")
+async def test_malformed_contradictory_or_suspect_missing_total_fails_closed() -> None:
+    """SCN-TRANS-006-6 (DA-004): malformed/contradictory/suspect-missing totals yield paging_inconsistent."""
+
+    async def _run(page_fn: Any, limit: int = 15) -> None:
+        res = await paginate_objects("show-hosts", page_fn, limit=limit)
+        assert res.success is False
+        assert res.code == "paging_inconsistent"
+
+    for bad_total in ("abc", True, -4, 5.5, "12.5"):
+
+        async def malformed(_payload: dict[str, Any], _bad: Any = bad_total) -> ApiCallResult:
+            return ApiCallResult(success=True, data={"objects": [{"uid": "u1"}], "total": _bad})
+
+        await _run(malformed)
+
+    async def contradictory(_payload: dict[str, Any]) -> ApiCallResult:
+        # `total == 0` alongside non-empty items must not collapse to a successful empty listing.
+        return ApiCallResult(success=True, data={"objects": [{"uid": "u1"}], "total": 0})
+
+    await _run(contradictory)
+
+    async def markers_without_total(_payload: dict[str, Any]) -> ApiCallResult:
+        return ApiCallResult(success=True, data={"objects": [{"uid": "u1"}], "from": 1, "to": 1})
+
+    await _run(markers_without_total)
+
+    async def full_page_without_total(_payload: dict[str, Any]) -> ApiCallResult:
+        return ApiCallResult(success=True, data={"objects": [{"uid": f"u{i}"} for i in range(3)]})
+
+    await _run(full_page_without_total, limit=3)
+
+    async def missing_mid_listing(payload: dict[str, Any]) -> ApiCallResult:
+        offset = int(payload["offset"])
+        if offset == 0:
+            return ApiCallResult(
+                success=True,
+                data={"objects": [{"uid": "u1"}, {"uid": "u2"}], "from": 1, "to": 2, "total": 4},
+            )
+        return ApiCallResult(success=True, data={"objects": [{"uid": "u3"}, {"uid": "u4"}]})
+
+    await _run(missing_mid_listing, limit=2)
+
+
+@pytest.mark.spec("SCN-TRANS-006-6")
+async def test_integer_valued_floats_numeric_strings_and_nonpaginated_fast_path_stay_accepted() -> None:
+    """SCN-TRANS-006-6 (DA-004): exact-integer totals (float/numeric-string) and a non-full unmarked page stay trusted."""
+    for total_value in (3.0, "3"):
+
+        async def caller(payload: dict[str, Any], _t: Any = total_value) -> ApiCallResult:
+            offset = int(payload["offset"])
+            items = [{"uid": f"u{i}", "name": f"o{i}"} for i in range(offset, min(offset + 5, 3))]
+            return ApiCallResult(
+                success=True,
+                data={"objects": items, "from": offset + 1, "to": offset + len(items), "total": _t},
+            )
+
+        res = await paginate_objects("show-hosts", caller, limit=5)
+        assert res.success is True
+        assert len(res.objects) == 3
+        assert res.total == 3
+
+    async def nonpaginated(_payload: dict[str, Any]) -> ApiCallResult:
+        return ApiCallResult(success=True, data={"objects": [{"uid": "one"}, {"uid": "two"}]})
+
+    res = await paginate_objects("show-object-by-name", nonpaginated, limit=15)
+    assert res.success is True
+    assert len(res.objects) == 2
