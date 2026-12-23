@@ -1981,9 +1981,11 @@ async def test_local_cache_query_sql_pushdown_exists_probe_and_scan_cap() -> Non
         )
         assert q_objs["total"] == 1
         assert q_objs["objects"][0]["name"] == "H_A"
-        assert obj_kwargs_seen[-1]["domains"] == ["DomA", "DomB"]
-        assert obj_kwargs_seen[-1]["types"] == ["host"]
-        assert obj_kwargs_seen[-1]["limit"] == 101
+        # DA-017: query_objects always forwards a typed ObjectQuery with the structured predicates.
+        pushed_obj_query = obj_kwargs_seen[-1]["query"]
+        assert list(pushed_obj_query.domains) == ["DomA", "DomB"]
+        assert list(pushed_obj_query.types) == ["host"]
+        assert pushed_obj_query.limit == 101
 
         # Asset column pushdown (roles, platforms, is_policy_target, is_execution_target)
         q_assets = await search.query_objects(
@@ -2407,5 +2409,333 @@ async def test_local_search_and_lookup_push_sql_filters_and_enforce_scan_cap(tmp
             await search.find_object("mds1", None, "NonExistent", cache_mode="cache")
         with pytest.raises(ValidationError, match="max_cache_scan_rows"):
             await search.resolve_group_with_members("mds1", None, "MissingGrp", cache_mode="cache")
+    finally:
+        await db.close()
+
+
+async def _wave4_cap_env(*, cap: int = 100) -> tuple[DatabaseManager, SqlCacheAdapter, SearchService]:
+    """Build a `SearchService` on an in-memory cache with a reduced `max_cache_scan_rows` (DA-017)."""
+    from arodonata.core.services.asset_service import AssetRefreshService
+
+    db = DatabaseManager(engine="sqlite+aiosqlite:///:memory:")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="k",
+        max_cache_scan_rows=cap,
+    )
+    api = SearchFakeApi()
+    ds = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+    ds.tracker.mark_refreshed("mds1")
+    coord = DomainSyncCoordinator(settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=ds)
+    obj_svc = ObjectService(settings=settings, api=api, cache=cache, coordinator=coord)
+    svc_cache = ServiceCacheService(settings=settings, api=api, cache=cache, coordinator=coord)
+    asset_svc = AssetRefreshService(settings=settings, api=api, cache=cache, coordinator=coord, lock_port=lock_port)
+    search = SearchService(
+        cache=cache,
+        object_service=obj_svc,
+        service_cache=svc_cache,
+        asset_service=asset_svc,
+        settings=settings,
+    )
+    return db, cache, search
+
+
+def _wave4_host(idx: int, *, name: str | None = None, tags: list[str] | None = None) -> CPObject:
+    return CPObject(
+        id=f"mds1:Corp:h-{idx}",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid=f"h-{idx}",
+        name=name or f"BulkHost{idx}",
+        type="host",
+        ipv4_address=f"10.77.{idx // 250}.{idx % 250 + 1}",
+        tags=tags or ["bulk"],
+    )
+
+
+def _wave4_svc(
+    idx: int,
+    *,
+    port: str = "80",
+    protocol: str = "udp",
+    name: str | None = None,
+    tags: list[str] | None = None,
+) -> CPService:
+    return CPService(
+        id=f"mds1:Corp:s-{idx}",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid=f"s-{idx}",
+        name=name or f"BulkSvc{idx}",
+        type="service-tcp",
+        port=port,
+        protocol=protocol,
+        tags=tags or ["bulk"],
+    )
+
+
+async def _wave4_seed_corp(cache: SqlCacheAdapter) -> None:
+    await cache.upsert_domains(
+        [DomainInfo(mgmt_name="mds1", uid="d1", name="Corp", active_ip="10.0.0.1", active_mds_ip="10.0.0.1")]
+    )
+
+
+@pytest.mark.spec("SCN-CACHE-040-1")
+async def test_pushdown_selective_predicates_over_scan_cap_return_matches() -> None:
+    """SCN-CACHE-040-1: Pushed port/protocol/name_pattern/tags never fail closed on non-matching rows."""
+    db, cache, search = await _wave4_cap_env(cap=100)
+    try:
+        await _wave4_seed_corp(cache)
+
+        # Port + protocol: 150 non-matching services (> cap) with a single 443/tcp row must not raise.
+        await cache.replace_domain_objects("mds1", "Corp", [_wave4_host(i) for i in range(60)], types=["host"])
+        svcs = [_wave4_svc(i) for i in range(150)]
+        svcs.append(_wave4_svc(9998, port="443", protocol="tcp", name="lb443-frontend", tags=["prod"]))
+        await cache.replace_domain_services("mds1", "Corp", svcs, types=["service-tcp"])
+
+        by_port = await search.query_objects(mgmt_name="mds1", port="443", cache_mode="cache")
+        assert [o["name"] for o in by_port["objects"]] == ["lb443-frontend"]
+        by_proto = await search.query_objects(mgmt_name="mds1", protocol="TCP", cache_mode="cache")
+        assert [o["name"] for o in by_proto["objects"]] == ["lb443-frontend"]
+
+        # Name pattern: 150 non-matching hosts (> cap) with a single wildcard match.
+        hosts = [_wave4_host(i) for i in range(150)]
+        hosts.append(_wave4_host(9997, name="web-uniq-host"))
+        await cache.replace_domain_objects("mds1", "Corp", hosts, types=["host"])
+        by_pattern = await search.query_objects(mgmt_name="mds1", name_pattern="WEB-UNIQ-*", cache_mode="cache")
+        assert [o["name"] for o in by_pattern["objects"]] == ["web-uniq-host"]
+
+        # Tags (post-filter stream, case-insensitive any-match): > cap non-matching rows both sides.
+        hosts = [_wave4_host(i) for i in range(150)] + [_wave4_host(9996, name="needle-host", tags=["Needle"])]
+        svcs = [_wave4_svc(i) for i in range(150)] + [_wave4_svc(9995, name="tagged-svc", tags=["Needle"])]
+        await cache.replace_domain_objects("mds1", "Corp", hosts, types=["host"])
+        await cache.replace_domain_services("mds1", "Corp", svcs, types=["service-tcp"])
+        by_tags = await search.query_objects(
+            mgmt_name="mds1", tags=["NEEDLE"], types=["host", "service-tcp"], cache_mode="cache"
+        )
+        assert sorted(o["name"] for o in by_tags["objects"]) == ["needle-host", "tagged-svc"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-040-1")
+async def test_pushdown_post_filter_budget_fails_closed_on_sparse_matches() -> None:
+    """SCN-CACHE-040-1: Sparse post-filter scans exceed the bounded examined-row budget and fail closed."""
+    db, cache, search = await _wave4_cap_env(cap=100)
+    try:
+        await _wave4_seed_corp(cache)
+        # Budget is (cap + 1) * 50 = 5050 examined rows; seed 5101 tag-non-matching hosts with no matches.
+        await cache.replace_domain_objects("mds1", "Corp", [_wave4_host(i) for i in range(5101)], types=["host"])
+        await cache.replace_domain_services("mds1", "Corp", [], types=["service-tcp"])
+        with pytest.raises(ValidationError, match=r"max_scanned_rows \(5050\)"):
+            await search.query_objects(mgmt_name="mds1", tags=["Nope"], cache_mode="cache")
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-040-2")
+async def test_pushdown_scan_cap_still_fails_closed_when_matches_exceed_cap() -> None:
+    """SCN-CACHE-040-2: Genuinely matching rows beyond the scan cap still raise fail-closed."""
+    db, cache, search = await _wave4_cap_env(cap=100)
+    try:
+        await _wave4_seed_corp(cache)
+        await cache.replace_domain_objects("mds1", "Corp", [_wave4_host(1)], types=["host"])
+        await cache.replace_domain_services(
+            "mds1",
+            "Corp",
+            [_wave4_svc(i, port="443", protocol="tcp") for i in range(150)],
+            types=["service-tcp"],
+        )
+        with pytest.raises(ValidationError, match="max_cache_scan_rows"):
+            await search.query_objects(mgmt_name="mds1", port="443", cache_mode="cache")
+        with pytest.raises(ValidationError, match="max_cache_scan_rows"):
+            await search.query_objects(mgmt_name="mds1", protocol="tcp", cache_mode="cache")
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-040-3")
+async def test_name_pattern_identifier_parity_and_python_only_divergence() -> None:
+    """SCN-CACHE-040-3: Composite-ID `name_pattern` matches via pushdown; divergent patterns stay Python-only."""
+    db, cache, search = await _wave4_cap_env(cap=100)
+    try:
+        await _wave4_seed_corp(cache)
+        await cache.upsert_domains(
+            [DomainInfo(mgmt_name="mds1", uid="d2", name="Global", active_ip="10.0.0.1", active_mds_ip="10.0.0.1")]
+        )
+        await cache.replace_domain_objects(
+            "mds1",
+            "Corp",
+            [
+                CPObject(
+                    id="mds1:Corp:tok-h",
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="tok-h",
+                    name="hidden-host",
+                    type="host",
+                    ipv4_address="10.80.0.1",
+                ),
+                CPObject(
+                    id="mds1:Corp:g7",
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="g7",
+                    name="srv7",
+                    type="host",
+                    ipv4_address="10.80.0.2",
+                ),
+                CPObject(
+                    id="mds1:Corp:uni1",
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="uni1",
+                    name="СерверLocal",
+                    type="host",
+                    ipv4_address="10.80.0.3",
+                ),
+            ],
+            types=["host"],
+        )
+        await cache.replace_domain_services(
+            "mds1",
+            "Corp",
+            [
+                CPService(
+                    id="mds1:Corp:tok-s",
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="tok-s",
+                    name="sneaky-svc",
+                    type="service-tcp",
+                    port="8080",
+                    protocol="tcp",
+                )
+            ],
+            types=["service-tcp"],
+        )
+        await cache.replace_domain_objects(
+            "mds1",
+            "Global",
+            [
+                CPObject(
+                    id="mds1:Global:glob1",
+                    mgmt_name="mds1",
+                    domain_name="Global",
+                    uid="glob1",
+                    name="globshared-host",
+                    type="host",
+                    ipv4_address="10.80.9.1",
+                )
+            ],
+            types=["host"],
+        )
+
+        by_uid_id = await search.query_objects(mgmt_name="mds1", name_pattern="mds1:Corp:tok-h", cache_mode="cache")
+        assert [o["name"] for o in by_uid_id["objects"]] == ["hidden-host"]
+
+        by_svc_id = await search.query_objects(
+            mgmt_name="mds1", name_pattern="mds1:Corp:tok-s", types=["service-tcp"], cache_mode="cache"
+        )
+        assert [o["name"] for o in by_svc_id["objects"]] == ["sneaky-svc"]
+
+        by_shared_comp = await search.query_objects(
+            mgmt_name="mds1", name_pattern="mds1:Global:globshared-h*", include_global=True, cache_mode="cache"
+        )
+        assert [o["name"] for o in by_shared_comp["objects"]] == ["globshared-host"]
+
+        # `fnmatch` character-class semantics diverge from SQL `LIKE`; the pattern stays Python-only
+        # and must keep matching (never under-fetched by the guard).
+        by_class = await search.query_objects(mgmt_name="mds1", name_pattern="srv[0-9]*", cache_mode="cache")
+        assert [o["name"] for o in by_class["objects"]] == ["srv7"]
+
+        # Non-ASCII patterns stay Python-only for the same reason (Unicode case folding).
+        by_nonascii = await search.query_objects(mgmt_name="mds1", name_pattern="сервер", cache_mode="cache")
+        assert [o["name"] for o in by_nonascii["objects"]] == ["СерверLocal"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-040-4")
+async def test_writesession_overlay_stays_visible_and_filtered_under_pushdown() -> None:
+    """SCN-CACHE-040-4: Staged items survive pushdown (even without their stale base row) and Python filters."""
+    db, cache, search = await _wave4_cap_env(cap=100)
+    try:
+        await _wave4_seed_corp(cache)
+        await cache.replace_domain_objects("mds1", "Corp", [_wave4_host(1, name="plain-host")], types=["host"])
+        await cache.replace_domain_services(
+            "mds1", "Corp", [_wave4_svc(i, port="80", protocol="udp") for i in range(150)], types=["service-tcp"]
+        )
+
+        ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="s-040-4", server_ip="10.0.0.1")
+        ws.overlay.record_service_upsert(
+            CPService(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="svc-new",
+                name="svc-new-443",
+                type="service-tcp",
+                port="443",
+                protocol="tcp",
+            )
+        )
+        # Staged edit of `s-7`: its port-80 base row is excluded by the pushed SQL predicate, but the
+        # staged final state must still surface exactly once.
+        ws.overlay.record_service_upsert(
+            CPService(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="s-7",
+                name="BulkSvc7",
+                type="service-tcp",
+                port="443",
+                protocol="tcp",
+            )
+        )
+        ws.overlay.record_service_upsert(
+            CPService(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="svc-noise",
+                name="svc-noise",
+                type="service-tcp",
+                port="9991",
+                protocol="tcp",
+            )
+        )
+        with write_session_context(ws):
+            res = await search.query_objects(mgmt_name="mds1", port="443", cache_mode="cache")
+        assert sorted(o["name"] for o in res["objects"]) == ["BulkSvc7", "svc-new-443"]
+        assert res["total"] == 2
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-040-3")
+async def test_pushdown_accepted_divergence_sqlite_data_side_unicode_fold_is_documented() -> None:
+    """SCN-CACHE-040-3: Pin the accepted SQLite data-side folding divergence (design D2, Gate B WARNING).
+
+    SQLite ``LOWER()`` leaves non-ASCII codepoints unchanged while Python ``str.lower()`` folds
+    some of them (Kelvin sign U+212A -> ``k``). A search pattern is only pushed when it is pure
+    ASCII, so such a row used to match through the Python-only filter and is now dropped by SQL
+    before the authoritative Python filter runs. This is the documented, accepted under-fetch
+    exception; the test pins the behavior so any future change to it is a deliberate decision.
+    """
+    db, cache, search = await _wave4_cap_env(cap=100)
+    try:
+        await _wave4_seed_corp(cache)
+        await cache.replace_domain_objects(
+            "mds1",
+            "Corp",
+            [_wave4_host(1, name="\u212aey-host"), _wave4_host(2, name="plain-host")],
+            types=["host"],
+        )
+        res = await search.query_objects(mgmt_name="mds1", name_pattern="key", cache_mode="cache")
+        assert [o["name"] for o in res["objects"]] == []
+        assert res["total"] == 0
     finally:
         await db.close()

@@ -276,8 +276,12 @@ class CacheQueryBase(BaseModel):
     name_pattern: str | None = None
     exclude_global: bool = False
     case_insensitive: bool = False
+    match_identifiers: bool = False
     raw_filters: Sequence[RawFilter] = Field(default=())
     limit: int | None = None
+    # Examined-row budget for streams that still need a Python post-filter after SQL compilation;
+    # enforced only on post-filtered streams, ignored when the query compiles fully into SQL.
+    max_scanned_rows: int | None = None
     offset: int = 0
     order_by: Sequence[str] = Field(default=("name", "uid"))
 
@@ -335,6 +339,8 @@ class CacheQueryBase(BaseModel):
             raise ValidationError(f"exclude_global must be bool, got {type(cleaned['exclude_global']).__name__}")
         if "case_insensitive" in cleaned and not isinstance(cleaned["case_insensitive"], bool):
             raise ValidationError(f"case_insensitive must be bool, got {type(cleaned['case_insensitive']).__name__}")
+        if "match_identifiers" in cleaned and not isinstance(cleaned["match_identifiers"], bool):
+            raise ValidationError(f"match_identifiers must be bool, got {type(cleaned['match_identifiers']).__name__}")
 
         for seq_field in ("domains", "types", "names", "uids", "tags"):
             if seq_field in cleaned:
@@ -348,6 +354,11 @@ class CacheQueryBase(BaseModel):
 
         if "limit" in cleaned:
             cleaned["limit"] = _validate_non_negative_int(cleaned["limit"], "limit", allow_none=True)
+
+        if "max_scanned_rows" in cleaned:
+            cleaned["max_scanned_rows"] = _validate_non_negative_int(
+                cleaned["max_scanned_rows"], "max_scanned_rows", allow_none=True
+            )
 
         if "offset" in cleaned:
             cleaned["offset"] = _validate_non_negative_int(cleaned["offset"], "offset", allow_none=False)
@@ -504,7 +515,12 @@ def _matches_base_query(entity: CPObject | CPService, query: CacheQueryBase) -> 
         if not any(t.lower() in tag_set for t in entity.tags):
             return False
     if query.name_pattern is not None and not matches_name_pattern(entity.name, query.name_pattern):
-        return False
+        if not query.match_identifiers:
+            return False
+        comp_id = getattr(entity, "object_id", "") or getattr(entity, "service_id", "")
+        candidates = [entity.id] + ([comp_id] if comp_id else [])
+        if not any(matches_name_pattern(candidate, query.name_pattern) for candidate in candidates):
+            return False
     return all(matches_raw_filter(entity.raw_data, rf) for rf in query.raw_filters)
 
 

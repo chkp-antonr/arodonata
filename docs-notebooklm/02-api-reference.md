@@ -8,7 +8,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 83 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 36 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 9 module(s)
-- **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 26 module(s)
+- **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 35 module(s)
 - **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 15 module(s)
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
@@ -1943,8 +1943,10 @@ tags: Sequence[str] | None = None
 name_pattern: str | None = None
 exclude_global: bool = False
 case_insensitive: bool = False
+match_identifiers: bool = False
 raw_filters: Sequence[RawFilter] = Field(default=())
 limit: int | None = None
+max_scanned_rows: int | None = None
 offset: int = 0
 order_by: Sequence[str] = Field(default=('name', 'uid'))
 ```
@@ -8693,6 +8695,42 @@ Declarative Check Point Policy-as-Code CRUD engine (`src/arodonata/cpcrud/`).
 
 _No public classes or functions in this module._
 
+### `arodonata/cpcrud/_differ_members.py`
+
+Member-reference resolution and group-membership diffing helpers for `compute_object_diff()` (split from `differ.py`).
+
+#### Module-Level Functions
+
+##### `def resolve_member_reference(ref: str, name_resolutions: Mapping[str, str] | None = None) -> str`
+
+Substitute any auto-named or reused object/service name for `ref`.
+
+##### `def parse_existing_member_entries(existing_members: Sequence[str], raw_data: Mapping[str, Any] | None, *, key: str = 'members') -> list[dict[str, Any]]`
+
+Normalize existing group `members` or `groups` into ordered `{uid, name, ...}` dicts.
+
+### `arodonata/cpcrud/_differ_objects.py`
+
+Per-type object diff helpers (`host`, `network`, ranges, application sites, metadata) for `differ.py`.
+
+_No public classes or functions in this module._
+
+### `arodonata/cpcrud/_differ_policy_rules.py`
+
+Policy/NAT/access/HTTPS/threat rule-specific diff helpers for `compute_rule_diff()` (split from `differ.py`).
+
+_No public classes or functions in this module._
+
+### `arodonata/cpcrud/_differ_rules.py`
+
+Rule list-cell diff helpers (delta resolution, blank-item validation) for `compute_rule_diff()` (split from `differ.py`).
+
+#### Module-Level Functions
+
+##### `def validate_non_blank_rule_items(field_key: str, raw_val: Any) -> None`
+
+Reject empty or blank/whitespace-only elements that Check Point or sentinels would coerce to 'Any'.
+
 ### `arodonata/cpcrud/_executor_helpers.py`
 
 Shared command allowlist, domain-head, and retry-folding helpers (`arodonata.cpcrud._executor_helpers`).
@@ -8794,6 +8832,68 @@ Staged session verification, provenance checking, and adoption (`arodonata.cpcru
 ##### `async def adopt_staged_session(*, api: ApiPort, staged_registry: OrderedDict[tuple[str, str, str], StagedSessionInfo], mgmt_name: str, domain: str | None, session_uid: str, sid: str | None = None, server_ip: str | None = None, auth: AuthContext | None = None, user: UserContext | None = None, force_disconnect: bool = False, expected_session_name: str | None = None, allow_foreign: bool = False, pre_takeover_check: Callable[[], Awaitable[ApiCallResult | None]] | None = None) -> tuple[str | None, str | None, ApiCallResult]`
 
 Adopt ownership of `session_uid` via direct SID reuse or verified `take-over-session`.
+
+### `arodonata/cpcrud/_expressions_common.py`
+
+Shared constants and validation/splitting helpers for CPCRUD expression parsing (split from `expressions.py`).
+
+_No public classes or functions in this module._
+
+### `arodonata/cpcrud/_expressions_domains.py`
+
+Domain and application-site expression parsing helpers for CPCRUD templates (split from `expressions.py`).
+
+#### Module-Level Functions
+
+##### `def normalize_wildcard_domain(token: str) -> str`
+
+Normalize `*domain` or `*.domain` into a validated bare DNS domain string.
+
+##### `def wildcard_domain_to_cp_regex_urls(token: str) -> list[str]`
+
+Convert `*domain` or `*.domain` into Check Point `url-list` regex patterns `[r'\/domain', r'\.domain']`.
+
+##### `def parse_app_site_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]`
+
+Parse `*domain`, `*.domain`, or `SiteName(*d1, *.d2)` into a CPCRUD `application-site` spec.
+
+### `arodonata/cpcrud/_expressions_objects.py`
+
+Object and group expression parsing (mutually recursive; kept in one module) for CPCRUD templates (split from `expressions.py`).
+
+#### Module-Level Functions
+
+##### `def expand_group_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]`
+
+Parse `GroupName(m1, m2)` into `(member_object_specs, group_spec)` formatted with `NamingPrefixes`.
+
+##### `def parse_group_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]`
+
+Parse `GroupName(m1, m2)` into a schema-valid CPCRUD `group` dictionary.
+
+##### `def parse_object_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]`
+
+Parse a shorthand host, CIDR, range, `.domain`, wildcard app-site, `<CustomName>:<Value>`, or inline group expression.
+
+### `arodonata/cpcrud/_expressions_ranges.py`
+
+IP range token parsing (`parse_range_token`) for CPCRUD templates (split from `expressions.py`).
+
+#### Module-Level Functions
+
+##### `def parse_range_token(token: str, *, prefixes: NamingPrefixes | None = None) -> tuple[str, str]`
+
+Parse full or compressed IPv4 or full IPv6 range expressions into `(first_ip, last_ip)`.
+
+### `arodonata/cpcrud/_expressions_services.py`
+
+Service expression parsing (`parse_service_expression`) for CPCRUD templates (split from `expressions.py`).
+
+#### Module-Level Functions
+
+##### `def parse_service_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]`
+
+Parse TCP, UDP, or ICMP shorthand service expressions (including `<CustomName>:<Value>`) into CPCRUD dicts.
 
 ### `arodonata/cpcrud/_planner_diff.py`
 
@@ -8960,20 +9060,11 @@ Raised when an incremental diff violates Check Point safety invariants.
 
 ### `arodonata/cpcrud/differ.py`
 
-Field-level difference computation (`src/arodonata/cpcrud/differ.py`).
+Public diff entry points for CPCRUD planning (`compute_object_diff`, `compute_service_diff`, `compute_rule_diff`).
 
-Computes deterministic field diffs (`dict[str, FieldChange]`) and update payloads between
-desired template specifications and existing `CPObject`, `CPService`, or rule models.
+Heavy helpers live in the `_differ_*` sibling modules; public symbols are re-exported here unchanged.
 
 #### Module-Level Functions
-
-##### `def resolve_member_reference(ref: str, name_resolutions: Mapping[str, str] | None = None) -> str`
-
-Substitute any auto-named or reused object/service name for `ref`.
-
-##### `def parse_existing_member_entries(existing_members: Sequence[str], raw_data: Mapping[str, Any] | None, *, key: str = 'members') -> list[dict[str, Any]]`
-
-Normalize existing group `members` or `groups` into ordered `{uid, name, ...}` dicts.
 
 ##### `def compute_object_diff(desired: Mapping[str, Any], existing: CPObject, *, name_resolutions: Mapping[str, str] | None = None) -> tuple[dict[str, FieldChange], dict[str, Any]]`
 
@@ -8982,10 +9073,6 @@ Compute field diffs and `set-<type>` update payload between `desired` spec and `
 ##### `def compute_service_diff(desired: Mapping[str, Any], existing: CPService, *, name_resolutions: Mapping[str, str] | None = None) -> tuple[dict[str, FieldChange], dict[str, Any]]`
 
 Compute field diffs and `set-<service-type>` update payload between `desired` spec and `existing` `CPService`.
-
-##### `def validate_non_blank_rule_items(field_key: str, raw_val: Any) -> None`
-
-Reject empty or blank/whitespace-only elements that Check Point or sentinels would coerce to 'Any'.
 
 ##### `def compute_rule_diff(desired: Mapping[str, Any], existing: RuleEntryUnion, *, rulebase_type: RulebaseType, obj_dict: Mapping[str, Mapping[str, Any]] | None = None, name_resolutions: Mapping[str, str] | None = None) -> tuple[dict[str, FieldChange], dict[str, Any]]`
 
@@ -9063,44 +9150,11 @@ Adopt `session_uid`, discard all uncommitted changes in the session, and log out
 
 ### `arodonata/cpcrud/expressions.py`
 
-Pure shorthand expression parser for declarative CPCRUD templates (`src/arodonata/cpcrud/expressions.py`).
+CPCRUD template expression parsing: objects, groups, ranges, services, domains, application sites.
 
-Parses shorthand object, range, DNS domain, wildcard application-site, service, and inline
-group expressions into schema-valid CPCRUD operation dictionaries formatted with `NamingPrefixes`.
+The parser families live in `_expressions_*` sibling modules; every public symbol is re-exported here unchanged.
 
-#### Module-Level Functions
-
-##### `def normalize_wildcard_domain(token: str) -> str`
-
-Normalize `*domain` or `*.domain` into a validated bare DNS domain string.
-
-##### `def wildcard_domain_to_cp_regex_urls(token: str) -> list[str]`
-
-Convert `*domain` or `*.domain` into Check Point `url-list` regex patterns `[r'\/domain', r'\.domain']`.
-
-##### `def parse_range_token(token: str, *, prefixes: NamingPrefixes | None = None) -> tuple[str, str]`
-
-Parse full or compressed IPv4 or full IPv6 range expressions into `(first_ip, last_ip)`.
-
-##### `def parse_app_site_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]`
-
-Parse `*domain`, `*.domain`, or `SiteName(*d1, *.d2)` into a CPCRUD `application-site` spec.
-
-##### `def parse_service_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]`
-
-Parse TCP, UDP, or ICMP shorthand service expressions (including `<CustomName>:<Value>`) into CPCRUD dicts.
-
-##### `def expand_group_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]`
-
-Parse `GroupName(m1, m2)` into `(member_object_specs, group_spec)` formatted with `NamingPrefixes`.
-
-##### `def parse_group_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]`
-
-Parse `GroupName(m1, m2)` into a schema-valid CPCRUD `group` dictionary.
-
-##### `def parse_object_expression(expr: str, *, prefixes: NamingPrefixes | None = None) -> dict[str, Any]`
-
-Parse a shorthand host, CIDR, range, `.domain`, wildcard app-site, `<CustomName>:<Value>`, or inline group expression.
+_No public classes or functions in this module._
 
 ### `arodonata/cpcrud/inverse.py`
 

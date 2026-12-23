@@ -167,3 +167,35 @@ def test_case_insensitive_in_compilation_for_postgresql_and_sqlite_udf() -> None
     assert "arodonata_lower(arodonata_services.name) IN" in sq_uni_sql
     assert "arodonata_lower(arodonata_shared_services.name) IN" in sq_uni_sql
     assert "arodonata_lower(arodonata_service_refs.uid) IN" in sq_uni_sql
+
+
+@pytest.mark.spec("SCN-CACHE-040-3")
+def test_match_identifiers_pushes_composite_identifier_predicates_on_both_branches() -> None:
+    """SCN-CACHE-040-3: `match_identifiers` ORs `id` and the composite id columns on local and shared branches."""
+    for dialect in (sqlite.dialect(), postgresql.dialect()):
+        q = ObjectQuery(name_pattern="mds1:Corp:web", match_identifiers=True, limit=5)
+        compiled = compile_object_query(q, dialect_name=dialect.name)
+        assert not compiled.needs_post_filter
+        sql_text = str(compiled.stmt.compile(dialect=dialect)).lower()
+        assert "lower(arodonata_objects.name) like" in sql_text
+        assert "lower(arodonata_objects.id) like" in sql_text
+        assert "lower(arodonata_objects.object_id) like" in sql_text
+        # Shared branch derives the composite identifier from the ref projection with COALESCE guards.
+        assert "coalesce(arodonata_object_refs.mgmt_name" in sql_text
+        assert "coalesce(arodonata_shared_objects.name" in sql_text
+        assert "||" in sql_text
+
+        svc_q = ServiceQuery(name_pattern="mds1:Corp:s", match_identifiers=True, limit=5)
+        svc_sql = str(compile_service_query(svc_q, dialect_name=dialect.name).stmt.compile(dialect=dialect)).lower()
+        assert "lower(arodonata_services.service_id) like" in svc_sql
+        assert "coalesce(arodonata_service_refs.mgmt_name" in svc_sql
+
+    plain = ObjectQuery(name_pattern="mds1:Corp:web", limit=5)
+    plain_sql = str(
+        compile_object_query(plain, dialect_name="postgresql").stmt.compile(dialect=postgresql.dialect())
+    ).lower()
+    assert "object_id) like" not in plain_sql
+    assert "coalesce(arodonata_object_refs.mgmt_name" not in plain_sql
+
+    uni = ServiceQuery(name_pattern="сервер*", match_identifiers=True, port="443", limit=5)
+    assert compile_service_query(uni, dialect_name="sqlite").needs_post_filter

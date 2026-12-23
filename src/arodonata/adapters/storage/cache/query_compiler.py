@@ -205,6 +205,18 @@ def _is_global_only_scope(query: CacheQueryBase) -> bool:
     return query.domains is not None and len(query.domains) > 0 and set(query.domains) == {"Global"}
 
 
+def _composite_identifier(mgmt_col: Any, domain_col: Any, name_col: Any) -> Any:
+    """Build a `COALESCE`-wrapped `mgmt:domain:name` SQL concatenation mirroring `format_composite_id()`."""
+    empty = literal("")
+    return (
+        func.coalesce(mgmt_col, empty)
+        .op("||")(literal(":"))
+        .op("||")(func.coalesce(domain_col, empty))
+        .op("||")(literal(":"))
+        .op("||")(func.coalesce(name_col, empty))
+    )
+
+
 def _apply_common_branch_filters(
     stmt: Select[Any],
     query: CacheQueryBase,
@@ -217,6 +229,8 @@ def _apply_common_branch_filters(
     name_col: Any,
     uid_col: Any,
     raw_col: Any,
+    id_col: Any,
+    comp_id_col: Any,
 ) -> tuple[Select[Any], bool]:
     """Push `CacheQueryBase` filters onto a single local or shared branch prior to `UNION ALL`."""
     needs_post_filter = False
@@ -260,7 +274,11 @@ def _apply_common_branch_filters(
             needs_post_filter = True
         else:
             like_pat = name_pattern_to_like(query.name_pattern)
-            stmt = stmt.where(func.lower(name_col).like(like_pat, escape="\\"))
+            like_preds = [func.lower(name_col).like(like_pat, escape="\\")]
+            if query.match_identifiers:
+                like_preds.append(func.lower(id_col).like(like_pat, escape="\\"))
+                like_preds.append(func.lower(comp_id_col).like(like_pat, escape="\\"))
+            stmt = stmt.where(or_(*like_preds))
 
     is_pg = dialect_name == "postgresql"
     for rf in query.raw_filters:
@@ -329,6 +347,7 @@ def _compile_two_branch_base(
     local_table: Table = typing.cast(Any, local_cls).__table__
     shared_table: Table = typing.cast(Any, shared_cls).__table__
     ref_table: Table = typing.cast(Any, ref_cls).__table__
+    comp_col_name = "service_id" if "service_id" in local_table.columns else "object_id"
 
     local_stmt: Select[Any] | None = None
     local_post = False
@@ -347,6 +366,8 @@ def _compile_two_branch_base(
             name_col=local_table.c.name,
             uid_col=local_table.c.uid,
             raw_col=local_table.c.raw_data,
+            id_col=local_table.c.id,
+            comp_id_col=local_table.c[comp_col_name],
         )
 
     shared_cols = _select_shared_branch_columns(local_table, shared_table, ref_table)
@@ -370,6 +391,8 @@ def _compile_two_branch_base(
         name_col=shared_table.c.name,
         uid_col=ref_table.c.uid,
         raw_col=shared_table.c.raw_data,
+        id_col=ref_table.c.id,
+        comp_id_col=_composite_identifier(ref_table.c.mgmt_name, ref_table.c.domain_name, shared_table.c.name),
     )
     return local_stmt, shared_stmt, (shared_post or local_post)
 

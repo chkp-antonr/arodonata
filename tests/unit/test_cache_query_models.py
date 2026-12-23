@@ -207,3 +207,45 @@ def test_case_insensitive_object_and_service_query_evaluators() -> None:
     assert not matches_service_query(svc, ServiceQuery(names=["custom_https"]))
     assert matches_service_query(svc, ServiceQuery(names=["custom_https"], case_insensitive=True))
     assert matches_service_query(svc, ServiceQuery(uids=["svc-uid-1"], case_insensitive=True))
+
+
+@pytest.mark.spec("SCN-CACHE-040-1")
+def test_match_identifiers_and_max_scanned_rows_validate_fail_closed() -> None:
+    """SCN-CACHE-040-1: New pushdown fields validate types fail-closed and default to off/unlimited."""
+    with pytest.raises(ValidationError, match="max_scanned_rows"):
+        ObjectQuery(max_scanned_rows=-1)
+    with pytest.raises(ValidationError, match="max_scanned_rows"):
+        ServiceQuery(max_scanned_rows="many")
+    with pytest.raises(ValidationError, match="match_identifiers"):
+        ServiceQuery(match_identifiers="yes")
+    assert ObjectQuery(max_scanned_rows=0).max_scanned_rows == 0
+    assert ServiceQuery().match_identifiers is False
+    assert ServiceQuery().max_scanned_rows is None
+
+
+@pytest.mark.spec("SCN-CACHE-040-3")
+def test_match_identifiers_evaluator_matches_composite_ids_only_when_opted_in() -> None:
+    """SCN-CACHE-040-3: The pure-Python evaluator mirrors the SQL identifier widening 1-to-1."""
+    obj = CPObject(
+        id="mds1:Corp:tok-h",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="tok-h",
+        name="hidden-host",
+        type="host",
+        ipv4_address="10.80.0.1",
+    )
+    assert not matches_object_query(obj, ObjectQuery(name_pattern="tok-h"))
+    assert matches_object_query(obj, ObjectQuery(name_pattern="tok-h", match_identifiers=True))
+    svc = CPService(
+        id="mds1:Corp:tok-s",
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="tok-s",
+        name="sneaky-svc",
+        type="service-tcp",
+        port="8080",
+        protocol="tcp",
+    )
+    assert not matches_service_query(svc, ServiceQuery(name_pattern="mds1:corp:tok-s"))
+    assert matches_service_query(svc, ServiceQuery(name_pattern="mds1:corp:tok-s", match_identifiers=True))

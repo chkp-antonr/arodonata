@@ -3094,6 +3094,59 @@ When bound to a caller-supplied external SQLite `AsyncEngine`, `DatabaseManager`
 - **WHEN** multiple `DatabaseManager(engine=shared_engine)` and `ArodonataClient(engine=shared_engine)` instances concurrently create, initialize, execute non-ASCII `arodonata_lower` queries and `session.begin()` transactions, and close alongside parallel host `shared_engine.connect()` queries
 - **THEN** all concurrent tasks SHALL complete with zero `RuntimeError: deque mutated during iteration` errors, zero listener count delta at every lifecycle stage, and preserved higher host `busy_timeout`
 
+### Requirement: Structured Predicate Pushdown Before the Cache Scan Cap in `query_objects`
+
+**ID**: REQ-CACHE-040\
+**Intent**: Selective filters must not trigger false scan-cap failures.\
+**Non-goals**: Asset pushdown (`REQ-CACHE-024`) or the scan-cap ceiling value.
+
+`query_objects()` SHALL always forward pushdown-safe structured predicates to typed cache queries
+with `limit = max_cache_scan_rows + 1` before the scan-cap check, never under-fetching the Python
+post-filter. Cache `name_pattern` SHALL match `name` or the composite identifier columns
+identically in SQL and Python.
+
+#### Scenario: SCN-CACHE-040-1 — Selective predicate over a cache larger than the scan cap returns the match
+
+- **GIVEN** a cache with `max_cache_scan_rows=100` containing more than 100 non-matching
+  objects/services and exactly one row matching `port="443"` (or `protocol`, `name_pattern`, or
+  `tags`)
+- **WHEN** `query_objects()` runs with that single selective predicate
+- **THEN** the query SHALL return the single matching row instead of raising `ValidationError`
+- **AND** the scan cap SHALL count only rows that survive the pushed predicates
+- **AND** post-filtered streams SHALL enforce a bounded examined-row budget
+  (`max_scanned_rows`) and fail closed with `ValidationError` on sparse matches instead of
+  scanning arbitrarily
+
+#### Scenario: SCN-CACHE-040-2 — Scan cap still fails closed when genuinely matching rows exceed it
+
+- **GIVEN** a cache with `max_cache_scan_rows=100` containing more than 100 rows that all match the
+  selective predicate
+- **WHEN** `query_objects()` runs with that predicate
+- **THEN** the query SHALL raise `ValidationError` instructing the caller to narrow filters
+  (fail-closed bounded scan preserved)
+
+#### Scenario: SCN-CACHE-040-3 — `name_pattern` identifier parity between SQL compilation and the Python evaluator
+
+- **GIVEN** cached objects and services whose `name` does not contain a pattern but whose composite
+  `id` or `object_id`/`service_id` does
+- **WHEN** `ObjectQuery`/`ServiceQuery` executes with that `name_pattern` and `query_objects()`
+  pushes it down
+- **THEN** the SQL result SHALL match the pure-Python evaluator 1-to-1, including composite
+  identifier matches, and `query_objects()` SHALL keep returning composite-ID matches it returned
+  before pushdown
+- **AND** patterns whose `fnmatch` character-class or backslash semantics would diverge from SQL
+  `LIKE` SHALL stay Python-only (never under-fetched)
+
+#### Scenario: SCN-CACHE-040-4 — WriteSession staged items stay visible and filtered under pushdown
+
+- **GIVEN** an active `WriteSession` staging additions/edits and more cached DB rows than the scan
+  cap
+- **WHEN** `query_objects()` runs with pushed `tags`/`name_pattern`/`port`/`protocol` predicates
+- **THEN** staged overlay items SHALL remain visible in the result, SHALL be filtered by the same
+  Python predicates, and SHALL not be dropped or double-counted by the scan cap
+- **AND** edited staged items SHALL surface with their final state even when the SQL pushdown
+  excluded the stale pre-edit base row
+
 
 ---
 
@@ -5461,22 +5514,31 @@ CPCRUD SHALL fail closed with `ValidationError` or `DiffSafetyError` before exec
 ### Requirement: CPCRUDService v2 Contract, Wave-5 Module Bounds, and Property Invariants
 
 **ID**: REQ-CPCRUD-037\
-**Intent**: Upgrade `CPCRUDService` to contract schema v2, keep Wave-5 modules `<= 700` LOC, and enforce invariants via Hypothesis.\
+**Intent**: Upgrade `CPCRUDService` to contract schema v2, keep every `cpcrud` module `<= 700` LOC under dynamic discovery, and enforce invariants via Hypothesis.\
 **Non-goals**: Breaking any `MMP_v2`, `FPCR_v2`, or `MMP` public signature or legacy `CPCRUDService` constructor attribute.
 
-`openspec/contracts/CPCRUDService.yaml` SHALL conform to schema v2 (`INV-CPCRUD-001..005` with `INV-CPCRUD-003` as `property` and `INV-CPCRUD-005` as `canary`). Wave-5 `cpcrud` modules SHALL stay `<= 700` LOC with unchanged `@traced` identities and re-exports, backed by Hypothesis property suites.
+`openspec/contracts/CPCRUDService.yaml` SHALL conform to schema v2 (`INV-CPCRUD-001..005` with `INV-CPCRUD-003` as `property` and `INV-CPCRUD-005` as `canary`). Every module discovered by `sorted((src/arodonata/cpcrud).glob("*.py"))` SHALL stay `<= 700` LOC with unchanged `@traced` identities and re-exports, backed by Hypothesis property suites; the LOC gate SHALL discover the cpcrud set dynamically (while continuing to check the `rulebase/` and `reports/` modules).
 
 #### Scenario: SCN-CPCRUD-037-1 — Contract v2, Wave-5 LOC, @traced, and downstream seams pass
 
-- **GIVEN** the updated `CPCRUDService.yaml` v2 contract and refactored `cpcrud` private helper modules (`_validation.py`, `_executor_lifecycle.py`)
-- **WHEN** `scripts/check_contracts.py`, `test_wave5_domain_engines.py`, and `test_architecture_boundaries.py` run
-- **THEN** every `cpcrud` Wave-5 module SHALL be `<= 700` LOC, all `@traced` qualnames/modules and public re-exports SHALL match identically, and all v2 contract invariants SHALL be covered by matching tests
+- **GIVEN** the updated `CPCRUDService.yaml` v2 contract and the decomposed `cpcrud` private helper
+  modules (`_validation.py`, `_executor_lifecycle.py`, `_differ_*.py`, `_expressions_*.py`)
+- **WHEN** `scripts/check_contracts.py`, `test_wave5_domain_engines.py`, and
+  `test_architecture_boundaries.py` run
+- **THEN** every module discovered under `src/arodonata/cpcrud/*.py` SHALL be `<= 700` LOC
+  (including `differ.py` and `expressions.py` and all `_differ_*`/`_expressions_*` siblings), all
+  `@traced` qualnames/modules and public re-exports of `arodonata.cpcrud.differ`,
+  `arodonata.cpcrud.expressions`, and `arodonata.cpcrud` SHALL match identically, and all v2
+  contract invariants SHALL be covered by matching tests
 
 #### Scenario: SCN-CPCRUD-037-2 — Hypothesis suites verify CPCRUD state machine and fail-closed validation
 
-- **GIVEN** randomized staged-session sequences, publish/discard races, indeterminate publish faults, and invalid validation inputs
-- **WHEN** `tests/property/test_cpcrud_state_machine.py` and `tests/property/test_cpcrud_validation_invariants.py` execute
-- **THEN** `INV-CPCRUD-001` through `INV-CPCRUD-004` SHALL hold across all generated sequences with zero leaked locks, zero `ADR-001` retries, and zero API mutations on invalid inputs
+- **GIVEN** randomized staged-session sequences, publish/discard races, indeterminate publish
+  faults, and invalid validation inputs
+- **WHEN** `tests/property/test_cpcrud_state_machine.py` and
+  `tests/property/test_cpcrud_validation_invariants.py` execute
+- **THEN** `INV-CPCRUD-001` through `INV-CPCRUD-004` SHALL hold across all generated sequences with
+  zero leaked locks, zero `ADR-001` retries, and zero API mutations on invalid inputs
 
 ### Requirement: Global Domain Object Prefix Application
 
