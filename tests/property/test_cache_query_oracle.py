@@ -155,7 +155,13 @@ def _oracle_eval_objects(objects: Sequence[CPObject], q: ObjectQuery) -> list[CP
             tset = {t.lower() for t in q.tags}
             if not any(t.lower() in tset for t in o.tags):
                 continue
-        if q.name_pattern is not None and not _oracle_name_match(o.name, q.name_pattern):
+        if q.name_pattern is not None and not (
+            _oracle_name_match(o.name, q.name_pattern)
+            or (
+                q.match_identifiers
+                and (_oracle_name_match(o.id, q.name_pattern) or _oracle_name_match(o.object_id, q.name_pattern))
+            )
+        ):
             continue
         if not all(_oracle_raw_match(o.raw_data, rf) for rf in q.raw_filters):
             continue
@@ -203,7 +209,13 @@ def _oracle_eval_services(services: Sequence[CPService], q: ServiceQuery) -> lis
             tset = {t.lower() for t in q.tags}
             if not any(t.lower() in tset for t in s.tags):
                 continue
-        if q.name_pattern is not None and not _oracle_name_match(s.name, q.name_pattern):
+        if q.name_pattern is not None and not (
+            _oracle_name_match(s.name, q.name_pattern)
+            or (
+                q.match_identifiers
+                and (_oracle_name_match(s.id, q.name_pattern) or _oracle_name_match(s.service_id, q.name_pattern))
+            )
+        ):
             continue
         if not all(_oracle_raw_match(s.raw_data, rf) for rf in q.raw_filters):
             continue
@@ -290,7 +302,12 @@ def _object_oracle_case(draw: st.DrawFn) -> tuple[list[CPObject], ObjectQuery]:
         domains=domains,
         types=draw(st.sampled_from([None, [], ["host"], ["host", "network"]])),
         tags=draw(st.sampled_from([None, [], ["prod"], ["Web", "Core"]])),
-        name_pattern=draw(st.sampled_from([None, "web", "WEB_*", "100%", "сервер*", r"node\a*", "srv[0]*", "*_0"])),
+        name_pattern=draw(
+            st.sampled_from(
+                [None, "web", "WEB_*", "100%", "сервер*", r"node\a*", "srv[0]*", "*_0", "mds1:Corp:web", "*:Corp:*"]
+            )
+        ),
+        match_identifiers=draw(st.booleans()),
         exclude_global=draw(st.booleans()),
         raw_filters=draw(st.lists(_raw_filter_strategy(), min_size=0, max_size=2)),
         limit=draw(st.sampled_from([None, 0, 1, 3, 10])),
@@ -325,7 +342,8 @@ def _service_oracle_case(draw: st.DrawFn) -> tuple[list[CPService], ServiceQuery
         port=draw(st.sampled_from([None, "443", "53"])),
         protocol=draw(st.sampled_from([None, "", "tcp", "UDP"])),
         tags=draw(st.sampled_from([None, ["web"]])),
-        name_pattern=draw(st.sampled_from([None, "https", "сервис*", "100%"])),
+        name_pattern=draw(st.sampled_from([None, "https", "сервис*", "100%", "mds1:Corp:", "*:Corp:*"])),
+        match_identifiers=draw(st.booleans()),
         exclude_global=draw(st.booleans()),
         raw_filters=draw(st.lists(_raw_filter_strategy(), min_size=0, max_size=2)),
         limit=draw(st.sampled_from([None, 0, 2, 5])),
@@ -578,7 +596,8 @@ def _mixed_shared_object_oracle_case(draw: st.DrawFn) -> tuple[list[CPObject], O
         names=names_filter,
         case_insensitive=use_ci,
         tags=draw(st.sampled_from([None, ["prod"], ["Web", "Core"]])),
-        name_pattern=draw(st.sampled_from([None, "web", "WEB_*", "сервер*", "100%", r"node\a*"])),
+        name_pattern=draw(st.sampled_from([None, "web", "WEB_*", "сервер*", "100%", r"node\a*", "*:Corp:*"])),
+        match_identifiers=draw(st.booleans()),
         exclude_global=draw(st.booleans()),
         raw_filters=draw(st.lists(_raw_filter_strategy(), min_size=0, max_size=2)),
         limit=draw(st.sampled_from([None, 0, 2, 6])),
@@ -659,7 +678,8 @@ def _mixed_shared_service_oracle_case(draw: st.DrawFn) -> tuple[list[CPService],
         protocol=draw(st.sampled_from([None, "tcp", "UDP"])),
         case_insensitive=use_ci,
         tags=draw(st.sampled_from([None, ["web"]])),
-        name_pattern=draw(st.sampled_from([None, "https", "сервис*", "100%"])),
+        name_pattern=draw(st.sampled_from([None, "https", "сервис*", "100%", "mds1:Corp:", "*:Corp:*"])),
+        match_identifiers=draw(st.booleans()),
         exclude_global=draw(st.booleans()),
         raw_filters=draw(st.lists(_raw_filter_strategy(), min_size=0, max_size=2)),
         limit=draw(st.sampled_from([None, 0, 2, 5])),

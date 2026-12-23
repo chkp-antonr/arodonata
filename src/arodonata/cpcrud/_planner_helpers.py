@@ -15,6 +15,8 @@ from arodonata.core.models.rulebase import (
     ThreatRuleEntry,
 )
 from arodonata.core.models.services import CPService
+from arodonata.cpcrud._differ_members import _resolve_existing_member_names
+from arodonata.cpcrud._differ_rules import validate_non_blank_rule_items
 from arodonata.cpcrud._state_reader_constants import (
     extract_host_ips,
     extract_network_subnets,
@@ -30,12 +32,7 @@ from arodonata.cpcrud._validation import (
 from arodonata.cpcrud._validation import (
     extract_add_url_list as _extract_add_url_list,
 )
-from arodonata.cpcrud.differ import (
-    DiffSafetyError,
-    _resolve_existing_member_names,
-    resolve_member_reference,
-    validate_non_blank_rule_items,
-)
+from arodonata.cpcrud.differ import DiffSafetyError, resolve_member_reference
 from arodonata.cpcrud.models import FieldChange, Outcome, PlannedAction
 from arodonata.cpcrud.rule_identity import (
     RuleEntryUnion,

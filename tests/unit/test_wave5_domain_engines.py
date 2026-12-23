@@ -1141,22 +1141,12 @@ def test_wave5_compat_imports_logger_traced_parity_and_loc_limits() -> None:
         assert fn.__module__ == mod_name
         assert fn.__qualname__ == qual_name
 
-    refactored_files = [
-        "cpcrud/_state_reader_common.py",
-        "cpcrud/_state_reader_objects.py",
-        "cpcrud/_state_reader_services.py",
-        "cpcrud/state_reader.py",
-        "cpcrud/_planner_helpers.py",
-        "cpcrud/_planner_diff.py",
-        "cpcrud/_planner_entity_steps.py",
-        "cpcrud/_planner_rule_steps.py",
-        "cpcrud/planner.py",
-        "cpcrud/_executor_helpers.py",
-        "cpcrud/_executor_lifecycle.py",
-        "cpcrud/_executor_pass.py",
-        "cpcrud/_executor_staged.py",
-        "cpcrud/_validation.py",
-        "cpcrud/executor.py",
+    # Every top-level `cpcrud/*.py` module is discovered dynamically (Wave 4: `differ.py` and
+    # `expressions.py` decompositions must stay bounded too); `cpcrud/` itself is flat, so only the
+    # `rulebase/` and `reports/` subpackages are listed explicitly.
+    cpcrud_dir = _SRC_ROOT / "cpcrud"
+    assert [p.name for p in cpcrud_dir.iterdir() if p.is_dir() and p.name != "__pycache__"] == []
+    refactored_files = [f"cpcrud/{path.name}" for path in sorted(cpcrud_dir.glob("*.py"))] + [
         "rulebase/collector.py",
         "rulebase/refresh.py",
         "reports/_collector_diffs.py",
@@ -1170,6 +1160,72 @@ def test_wave5_compat_imports_logger_traced_parity_and_loc_limits() -> None:
     for rel_path in refactored_files:
         line_count = len((_SRC_ROOT / rel_path).read_text(encoding="utf-8").splitlines())
         assert line_count <= 700, f"{rel_path} exceeds 700 LOC ({line_count})"
+
+    # Wave 4: decomposed `differ`/`expressions` modules keep byte-identical public surfaces: every
+    # re-export through `arodonata.cpcrud` must be the same object (`is` identity), not a copy.
+    from arodonata.cpcrud import (
+        _differ_members,
+        _differ_objects,
+        _differ_policy_rules,
+        _differ_rules,
+        _expressions_domains,
+        _expressions_objects,
+        _expressions_ranges,
+        _expressions_services,
+    )
+    from arodonata.cpcrud import differ as differ_mod
+    from arodonata.cpcrud import expressions as expressions_mod
+
+    assert cpcrud_pkg.compute_object_diff is differ_mod.compute_object_diff
+    assert cpcrud_pkg.compute_service_diff is differ_mod.compute_service_diff
+    assert cpcrud_pkg.compute_rule_diff is differ_mod.compute_rule_diff
+    assert (
+        cpcrud_pkg.resolve_member_reference
+        is differ_mod.resolve_member_reference
+        is _differ_members.resolve_member_reference
+    )
+    assert cpcrud_pkg.DiffSafetyError is differ_mod.DiffSafetyError
+    assert differ_mod._compute_group_members_diff is _differ_members._compute_group_members_diff
+    assert differ_mod._diff_host is _differ_objects._diff_host
+    assert differ_mod._compute_rule_list_cell_diff is _differ_rules._compute_rule_list_cell_diff
+    assert differ_mod._diff_policy_rule is _differ_policy_rules._diff_policy_rule
+
+    assert (
+        cpcrud_pkg.parse_object_expression
+        is expressions_mod.parse_object_expression
+        is _expressions_objects.parse_object_expression
+    )
+    assert (
+        cpcrud_pkg.parse_group_expression
+        is expressions_mod.parse_group_expression
+        is _expressions_objects.parse_group_expression
+    )
+    assert (
+        cpcrud_pkg.expand_group_expression
+        is expressions_mod.expand_group_expression
+        is _expressions_objects.expand_group_expression
+    )
+    assert cpcrud_pkg.parse_range_token is expressions_mod.parse_range_token is _expressions_ranges.parse_range_token
+    assert (
+        cpcrud_pkg.parse_service_expression
+        is expressions_mod.parse_service_expression
+        is _expressions_services.parse_service_expression
+    )
+    assert (
+        cpcrud_pkg.normalize_wildcard_domain
+        is expressions_mod.normalize_wildcard_domain
+        is _expressions_domains.normalize_wildcard_domain
+    )
+    assert (
+        cpcrud_pkg.wildcard_domain_to_cp_regex_urls
+        is expressions_mod.wildcard_domain_to_cp_regex_urls
+        is _expressions_domains.wildcard_domain_to_cp_regex_urls
+    )
+    assert (
+        cpcrud_pkg.parse_app_site_expression
+        is expressions_mod.parse_app_site_expression
+        is _expressions_domains.parse_app_site_expression
+    )
 
 
 @pytest.mark.spec("SCN-GWEXEC-014-1")

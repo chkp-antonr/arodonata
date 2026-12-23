@@ -171,12 +171,20 @@ class InventoryCacheMixin(SqlCacheBase):
             )
             try:
                 matched_seen = 0
+                examined = 0
+                max_scanned = resolved.max_scanned_rows
                 done = False
                 async for partition in stream.partitions(_GET_OBJECTS_STREAM_CHUNK_SIZE):
                     for rec in partition:
                         item = record_to_model(rec)
                         session.expunge(rec)
                         if compiled.needs_post_filter:
+                            examined += 1
+                            if max_scanned is not None and examined > max_scanned:
+                                raise ValidationError(
+                                    f"Cache query post-filter scan exceeded max_scanned_rows ({max_scanned}). "
+                                    "Narrow your query filters."
+                                )
                             if not matches_fn(item, resolved):
                                 continue
                             if matched_seen < resolved.offset:

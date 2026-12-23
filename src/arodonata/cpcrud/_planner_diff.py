@@ -10,6 +10,7 @@ from arodonata.core.errors import redact_sid
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.services import CPService
 from arodonata.core.primitives import format_composite_id
+from arodonata.cpcrud._differ_members import parse_existing_member_entries
 from arodonata.cpcrud._planner_helpers import (
     LOOKUP_ERROR_PREFIX,
     _build_prior_object_state,
@@ -17,12 +18,7 @@ from arodonata.cpcrud._planner_helpers import (
     _entity_wire_identity,
     _make_error_action,
 )
-from arodonata.cpcrud.differ import (
-    DiffSafetyError,
-    compute_object_diff,
-    compute_service_diff,
-    parse_existing_member_entries,
-)
+from arodonata.cpcrud.differ import DiffSafetyError, compute_object_diff, compute_service_diff
 from arodonata.cpcrud.models import ConflictPolicy, FieldChange, Outcome, PlannedAction
 from arodonata.cpcrud.state_reader import HybridStateReader, StateLookupError
 

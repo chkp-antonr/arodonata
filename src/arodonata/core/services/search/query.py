@@ -34,6 +34,29 @@ if TYPE_CHECKING:
 
 _CANONICAL_ASSET_TYPES_LOWER: frozenset[str] = frozenset(t.lower() for t in CANONICAL_ASSET_TYPES)
 
+_POST_FILTER_SCAN_FACTOR: int = 50
+
+
+def _name_pattern_for_pushdown(name_pattern: str | None) -> str | None:
+    """Return the `name_pattern` in a form safe to push down, or `None` to keep it Python-only (DA-017).
+
+    Pushdown must never under-fetch the Python `_apply_query_filters` predicate:
+
+    - Empty after `strip()`: the Python filter matches everything, so pushing would drop rows.
+    - Non-ASCII pattern: Python `str.lower()` folds codepoints that SQLite/PostgreSQL `LOWER()`
+      may leave intact (e.g. Kelvin sign, dotted capital I), so SQL and Python could diverge.
+    - Wildcard plus `[` or backslash: `fnmatchcase` interprets `[...]` classes and backslash
+      escapes while SQL `LIKE` and the cache evaluator treat them literally.
+    """
+    if not name_pattern:
+        return None
+    pat = name_pattern.strip()
+    if not pat or not pat.isascii():
+        return None
+    if ("*" in pat or "?" in pat) and ("[" in pat or "\\" in pat):
+        return None
+    return pat
+
 
 ALLOWED_QUERY_GROUP_BY_FIELDS: frozenset[str] = frozenset(
     {
@@ -583,26 +606,40 @@ async def query_objects_impl(
     norm_raw_filters: tuple[RawFilter, ...] = (
         tuple(ObjectQuery(raw_filters=raw_filters).raw_filters) if raw_filters is not None else ()
     )
+    # DA-017: always push structured predicates into the typed cache queries so the
+    # `max_cache_scan_rows + 1` fetch counts only rows that survive the pushed predicates,
+    # instead of failing closed on non-matching rows before `_apply_query_filters()` runs.
+    # Every pushed predicate is a superset of (or identical to) the Python predicate below;
+    # `_apply_query_filters()` stays authoritative. WriteSession overlays merge after the
+    # cache read, so staged items stay visible and are filtered by the Python predicates.
+    push_name_pattern = _name_pattern_for_pushdown(name_pattern)
+    push_port = str(port).strip() if port is not None else None
+    push_protocol = str(protocol).strip().lower() if protocol is not None else None
+    if push_protocol == "":
+        # An empty protocol matches rows whose protocol is NULL/empty in Python; SQL
+        # `LOWER(protocol) = ''` never matches NULL, so keep the predicate Python-only.
+        push_protocol = None
+    elif push_protocol is not None and not push_protocol.isascii():
+        # SQLite's `LOWER()` does not fold non-ASCII codepoints and PostgreSQL's folding is
+        # collation-dependent; keep such protocols Python-only (authoritative filter).
+        push_protocol = None
+    push_tags: tuple[str, ...] | None = tuple(str(t) for t in tags) if tags else None
+    push_scan_budget = (scan_cap + 1) * _POST_FILTER_SCAN_FACTOR
     combined_items: list[CPObject | CPService | Asset] = []
     if want_objects:
-        if norm_raw_filters:
-            obj_query = ObjectQuery(
-                mgmt_name=mgmt_name,
-                domain_name=cache_domain_filter,
-                domains=cache_domains_filter,
-                types=part.object_types if part is not None else None,
-                raw_filters=norm_raw_filters,
-                limit=scan_cap + 1,
-            )
-            objs = await svc._cache.get_objects(query=obj_query)
-        else:
-            objs = await svc._cache.get_objects(
-                mgmt_name=mgmt_name,
-                domain_name=cache_domain_filter,
-                domains=cache_domains_filter,
-                types=part.object_types if part is not None else None,
-                limit=scan_cap + 1,
-            )
+        obj_query = ObjectQuery(
+            mgmt_name=mgmt_name,
+            domain_name=cache_domain_filter,
+            domains=cache_domains_filter,
+            types=part.object_types if part is not None else None,
+            tags=push_tags,
+            name_pattern=push_name_pattern,
+            match_identifiers=True,
+            raw_filters=norm_raw_filters,
+            limit=scan_cap + 1,
+            max_scanned_rows=push_scan_budget,
+        )
+        objs = await svc._cache.get_objects(query=obj_query)
         _enforce_scan_cap(objs, scan_cap, entity_label="objects")
         combined_items.extend(
             ObjectService.apply_context_overlay(
@@ -614,24 +651,21 @@ async def query_objects_impl(
             )
         )
     if want_services:
-        if norm_raw_filters:
-            svc_query = ServiceQuery(
-                mgmt_name=mgmt_name,
-                domain_name=cache_domain_filter,
-                domains=cache_domains_filter,
-                types=part.service_types if part is not None else None,
-                raw_filters=norm_raw_filters,
-                limit=scan_cap + 1,
-            )
-            svcs = await svc._cache.get_services(query=svc_query)
-        else:
-            svcs = await svc._cache.get_services(
-                mgmt_name=mgmt_name,
-                domain_name=cache_domain_filter,
-                domains=cache_domains_filter,
-                types=part.service_types if part is not None else None,
-                limit=scan_cap + 1,
-            )
+        svc_query = ServiceQuery(
+            mgmt_name=mgmt_name,
+            domain_name=cache_domain_filter,
+            domains=cache_domains_filter,
+            types=part.service_types if part is not None else None,
+            tags=push_tags,
+            name_pattern=push_name_pattern,
+            match_identifiers=True,
+            port=push_port,
+            protocol=push_protocol,
+            raw_filters=norm_raw_filters,
+            limit=scan_cap + 1,
+            max_scanned_rows=push_scan_budget,
+        )
+        svcs = await svc._cache.get_services(query=svc_query)
         _enforce_scan_cap(svcs, scan_cap, entity_label="services")
         combined_items.extend(
             ServiceCacheService.apply_context_overlay(
