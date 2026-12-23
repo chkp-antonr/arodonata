@@ -1,6 +1,6 @@
 # Arodonata v2 — Concepts, Architecture & User Guide
 
-This document is the consolidated narrative guide to **Arodonata v2 (`2.12.0`)**: hexagonal architecture, the 22 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
+This document is the consolidated narrative guide to **Arodonata v2 (`2.12.1`)**: hexagonal architecture, the 22 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
 
 
 ---
@@ -339,7 +339,7 @@ await client.discard_staged_session("mdsm-prod", "Domain4", session_uid=staged.s
 
 # Arodonata v2: Capabilities & Downstream Integration Guide
 
-**Version:** 2.12.0 · **Status:** Canonical Architecture Specification · **Date:** December 2026
+**Version:** 2.12.1 · **Status:** Canonical Architecture Specification · **Date:** December 2026
 
 ## 1. Executive Summary & Architectural Role
 
@@ -3484,7 +3484,7 @@ Operational rules and field-proven edge cases for building Check Point automatio
 
 ---
 
-## Project Changelog (v2.12.0)
+## Project Changelog (v2.12.1)
 
 *(source: `docs/CHANGELOG.md`)*
 
@@ -3494,6 +3494,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## v2.12.1 (2026-12-23)
+
+### Fixed
+
+- **core** (`#193`): explicit `known_sids` redaction on `RepositoryScriptExecutionOutcome.args`, in-lock + guarded failure recording in `DomainSyncCoordinator` (never regressing newer `status="ok"` slices or swallowing `ServerIdentityError`), exact requested task-ID coverage in `TaskWaiter`, fail-closed `pager.py` / `show-domains` / `SessionCleaner` pagination and blank-counter handling, and `case_insensitive` preservation in `WriteSession` overlays.
+- **gwexec,mcp** (`#194`, `ADR-019`): dispatch-phase-gated ad-hoc SSH→CPRID fallback, fail-closed empty CPRID `tasks: []` decoding across both decoders, VS-wrapped ad-hoc stdout marker validation, pre-dispatch refusal (`ssh_bounded_streaming_unsupported`) for run-only SSH connections under `max_output_bytes`, `cache_control(scope="domains")` selector validation and proportional quota charging, and invocation-owned MCP quota rollback.
+- **testing,ci** (`#195`): fail-closed baseline capture and corrupt-state quarantine in `examples/_session_guard.py`, HTTP 400 rejection of malformed/non-object JSON bodies in `mock_server.py`, per-class `check_api_contract_doubles.py` v2 ratchet, process-wide `ContractCheckingApiPort` teardown guard, star-import rejection in `check_outbound_boundary.py`, SHA-256-suffixed lab lock files in `tests/integration/lab_env.py`, and `EA-051` archived task path fix.
+- **search,cpcrud** (`#196`): pushdown of `tags`, `port`, ASCII `protocol`, and ASCII `name_pattern` (with opt-in `match_identifiers` and fail-closed `max_scanned_rows` budget) before `max_cache_scan_rows` in `SearchService.query_objects()`, plus decomposition of `cpcrud/differ.py` and `cpcrud/expressions.py` below 700 LOC with dynamic `cpcrud/*.py` LOC gate discovery.
 
 ## v2.12.0 (2026-12-20)
 
