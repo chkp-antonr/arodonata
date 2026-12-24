@@ -705,6 +705,7 @@ async def _collect_gateway_routes_impl(
             await collect_known_sids(
                 cache,
                 gw_asset.mgmt_name,
+                api=api,
                 extra_sids=[sid for sid, _ in cprid_sessions.values() if sid],
             )
             or None
@@ -721,6 +722,7 @@ async def _collect_gateway_routes_impl(
             await collect_known_sids(
                 cache,
                 gw_asset.mgmt_name,
+                api=api,
                 extra_sids=[sid for sid, _ in cprid_sessions.values() if sid],
             )
             or None

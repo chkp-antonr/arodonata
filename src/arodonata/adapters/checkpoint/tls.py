@@ -415,9 +415,17 @@ class TrustStore:
                 label = key
                 if isinstance(raw_val, str):
                     fp = normalize_fingerprint(raw_val)
+                    if key in parsed_entries and parsed_entries[key].fingerprint != fp:
+                        raise TrustStoreError(
+                            f"Conflicting TLS fingerprints for canonical key {key!r} in {str(self._path)!r}. No request was sent."
+                        )
                     parsed_entries[key] = KnownHostEntry(fingerprint=fp, source=KnownHostSource.STORED)
                 elif isinstance(raw_val, dict):
                     fp = normalize_fingerprint(str(raw_val.get("fingerprint", "")))
+                    if key in parsed_entries and parsed_entries[key].fingerprint != fp:
+                        raise TrustStoreError(
+                            f"Conflicting TLS fingerprints for canonical key {key!r} in {str(self._path)!r}. No request was sent."
+                        )
                     parsed_entries[key] = KnownHostEntry(
                         fingerprint=fp,
                         source=raw_val.get("source") or KnownHostSource.STORED,

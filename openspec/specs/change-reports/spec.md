@@ -389,10 +389,10 @@ Report operations (`ChangeOp`), output formats (`ReportFormatKind`), numbering s
 ### Requirement: PDF/Markdown Hardening, Accurate Collector/Placement Logic, and End-to-End known_sids Hygiene
 
 **ID**: REQ-REPORT-016\
-**Intent**: Eliminate ReportLab XML corruption, PDF layout crashes, Markdown inline-code/table escapes, false NAT classifications, premature range early-stops, silent inverted range bounds, unsafe bool/int coercions, ambiguous rule placement, and incomplete SID redaction.\
+**Intent**: Eliminate ReportLab XML corruption, PDF layout crashes, Markdown inline-code/table escapes, false NAT classifications, premature range early-stops, silent inverted range bounds, unsafe bool/int coercions, ambiguous rule placement, and incomplete SID redaction (including mapping keys).\
 **Non-goals**: Splitting the PDF renderer module or changing Check Point `show-changes` polling intervals (`REQ-REPORT-013`, `REQ-REPORT-014`).
 
-PDF rendering SHALL transliterate symbols strictly before XML escaping, omit unsafe `KeepTogether` on overflowing diff blocks, and strip footer newlines; Markdown rendering SHALL split inline tokens before flattening newlines and escape pipe/bracket delimiters; collectors and placement SHALL use exact rulebase tokens, monotone full-page early-stop, explicit `range_bounds_inverted` warnings, safe bool/int parsing, package/layer-filtered placement, and end-to-end `known_sids` redaction.
+PDF rendering SHALL transliterate symbols before XML escaping, avoid overflowing `KeepTogether`, and strip footer newlines; Markdown SHALL split inline tokens before flattening and escape pipes/brackets; collectors and placement SHALL use exact rulebase tokens, monotone early-stop, `range_bounds_inverted` warnings, safe bool/int parsing, package/layer-filtered placement, and `known_sids` redaction across mapping keys and values.
 
 #### Scenario: SCN-REPORT-016-1 — PDF renderer preserves valid XML markup, avoids KeepTogether LayoutError, and strips footer newlines
 
@@ -417,9 +417,9 @@ PDF rendering SHALL transliterate symbols strictly before XML escaping, omit uns
 
 #### Scenario: SCN-REPORT-016-4 — End-to-end known_sids redaction covers warnings, raw responses, placement, and all 4 output formats
 
-- **GIVEN** caller-supplied `known_sids` (via `SessionScope.owned_sessions` or explicit `known_sids=...`) embedded inside session errors, `RawResponse` payloads, placement errors, `RenderOptions`, or `ChangeReport` fields
+- **GIVEN** caller-supplied `known_sids` (via `SessionScope.owned_sessions` or explicit `known_sids=...`) or pattern-matched `sid=...` tokens embedded inside dictionary keys or values of session errors, `RawResponse` payloads, placement errors, `RenderOptions`, or `ChangeReport` fields
 - **WHEN** `collect_change_report()`, `apply_session_rule_placement()`, `render_change_report()`, or `build_change_report()` runs across `"html"`, `"markdown"`, `"json"`, and `"pdf"`
-- **THEN** none of the `known_sids` values SHALL appear in `ChangeReport` models, `ReportWarning`, `RawResponse`, HTML, Markdown, JSON, PDF bytes/text, or logs
+- **THEN** none of the `known_sids` or pattern-matched SID tokens SHALL appear in `ChangeReport` model keys or values, `ReportWarning`, `RawResponse`, HTML, Markdown, JSON, PDF bytes/text, or logs
 
 ### Requirement: ChangeReportService Class Contract and Hypothesis Renderer/Range Oracles
 

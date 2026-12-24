@@ -451,7 +451,7 @@ async def _execute_domain_batch(
                 staged_sessions,
                 staged_registry,
                 stamp=stamp,
-                owner_key=_resolve_executor_owner_key(resolved_auth, resolved_user),
+                owner_key=_resolve_executor_owner_key(resolved_auth, resolved_user, api=api),
                 cleaned_up_ref=staged_cleanup_done_ref,
                 staged_guard=staged_guard,
             )

@@ -10,18 +10,13 @@ from arodonata.adapters.checkpoint.pager import DEFAULT_PAGE_LIMIT, PageStopPred
 from arodonata.client._base import ClientBase
 from arodonata.core.context import (
     AuthContext,
-    PublishOutcomeKind,
     UserContext,
     WriteSession,
+    WriteSessionCommandTracker,
     WriteSessionState,
-    classify_publish_outcome,
     get_write_session,
-    is_presend_failure,
-    is_self_discard_payload,
-    is_write_session_mutating_command,
     normalize_domain_key,
     open_api_write_session,
-    update_overlay_from_command,
 )
 from arodonata.core.context import auth_context as _ctx_auth_context
 from arodonata.core.context import user_context as _ctx_user_context
@@ -106,9 +101,20 @@ class ClientLifecycleMixin(ClientBase):
             eff_ip = eff_ip or active_ws.server_ip
 
         target_ws = active_ws if (active_ws is not None and (sid is None or sid == active_ws.sid)) else None
-        tracked_mut = self._amgmt is None and target_ws is not None and is_write_session_mutating_command(clean_cmd)
-        if tracked_mut and target_ws is not None:
-            target_ws.begin_mutation()
+        tracker = WriteSessionCommandTracker(
+            target_ws=target_ws,
+            active_ws=active_ws,
+            clean_cmd=clean_cmd,
+            payload=payload,
+            mgmt_name=mgmt_name,
+            domain=domain,
+            track_mutation=(self._amgmt is None),
+            update_overlay=(self._amgmt is None),
+            invalidate_domain_fn=(
+                self.invalidate_domain if (self._amgmt is None or not self._amgmt_invalidation_wired) else None
+            ),
+        )
+        tracker.begin()
 
         call_kwargs: dict[str, Any] = {
             "domain": domain,
@@ -127,48 +133,13 @@ class ClientLifecycleMixin(ClientBase):
                 **call_kwargs,
             )
         except BaseException as exc:
-            if tracked_mut and target_ws is not None:
-                # Shared pre-send predicate: only `TransportError` with `request_sent=False` (e.g. the
-                # always-pre-send `RateLimitTimeoutError`) rolls back dirty tracking; post-send
-                # transport failures and `ServerIdentityError` stay confirmed-dirty (REQ-SESS-028).
-                target_ws.finish_mutation(presend_failed=is_presend_failure(exc))
-            if (
-                (self._amgmt is None or not self._amgmt_invalidation_wired)
-                and clean_cmd == "publish"
-                and classify_publish_outcome(exc)
-                in (PublishOutcomeKind.INDETERMINATE, PublishOutcomeKind.PARTIAL_FAILURE)
-            ):
-                eff_domain = domain or (active_ws.domain_name if active_ws is not None else None)
-                self.invalidate_domain(mgmt_name, eff_domain)
+            # Shared pre-send predicate: only `TransportError` with `request_sent=False` (e.g. the
+            # always-pre-send `RateLimitTimeoutError`) rolls back dirty tracking; post-send
+            # transport failures and `ServerIdentityError` stay confirmed-dirty (REQ-SESS-028).
+            tracker.on_exception(exc, allow_presend_rollback=True)
             raise
 
-        if tracked_mut and target_ws is not None:
-            target_ws.finish_mutation(presend_failed=False)
-
-        # If using a custom ApiPort implementation (not AMgmtClient), or an injected AMgmtClient
-        # without our callback wired, ensure overlay updates, checkpoint sync, and invalidation run.
-        if self._amgmt is None:
-            if target_ws is not None:
-                update_overlay_from_command(target_ws.overlay, clean_cmd, payload, res)
-                if clean_cmd == "publish" and res.success:
-                    target_ws.record_checkpoint_publish()
-                elif clean_cmd == "discard" and res.success and is_self_discard_payload(target_ws, payload):
-                    target_ws.record_checkpoint_discard()
-            if clean_cmd == "publish" and classify_publish_outcome(res) in (
-                PublishOutcomeKind.PUBLISHED,
-                PublishOutcomeKind.INDETERMINATE,
-                PublishOutcomeKind.PARTIAL_FAILURE,
-            ):
-                eff_domain = domain or (active_ws.domain_name if active_ws is not None else None)
-                self.invalidate_domain(mgmt_name, eff_domain)
-        elif (
-            not self._amgmt_invalidation_wired
-            and clean_cmd == "publish"
-            and classify_publish_outcome(res)
-            in (PublishOutcomeKind.PUBLISHED, PublishOutcomeKind.INDETERMINATE, PublishOutcomeKind.PARTIAL_FAILURE)
-        ):
-            eff_domain = domain or (active_ws.domain_name if active_ws is not None else None)
-            self.invalidate_domain(mgmt_name, eff_domain)
+        tracker.on_result(res)
 
         return res
 

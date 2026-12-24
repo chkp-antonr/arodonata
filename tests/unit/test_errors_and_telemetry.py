@@ -371,3 +371,60 @@ def test_expanded_secret_redaction_patterns() -> None:
         redacted = redact_sid(sample)
         assert secret not in redacted, sample
         assert REDACTED_PLACEHOLDER in redacted, sample
+
+
+@pytest.mark.spec("SCN-CLIENT-025-1")
+def test_redact_sid_quoted_secrets_opposite_escaped_and_unclosed_linear_time() -> None:
+    """DA-010: quoted secrets with opposite/escaped/unclosed quotes are redacted in linear time."""
+    import time
+
+    samples = [
+        ('password="my\'secret123"', "secret123"),
+        ("password='my\"secret456'", "secret456"),
+        ('{"password": "my\'secret789"}', "secret789"),
+        ('{"password": "my\\"secret012"}', "secret012"),
+        ("{'api_key': 'part\\'secret345'}", "secret345"),
+        ('{"sid": "truncated_unclosed_secret_678', "truncated_unclosed_secret_678"),
+        ('password="unclosed_with_trailing_escape\\"', "unclosed_with_trailing_escape"),
+    ]
+    for raw, secret in samples:
+        out = redact_sid(raw)
+        assert secret not in out, f"Leaked {secret!r} in {out!r}"
+        assert REDACTED_PLACEHOLDER in out, f"Missing placeholder in {out!r}"
+
+    # ReDoS guard: unclosed quote with thousands of backslashes finishes in milliseconds
+    adversarial = '{"password": "' + ("\\" * 5000) + "tail_secret"
+    start = time.perf_counter()
+    out_adv = redact_sid(adversarial)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.5, f"redact_sid took too long ({elapsed:.3f}s)"
+    assert "tail_secret" not in out_adv
+    assert REDACTED_PLACEHOLDER in out_adv
+
+
+@pytest.mark.spec("SCN-CLIENT-025-1")
+def test_sanitize_mapping_redacts_keys_and_handles_collisions_deterministically() -> None:
+    """DA-020: sanitize_mapping redacts dictionary keys while preserving raw is_sensitive_key checks and collisions."""
+    bare_sid_a = "bare_opaque_sid_alpha_9988"
+    bare_sid_b = "bare_opaque_sid_beta_7766"
+    raw = {
+        f"header_{bare_sid_a}": "ok",
+        "note sid=inline_key_secret_1": "ok2",
+        "api_key": "secret-val",
+        bare_sid_a: "v1",
+        bare_sid_b: "v2",
+        REDACTED_PLACEHOLDER: "literal-collision",
+    }
+    sanitized = sanitize_mapping(raw, known_sids=[bare_sid_a, bare_sid_b])
+
+    dumped = repr(sanitized)
+    assert bare_sid_a not in dumped
+    assert bare_sid_b not in dumped
+    assert "inline_key_secret_1" not in dumped
+    assert "secret-val" not in dumped
+    assert sanitized["api_key"] == REDACTED_PLACEHOLDER
+    assert sanitized[f"header_{REDACTED_PLACEHOLDER}"] == "ok"
+    # Collision handling preserves all three colliding entries without silent overwrite
+    assert sanitized[REDACTED_PLACEHOLDER] == "v1"
+    assert sanitized[f"{REDACTED_PLACEHOLDER}#2"] == "v2"
+    assert sanitized[f"{REDACTED_PLACEHOLDER}#3"] == "literal-collision"

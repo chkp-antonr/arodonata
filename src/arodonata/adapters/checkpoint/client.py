@@ -55,16 +55,12 @@ from arodonata.core.context import (
 )
 from arodonata.core.context import (
     AuthContext,
-    PublishOutcomeKind,
     SessionOverlay,
     UserContext,
     WriteSession,
-    classify_publish_outcome,
+    WriteSessionCommandTracker,
     get_user_context,
     get_write_session,
-    is_presend_failure,
-    is_self_discard_payload,
-    is_write_session_mutating_command,
     run_write_session_lifecycle,
     update_overlay_from_command,
 )
@@ -430,7 +426,9 @@ class AMgmtClient:
                     "Use an isolated client.write_session(...) or pass an explicit dedicated sid."
                 )
             using_cached_sid = True
-            active_auth_identity = (await self._login_coordinator.resolve_credentials(mgmt_name, domain)).identity_key
+            active_auth_identity = (
+                await self._login_coordinator.resolve_credentials(mgmt_name, domain)
+            ).identity_key_for(self._settings.sid_cache_encryption_key)
             active_sid, ro_ip = await self._login_coordinator.get_readonly_session(
                 mgmt_name,
                 domain,
@@ -705,37 +703,34 @@ class AMgmtClient:
         )
 
         target_ws = ctx.active_ws if (ctx.active_ws is not None and (sid is None or sid == ctx.active_ws.sid)) else None
-        tracked_mut = target_ws is not None and is_write_session_mutating_command(clean_cmd)
-        if tracked_mut and target_ws is not None:
-            target_ws.begin_mutation()
+        tracker = WriteSessionCommandTracker(
+            target_ws=target_ws,
+            active_ws=ctx.active_ws,
+            clean_cmd=clean_cmd,
+            payload=payload,
+            mgmt_name=mgmt_name,
+            domain=domain,
+            track_mutation=True,
+            update_overlay=True,
+            invalidate_domain_fn=self.invalidate_domain,
+        )
+        tracker.begin()
 
         is_system = _is_system_target(classify_domain_key(dom_key, None))
         try:
             res = await self._execute_with_readonly_retry(mgmt_name, dom_key, clean_cmd, payload, ctx, call_budget)
-        except ServerIdentityError:
+        except ServerIdentityError as exc:
             # ADR-011: never suppress ServerIdentityError; the session identity is unverifiable, so a
             # tracked mutation stays confirmed-dirty (no pre-send rollback) and re-raises unchanged.
-            if tracked_mut and target_ws is not None:
-                target_ws.finish_mutation(presend_failed=False)
-                tracked_mut = False
+            tracker.on_exception(exc, allow_presend_rollback=False)
             raise
         except RateLimitTimeoutError as exc:
             # RateLimitTimeoutError is always phase="connect" / request_sent=False – provably pre-send –
             # so the shared predicate rolls back dirty tracking (REQ-SESS-028, SCN-SESS-028-4).
-            if tracked_mut and target_ws is not None:
-                target_ws.finish_mutation(presend_failed=is_presend_failure(exc))
-                tracked_mut = False
+            tracker.on_exception(exc, allow_presend_rollback=True)
             raise
         except (ApiTimeoutError, TransportError) as exc:
-            if tracked_mut and target_ws is not None:
-                target_ws.finish_mutation(presend_failed=is_presend_failure(exc))
-                tracked_mut = False
-            if clean_cmd == "publish" and classify_publish_outcome(exc) in (
-                PublishOutcomeKind.INDETERMINATE,
-                PublishOutcomeKind.PARTIAL_FAILURE,
-            ):
-                eff_domain = domain or (ctx.active_ws.domain_name if ctx.active_ws is not None else None)
-                self.invalidate_domain(mgmt_name, eff_domain)
+            tracker.on_exception(exc, allow_presend_rollback=True)
             # If a domain's cached active_ip became unreachable on connect for a read-only cached-SID call,
             # attempt failover resolution once (never retry post-send, active WriteSession, or dedicated SIDs - C8)
             can_retry_failover = (
@@ -765,15 +760,7 @@ class AMgmtClient:
             else:
                 raise
         except BaseException as exc:
-            if tracked_mut and target_ws is not None:
-                target_ws.finish_mutation(presend_failed=False)
-                tracked_mut = False
-            if clean_cmd == "publish" and classify_publish_outcome(exc) in (
-                PublishOutcomeKind.INDETERMINATE,
-                PublishOutcomeKind.PARTIAL_FAILURE,
-            ):
-                eff_domain = domain or (ctx.active_ws.domain_name if ctx.active_ws is not None else None)
-                self.invalidate_domain(mgmt_name, eff_domain)
+            tracker.on_exception(exc, allow_presend_rollback=False)
             raise
 
         # Handle session expiration on cached read-only session -> evict SID, re-login, and retry once
@@ -822,37 +809,10 @@ class AMgmtClient:
         try:
             res = await self._poll_task_if_needed(res, clean_cmd, wait_for_task, task_timeout, ctx)
         except BaseException as exc:
-            if tracked_mut and target_ws is not None:
-                target_ws.finish_mutation(presend_failed=False)
-                tracked_mut = False
-            if clean_cmd == "publish" and classify_publish_outcome(exc) in (
-                PublishOutcomeKind.INDETERMINATE,
-                PublishOutcomeKind.PARTIAL_FAILURE,
-            ):
-                eff_domain = domain or (ctx.active_ws.domain_name if ctx.active_ws is not None else None)
-                self.invalidate_domain(mgmt_name, eff_domain)
+            tracker.on_exception(exc, allow_presend_rollback=False)
             raise
 
-        if tracked_mut and target_ws is not None:
-            target_ws.finish_mutation(presend_failed=False)
-            tracked_mut = False
-
-        # Update WriteSession overlay and in-block checkpoints
-        if target_ws is not None:
-            update_overlay_from_command(target_ws.overlay, clean_cmd, payload, res)
-            if clean_cmd == "publish" and res.success:
-                target_ws.record_checkpoint_publish()
-            elif clean_cmd == "discard" and res.success and is_self_discard_payload(target_ws, payload):
-                target_ws.record_checkpoint_discard()
-
-        # Invalidate domain freshness memo on published or indeterminate publish outcome
-        if clean_cmd == "publish" and classify_publish_outcome(res) in (
-            PublishOutcomeKind.PUBLISHED,
-            PublishOutcomeKind.INDETERMINATE,
-            PublishOutcomeKind.PARTIAL_FAILURE,
-        ):
-            eff_domain = domain or (ctx.active_ws.domain_name if ctx.active_ws is not None else None)
-            self.invalidate_domain(mgmt_name, eff_domain)
+        tracker.on_result(res)
 
         return res
 

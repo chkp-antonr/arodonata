@@ -515,16 +515,17 @@ When multiple configured management servers belong to the same MDS HA cluster (s
 ### Requirement: In-Memory SID Parity under persist_sid_cache=False, Two-Phase SessionCleaner Pagination, and Complete Cleanup SID Redaction
 
 **ID**: REQ-SESS-024\
-**Intent**: Ensure `persist_sid_cache=False` preserves eviction, trusted-host resolution, and SID redaction; prevent `SessionCleaner` from skipping stale sessions across page boundaries; and guarantee `known_sids` scrubbing and discard-failure reporting across all cleanup paths.\
+**Intent**: Ensure `persist_sid_cache=False` preserves eviction, trusted-host resolution, and SID redaction; prevent `SessionCleaner` from skipping or erroneously discarding stale sessions across page boundaries or ceilings; prune per-SID session metadata on eviction/rotation/logout; and guarantee `known_sids` scrubbing and discard-failure reporting across all cleanup paths.\
 **Non-goals**: Writing rows to `arodonata_sid_cache` when `persist_sid_cache=False` (`REQ-CONFIG-014`).
 
-When `persist_sid_cache=False`, invalid-credential eviction, MDS topology SID lookup, trusted-host collection, and `collect_known_sids()` SHALL include active in-memory read-only SIDs; `SessionCleaner.cleanup_server_sessions()` SHALL finish `show-sessions` pagination before issuing live `discard` calls; and `run_write_session_lifecycle()` plus all `shielded_best_effort()` cleanup sites SHALL pass `known_sids` and inspect `discard` results.
+When `persist_sid_cache=False`, eviction, MDS topology SID lookup, trusted-host checks, and `collect_known_sids()` SHALL include in-memory read-only SIDs; `SessionCleaner` SHALL complete pagination before issuing live `discard` calls and execute zero discards on failure or page-ceiling exhaustion; `LoginCoordinator` SHALL prune per-SID metadata on eviction/rotation/logout; and cleanup paths SHALL pass `known_sids` and inspect `discard` results.
 
 #### Scenario: SCN-SESS-024-1 — persist_sid_cache=False supports eviction, trusted-host checks, and known_sids redaction via in-memory SIDs
 
 - **GIVEN** a client configured with `persist_sid_cache=False` holding an active in-memory read-only SID
-- **WHEN** invalid credentials trigger eviction, `collect_trusted_hosts()` checks trusted session IPs, or `collect_known_sids()` gathers SIDs for MCP/CPCRUD/sync error redaction
+- **WHEN** invalid credentials trigger eviction, `collect_trusted_hosts()` checks trusted session IPs, or `collect_known_sids()` gathers SIDs for MCP/CPCRUD/sync error redaction (including `verify_session_clean()` and `collect_discovery_failures()`)
 - **THEN** zero rows SHALL be written to `arodonata_sid_cache` while eviction, trusted-host resolution, and `known_sids` redaction SHALL observe and scrub the in-memory SID
+- **AND** evicting, rotating/replacing, or logging out a SID SHALL remove its raw-SID entries from in-memory pinned-target, read-only TLS-identity, and prevalidated-target caches
 
 #### Scenario: SCN-SESS-024-2 — SessionCleaner collects all discardable UIDs across pages before mutating live sessions
 
@@ -541,9 +542,9 @@ When `persist_sid_cache=False`, invalid-credential eviction, MDS topology SID lo
 
 #### Scenario: SCN-SESS-024-4 — Incomplete or duplicate-inflated show-sessions pagination suppresses all discard execution
 
-- **GIVEN** a `show-sessions` pagination run that terminates on an empty page or on `offset >= total` while the count of unique session UIDs seen stays below the advertised `total` (duplicate-heavy pages), or that truncates on a fetch failure or page ceiling
+- **GIVEN** a `show-sessions` pagination run that terminates on an empty page, on `offset >= total` while the count of unique session UIDs seen stays below the advertised `total` (duplicate-heavy pages), on a fetch failure, or by exhausting the 200-page ceiling without completing
 - **WHEN** `SessionCleaner.cleanup_server_sessions()` reaches its termination decision
-- **THEN** it SHALL treat the run as truncated: log a redacted warning, skip executing any collected `discard_targets` against live sessions, and return `False`
+- **THEN** it SHALL treat the run as truncated before checking whether to discard: log a redacted warning, skip executing any collected `discard_targets` against live sessions (zero live `discard` calls), and return `False`
 - **AND** pagination completes (`completed_pages=True` with discards executed) only when unique UID coverage is consistent with the advertised `total` or no `total` was reported and the final page was short
 
 ### Requirement: Standalone SmartCenter (SMS) Domain Synthesis and Domainless Login
@@ -618,9 +619,10 @@ Every session and routing decision SHALL treat a domain as exactly one of: syste
 ### Requirement: WriteSession Algebraic Lifecycle, Dirty Lock-Leak Guard, Failover Pinning, and Cancel-Safe Cleanup
 
 **ID**: REQ-SESS-028\
-**Intent**: Prevent object lock leaks (`EA-003`), stale cache reads after indeterminate publish, IP-hopping, and dropped logouts.\
+**Intent**: Prevent object lock leaks (`EA-003`), stale cache reads or forbidden discards/duplicate publishes after indeterminate publish, IP-hopping, and dropped logouts.\
 **Non-goals**: Changing synchronous `ArodonataClient.write_session(...)` return type or discarding zero-write `publish_on_exit=False` blocks.
-`WriteSession` SHALL enforce `WriteSessionState(StrEnum)`, auto-discard dirty `publish_on_exit=False` exits unless opted out, meeting `WriteSession.yaml` v2. Pre-send failures SHALL roll back dirty tracking and restore the `begin_mutation()` checkpoint through one `TransportError(request_sent=False)` predicate. Drain-window cancellations SHALL be captured and re-raised. `open_api_write_session()` SHALL accept `session_uid` (no-`uid` `show-session` resolution, fail-safe `None`).
+
+`WriteSession` SHALL enforce `WriteSessionState(StrEnum)`, auto-discard dirty `publish_on_exit=False` exits unless opted out, and transition active sessions to `publish_indeterminate` on exit-time or in-block manual indeterminate/partial `publish` (`AMgmtClient` and custom `ApiPort`), meeting `WriteSession.yaml` v2. Pre-send failures SHALL roll back dirty tracking via one `TransportError(request_sent=False)` predicate, and drain-window cancellations SHALL be re-raised.
 
 #### Scenario: SCN-SESS-028-1 — WriteSessionState transitions, idempotent flags, and in-block manual publish/self-discard checkpoints
 
@@ -632,10 +634,10 @@ Every session and routing decision SHALL treat a domain as exactly one of: syste
 
 #### Scenario: SCN-SESS-028-2 — Dirty publish_on_exit=False auto-discards by default and indeterminate publish invalidates cache
 
-- **GIVEN** a `write_session(..., publish_on_exit=False)` block with `discard_on_exit=True` vs. `discard_on_exit=False` that dispatches mutating writes vs. non-mutating commands (`show-*`, `verify-policy`, `install-policy`, `run-script`, `revert-to-revision`, `take-over-session`), or a `publish` failing with `CancelledError` / `TransportError(request_sent=True)` / `ApiTimeoutError` / `TaskTimeoutError` / `TaskPollError` / `task_partially_succeeded` / `task_partial_failure_indeterminate` / `task_unknown` / `invalid_json_response` / `502..504`
-- **WHEN** the `write_session()` block exits
+- **GIVEN** a `write_session(..., publish_on_exit=False)` or `write_session(..., publish_on_exit=True)` block with `discard_on_exit=True` vs. `discard_on_exit=False` that dispatches mutating writes vs. non-mutating commands (`show-*`, `verify-policy`, `install-policy`, `run-script`, `revert-to-revision`, `take-over-session`), or a `publish` (either on exit or via in-block manual `api_call(..., "publish", ...)` on `AMgmtClient` or custom `ApiPort`) failing with `CancelledError` / `TransportError(request_sent=True)` / `ApiTimeoutError` / `TaskTimeoutError` / `TaskPollError` / `task_partially_succeeded` / `task_partial_failure_indeterminate` / `task_unknown` / `invalid_json_response` / `502..504`
+- **WHEN** the in-block `publish` completes or raises and the `write_session()` block exits
 - **THEN** dirty `publish_on_exit=False` exits with `discard_on_exit=True` SHALL run shielded `discard` before `logout` (`EA-003`) while zero-write or `discard_on_exit=False` blocks SHALL exit without `discard`
-- **AND** indeterminate `publish` (via shared `classify_publish_outcome()`) SHALL transition `ws` to `publish_indeterminate`, clear `has_uncommitted_writes` per `WriteSession.yaml`, skip `discard`, and invoke `on_domain_invalidated()`
+- **AND** indeterminate or partial `publish` (via shared `classify_publish_outcome()`) SHALL immediately transition an active `ws` to `publish_indeterminate`, clear `has_uncommitted_writes` per `WriteSession.yaml`, skip both exit `discard` and duplicate exit `publish`, and invoke `on_domain_invalidated()`
 
 #### Scenario: SCN-SESS-028-3 — Non-cached sessions disable failover IP-hopping, _mutate_object gates discard, and nested cancellation completes logout
 

@@ -461,6 +461,7 @@ class GatewayExecutionService:
             settings=self._settings,
             cache=self._cache,
             mgmt_names=[t.mgmt_name for t in targets],
+            api=self._api,
             extra_sids=[sid for sid, _ in cprid_sessions.values() if sid],
             secret_sources=secret_sources,
         )
@@ -624,6 +625,7 @@ class GatewayExecutionService:
             settings=self._settings,
             cache=self._cache,
             mgmt_names=[t.mgmt_name for t in targets],
+            api=self._api,
             extra_sids=[sid for sid, _ in cprid_sessions.values() if sid],
             secret_sources=secret_sources,
         )

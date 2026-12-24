@@ -131,6 +131,7 @@ async def collect_known_secrets(
     settings: ArodonataSettings,
     cache: ExecCachePort,
     mgmt_names: Sequence[str],
+    api: Any = None,
     extra_sids: Sequence[str] | None = None,
     secret_sources: Sequence[Any] = (),
 ) -> list[str] | None:
@@ -156,7 +157,7 @@ async def collect_known_secrets(
             continue
         for sid in collect_active_write_sids(m_name):
             _add(sid)
-        for sid in await collect_known_sids(cache, m_name, extra_sids=extra_sids):
+        for sid in await collect_known_sids(cache, m_name, api=api, extra_sids=extra_sids):
             _add(sid)
     for sid in extra_sids or ():
         _add(sid)

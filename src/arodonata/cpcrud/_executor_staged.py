@@ -378,7 +378,7 @@ async def adopt_staged_session(
     """Adopt ownership of `session_uid` via direct SID reuse or verified `take-over-session`."""
     resolved_auth = auth or get_auth_context()
     resolved_user = user or get_user_context()
-    caller_owner_key = _resolve_executor_owner_key(resolved_auth, resolved_user)
+    caller_owner_key = _resolve_executor_owner_key(resolved_auth, resolved_user, api=api)
     current_user = (
         resolved_auth.username.strip().lower() if resolved_auth is not None and resolved_auth.username else ""
     )

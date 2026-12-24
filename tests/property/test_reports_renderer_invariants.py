@@ -150,13 +150,19 @@ def test_reports_all_formats_escaping_pdf_resilience_json_parity_and_sid_hygiene
             )
         ],
     )
+    pattern_key_secret = "pattern_canary_key_99"
     warning_entry = ReportWarning(
         code=ReportWarningCode.NAMES_UNRESOLVED,
         message=warn_msg,
         mgmt_name="mds1",
         domain="Corp",
         session_uid="sess-1",
-        details={"raw": warn_msg, "canary": CANARY_SID},
+        details={
+            "raw": warn_msg,
+            "canary": CANARY_SID,
+            f"key_{CANARY_SID}": "val",
+            f"meta sid={pattern_key_secret}": "val2",
+        },
     )
     raw_resp = RawResponse(
         mgmt_name="mds1",
@@ -164,12 +170,17 @@ def test_reports_all_formats_escaping_pdf_resilience_json_parity_and_sid_hygiene
         session_uid="sess-1",
         command="show-changes",
         payload={"uid": "sess-1", "token_probe": CANARY_SID},
-        response={"nested": {"note": f"embedded {CANARY_SID}"}},
+        response={"nested": {"note": f"embedded {CANARY_SID}", f"k_{CANARY_SID}": "v"}},
     )
     report = ChangeReport(
         generated_at=datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC),
         title=f"{title} {CANARY_SID}",
-        header_fields={"Ticket": header_val, "SecretNote": CANARY_SID},
+        header_fields={
+            "Ticket": header_val,
+            "SecretNote": CANARY_SID,
+            f"Header_{CANARY_SID}": "hval",
+            f"Attr sid={pattern_key_secret}": "hval2",
+        },
         sessions=[
             SessionChangeReport(
                 mgmt_name="mds1",
@@ -226,11 +237,13 @@ def test_reports_all_formats_escaping_pdf_resilience_json_parity_and_sid_hygiene
     assert "<script" not in html_str.lower()
     assert 'href="javascript:' not in html_str.lower()
     assert CANARY_SID not in html_str
+    assert pattern_key_secret not in html_str
 
     # 2. Markdown invariants (no unescaped script/javascript outside single-line inline code spans; exact GFM pipe count)
     assert bundle.markdown is not None
     md_str = bundle.markdown
     assert CANARY_SID not in md_str
+    assert pattern_key_secret not in md_str
     md_outside_code = _INLINE_CODE_SPAN_RE.sub("`CODE`", md_str)
     assert "<script" not in md_outside_code.lower()
     # Active Markdown javascript: links require unescaped [...](javascript:...)
@@ -255,6 +268,7 @@ def test_reports_all_formats_escaping_pdf_resilience_json_parity_and_sid_hygiene
     # 3. JSON invariants (round-trip parity + zero canary leaks)
     assert bundle.json_text is not None
     assert CANARY_SID not in bundle.json_text
+    assert pattern_key_secret not in bundle.json_text
     assert REDACTED_PLACEHOLDER in bundle.json_text
     reloaded = ChangeReport.model_validate_json(bundle.json_text)
     rerendered = render_change_report(reloaded, formats=("html", "markdown"), options=opts, known_sids=(CANARY_SID,))
@@ -266,10 +280,13 @@ def test_reports_all_formats_escaping_pdf_resilience_json_parity_and_sid_hygiene
     for pdf_bytes in (bundle.pdf, builtin_pdf):
         assert pdf_bytes.startswith(b"%PDF-")
         assert CANARY_SID.encode("utf-8") not in pdf_bytes
+        assert pattern_key_secret.encode("utf-8") not in pdf_bytes
         reader = PdfReader(io.BytesIO(pdf_bytes))
         assert len(reader.pages) >= 1
         extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
         assert CANARY_SID not in extracted
+        assert pattern_key_secret not in extracted
 
     # 5. Log invariants
     assert CANARY_SID not in log_buf.getvalue()
+    assert pattern_key_secret not in log_buf.getvalue()

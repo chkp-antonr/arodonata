@@ -231,7 +231,7 @@ async def verify_session_clean(
         domain=domain_name,
     )
     if not res.success:
-        known_sids = await collect_known_sids(cache, mgmt_name)
+        known_sids = await collect_known_sids(cache, mgmt_name, api=api)
         safe_err = redact_sid(
             res.error_message or f"show-session failed with HTTP {res.status_code}",
             known_sids=known_sids,
@@ -493,7 +493,7 @@ async def collect_discovery_failures(
     for m_name in target_mgmts:
         dom_sync = await cache.get_sync_state(m_name, SYSTEM_DOMAIN_KEY, "domains", "*")
         if dom_sync is not None and dom_sync.status == "failed":
-            known_sids = await collect_known_sids(cache, m_name)
+            known_sids = await collect_known_sids(cache, m_name, api=getattr(domain_service, "_api", None))
             err_str = redact_sid(
                 dom_sync.last_error or f"Domain discovery failed on {m_name}",
                 known_sids=known_sids,

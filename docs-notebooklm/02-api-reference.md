@@ -420,6 +420,10 @@ user_id: str | None = None
 
 _No docstring._
 
+###### `def identity_key_for(self, pepper: SecretStr | str | None | _PepperUnsetType = _PEPPER_UNSET) -> str`
+
+Stable cryptographic identifier bound to resolved credentials and an explicit or env pepper (`C4`).
+
 ###### `def identity_key(self) -> str`
 
 ```python
@@ -668,6 +672,31 @@ Return the raw session identifier for transport calls (never included in repr).
 
 Return True if this write session targets the specified `(mgmt_name, domain_name)`.
 
+#### class `WriteSessionCommandTracker`
+
+Shared WriteSession mutation, overlay, checkpoint, indeterminate-publish, and invalidation tracker.
+
+Consolidates the command-tracking lifecycle across `AMgmtClient.api_call()` and
+`ClientLifecycleMixin.api_call()` so both paths enforce `ADR-001` / `INV-WS-002` identically.
+
+##### Methods
+
+###### `def __init__(self, *, target_ws: WriteSession | None, active_ws: WriteSession | None, clean_cmd: str, payload: dict[str, Any] | None, mgmt_name: str, domain: str | None, track_mutation: bool = True, update_overlay: bool = True, invalidate_domain_fn: Callable[[str, str | None], None] | None = None) -> None`
+
+_No docstring._
+
+###### `def begin(self) -> None`
+
+Mark the target `WriteSession` as having an in-flight mutation before dispatch.
+
+###### `def on_exception(self, exc: BaseException, *, allow_presend_rollback: bool = False) -> None`
+
+Finish mutation tracking and handle indeterminate publish outcomes on exception.
+
+###### `def on_result(self, res: ApiCallResult) -> None`
+
+Finish mutation tracking, update overlay/checkpoints, and handle publish outcomes on result.
+
 ### `arodonata/core/domain_target.py`
 
 Typed representation and single classifier for Check Point domain/server targets.
@@ -754,7 +783,7 @@ Mask Check Point session identifiers and credentials in arbitrary text.
 
 ##### `def sanitize_mapping(data: Mapping[str, Any], known_sids: Iterable[str] | None = None) -> dict[str, Any]`
 
-Recursively redact sensitive keys and SID strings from a dictionary.
+Recursively redact sensitive keys, dictionary keys, and SID strings from a dictionary.
 
 ##### `def resolve_transport_failure_flags(failure: TransportFailure) -> tuple[TransportPhase, bool, bool]`
 
@@ -3354,7 +3383,7 @@ Normalize IPv6 to RFC-5952 compressed lowercase, IPv4 to standard dotted-quad, e
 
 ##### `def canonicalize_host(host: str) -> str`
 
-Normalize an IPv4/IPv6 literal (unbracketed, RFC-5952 compressed) or DNS hostname (lowercase).
+Normalize an IPv4/IPv6 literal (unbracketed, RFC-5952 compressed) or DNS hostname (lowercase, no trailing dot).
 
 ##### `def is_ip_literal(host: str) -> bool`
 
@@ -3533,7 +3562,7 @@ Query `show-mdss` on the system domain (with `standard` RBAC fallback) to map MD
 
 Query `show-global-domain` with an explicit selector and parse it into a `Global` `DomainInfo` row.
 
-##### `async def discover_mds_domains(mgmt_name: str, execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, existing_domains: Sequence[DomainInfo], default_host: str | None = None, use_default_host_on_parse: bool = True, fallback_uid: bool = False, need_mdss_for_global: bool = False, now_fn: Callable[[], datetime] = utc_now, on_mds_ip: Callable[[str], None] | None = None, known_sids: Sequence[str] | None = None, log: Any = logger) -> MdsDiscoveryResult`
+##### `async def discover_mds_domains(mgmt_name: str, execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]], *, existing_domains: Sequence[DomainInfo], default_host: str | None = None, use_default_host_on_parse: bool = True, fallback_uid: bool = False, need_mdss_for_global: bool = False, now_fn: Callable[[], datetime] = utc_now, on_mds_ip: Callable[[str], None] | None = None, known_sids: Sequence[str] | None = None, get_known_sids: Callable[[], Awaitable[Sequence[str] | None]] | None = None, log: Any = logger) -> MdsDiscoveryResult`
 
 Execute bounded `show-domains` (with RBAC fallback) and `show-mdss` discovery.
 
@@ -3965,7 +3994,7 @@ Return True when every command in `bundle` compiles solely into the `global` (`g
 
 Return True when parsed bundle SGMs contain at least one command, VS result, or error.
 
-##### `async def collect_known_secrets(*, settings: ArodonataSettings, cache: ExecCachePort, mgmt_names: Sequence[str], extra_sids: Sequence[str] | None = None, secret_sources: Sequence[Any] = ()) -> list[str] | None`
+##### `async def collect_known_secrets(*, settings: ArodonataSettings, cache: ExecCachePort, mgmt_names: Sequence[str], api: Any = None, extra_sids: Sequence[str] | None = None, secret_sources: Sequence[Any] = ()) -> list[str] | None`
 
 Collect SSH credentials, active write SIDs, cache SIDs, and adapter secrets for log/error redaction.
 
@@ -6130,9 +6159,9 @@ Resolve authentication credentials from explicit override, `contextvars`, `AuthP
 
 Return `True` if `entry` is within its extended `expires_at` window (or `session_expire_seconds` fallback).
 
-##### `def is_sid_entry_usable(entry: SIDCacheEntry, auth: AuthContext, *, now: datetime, session_expire_seconds: float) -> bool`
+##### `def is_sid_entry_usable(entry: SIDCacheEntry, auth: AuthContext, *, now: datetime, session_expire_seconds: float, sid_cache_encryption_key: SecretStr | str | None | _PepperUnsetType = _PEPPER_UNSET) -> bool`
 
-Return `True` if `entry` is fresh and belongs to the exact same `auth.identity_key` (`C4`).
+Return `True` if `entry` is fresh and belongs to the exact same credential identity (`C4`).
 
 ##### `async def handle_invalid_credentials(*, mgmt_name: str, dom_key: str, auth: AuthContext, res: ApiCallResult, cache: SidCachePort, settings: ArodonataSettings, auth_provider: AuthProvider | None, evicted_identities: set[tuple[str, str]], evict_sid_fn: Callable[..., Awaitable[bool]] | None = None) -> None`
 

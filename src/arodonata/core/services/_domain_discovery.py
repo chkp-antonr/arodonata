@@ -275,12 +275,28 @@ def _preserve_cached_cma_fields(
     return dom
 
 
+async def _resolve_fresh_known_sids(
+    get_known_sids: Callable[[], Awaitable[Sequence[str] | None]] | None,
+    fallback: Sequence[str] | None,
+) -> Sequence[str] | None:
+    """Refresh active/cached SIDs after login/re-login and merge with earlier SIDs before redaction (`DA-022`)."""
+    refreshed: Sequence[str] | None = None
+    if get_known_sids is not None:
+        try:
+            refreshed = await get_known_sids()
+        except Exception:
+            refreshed = None
+    merged = list(dict.fromkeys([*(refreshed or ()), *(fallback or ())]))
+    return merged or None
+
+
 async def _fetch_first_domains_page(
     mgmt_name: str,
     execute_cmd: Callable[[str, dict[str, Any]], Awaitable[ApiCallResult]],
     log: Any,
     *,
     known_sids: Sequence[str] | None = None,
+    get_known_sids: Callable[[], Awaitable[Sequence[str] | None]] | None = None,
 ) -> tuple[ApiCallResult, str, bool, ApiCallResult | None]:
     """Fetch page 0 of `show-domains` with `details-level=full` and optional `standard` RBAC fallback."""
     transport_or_auth_failed = False
@@ -290,11 +306,12 @@ async def _fetch_first_domains_page(
         raise
     except Exception as exc:
         transport_or_auth_failed = True
+        eff_sids = await _resolve_fresh_known_sids(get_known_sids, known_sids)
         res = ApiCallResult(
             success=False,
             status_code=0,
             error_code=type(exc).__name__,
-            error_message=redact_sid(str(exc), known_sids=known_sids),
+            error_message=redact_sid(str(exc), known_sids=eff_sids),
         )
 
     details_level = "full"
@@ -304,7 +321,8 @@ async def _fetch_first_domains_page(
     if not res.success:
         is_single_domain = is_single_domain_unsupported(res)
         if not is_single_domain and not transport_or_auth_failed and is_rbac_or_details_level_rejected(res):
-            safe_err = redact_sid(res.error_message or "", known_sids=known_sids)
+            eff_sids = await _resolve_fresh_known_sids(get_known_sids, known_sids)
+            safe_err = redact_sid(res.error_message or "", known_sids=eff_sids)
             log.warning(
                 f"show-domains (details-level=full) on '{mgmt_name}' rejected "
                 f"({res.error_code or res.status_code}: {safe_err}); retrying with details-level=standard.",
@@ -317,11 +335,12 @@ async def _fetch_first_domains_page(
             except ServerIdentityError:
                 raise
             except Exception as exc:
+                eff_sids = await _resolve_fresh_known_sids(get_known_sids, known_sids)
                 fb_res = ApiCallResult(
                     success=False,
                     status_code=0,
                     error_code=type(exc).__name__,
-                    error_message=redact_sid(str(exc), known_sids=known_sids),
+                    error_message=redact_sid(str(exc), known_sids=eff_sids),
                 )
             if fb_res.success:
                 res = fb_res
@@ -343,6 +362,7 @@ async def _paginate_remaining_domains(
     total_domains: int,
     log: Any,
     known_sids: Sequence[str] | None = None,
+    get_known_sids: Callable[[], Awaitable[Sequence[str] | None]] | None = None,
 ) -> tuple[bool, str | None]:
     """Paginate remaining `show-domains` pages and report `(is_partial, partial_error)` on incomplete termination."""
     seen_domain_keys: set[tuple[str, str]] = {
@@ -372,7 +392,8 @@ async def _paginate_remaining_domains(
         except ServerIdentityError:
             raise
         except Exception as exc:
-            safe_exc = redact_sid(str(exc), known_sids=known_sids)
+            eff_sids = await _resolve_fresh_known_sids(get_known_sids, known_sids)
+            safe_exc = redact_sid(str(exc), known_sids=eff_sids)
             log.warning(
                 f"Pagination of show-domains on '{mgmt_name}' interrupted at offset {page_offset}: {safe_exc}",
                 mgmt_name=mgmt_name,
@@ -381,7 +402,8 @@ async def _paginate_remaining_domains(
             )
             return True, f"show-domains page at offset {page_offset} raised: {safe_exc}"
         if not page_res.success:
-            safe_err = redact_sid(page_res.error_message or f"HTTP {page_res.status_code}", known_sids=known_sids)
+            eff_sids = await _resolve_fresh_known_sids(get_known_sids, known_sids)
+            safe_err = redact_sid(page_res.error_message or f"HTTP {page_res.status_code}", known_sids=eff_sids)
             log.warning(
                 f"Pagination of show-domains on '{mgmt_name}' failed at offset {page_offset}: {safe_err}",
                 mgmt_name=mgmt_name,
@@ -510,12 +532,17 @@ async def discover_mds_domains(
     now_fn: Callable[[], datetime] = utc_now,
     on_mds_ip: Callable[[str], None] | None = None,
     known_sids: Sequence[str] | None = None,
+    get_known_sids: Callable[[], Awaitable[Sequence[str] | None]] | None = None,
     log: Any = logger,
 ) -> MdsDiscoveryResult:
     """Execute bounded `show-domains` (with RBAC fallback) and `show-mdss` discovery."""
     existing_by_name: dict[str, DomainInfo] = {d.name: d for d in existing_domains}
     res, details_level, is_single_domain, fallback_failed_res = await _fetch_first_domains_page(
-        mgmt_name, execute_cmd, log, known_sids=known_sids
+        mgmt_name,
+        execute_cmd,
+        log,
+        known_sids=known_sids,
+        get_known_sids=get_known_sids,
     )
 
     discovered: list[DomainInfo] = []
@@ -553,6 +580,7 @@ async def discover_mds_domains(
                 total_domains=total_domains,
                 log=log,
                 known_sids=known_sids,
+                get_known_sids=get_known_sids,
             )
 
         needs_mdss = need_mdss_for_global or _raw_domains_need_mds_lookup(raw_objs)

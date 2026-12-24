@@ -535,7 +535,7 @@ def mcp_tool_guard(
                 except ToolFailure as tf:
                     eff_mgmt = tf.mgmt_name or mgmt_arg
                     eff_dom = tf.domain or domain_arg
-                    known_sids = await _collect_known_sids_safe(client_getter, eff_mgmt)
+                    known_sids = await _collect_known_sids_safe(client_getter, None)
                     sanitized_reason = redact_sid(tf.message, known_sids=known_sids)
                     if tf.error_code != "rate_limit_exceeded":
                         logger.warning(
@@ -576,7 +576,7 @@ def mcp_tool_guard(
                             known = await get_known_domain_names(client_or_none, eff_mgmt, refresh_if_empty=False)
                         except Exception:
                             known = []
-                    known_sids = await _collect_known_sids_safe(client_getter, eff_mgmt, client_or_none=client_or_none)
+                    known_sids = await _collect_known_sids_safe(client_getter, None, client_or_none=client_or_none)
                     cred_failure = format_invalid_credentials_failure(
                         mgmt_name=eff_mgmt,
                         domain=domain_arg,
@@ -617,7 +617,7 @@ def mcp_tool_guard(
                             known = await get_known_domain_names(client_or_none, eff_mgmt, refresh_if_empty=False)
                         except Exception:
                             known = []
-                    known_sids = await _collect_known_sids_safe(client_getter, eff_mgmt, client_or_none=client_or_none)
+                    known_sids = await _collect_known_sids_safe(client_getter, None, client_or_none=client_or_none)
                     extra_known = f" Known domains on {eff_mgmt!r}: {', '.join(known)}." if known else ""
                     msg = redact_sid(f"{dom_exc}{extra_known}", known_sids=known_sids)
                     logger.warning(
@@ -633,7 +633,7 @@ def mcp_tool_guard(
                     )
                 except Exception as exc:
                     exc_class = type(exc).__name__
-                    known_sids = await _collect_known_sids_safe(client_getter, mgmt_arg)
+                    known_sids = await _collect_known_sids_safe(client_getter, None)
                     logger.error(
                         "MCP tool internal error",
                         tool=tool_name,

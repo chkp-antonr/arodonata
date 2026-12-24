@@ -99,22 +99,27 @@ async def _cache_control_impl(
         dom_cache_mode: Literal["cache", "smart", "force"] = (
             "force" if mode == "force" else ("cache" if mode == "cache" else "smart")
         )
-        # DA-010 / SCN-MCP-005-2: `scope='domains'` no longer bypasses the shared refresh pipeline. Explicit
-        # selectors are deduplicated and capped (rollback on >50), non-cache modes pay proportional live quota
-        # upfront (implicit refresh caps at the per-minute limit on an empty bucket, explicit `C > L` rejects
-        # with a full rollback), and selectors are validated before the scoped `get_domains` refresh executes.
+        # DA-010 / DA-034 (SCN-MCP-005-2): merge, strip, and deduplicate singular `domain` and
+        # plural `domains` upfront BEFORE explicit fan-out cap validation (`MAX_MCP_EXPLICIT_DOMAINS=50`),
+        # proportional live quota charging (`C > L` rejection), and scope validation execute.
+        merged_raw: list[str] = []
+        if domain and domain.strip():
+            merged_raw.append(domain.strip())
+        if domains is not None:
+            merged_raw.extend(d.strip() for d in domains if d and d.strip())
+        merged_domains: list[str] | None = list(dict.fromkeys(merged_raw)) if merged_raw else None
         pre_domains, _ = _validate_explicit_fanout_caps(
-            domains=domains,
+            domains=merged_domains,
             types=None,
             tool_name="cache_control(action='refresh')",
             mgmt_name=eff_mgmt,
-            domain=domain,
+            domain=None,
         )
         if mode != "cache":
             await _charge_force_fanout_quota(
                 client,
                 mgmt_name=eff_mgmt,
-                domain=domain,
+                domain=None,
                 domains=pre_domains,
                 type_count=1,
                 include_global=include_global,
@@ -122,8 +127,8 @@ async def _cache_control_impl(
         eff_mgmt, eff_domain, clean_domains = await resolve_and_validate_scope(
             client,
             mgmt_name,
-            domain=domain,
-            domains=domains,
+            domain=None,
+            domains=pre_domains,
             cache_mode=mode,
         )
         refreshed_domains = await client.get_domains(
@@ -357,7 +362,7 @@ async def _change_report_impl(
     else:
         rendered = bundle.markdown or ""
 
-    known_sids = await collect_known_sids(client, eff_mgmt)
+    known_sids = await collect_known_sids(client, None)
     return json_tool_result(
         {
             "format": format,

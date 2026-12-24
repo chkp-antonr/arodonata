@@ -163,7 +163,9 @@ async def test_baseline_cache_lock_and_sync_state_keys_identical_across_all_targ
         )
         for raw_domain in (None, "Global", "Branch", SMC_USER_DOMAIN):
             dom_key = normalize_domain_key(raw_domain)
-            identity = (await client.login_coordinator.resolve_credentials("mds", raw_domain)).identity_key
+            identity = (await client.login_coordinator.resolve_credentials("mds", raw_domain)).identity_key_for(
+                client._settings.sid_cache_encryption_key
+            )
             expected_sid_id = f"mds:{dom_key}:{identity}"
             if raw_domain == SMC_USER_DOMAIN:
                 await client.cache.upsert_domains([_make_row(SMC_USER_DOMAIN, uid="smc:mds")])

@@ -205,14 +205,14 @@ def canonicalize_ip_str(value: str | None) -> str:
 
 
 def canonicalize_host(host: str) -> str:
-    """Normalize an IPv4/IPv6 literal (unbracketed, RFC-5952 compressed) or DNS hostname (lowercase)."""
+    """Normalize an IPv4/IPv6 literal (unbracketed, RFC-5952 compressed) or DNS hostname (lowercase, no trailing dot)."""
     cleaned = host.strip()
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1].strip()
     try:
         return ipaddress.ip_address(cleaned).compressed
     except ValueError:
-        return cleaned.lower()
+        return cleaned.rstrip(".").lower()
 
 
 def is_ip_literal(host: str) -> bool:
