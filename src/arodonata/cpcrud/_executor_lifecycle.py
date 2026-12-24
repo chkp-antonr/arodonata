@@ -31,6 +31,9 @@ from arodonata.cpcrud._executor_helpers import (
     _extract_published_session_uid,
     _is_domain_head_stale,
     _select_staged_eviction_key,
+    build_staged_failure_events,
+    is_indeterminate_publish,
+    safe_invalidate_domain,
 )
 from arodonata.cpcrud.models import ActionResult, DomainStamp, Outcome, PlannedAction, StagedSessionInfo
 
@@ -488,20 +491,49 @@ async def run_on_adopted_staged_session(
     known_sids: list[str],
     error_code: str,
     action: Callable[[], Awaitable[ApiCallResult]],
+    classify_publish: bool = False,
+    domain: str | None = None,
+    invalidate_domain: Callable[[str, str | None], None] | None = None,
 ) -> ApiCallResult:
     """Execute an action on an adopted staged session and shield logout cleanup."""
+    invalidated_already = False
+    action_succeeded = False
     try:
-        return await action()
+        res = await action()
+        action_succeeded = res.success
+        return res
     except ServerIdentityError:
         raise
     except Exception as exc:
         safe_err = redact_sid(str(exc), known_sids=known_sids)
+        eff_error_code = error_code
+        if classify_publish and is_indeterminate_publish(exc):
+            eff_error_code = "publish_indeterminate"
+            safe_invalidate_domain(
+                invalidate_domain,
+                mgmt_name,
+                domain,
+                known_sids=known_sids,
+                context="indeterminate staged publish",
+            )
+            invalidated_already = True
         return ApiCallResult(
             success=False,
             status_code=500,
             error_message=safe_err,
-            error_code=error_code,
+            error_code=eff_error_code,
         )
+    except BaseException as exc:
+        if classify_publish and is_indeterminate_publish(exc):
+            safe_invalidate_domain(
+                invalidate_domain,
+                mgmt_name,
+                domain,
+                known_sids=known_sids,
+                context="cancelled staged publish",
+            )
+            invalidated_already = True
+        raise
     finally:
         steps: list[tuple[str, Callable[[], Awaitable[bool]]]] = [
             (
@@ -518,6 +550,20 @@ async def run_on_adopted_staged_session(
             )
         try:
             await run_cancel_resilient_cleanup(*steps, known_sids=known_sids)
+        except BaseException as cleanup_exc:
+            if (
+                classify_publish
+                and not invalidated_already
+                and (action_succeeded or is_indeterminate_publish(cleanup_exc))
+            ):
+                safe_invalidate_domain(
+                    invalidate_domain,
+                    mgmt_name,
+                    domain,
+                    known_sids=known_sids,
+                    context="cancelled staged publish logout cleanup",
+                )
+            raise
         finally:
             notify_logged_out(mgmt_name, active_sid)
             if sid and sid != active_sid:
@@ -560,13 +606,20 @@ def finalize_staged_publish_outcome(
             ],
         )
 
-    if classify_publish_outcome(pub_res) in (PublishOutcomeKind.INDETERMINATE, PublishOutcomeKind.PARTIAL_FAILURE):
-        invalidate_domain(mgmt_name, domain)
+    is_indeterminate = is_indeterminate_publish(pub_res)
+    if is_indeterminate and pub_res.error_code != "publish_indeterminate":
+        safe_invalidate_domain(
+            invalidate_domain,
+            mgmt_name,
+            domain,
+            known_sids=known_sids,
+            context="indeterminate staged publish outcome",
+        )
 
     safe_err = redact_sid(pub_res.error_message or pub_res.error_code or "publish failed", known_sids=known_sids)
     redacted_res = pub_res.model_copy(update={"error_message": safe_err})
     return (
-        False,
+        is_indeterminate,
         redacted_res,
         [
             CPCRUDActionEvent(
@@ -593,12 +646,15 @@ def finalize_staged_publish_outcome(
 
 __all__ = [
     "StagedRegistryGuard",
+    "build_staged_failure_events",
     "check_staged_pre_takeover_staleness",
     "cleanup_executor_write_session",
     "collect_known_sids_best_effort",
     "execute_and_classify_publish",
     "finalize_staged_publish_outcome",
     "handle_executor_cleanup_error",
+    "is_indeterminate_publish",
     "record_indeterminate_publish",
     "run_on_adopted_staged_session",
+    "safe_invalidate_domain",
 ]

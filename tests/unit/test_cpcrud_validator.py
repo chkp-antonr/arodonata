@@ -661,3 +661,97 @@ def test_validate_bucket_exclusivity_targets_domains_key_presence_boundary() -> 
     assert validate_bucket_exclusivity({"targets": [{"domain": "Corp"}]}) == []
     assert validate_bucket_exclusivity({"domains": ["Corp"]}) == []
     assert validate_bucket_exclusivity({}) == []
+
+
+@pytest.mark.spec("SCN-CPCRUD-039-1")
+@pytest.mark.asyncio
+async def test_unnamed_auto_namable_schema_parity_and_fail_closed_validation() -> None:
+    """SCN-CPCRUD-039-1 (DA-009, DA-023): Default schema accepts unnamed auto-namable present/add specs and rejects whitespace/invalid verbs/types."""
+    from arodonata import ArodonataClient, ArodonataSettings
+    from arodonata.core.errors import ValidationError
+    from arodonata.cpcrud.models import Outcome
+    from arodonata.testing import FileReplayApiMock
+
+    # 1. Every auto-namable type + alias accepted by schema must validate AND produce a non-empty auto_name in plan()
+    unnamed_valid_objects: list[dict[str, Any]] = [
+        {"type": "host", "ipv4-address": "10.1.0.1"},
+        {"type": "host", "ipv4_address": "10.1.0.2"},
+        {"type": "host", "ipv6-address": "2001:db8::1"},
+        {"type": "host", "ipv6_address": "2001:db8::2"},
+        {"type": "host", "ip-address": "10.1.0.3"},
+        {"type": "host", "ip_address": "2001:db8::3"},
+        {"type": "network", "subnet4": "10.2.0.0", "mask-length4": 24},
+        {"type": "network", "subnet4": "10.2.1.0", "mask_length4": 24},
+        {"type": "network", "subnet4": "10.2.2.0", "subnet-mask": "255.255.255.0"},
+        {"type": "network", "subnet4": "10.2.3.0", "subnet_mask": "255.255.255.0"},
+        {"type": "network", "subnet6": "2001:db8:1::", "mask-length6": 48},
+        {"type": "network", "subnet6": "2001:db8:2::", "mask_length6": 48},
+        {"type": "network", "subnet": "10.2.4.0", "mask-length": 24},
+        {"type": "network", "subnet": "2001:db8:3::", "mask_length": 64},
+        {"type": "address-range", "ipv4-address-first": "10.3.0.1", "ipv4-address-last": "10.3.0.9"},
+        {"type": "address-range", "ipv4_address_first": "10.3.1.1", "ipv4_address_last": "10.3.1.9"},
+        {"type": "address-range", "ipv6-address-first": "2001:db8::10", "ipv6-address-last": "2001:db8::1f"},
+        {"type": "address-range", "ipv6_address_first": "2001:db8::20", "ipv6_address_last": "2001:db8::2f"},
+        {"type": "address-range", "ip-address-first": "10.3.2.1", "ip-address-last": "10.3.2.9"},
+        {"type": "address-range", "ip_address_first": "10.3.3.1", "ip_address_last": "10.3.3.9"},
+    ]
+    unnamed_valid_services: list[dict[str, Any]] = [
+        {"type": "service-tcp", "port": "18443"},
+        {"type": "service-udp", "port": 15353},
+        {"type": "service-icmp", "icmp-type": 200, "icmp-code": 0},
+        {"type": "service-icmp6", "icmp_type": 201, "icmp_code": 0},
+        {"operation": "add", "type": "service-tcp", "port": "18444"},
+    ]
+    parity_tpl: dict[str, Any] = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Branch",
+        "objects": unnamed_valid_objects,
+        "services": unnamed_valid_services,
+    }
+    assert validate_template(parity_tpl) == []
+
+    api_mock = FileReplayApiMock()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="127.0.0.1", api_key="mock-key")
+    async with ArodonataClient(settings=settings, api=api_mock) as client:
+        plan = await client.cpcrud.plan(parity_tpl)
+        assert len(plan.actions) == len(unnamed_valid_objects) + len(unnamed_valid_services)
+        assert all(a.outcome == Outcome.CREATE and bool(a.name.strip()) for a in plan.actions)
+
+        # 2. Unnamed delete/set/update/absent rejected on default CPCRUDService.plan(validate_schema=True)
+        for bad_verb in ("delete", "absent", "set", "update"):
+            with pytest.raises(ValidationError):
+                await client.cpcrud.plan(
+                    {
+                        "version": 1,
+                        "mgmt_name": "mds1",
+                        "domain": "Branch",
+                        "objects": [{"operation": bad_verb, "type": "host", "ipv4-address": "10.9.0.1"}],
+                    }
+                )
+
+    # 3. Whitespace-only "name": " " rejected at schema validation time on objects, services, and groups
+    for bucket, item in (
+        ("objects", {"type": "host", "name": "   ", "ipv4-address": "10.1.1.1"}),
+        ("services", {"type": "service-tcp", "name": "\t ", "port": "443"}),
+        ("groups", {"type": "group", "name": " ", "members": ["H1"]}),
+    ):
+        errs = validate_template({"version": 1, "mgmt_name": "mds1", "domain": "Corp", bucket: [item]})
+        assert errs, f"Expected whitespace-only name error for {bucket}"
+
+    # 4. Unnamed non-auto-namable entity types and incomplete canonical values fail validation
+    invalid_unnamed_cases: list[tuple[str, dict[str, Any]]] = [
+        ("objects", {"type": "dns-domain", "is-sub-domain": True}),
+        ("objects", {"type": "group", "members": ["H1"]}),
+        ("objects", {"type": "application-site", "url-list": ["example.com"]}),
+        ("services", {"type": "service-other", "ip-protocol": 47}),
+        ("services", {"type": "service-group", "members": ["TCP_443"]}),
+        ("objects", {"type": "host", "ipv4-address": "   "}),
+        ("objects", {"type": "network", "subnet4": "10.1.0.0"}),
+        ("objects", {"type": "address-range", "ipv4-address-first": "10.1.0.1"}),
+        ("services", {"type": "service-tcp", "port": "  "}),
+        ("services", {"type": "service-icmp", "icmp-code": 0}),
+    ]
+    for bucket, item in invalid_unnamed_cases:
+        errs = validate_template({"version": 1, "mgmt_name": "mds1", "domain": "Corp", bucket: [item]})
+        assert errs, f"Expected validation failure for unnamed {bucket}: {item}"

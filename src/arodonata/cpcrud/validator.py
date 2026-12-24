@@ -16,7 +16,13 @@ from typing import Any
 import jsonschema
 import yaml
 
-from arodonata.core.errors import ConfigurationError
+from arodonata.core.errors import ConfigurationError, ValidationError
+from arodonata.cpcrud._state_reader_constants import (
+    extract_host_ips,
+    extract_network_subnets,
+    extract_range_bounds,
+)
+from arodonata.cpcrud._validation import extract_strict_int
 from arodonata.cpcrud.rule_identity import extract_raw_verb, rule_spec_has_delta_mapping
 
 _DEFAULT_SCHEMA_PATH = Path(__file__).with_name("checkpoint_ops_schema.json")
@@ -237,6 +243,88 @@ def _validate_incremental_add_guards(
     return []
 
 
+_AUTO_NAMABLE_ENTITY_TYPES: frozenset[str] = frozenset(
+    {
+        "host",
+        "network",
+        "address-range",
+        "service-tcp",
+        "service-udp",
+        "service-icmp",
+        "service-icmp6",
+    }
+)
+
+_NON_RULE_ENTITY_TYPES: frozenset[str] = _AUTO_NAMABLE_ENTITY_TYPES | frozenset(
+    {
+        "dns-domain",
+        "group",
+        "application-site",
+        "service-other",
+        "service-group",
+    }
+)
+
+_UNNAMED_ALLOWED_VERBS: frozenset[str] = frozenset({"present", "add"})
+
+
+def _has_canonical_auto_name_value(item: Mapping[str, Any], item_type: str) -> bool:
+    """Return `True` when `item` carries non-blank canonical value fields needed to derive an auto-name."""
+    if item_type == "host":
+        ip4, ip6 = extract_host_ips(item)
+        return ip4 is not None or ip6 is not None
+    if item_type == "network":
+        try:
+            sub4, mask4, sub6, mask6 = extract_network_subnets(item, strict_mask=True)
+        except ValidationError:
+            return False
+        return (sub4 is not None and mask4 is not None) or (sub6 is not None and mask6 is not None)
+    if item_type == "address-range":
+        f4, l4, f6, l6 = extract_range_bounds(item)
+        return (f4 is not None and l4 is not None) or (f6 is not None and l6 is not None)
+    if item_type in ("service-tcp", "service-udp"):
+        raw_port = item.get("port")
+        if raw_port is None or isinstance(raw_port, bool):
+            return False
+        return bool(str(raw_port).strip())
+    if item_type in ("service-icmp", "service-icmp6"):
+        try:
+            icmp_t = extract_strict_int(item, "icmp-type", "icmp_type", min_value=0, max_value=255)
+        except ValidationError:
+            return False
+        return icmp_t is not None
+    return False
+
+
+def _validate_unnamed_entity_identity(
+    item: Mapping[str, Any],
+    item_type: str,
+    verb: str,
+    path_prefix: str,
+    idx: int,
+) -> list[str]:
+    """Enforce fail-closed allowlist rules for entity operations omitting both `name` and `uid`."""
+    if item_type not in _NON_RULE_ENTITY_TYPES:
+        return []
+    has_name = isinstance(item.get("name"), str) and bool(item["name"].strip())
+    has_uid = isinstance(item.get("uid"), str) and bool(item["uid"].strip())
+    if has_name or has_uid:
+        return []
+    if verb not in _UNNAMED_ALLOWED_VERBS:
+        return [
+            f"{path_prefix}[{idx}]: unnamed {item_type!r} operation with action {verb!r} is not allowed; "
+            "provide 'name' or 'uid' (omitting identity is only permitted for 'present'/'add' on auto-namable types)."
+        ]
+    if item_type not in _AUTO_NAMABLE_ENTITY_TYPES:
+        return [f"{path_prefix}[{idx}]: {item_type!r} requires 'name' or 'uid' (auto-naming is not supported)."]
+    if not _has_canonical_auto_name_value(item, item_type):
+        return [
+            f"{path_prefix}[{idx}]: unnamed {item_type!r} operation requires valid non-blank canonical value fields "
+            "for auto-naming."
+        ]
+    return []
+
+
 def _validate_semantic_rules(parsed: dict[str, Any]) -> list[str]:
     """Perform semantic validation on normalized operations (e.g. `application-site` required fields and deltas)."""
     errors: list[str] = validate_bucket_exclusivity(parsed)
@@ -260,6 +348,7 @@ def _validate_semantic_rules(parsed: dict[str, Any]) -> list[str]:
                         seen_ids.add(clean_id)
             item_type = _infer_operation_type(item, path_prefix)
             verb = _resolve_rule_semantic_verb(item)
+            errors.extend(_validate_unnamed_entity_identity(item, item_type, verb, path_prefix, idx))
             if item_type == "network":
                 errors.extend(_validate_network_prefix(item, path_prefix, idx))
             elif item_type == "application-site":

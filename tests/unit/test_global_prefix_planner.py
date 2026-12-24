@@ -30,7 +30,7 @@ async def test_global_domain_host_auto_name_gets_prefix() -> None:
             "naming_prefixes": {"global-object-prefix": "g_"},
             "objects": [{"type": "host", "ipv4-address": "1.1.1.1"}],
         }
-        plan = await client.cpcrud.plan(template, validate_schema=False)
+        plan = await client.cpcrud.plan(template)
         assert len(plan.actions) == 1
         action = plan.actions[0]
         assert action.outcome == Outcome.CREATE
@@ -51,7 +51,7 @@ async def test_local_domain_host_auto_name_has_no_prefix() -> None:
             "naming_prefixes": {"global-object-prefix": "g_"},
             "objects": [{"type": "host", "ipv4-address": "1.1.1.1"}],
         }
-        plan = await client.cpcrud.plan(template, validate_schema=False)
+        plan = await client.cpcrud.plan(template)
         assert len(plan.actions) == 1
         action = plan.actions[0]
         assert action.outcome == Outcome.CREATE
@@ -74,7 +74,7 @@ async def test_global_domain_without_prefix_uses_default_names() -> None:
                 {"type": "network", "subnet4": "10.1.1.0", "mask-length4": 24},
             ],
         }
-        plan = await client.cpcrud.plan(template, validate_schema=False)
+        plan = await client.cpcrud.plan(template)
         assert [a.name for a in plan.actions] == ["Host_1.1.1.1", "Net_10.1.1.0_24"]
         assert all(a.outcome == Outcome.CREATE for a in plan.actions)
 
@@ -96,7 +96,7 @@ async def test_global_domain_prefix_applies_to_network_range_and_service() -> No
             ],
             "services": [{"type": "service-tcp", "port": "8443"}],
         }
-        plan = await client.cpcrud.plan(template, validate_schema=False)
+        plan = await client.cpcrud.plan(template)
         by_command = {a.command: a for a in plan.actions}
         assert by_command["add-network"].outcome == Outcome.CREATE
         assert by_command["add-network"].name == "g_Net_10.1.1.0_24"
@@ -149,7 +149,7 @@ async def test_global_domain_replan_is_idempotent_with_prefixed_existing_object(
             "naming_prefixes": {"global-object-prefix": "g_"},
             "objects": [{"type": "host", "ipv4-address": "1.1.1.1"}],
         }
-        plan = await client.cpcrud.plan(template, validate_schema=False)
+        plan = await client.cpcrud.plan(template)
         assert len(plan.actions) == 1
         action = plan.actions[0]
         assert action.outcome == Outcome.REUSE

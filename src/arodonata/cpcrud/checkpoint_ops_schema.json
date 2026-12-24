@@ -393,7 +393,8 @@
         },
         "name": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "pattern": "\\S"
         },
         "new_name": {
           "type": "string",
@@ -696,6 +697,64 @@
         },
         {
           "required": ["uid"]
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "host"
+            }
+          },
+          "anyOf": [
+            {"required": ["ipv4-address"]},
+            {"required": ["ipv4_address"]},
+            {"required": ["ipv6-address"]},
+            {"required": ["ipv6_address"]},
+            {"required": ["ip-address"]},
+            {"required": ["ip_address"]}
+          ]
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "network"
+            }
+          },
+          "allOf": [
+            {
+              "anyOf": [
+                {"required": ["subnet4"]},
+                {"required": ["subnet6"]},
+                {"required": ["subnet"]}
+              ]
+            },
+            {
+              "anyOf": [
+                {"required": ["mask-length4"]},
+                {"required": ["mask_length4"]},
+                {"required": ["mask-length6"]},
+                {"required": ["mask_length6"]},
+                {"required": ["mask-length"]},
+                {"required": ["mask_length"]},
+                {"required": ["subnet-mask"]},
+                {"required": ["subnet_mask"]}
+              ]
+            }
+          ]
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "address-range"
+            }
+          },
+          "anyOf": [
+            {"required": ["ipv4-address-first", "ipv4-address-last"]},
+            {"required": ["ipv4_address_first", "ipv4_address_last"]},
+            {"required": ["ipv6-address-first", "ipv6-address-last"]},
+            {"required": ["ipv6_address_first", "ipv6_address_last"]},
+            {"required": ["ip-address-first", "ip-address-last"]},
+            {"required": ["ip_address_first", "ip_address_last"]}
+          ]
         }
       ]
     },
@@ -742,7 +801,8 @@
         },
         "name": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "pattern": "\\S"
         },
         "new_name": {
           "type": "string",
@@ -953,6 +1013,25 @@
         },
         {
           "required": ["uid"]
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": ["service-tcp", "service-udp"]
+            }
+          },
+          "required": ["port"]
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": ["service-icmp", "service-icmp6"]
+            }
+          },
+          "anyOf": [
+            {"required": ["icmp-type"]},
+            {"required": ["icmp_type"]}
+          ]
         }
       ]
     },
@@ -990,7 +1069,8 @@
         },
         "name": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "pattern": "\\S"
         },
         "new_name": {
           "type": "string",

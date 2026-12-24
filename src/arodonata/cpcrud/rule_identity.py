@@ -400,11 +400,8 @@ def match_rule(
                 return r
         return None
 
-    # Access / HTTPS / Threat rule traffic tuple matching requires explicit traffic attributes
-    explicit_rule_action = extract_explicit_rule_action(spec)
-    has_traffic_fields = (
-        any(k in spec for k in ("source", "destination", "service", "rule_action")) or explicit_rule_action is not None
-    )
+    # Access / HTTPS / Threat rule traffic tuple matching requires at least one explicit traffic cell
+    has_traffic_fields = any(k in spec for k in ("source", "destination", "service"))
     if not has_traffic_fields:
         return None
     des_acc = desired_access_traffic_tuple(
@@ -418,7 +415,7 @@ def match_rule(
             # Skip matching unnamed or Cleanup Any/Any/Any rules unless explicit matching traffic is declared
             if r_clean_name.lower() == "cleanup rule" and req_name.lower() != "cleanup rule":
                 continue
-            if not r_clean_name and des_acc[:3] == (("any",), ("any",), ("any",)):
+            if not r_clean_name and des_acc[:3] == (("Any",), ("Any",), ("Any",)):
                 continue
             if req_name and r_clean_name and r.name != req_name:
                 continue
