@@ -8,7 +8,7 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 - **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 83 module(s)
 - **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 36 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 9 module(s)
-- **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 35 module(s)
+- **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 36 module(s)
 - **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 15 module(s)
 - **mcp — Streamable-HTTP Model Context Protocol Server & Consolidated Tools** — 19 module(s)
 - **api_reference** — 4 module(s)
@@ -8774,6 +8774,18 @@ Derive the canonical Web API write command for `action` from the strict `(object
 
 Read `show-last-published-session` and return `(readable, uid, published_at, error)`.
 
+##### `def build_staged_failure_events(*, mgmt_name: str, domain: str | None, error: str, message: str) -> tuple[CPCRUDActionEvent, CPCRUDCompletedEvent]`
+
+Build paired failure action + completed events for staged session operations.
+
+##### `def is_indeterminate_publish(exc_or_result: BaseException | ApiCallResult) -> bool`
+
+Return `True` when `classify_publish_outcome()` marks `exc_or_result` indeterminate or partial.
+
+##### `def safe_invalidate_domain(invalidate_domain: Callable[[str, str | None], None] | None, mgmt_name: str, domain: str | None, *, known_sids: list[str], context: str) -> None`
+
+Invoke `invalidate_domain` best-effort so callback errors never mask publish outcomes or cancellation.
+
 ### `arodonata/cpcrud/_executor_lifecycle.py`
 
 Concurrency, lifecycle, close(), and ADR-001 helpers for CPCRUD `Executor` (`arodonata.cpcrud._executor_lifecycle`).
@@ -8804,7 +8816,7 @@ Execute `publish` for a domain batch and handle success, ADR-001 indeterminacy, 
 
 Verify staged session domain head against the pre-apply baseline prior to takeover.
 
-##### `async def run_on_adopted_staged_session(*, api: ApiPort, notify_logged_out: Callable[[str, str], None], mgmt_name: str, sid: str | None, server_ip: str | None, active_sid: str, active_ip: str | None, known_sids: list[str], error_code: str, action: Callable[[], Awaitable[ApiCallResult]]) -> ApiCallResult`
+##### `async def run_on_adopted_staged_session(*, api: ApiPort, notify_logged_out: Callable[[str, str], None], mgmt_name: str, sid: str | None, server_ip: str | None, active_sid: str, active_ip: str | None, known_sids: list[str], error_code: str, action: Callable[[], Awaitable[ApiCallResult]], classify_publish: bool = False, domain: str | None = None, invalidate_domain: Callable[[str, str | None], None] | None = None) -> ApiCallResult`
 
 Execute an action on an adopted staged session and shield logout cleanup.
 
@@ -8973,6 +8985,12 @@ Rulebase step planning helper (`arodonata.cpcrud._planner_rule_steps`).
 ##### `async def plan_rule_step(*, action_id: str, mgmt_name: str, domain_name: str, spec: Mapping[str, Any], policy: ConflictPolicy, reader: HybridStateReader, res_map: dict[str, str], collect_known_sids: Callable[[str], Awaitable[list[str]]]) -> PlannedAction`
 
 Plan an `access-rule`, `nat-rule`, `https-rule`, or `threat-rule` operation.
+
+### `arodonata/cpcrud/_planner_where_used.py`
+
+Where-used reference inspection and delete-guard helpers (`arodonata.cpcrud._planner_where_used`).
+
+_No public classes or functions in this module._
 
 ### `arodonata/cpcrud/_state_reader_common.py`
 

@@ -3695,6 +3695,107 @@ def test_named_rule_delete_and_action_only_specs_never_match_cleanup_or_nat_rule
     assert match_rule({"action": "delete"}, [cleanup_rule], rulebase_type="access", strict_name=True) is None
     assert match_rule({"action": "delete"}, [nat_rule], rulebase_type="nat", strict_name=True) is None
 
+    # 3. DA-004: Action-only specs (carrying rule action without explicit source/destination/service)
+    # and Any/Any/Any specs never match, delete, or hijack unnamed cleanup rules across access/HTTPS/threat.
+    assert (
+        match_rule({"operation": "delete", "action": "Drop"}, [cleanup_rule], rulebase_type="access", strict_name=True)
+        is None
+    )
+    assert (
+        match_rule(
+            {"operation": "set", "action": "Drop", "comments": "x"},
+            [cleanup_rule],
+            rulebase_type="access",
+            strict_name=True,
+        )
+        is None
+    )
+    assert (
+        match_rule(
+            {"operation": "present", "name": "NewRule", "action": "Drop"},
+            [cleanup_rule],
+            rulebase_type="access",
+            strict_name=False,
+        )
+        is None
+    )
+    assert (
+        match_rule(
+            {"operation": "delete", "source": ["Any"], "destination": ["Any"], "service": ["Any"], "action": "Drop"},
+            [cleanup_rule],
+            rulebase_type="access",
+            strict_name=True,
+        )
+        is None
+    )
+    # Check Point Any UID also normalizes to ("Any",) and is blocked from matching unnamed cleanup rule
+    from arodonata.core.models.rulebase import HttpsRuleEntry, ThreatRuleEntry
+    from arodonata.core.models.sentinels import NAT_ANY_OBJECT_UID
+
+    assert (
+        match_rule(
+            {"operation": "delete", "source": [NAT_ANY_OBJECT_UID], "action": "Drop"},
+            [cleanup_rule],
+            rulebase_type="access",
+            strict_name=True,
+        )
+        is None
+    )
+    https_cleanup = HttpsRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="u-https-cleanup",
+        name="",
+        layer_uid="lh1",
+        layer_name="HTTPS Layer",
+        position=1,
+        rule_number="1",
+        action="Inspect",
+        source=["Any"],
+        destination=["Any"],
+        service=["Any"],
+    )
+    threat_cleanup = ThreatRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="u-threat-cleanup",
+        name="",
+        layer_uid="lt1",
+        layer_name="Threat Layer",
+        position=1,
+        rule_number="1",
+        action="Optimized",
+        source=["Any"],
+        destination=["Any"],
+        service=["Any"],
+    )
+    assert match_rule({"operation": "delete", "action": "Inspect"}, [https_cleanup], rulebase_type="https") is None
+    assert match_rule({"operation": "delete", "action": "Optimized"}, [threat_cleanup], rulebase_type="threat") is None
+    assert match_rule({"operation": "delete", "action": "Drop"}, [nat_rule], rulebase_type="nat") is None
+
+    # 4. Non-Any unnamed rule matching (SCN-CPCRUD-023-2) remains intact
+    non_any_unnamed = AccessRuleEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="u-non-any",
+        name="",
+        layer_uid="l1",
+        layer_name="Network",
+        position=2,
+        rule_number="2",
+        action="Accept",
+        source=["Host_10.0.0.1"],
+        destination=["Any"],
+        service=["Any"],
+    )
+    matched = match_rule(
+        {"operation": "delete", "source": ["Host_10.0.0.1"], "action": "Accept"},
+        [cleanup_rule, non_any_unnamed],
+        rulebase_type="access",
+        strict_name=True,
+    )
+    assert matched is non_any_unnamed
+
 
 @pytest.mark.spec("SCN-CPCRUD-031-2")
 @pytest.mark.asyncio
@@ -3878,3 +3979,144 @@ async def test_unnamed_conflict_specs_never_pollute_resolutions_across_plan() ->
     assert by_req["Host_10.50.0.10"].outcome == Outcome.UNCHANGED  # object auto-name reuse branch
     assert by_req["TCP_443"].outcome == Outcome.UNCHANGED  # service auto-name reuse branch
     assert by_req["TCP_444"].outcome == Outcome.REUSE  # diff reuse branch
+
+
+@pytest.mark.spec("SCN-CPCRUD-039-2")
+@pytest.mark.asyncio
+async def test_unnamed_auto_name_collision_honors_conflict_policy_global_ro_and_empty_name_fails_closed() -> None:
+    """SCN-CPCRUD-039-2 (DA-023): Unnamed auto-name collisions check state/overlay/Global RO; empty names fail closed."""
+    from arodonata import ArodonataClient, ArodonataSettings
+    from arodonata.testing import FileReplayApiMock
+
+    api_mock = FileReplayApiMock()
+    # Local Branch has Host_1.1.1.1 pointing to a DIFFERENT IP and TCP_8443 pointing to a DIFFERENT port
+    branch_files = api_mock._domain_data["Branch"]
+    branch_files["show-hosts"] = {
+        "objects": [
+            {"uid": "h-local-coll", "name": "Host_1.1.1.1", "type": "host", "ipv4-address": "1.1.1.99"},
+        ]
+    }
+    branch_files["show-services-tcp"] = {
+        "objects": [
+            {"uid": "s-local-coll", "name": "TCP_8443", "type": "service-tcp", "port": "9443"},
+        ]
+    }
+    # Global domain has g_Host_2.2.2.2 pointing to 2.2.2.99 AND Host_3.3.3.3 inherited into Branch (different IP)
+    global_files = api_mock._domain_data["Global"]
+    global_files["show-hosts"] = {
+        "objects": [
+            {
+                "uid": "h-global-pref",
+                "name": "g_Host_2.2.2.2",
+                "type": "host",
+                "ipv4-address": "2.2.2.99",
+                "domain": {"name": "Global", "domain-type": "global domain"},
+            },
+            {
+                "uid": "h-global-inh",
+                "name": "Host_3.3.3.3",
+                "type": "host",
+                "ipv4-address": "3.3.3.99",
+                "domain": {"name": "Global", "domain-type": "global domain"},
+            },
+        ]
+    }
+
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="127.0.0.1", api_key="mock-key")
+    async with ArodonataClient(settings=settings, api=api_mock) as client:
+        # 1. Local unnamed host & service-tcp with on_name_conflict="error" must fail closed (not CREATE)
+        err_plan = await client.cpcrud.plan(
+            {
+                "version": 1,
+                "mgmt_name": "mds1",
+                "domain": "Branch",
+                "on_name_conflict": "error",
+                "objects": [{"type": "host", "ipv4-address": "1.1.1.1"}],
+                "services": [{"type": "service-tcp", "port": "8443"}],
+            }
+        )
+        assert [a.outcome for a in err_plan.actions] == [Outcome.ERROR, Outcome.ERROR]
+
+        # 2. Local unnamed host & service-tcp with on_name_conflict="reuse" / "update" honor policy
+        reuse_plan = await client.cpcrud.plan(
+            {
+                "version": 1,
+                "mgmt_name": "mds1",
+                "domain": "Branch",
+                "on_name_conflict": "reuse",
+                "objects": [{"type": "host", "ipv4-address": "1.1.1.1"}],
+                "services": [{"type": "service-tcp", "port": "8443"}],
+            }
+        )
+        assert [a.outcome for a in reuse_plan.actions] == [Outcome.REUSE, Outcome.REUSE]
+
+        upd_plan = await client.cpcrud.plan(
+            {
+                "version": 1,
+                "mgmt_name": "mds1",
+                "domain": "Branch",
+                "on_name_conflict": "update",
+                "objects": [{"type": "host", "ipv4-address": "1.1.1.1"}],
+                "services": [{"type": "service-tcp", "port": "8443"}],
+            }
+        )
+        assert [a.outcome for a in upd_plan.actions] == [Outcome.UPDATE, Outcome.UPDATE]
+        assert upd_plan.actions[0].command == "set-host"
+        assert upd_plan.actions[1].command == "set-service-tcp"
+
+        # 3. Global domain prefixed auto-name collision (global_object_prefix applied BEFORE lookup)
+        global_coll_plan = await client.cpcrud.plan(
+            {
+                "version": 1,
+                "mgmt_name": "mds1",
+                "domain": "Global",
+                "on_name_conflict": "error",
+                "naming_prefixes": {"global-object-prefix": "g_"},
+                "objects": [{"type": "host", "ipv4-address": "2.2.2.2"}],
+            }
+        )
+        assert global_coll_plan.actions[0].outcome == Outcome.ERROR
+
+        # 4. Inherited Global object collision in local domain respects REQ-CPCRUD-025 read-only protection
+        inh_plan = await client.cpcrud.plan(
+            {
+                "version": 1,
+                "mgmt_name": "mds1",
+                "domain": "Branch",
+                "on_name_conflict": "update",
+                "objects": [{"type": "host", "ipv4-address": "3.3.3.3"}],
+            }
+        )
+        assert inh_plan.actions[0].outcome == Outcome.ERROR
+        assert "Global" in (inh_plan.actions[0].error or "")
+
+        # 5. Intra-template duplicate: named spec claims auto-name first, unnamed spec collides via virtual overlay
+        intra_plan = await client.cpcrud.plan(
+            {
+                "version": 1,
+                "mgmt_name": "mds1",
+                "domain": "Branch",
+                "on_name_conflict": "error",
+                "objects": [
+                    {"type": "host", "name": "Host_4.4.4.4", "ipv4-address": "4.4.4.99"},
+                    {"type": "host", "ipv4-address": "4.4.4.4"},
+                ],
+            }
+        )
+        assert intra_plan.actions[0].outcome == Outcome.CREATE
+        assert intra_plan.actions[1].outcome == Outcome.ERROR
+
+        # 6. Empty target_create_name fails closed with Outcome.ERROR when schema validation is bypassed
+        empty_plan = await client.cpcrud.plan(
+            {
+                "version": 1,
+                "mgmt_name": "mds1",
+                "domain": "Branch",
+                "objects": [{"type": "dns-domain", "is-sub-domain": True}],
+                "services": [{"type": "service-other", "ip-protocol": 47}],
+                "groups": [{"type": "group", "members": ["Host_1.1.1.1"]}],
+            },
+            validate_schema=False,
+        )
+        assert [a.outcome for a in empty_plan.actions] == [Outcome.ERROR, Outcome.ERROR, Outcome.ERROR]
+        assert all("'name' is required" in (a.error or "") for a in empty_plan.actions)

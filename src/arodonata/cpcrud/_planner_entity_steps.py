@@ -12,7 +12,6 @@ from arodonata.core.models.services import CPService
 from arodonata.cpcrud._planner_diff import (
     _lookup_error_action,
     _plan_create_entity,
-    _plan_entity_delete,
     _plan_existing_object_diff,
     _plan_existing_service_diff,
     _plan_missing_set_action,
@@ -28,6 +27,12 @@ from arodonata.cpcrud._planner_helpers import (
 from arodonata.cpcrud._planner_object_matching import (
     _find_object_value_matches,
     _resolve_dual_or_single_value_conflict,
+)
+from arodonata.cpcrud._planner_where_used import (
+    _find_active_where_used_refs as _find_active_where_used_refs,
+)
+from arodonata.cpcrud._planner_where_used import (
+    _plan_delete_with_where_used as _plan_delete_with_where_used,
 )
 from arodonata.cpcrud._validation import extract_add_url_list as _extract_add_url_list
 from arodonata.cpcrud._validation import extract_strict_int
@@ -105,150 +110,99 @@ def _record_action_outcome(act: PlannedAction, state: _DomainPlanState) -> None:
                 state.entity_action_ids[("uid", f"planned:{act.object_type}:{act.name}")] = act.action_id
 
 
-async def _find_active_where_used_refs(
-    usage: Mapping[str, Any],
-    *,
-    mgmt_name: str,
+def _apply_global_auto_name_prefix(
+    auto_name: str | None,
     domain_name: str,
-    reader: HybridStateReader,
-) -> list[str]:
-    """Collect active reference labels from Check Point `where-used` payload, ignoring virtually deleted entities."""
-    refs: list[str] = []
-    for bucket_name in ("used-directly", "used-indirectly"):
-        bucket = usage.get(bucket_name)
-        if not isinstance(bucket, Mapping):
-            continue
-        for category, items in bucket.items():
-            if not isinstance(items, list):
-                continue
-            for item in items:
-                if not isinstance(item, Mapping):
-                    continue
-                ref_uid = str(item.get("uid") or "").strip()
-                ref_name = str(item.get("name") or "").strip()
-                ref_type = str(item.get("type") or "").strip().lower() or None
-                rule_obj = item.get("rule")
-                rulebase_key: tuple[str, str] | None = None
-                if isinstance(rule_obj, Mapping):
-                    if not ref_uid:
-                        ref_uid = str(rule_obj.get("uid") or "").strip()
-                    if not ref_name:
-                        ref_name = str(rule_obj.get("name") or "").strip()
-                    if ref_type is None:
-                        ref_type = "rule"
-                    layer_val = item.get("layer") or rule_obj.get("layer")
-                    layer_name = (
-                        str(layer_val.get("name") or layer_val.get("uid") or "").strip()
-                        if isinstance(layer_val, Mapping)
-                        else str(layer_val or "").strip()
-                    )
-                    pkg_val = item.get("package") or rule_obj.get("package")
-                    pkg_name = (
-                        str(pkg_val.get("name") or pkg_val.get("uid") or "").strip()
-                        if isinstance(pkg_val, Mapping)
-                        else str(pkg_val or "").strip()
-                    )
-                    rb_type_raw = str(item.get("rulebase-type") or item.get("rulebase_type") or "").strip().lower()
-                    if not rb_type_raw:
-                        rule_type_hint = str(rule_obj.get("type") or "").strip().lower()
-                        layer_type_hint = (
-                            str(layer_val.get("type") or "").strip().lower() if isinstance(layer_val, Mapping) else ""
-                        )
-                        if "https" in rule_type_hint or "https" in layer_type_hint:
-                            rb_type_raw = "https"
-                        elif "threat" in rule_type_hint or "threat" in layer_type_hint:
-                            rb_type_raw = "threat"
-                        elif "nat" in rule_type_hint:
-                            rb_type_raw = "nat"
-                        elif "access" in rule_type_hint or "access" in layer_type_hint:
-                            rb_type_raw = "access"
-                    if not rb_type_raw:
-                        cat_low = str(category).strip().lower()
-                        if "https" in cat_low:
-                            rb_type_raw = "https"
-                        elif "threat" in cat_low:
-                            rb_type_raw = "threat"
-                        elif "nat" in cat_low:
-                            rb_type_raw = "nat"
-                        elif "access" in cat_low:
-                            rb_type_raw = "access"
-                        else:
-                            rb_type_raw = "nat" if pkg_name and not layer_name else "access"
-                    target_key = layer_name or pkg_name
-                    if target_key:
-                        rulebase_key = (rb_type_raw, target_key)
-                if (ref_uid or ref_name) and reader.is_entity_virtually_deleted(
-                    mgmt_name,
-                    domain_name,
-                    uid=ref_uid or None,
-                    name=ref_name or None,
-                    entity_type=ref_type,
-                    rulebase_key=rulebase_key,
-                ):
-                    continue
-                label = ref_name or ref_uid or f"{category}-entry"
-                if isinstance(rule_obj, Mapping):
-                    r_name = str(rule_obj.get("name") or "").strip()
-                    r_uid = str(rule_obj.get("uid") or "").strip()
-                    r_num = item.get("position")
-                    label = r_name or r_uid or (f"rule#{r_num}" if r_num is not None else label)
-                elif ref_uid and ref_name:
-                    label = f"{ref_name} ({ref_uid})"
-                if label not in refs:
-                    refs.append(label)
-    return refs
+    prefixes: NamingPrefixes,
+) -> str | None:
+    """Prepend `global_object_prefix` to `auto_name` when targeting the Global domain."""
+    if auto_name and prefixes.global_object_prefix and isinstance(classify_domain_key(domain_name, None), GlobalDomain):
+        return prefixes.apply_global_prefix(auto_name)
+    return auto_name
 
 
-async def _plan_delete_with_where_used(
+def _make_missing_name_error_action(
     *,
     action_id: str,
     mgmt_name: str,
     domain_name: str,
+    verb: str,
     entity_type: str,
-    display_name: str,
     spec: Mapping[str, Any],
-    existing: CPObject | CPService | None,
-    reader: HybridStateReader,
 ) -> PlannedAction:
-    """Enforce `check_where_used: true` before planning an entity delete across objects, services, and groups."""
-    if existing is not None and not str(existing.uid).startswith("planned:") and spec.get("check_where_used"):
-        usage = await reader.check_where_used(mgmt_name, domain_name, uid=existing.uid, name=existing.name)
-        active_refs = await _find_active_where_used_refs(
-            usage,
-            mgmt_name=mgmt_name,
-            domain_name=domain_name,
-            reader=reader,
-        )
-        if active_refs:
-            preview = ", ".join(active_refs[:5])
-            if len(active_refs) > 5:
-                preview = f"{preview}, +{len(active_refs) - 5} more"
-            return _make_error_action(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                operation="delete",
-                object_type=entity_type,
-                name=existing.name,
-                requested_name=display_name,
-                resolved_name=existing.name,
-                target_uid=existing.uid,
-                desired_spec=spec,
-                error=(
-                    f"Cannot delete {entity_type} {existing.name!r}: referenced by {len(active_refs)} "
-                    f"active object(s)/rule(s) ({preview}) while check_where_used=True."
-                ),
-            )
-    return _plan_entity_delete(
+    """Build a fail-closed `Outcome.ERROR` when neither explicit `name` nor computed `auto_name` is available."""
+    return _make_error_action(
         action_id=action_id,
         mgmt_name=mgmt_name,
         domain_name=domain_name,
-        entity_type=entity_type,
-        display_name=display_name,
-        spec=spec,
-        existing=existing,
-        reader=reader,
+        operation=verb,
+        object_type=entity_type,
+        name="",
+        requested_name="",
+        resolved_name="",
+        desired_spec=spec,
+        error=f"Cannot create {entity_type}: 'name' is required when auto-naming is unavailable.",
     )
+
+
+async def _resolve_auto_name_collision(
+    *,
+    action_id: str,
+    mgmt_name: str,
+    domain_name: str,
+    verb: str,
+    entity_type: str,
+    req_name: str,
+    auto_name: str,
+    spec: Mapping[str, Any],
+    policy: ConflictPolicy,
+    reader: HybridStateReader,
+    res_map: dict[str, str],
+    is_service: bool,
+) -> PlannedAction | None:
+    """Look up `auto_name` in state/overlay and route collisions through existing diff, conflict, and Global guards."""
+    if is_service:
+        existing_svc = await reader.get_service_by_name(mgmt_name, domain_name, entity_type, auto_name)
+        if existing_svc is None:
+            return None
+        act_auto = _plan_existing_service_diff(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            verb=verb,
+            svc_type=entity_type,
+            display_name=req_name or auto_name,
+            spec=spec,
+            existing=existing_svc,
+            policy=policy,
+            reader=reader,
+            res_map=res_map,
+        )
+        # Never pollute `res_map` with an empty-key entry for unnamed specs (REQ-CPCRUD-022)
+        if act_auto.outcome != Outcome.ERROR and req_name:
+            res_map[req_name] = act_auto.resolved_name or existing_svc.name
+        return act_auto
+
+    existing_obj = await reader.get_object_by_name(mgmt_name, domain_name, entity_type, auto_name)
+    if existing_obj is None:
+        return None
+    act_auto = _plan_existing_object_diff(
+        action_id=action_id,
+        mgmt_name=mgmt_name,
+        domain_name=domain_name,
+        verb=verb,
+        obj_type=entity_type,
+        display_name=req_name or auto_name,
+        spec=spec,
+        existing=existing_obj,
+        policy=policy,
+        reader=reader,
+        res_map=res_map,
+    )
+    # Never pollute `res_map` with an empty-key entry for unnamed specs (REQ-CPCRUD-022)
+    if act_auto.outcome != Outcome.ERROR and req_name:
+        res_map[req_name] = act_auto.resolved_name or existing_obj.name
+    return act_auto
 
 
 async def plan_object_step(
@@ -322,16 +276,11 @@ async def plan_object_step(
             prefixes=prefixes,
             reader=reader,
         )
-        auto_name = val_res.auto_name
-
-        # Apply global prefix when targeting Global domain and prefix is configured
-        is_global_domain = isinstance(classify_domain_key(domain_name, None), GlobalDomain)
-        if auto_name and prefixes.global_object_prefix and is_global_domain:
-            auto_name = prefixes.apply_global_prefix(auto_name)
-
+        auto_name = _apply_global_auto_name_prefix(val_res.auto_name, domain_name, prefixes)
         target_create_name = req_name or auto_name or ""
         extra_create_flags: dict[str, Any] = {}
         has_any_match = bool(val_res.v4_matches or val_res.v6_matches or val_res.other_matches)
+        check_auto_collision = not req_name
         if has_any_match:
             conflict_act = _resolve_dual_or_single_value_conflict(
                 action_id=action_id,
@@ -351,26 +300,35 @@ async def plan_object_step(
             if policy.on_ip_conflict == "create_new" and (auto_name or obj_type == "application-site"):
                 target_create_name = auto_name or req_name
                 extra_create_flags["ignore-warnings"] = True
-                if not req_uid and existing is None and auto_name:
-                    existing_by_auto = await reader.get_object_by_name(mgmt_name, domain_name, obj_type, auto_name)
-                    if existing_by_auto is not None:
-                        act_auto = _plan_existing_object_diff(
-                            action_id=action_id,
-                            mgmt_name=mgmt_name,
-                            domain_name=domain_name,
-                            verb=verb,
-                            obj_type=obj_type,
-                            display_name=req_name or auto_name,
-                            spec=spec,
-                            existing=existing_by_auto,
-                            policy=policy,
-                            reader=reader,
-                            res_map=res_map,
-                        )
-                        # Never pollute `res_map` with an empty-key entry for unnamed specs (REQ-CPCRUD-022)
-                        if act_auto.outcome != Outcome.ERROR and req_name:
-                            res_map[req_name] = act_auto.resolved_name or existing_by_auto.name
-                        return act_auto
+                check_auto_collision = True
+
+        if not target_create_name:
+            return _make_missing_name_error_action(
+                action_id=action_id,
+                mgmt_name=mgmt_name,
+                domain_name=domain_name,
+                verb=verb,
+                entity_type=obj_type,
+                spec=spec,
+            )
+
+        if check_auto_collision and not req_uid and existing is None and auto_name:
+            act_auto = await _resolve_auto_name_collision(
+                action_id=action_id,
+                mgmt_name=mgmt_name,
+                domain_name=domain_name,
+                verb=verb,
+                entity_type=obj_type,
+                req_name=req_name,
+                auto_name=auto_name,
+                spec=spec,
+                policy=policy,
+                reader=reader,
+                res_map=res_map,
+                is_service=False,
+            )
+            if act_auto is not None:
+                return act_auto
 
         if obj_type == "application-site":
             has_urls = bool(_extract_add_url_list(spec))
@@ -502,13 +460,10 @@ async def plan_service_step(
                     else prefixes.format_icmp(icmp_t, icmp_c)
                 )
 
-        # Apply global prefix when targeting Global domain and prefix is configured
-        is_global_domain = isinstance(classify_domain_key(domain_name, None), GlobalDomain)
-        if auto_name and prefixes.global_object_prefix and is_global_domain:
-            auto_name = prefixes.apply_global_prefix(auto_name)
-
+        auto_name = _apply_global_auto_name_prefix(auto_name, domain_name, prefixes)
         target_create_name = req_name or auto_name or ""
         extra_flags: dict[str, Any] = {}
+        check_auto_collision = not req_name
         if port_matches:
             conflict_act = _plan_value_conflict_action(
                 action_id=action_id,
@@ -528,26 +483,35 @@ async def plan_service_step(
             if policy.on_ip_conflict == "create_new" and auto_name:
                 target_create_name = auto_name
                 extra_flags["ignore-warnings"] = True
-                if not req_uid and existing is None and auto_name:
-                    existing_by_auto = await reader.get_service_by_name(mgmt_name, domain_name, svc_type, auto_name)
-                    if existing_by_auto is not None:
-                        act_auto = _plan_existing_service_diff(
-                            action_id=action_id,
-                            mgmt_name=mgmt_name,
-                            domain_name=domain_name,
-                            verb=verb,
-                            svc_type=svc_type,
-                            display_name=req_name or auto_name,
-                            spec=spec,
-                            existing=existing_by_auto,
-                            policy=policy,
-                            reader=reader,
-                            res_map=res_map,
-                        )
-                        # Never pollute `res_map` with an empty-key entry for unnamed specs (REQ-CPCRUD-022)
-                        if act_auto.outcome != Outcome.ERROR and req_name:
-                            res_map[req_name] = act_auto.resolved_name or existing_by_auto.name
-                        return act_auto
+                check_auto_collision = True
+
+        if not target_create_name:
+            return _make_missing_name_error_action(
+                action_id=action_id,
+                mgmt_name=mgmt_name,
+                domain_name=domain_name,
+                verb=verb,
+                entity_type=svc_type,
+                spec=spec,
+            )
+
+        if check_auto_collision and not req_uid and existing is None and auto_name:
+            act_auto = await _resolve_auto_name_collision(
+                action_id=action_id,
+                mgmt_name=mgmt_name,
+                domain_name=domain_name,
+                verb=verb,
+                entity_type=svc_type,
+                req_name=req_name,
+                auto_name=auto_name,
+                spec=spec,
+                policy=policy,
+                reader=reader,
+                res_map=res_map,
+                is_service=True,
+            )
+            if act_auto is not None:
+                return act_auto
 
         add_payload = _build_add_service_payload(svc_type, target_create_name, spec, name_resolutions=res_map)
         add_payload.update(extra_flags)
@@ -658,6 +622,16 @@ async def plan_group_step(
                 domain_name=domain_name,
                 entity_type=grp_type,
                 display_name=display_name,
+                spec=spec,
+            )
+
+        if not req_name:
+            return _make_missing_name_error_action(
+                action_id=action_id,
+                mgmt_name=mgmt_name,
+                domain_name=domain_name,
+                verb=verb,
+                entity_type=grp_type,
                 spec=spec,
             )
 

@@ -1987,3 +1987,198 @@ async def test_where_used_https_threat_classification_and_single_discard_warning
     assert len(report.warnings) == 1
     assert "sid-disc-once" not in report.warnings[0]
     assert any(e.event_type == "cpcrud_warning" and "sid-disc-once" not in e.message for e in events)
+
+
+@pytest.mark.spec("SCN-CPCRUD-035-2")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_kind", ["transport", "api_timeout", "task_timeout"])
+async def test_staged_publish_indeterminate_exceptions_invalidate_cache_and_pop_entry(
+    exc_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-CPCRUD-035-2 (DA-025): Indeterminate staged publish exceptions emit publish_indeterminate, invalidate cache, and pop registry entry."""
+    from arodonata.core.context import PublishOutcomeKind, classify_publish_outcome
+    from arodonata.core.errors import ApiTimeoutError, TaskTimeoutError, TransportError
+    from arodonata.cpcrud.models import StagedSessionInfo
+
+    exc_map: dict[str, Exception] = {
+        "transport": TransportError("socket reset after publish", request_sent=True),
+        "api_timeout": ApiTimeoutError("read timed out during publish"),
+        "task_timeout": TaskTimeoutError("publish task poll timed out"),
+    }
+    invalidated: list[tuple[str, str | None]] = []
+    api = ExecutorFakeApi()
+    orig_api_call = api.api_call
+
+    async def _faulty_publish(mgmt_name: str, command: str, *args: Any, **kwargs: Any) -> ApiCallResult:
+        if command == "publish":
+            raise exc_map[exc_kind]
+        return await orig_api_call(mgmt_name, command, *args, **kwargs)
+
+    monkeypatch.setattr(api, "api_call", _faulty_publish)
+
+    ex = Executor(
+        api=api,  # type: ignore[arg-type]
+        on_domain_invalidated=lambda m, d: invalidated.append((m, d)),
+    )
+    st_key = ("mds1", "Corp", "suid-indet-1")
+    ex._staged_sessions[st_key] = StagedSessionInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        sid="sid-staged-indet",
+        server_ip="10.0.0.1",
+        session_uid="suid-indet-1",
+    )
+
+    res = await ex.publish_staged_session(
+        "mds1",
+        "Corp",
+        session_uid="suid-indet-1",
+        sid="sid-staged-indet",
+        server_ip="10.0.0.1",
+        allow_stale=True,
+    )
+    assert res.success is False
+    assert res.error_code == "publish_indeterminate"
+    assert classify_publish_outcome(res) == PublishOutcomeKind.INDETERMINATE
+    assert ("mds1", "Corp") in invalidated
+    assert st_key not in ex._staged_sessions
+
+
+@pytest.mark.spec("SCN-CPCRUD-035-2")
+@pytest.mark.asyncio
+async def test_staged_publish_cancelled_error_invalidates_cache_pops_entry_and_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-CPCRUD-035-2 (DA-025): CancelledError during staged publish invalidates cache, pops registry entry, and propagates even if invalidation raises."""
+    from arodonata.cpcrud.models import StagedSessionInfo
+
+    invalidated: list[tuple[str, str | None]] = []
+    api = ExecutorFakeApi()
+    orig_api_call = api.api_call
+
+    async def _cancel_publish(mgmt_name: str, command: str, *args: Any, **kwargs: Any) -> ApiCallResult:
+        if command == "publish":
+            raise asyncio.CancelledError()
+        return await orig_api_call(mgmt_name, command, *args, **kwargs)
+
+    monkeypatch.setattr(api, "api_call", _cancel_publish)
+
+    def _flaky_invalidate(m: str, d: str | None) -> None:
+        invalidated.append((m, d))
+        raise RuntimeError("cache callback boom")
+
+    ex = Executor(
+        api=api,  # type: ignore[arg-type]
+        on_domain_invalidated=_flaky_invalidate,
+    )
+    st_key = ("mds1", "Corp", "suid-cancel-1")
+    ex._staged_sessions[st_key] = StagedSessionInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        sid="sid-staged-cancel",
+        server_ip="10.0.0.1",
+        session_uid="suid-cancel-1",
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in ex.stream_publish_staged_session(
+            "mds1",
+            "Corp",
+            session_uid="suid-cancel-1",
+            sid="sid-staged-cancel",
+            server_ip="10.0.0.1",
+            allow_stale=True,
+        ):
+            pass
+
+    assert invalidated == [("mds1", "Corp")]
+    assert st_key not in ex._staged_sessions
+
+    # Early-closed stream (GeneratorExit) after a definitive FAILED publish must preserve the staged registry entry
+    failed_api = ExecutorFakeApi()
+    orig_fail_call = failed_api.api_call
+
+    async def _definitive_fail_publish(mgmt_name: str, command: str, *args: Any, **kwargs: Any) -> ApiCallResult:
+        if command == "publish":
+            return ApiCallResult(success=False, status_code=400, error_code="err_validation", error_message="bad")
+        return await orig_fail_call(mgmt_name, command, *args, **kwargs)
+
+    monkeypatch.setattr(failed_api, "api_call", _definitive_fail_publish)
+    ex_fail = Executor(api=failed_api)  # type: ignore[arg-type]
+    fail_key = ("mds1", "Corp", "suid-fail-400")
+    ex_fail._staged_sessions[fail_key] = StagedSessionInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        sid="sid-staged-fail",
+        server_ip="10.0.0.1",
+        session_uid="suid-fail-400",
+    )
+    stream = ex_fail.stream_publish_staged_session(
+        "mds1",
+        "Corp",
+        session_uid="suid-fail-400",
+        sid="sid-staged-fail",
+        server_ip="10.0.0.1",
+        allow_stale=True,
+    )
+    first_ev = await stream.__anext__()
+    assert first_ev is not None
+    await stream.aclose()
+    assert fail_key in ex_fail._staged_sessions
+
+
+@pytest.mark.spec("SCN-CPCRUD-039-3")
+@pytest.mark.asyncio
+async def test_retry_remaining_folds_deduplicated_discard_failure_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-CPCRUD-039-3 (DA-019): Discard-failure warnings from retry_remaining passes surface on top-level ApplyReport.warnings."""
+    pass_num = 0
+    api = ExecutorFakeApi()
+    orig_api_call = api.api_call
+
+    async def _create_sess(*_a: Any, **_kw: Any) -> tuple[str, str]:
+        nonlocal pass_num
+        pass_num += 1
+        return (f"sid-retry-pass-{pass_num}", "10.0.0.1")
+
+    async def _retry_api_call(mgmt_name: str, command: str, *args: Any, **kwargs: Any) -> ApiCallResult:
+        if command == "add-host":
+            return ApiCallResult(success=False, status_code=400, error_message="transient write failure")
+        if command == "discard":
+            if pass_num == 1:
+                return ApiCallResult(success=True, data={})
+            return ApiCallResult(
+                success=False,
+                status_code=500,
+                error_message=f"discard failed on retry sid=sid-retry-pass-{pass_num}",
+            )
+        return await orig_api_call(mgmt_name, command, *args, **kwargs)
+
+    monkeypatch.setattr(api, "create_dedicated_session", _create_sess)
+    monkeypatch.setattr(api, "api_call", _retry_api_call)
+
+    plan = Plan(
+        actions=[
+            PlannedAction(
+                action_id="a-retry-1",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                operation="add",
+                object_type="host",
+                name="H_Retry_Warn",
+                outcome=Outcome.CREATE,
+                command="add-host",
+                payload={"name": "H_Retry_Warn", "ipv4-address": "10.88.0.1"},
+            )
+        ]
+    )
+    ex = Executor(api=api)  # type: ignore[arg-type]
+    report = await ex.apply(plan, force=True, retry_remaining=1)
+
+    assert report.retry_passes == 1
+    assert len(report.warnings) == 1
+    assert "Discard failed" in report.warnings[0]
+    assert "sid-retry-pass-2" not in report.warnings[0]
+    assert report.warnings == report.retry_reports[0].warnings

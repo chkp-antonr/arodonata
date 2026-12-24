@@ -510,6 +510,7 @@ _INDETERMINATE_PUBLISH_ERROR_CODES: frozenset[str] = frozenset(
     {
         "task_unknown",
         "invalid_json_response",
+        "publish_indeterminate",
     }
 )
 

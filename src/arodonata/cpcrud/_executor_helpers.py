@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -13,13 +13,15 @@ from pydantic import SecretStr
 from arodonata.core.context import (
     _PEPPER_UNSET,
     AuthContext,
+    PublishOutcomeKind,
     UserContext,
     _PepperUnsetType,
+    classify_publish_outcome,
     shielded_best_effort,
 )
 from arodonata.core.errors import ValidationError, redact_sid
-from arodonata.core.events import CPCRUDActionEvent, CPCRUDEvent
-from arodonata.core.models.common import to_naive_utc
+from arodonata.core.events import CPCRUDActionEvent, CPCRUDCompletedEvent, CPCRUDEvent
+from arodonata.core.models.common import ApiCallResult, to_naive_utc
 from arodonata.core.ports import ApiPort
 from arodonata.cpcrud._state_reader_constants import fetch_domain_stamp
 from arodonata.cpcrud.models import (
@@ -253,6 +255,9 @@ def _fold_retry_report(cumulative: ApplyReport, retry_rep: ApplyReport) -> None:
             cumulative.stale_domains.append(s_dom)
     cumulative.published_sessions.update(retry_rep.published_sessions)
     cumulative.staged_sessions.extend(retry_rep.staged_sessions)
+    for warn in retry_rep.warnings:
+        if warn not in cumulative.warnings:
+            cumulative.warnings.append(warn)
 
 
 def _select_staged_eviction_key(
@@ -377,3 +382,65 @@ def _build_discard_failure_details(
             )
         )
     return warn_msg, err_msg
+
+
+def build_staged_failure_events(
+    *,
+    mgmt_name: str,
+    domain: str | None,
+    error: str,
+    message: str,
+) -> tuple[CPCRUDActionEvent, CPCRUDCompletedEvent]:
+    """Build paired failure action + completed events for staged session operations."""
+    return (
+        CPCRUDActionEvent(
+            phase="failed",
+            mgmt_name=mgmt_name,
+            domain=domain or None,
+            outcome=Outcome.ERROR.value,
+            error=error,
+            message=message,
+        ),
+        CPCRUDCompletedEvent(
+            phase="failed",
+            mgmt_name=mgmt_name,
+            domain=domain or None,
+            succeeded_count=0,
+            failed_count=1,
+            skipped_count=0,
+            error=error,
+            message=message,
+        ),
+    )
+
+
+def is_indeterminate_publish(exc_or_result: BaseException | ApiCallResult) -> bool:
+    """Return `True` when `classify_publish_outcome()` marks `exc_or_result` indeterminate or partial."""
+    return classify_publish_outcome(exc_or_result) in (
+        PublishOutcomeKind.INDETERMINATE,
+        PublishOutcomeKind.PARTIAL_FAILURE,
+    )
+
+
+def safe_invalidate_domain(
+    invalidate_domain: Callable[[str, str | None], None] | None,
+    mgmt_name: str,
+    domain: str | None,
+    *,
+    known_sids: list[str],
+    context: str,
+) -> None:
+    """Invoke `invalidate_domain` best-effort so callback errors never mask publish outcomes or cancellation."""
+    if invalidate_domain is None:
+        return
+    try:
+        invalidate_domain(mgmt_name, domain)
+    except Exception as inv_exc:
+        arlogi.get_logger("arodonata.cpcrud.executor").warning(
+            f"Failed to invalidate domain cache after {context}.",
+            extra={
+                "mgmt_name": mgmt_name,
+                "domain": domain,
+                "error": redact_sid(str(inv_exc), known_sids=known_sids),
+            },
+        )

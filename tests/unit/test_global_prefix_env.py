@@ -51,7 +51,7 @@ async def test_global_object_prefix_env_var_drives_plan_default(monkeypatch: pyt
             "domain": "Global",
             "objects": [{"type": "host", "ipv4-address": "1.1.1.1"}],
         }
-        plan = await client.cpcrud.plan(template, validate_schema=False)
+        plan = await client.cpcrud.plan(template)
         assert plan.actions[0].outcome == Outcome.CREATE
         assert plan.actions[0].name == "g_Host_1.1.1.1"
 
@@ -70,6 +70,6 @@ async def test_global_object_prefix_unset_keeps_default_plan_naming(monkeypatch:
             "domain": "Global",
             "objects": [{"type": "host", "ipv4-address": "1.1.1.1"}],
         }
-        plan = await client.cpcrud.plan(template, validate_schema=False)
+        plan = await client.cpcrud.plan(template)
         assert plan.actions[0].outcome == Outcome.CREATE
         assert plan.actions[0].name == "Host_1.1.1.1"

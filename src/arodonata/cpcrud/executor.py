@@ -51,8 +51,10 @@ from arodonata.cpcrud._executor_helpers import (
 )
 from arodonata.cpcrud._executor_lifecycle import (
     StagedRegistryGuard,
+    build_staged_failure_events,
     check_staged_pre_takeover_staleness,
     finalize_staged_publish_outcome,
+    is_indeterminate_publish,
     run_on_adopted_staged_session,
 )
 from arodonata.cpcrud._executor_pass import _HeadCheckFn, execute_single_pass
@@ -399,27 +401,13 @@ class Executor:
             err_msg = conflict_res.error_message or "staged session already in flight"
             if result_box is not None:
                 result_box.append(conflict_res)
-            yield CPCRUDActionEvent(
-                phase="failed",
-                mgmt_name=mgmt_name,
-                domain=domain or None,
-                outcome=Outcome.ERROR.value,
-                error=err_msg,
-                message=err_msg,
-            )
-            yield CPCRUDCompletedEvent(
-                phase="failed",
-                mgmt_name=mgmt_name,
-                domain=domain or None,
-                succeeded_count=0,
-                failed_count=1,
-                skipped_count=0,
-                error=err_msg,
-                message=err_msg,
-            )
+            for ev in build_staged_failure_events(mgmt_name=mgmt_name, domain=domain, error=err_msg, message=err_msg):
+                yield ev
             return
 
-        pub_succeeded = False
+        pop_staged_entry = False
+        publish_dispatched = False
+        publish_finalized = False
         try:
             caller_owner_key = _resolve_executor_owner_key(
                 auth or get_auth_context(),
@@ -500,6 +488,7 @@ class Executor:
                     timeout=timeout,
                 )
 
+            publish_dispatched = True
             pub_res = await self._run_on_adopted_staged_session(
                 mgmt_name,
                 sid=sid,
@@ -509,9 +498,12 @@ class Executor:
                 known_sids=known_sids,
                 error_code="publish_failed",
                 action=_do_publish,
+                classify_publish=True,
+                domain=domain,
+                invalidate_domain=self._invalidate_domain,
             )
 
-            pub_succeeded, final_pub_res, pub_events = finalize_staged_publish_outcome(
+            pop_staged_entry, final_pub_res, pub_events = finalize_staged_publish_outcome(
                 pub_res=pub_res,
                 mgmt_name=mgmt_name,
                 domain=domain,
@@ -520,13 +512,25 @@ class Executor:
                 known_sids=known_sids,
                 invalidate_domain=self._invalidate_domain,
             )
+            publish_finalized = True
             self._last_staged_publish_result = final_pub_res
             if result_box is not None:
                 result_box.append(final_pub_res)
             for pub_ev in pub_events:
                 yield pub_ev
+        except BaseException as exc:
+            if (
+                publish_dispatched
+                and not publish_finalized
+                and not isinstance(exc, GeneratorExit)
+                and is_indeterminate_publish(exc)
+            ):
+                pop_staged_entry = True
+            raise
         finally:
-            await self._staged_guard.finish_in_flight(st_key, pop_entry=pub_succeeded, registry=self._staged_sessions)
+            await self._staged_guard.finish_in_flight(
+                st_key, pop_entry=pop_staged_entry, registry=self._staged_sessions
+            )
 
     async def stream_publish_staged_session(
         self,
@@ -588,6 +592,9 @@ class Executor:
         known_sids: list[str],
         error_code: str,
         action: Callable[[], Awaitable[ApiCallResult]],
+        classify_publish: bool = False,
+        domain: str | None = None,
+        invalidate_domain: Callable[[str, str | None], None] | None = None,
     ) -> ApiCallResult:
         """Execute an action on an adopted staged session and always shield logout cleanup."""
         return await run_on_adopted_staged_session(
@@ -601,6 +608,9 @@ class Executor:
             known_sids=known_sids,
             error_code=error_code,
             action=action,
+            classify_publish=classify_publish,
+            domain=domain,
+            invalidate_domain=invalidate_domain,
         )
 
     @traced
