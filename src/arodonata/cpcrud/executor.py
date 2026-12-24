@@ -421,7 +421,11 @@ class Executor:
 
         pub_succeeded = False
         try:
-            caller_owner_key = _resolve_executor_owner_key(auth or get_auth_context(), user or get_user_context())
+            caller_owner_key = _resolve_executor_owner_key(
+                auth or get_auth_context(),
+                user or get_user_context(),
+                api=self._api,
+            )
             raw_staged_entry = self._staged_sessions.get(st_key)
             staged_entry = (
                 None

@@ -15,15 +15,33 @@ _KEY_EXPR = (
     r"(?:[A-Za-z0-9_.-]*[_.-])?(?:x-chkp-sid|x-api-key|sid|session[-_]id|api[-_]keys?"
     r"|passwords?|passwd|passphrases?|shared[-_]secret|one[-_]time[-_]password|secret|tokens?)"
 )
+_QUOTED_SECRET_VALUE_RE = r'(?:"(?:\\.|[^"\\])*(?:"|$)|\'(?:\\.|[^\'\\])*(?:\'|$))'
 _SID_HEADER_RE = re.compile(r"(?i)(x-chkp-sid\s*[:=]\s*['\"]?)([A-Za-z0-9_\-+/=]{8,})(['\"]?)")
 _X_API_KEY_HEADER_RE = re.compile(r"(?i)(x-api-key\s*[:=]\s*['\"]?)([^\s,'\";]+)(['\"]?)")
-_SID_JSON_RE = re.compile(rf"""(?i)(['"]?(?:{_KEY_EXPR})['"]?\s*:\s*['"])([^'"]+)(['"])""")
+_SID_JSON_RE = re.compile(rf"""(?i)(['"]?(?:{_KEY_EXPR})['"]?\s*:\s*)({_QUOTED_SECRET_VALUE_RE})""")
 _SID_COLON_UNQUOTED_RE = re.compile(rf"(?i)\b((?:{_KEY_EXPR})\s*:\s*)(?!['\"{{\[\s])([^\s,'\";&}}]+)")
 _BEARER_RE = re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)([^\s,'\";]+)")
 _BARE_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._\-+/=]{8,})")
-_KV_EQUALS_QUOTED_RE = re.compile(rf"""(?i)\b({_KEY_EXPR})\s*=\s*(['"])([^'"]*)\2""")
+_KV_EQUALS_QUOTED_RE = re.compile(rf"""(?i)\b({_KEY_EXPR}\s*=\s*)({_QUOTED_SECRET_VALUE_RE})""")
 _KV_EQUALS_UNQUOTED_RE = re.compile(rf"(?i)\b({_KEY_EXPR})\s*=\s*(?!['\"])([^\s,'\";&}}]+)")
 _URL_PASSWORD_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]*:)([^@\s]+)(@)")
+
+
+def _redact_quoted_secret_match(match: re.Match[str]) -> str:
+    """Replace a delimiter-matched (or truncated unclosed) quoted secret value in linear time."""
+    prefix = match.group(1)
+    raw_quoted = match.group(2)
+    quote = raw_quoted[0]
+    if len(raw_quoted) >= 2 and raw_quoted[-1] == quote:
+        backslashes = 0
+        idx = len(raw_quoted) - 2
+        while idx >= 1 and raw_quoted[idx] == "\\":
+            backslashes += 1
+            idx -= 1
+        if backslashes % 2 == 0:
+            return f"{prefix}{quote}{REDACTED_PLACEHOLDER}{quote}"
+    return f"{prefix}{quote}{REDACTED_PLACEHOLDER}"
+
 
 SENSITIVE_FIELD_NAMES: frozenset[str] = frozenset(
     {
@@ -76,9 +94,9 @@ def redact_sid(text: str, known_sids: Iterable[str] | None = None) -> str:
     sanitized = _X_API_KEY_HEADER_RE.sub(rf"\1{REDACTED_PLACEHOLDER}\3", sanitized)
     sanitized = _BEARER_RE.sub(rf"\1{REDACTED_PLACEHOLDER}", sanitized)
     sanitized = _BARE_BEARER_RE.sub(rf"\1{REDACTED_PLACEHOLDER}", sanitized)
-    sanitized = _SID_JSON_RE.sub(rf"\1{REDACTED_PLACEHOLDER}\3", sanitized)
+    sanitized = _SID_JSON_RE.sub(_redact_quoted_secret_match, sanitized)
     sanitized = _SID_COLON_UNQUOTED_RE.sub(rf"\1{REDACTED_PLACEHOLDER}", sanitized)
-    sanitized = _KV_EQUALS_QUOTED_RE.sub(rf"\1=\2{REDACTED_PLACEHOLDER}\2", sanitized)
+    sanitized = _KV_EQUALS_QUOTED_RE.sub(_redact_quoted_secret_match, sanitized)
     sanitized = _KV_EQUALS_UNQUOTED_RE.sub(rf"\1={REDACTED_PLACEHOLDER}", sanitized)
     sanitized = _URL_PASSWORD_RE.sub(rf"\1{REDACTED_PLACEHOLDER}\3", sanitized)
     if known_sids:
@@ -109,24 +127,31 @@ def _sanitize_sequence(seq: Iterable[Any], known_sids: Iterable[str] | None = No
 
 
 def sanitize_mapping(data: Mapping[str, Any], known_sids: Iterable[str] | None = None) -> dict[str, Any]:
-    """Recursively redact sensitive keys and SID strings from a dictionary."""
+    """Recursively redact sensitive keys, dictionary keys, and SID strings from a dictionary."""
     result: dict[str, Any] = {}
     for key, val in data.items():
         key_str = str(key)
-        if is_sensitive_key(key_str):
-            result[key_str] = REDACTED_PLACEHOLDER if val is not None else None
+        sensitive = is_sensitive_key(key_str)
+        safe_key = redact_sid(key_str, known_sids=known_sids)
+        if safe_key in result:
+            suffix = 2
+            while f"{safe_key}#{suffix}" in result:
+                suffix += 1
+            safe_key = f"{safe_key}#{suffix}"
+        if sensitive:
+            result[safe_key] = REDACTED_PLACEHOLDER if val is not None else None
         elif isinstance(val, Mapping):
-            result[key_str] = sanitize_mapping(val, known_sids=known_sids)
+            result[safe_key] = sanitize_mapping(val, known_sids=known_sids)
         elif isinstance(val, (list, tuple, set, frozenset)):
-            result[key_str] = _sanitize_sequence(val, known_sids=known_sids)
+            result[safe_key] = _sanitize_sequence(val, known_sids=known_sids)
         elif isinstance(val, bytes):
-            result[key_str] = redact_sid(val.decode("utf-8", errors="replace"), known_sids=known_sids)
+            result[safe_key] = redact_sid(val.decode("utf-8", errors="replace"), known_sids=known_sids)
         elif isinstance(val, str):
-            result[key_str] = redact_sid(val, known_sids=known_sids)
+            result[safe_key] = redact_sid(val, known_sids=known_sids)
         elif val is None or isinstance(val, (bool, int, float)):
-            result[key_str] = val
+            result[safe_key] = val
         else:
-            result[key_str] = redact_sid(str(val), known_sids=known_sids)
+            result[safe_key] = redact_sid(str(val), known_sids=known_sids)
     return result
 
 

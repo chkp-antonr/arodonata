@@ -1552,3 +1552,77 @@ async def test_cache_control_domains_scope_validates_selectors_and_charges_propo
             assert implicit.is_error is False, implicit
             _g3, live_dq3 = qm._get_buckets(cid)
             assert len(live_dq3) == mcp_cfg.live_tool_rate_limit_per_minute
+
+
+@pytest.mark.spec("SCN-MCP-005-2")
+@pytest.mark.asyncio
+async def test_cache_control_scope_domains_merges_singular_domain_and_plural_domains_for_caps_and_quota() -> None:
+    """DA-034: combined `domain` + `domains` are merged/deduplicated upfront for C > L and 50-domain caps."""
+    from arodonata.core.models.domains import DomainInfo
+    from arodonata.mcp.quota import MCPToolQuotaManager
+    from arodonata.mcp.server import create_mcp_server
+    from tests.unit.test_mcp_tools import MCPFakeApi
+
+    fake_api = MCPFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    mcp_cfg = ArodonataMCPSettings(live_tool_rate_limit_per_minute=2, general_rate_limit_per_minute=100)
+    qm = MCPToolQuotaManager(
+        rate_limit_per_minute=100,
+        live_rate_limit_per_minute=2,
+    )
+    async with ArodonataClient(settings, api=fake_api) as client:
+        await client.cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid=f"d-{i}", name=f"D{i}") for i in range(55)])
+        srv = create_mcp_server(client, auth_mode="host", mcp_settings=mcp_cfg, quota_manager=qm)
+        cid = "CLIENT_DA034:u-da034"
+        with user_context(user_id="u-da034", client_id="CLIENT_DA034"):
+            # 1. Combined domain='D0' + domains=['D1', 'D2'] -> C=3 > L=2 must reject upfront with 0 leaked slots
+            fake_api.calls.clear()
+            res_quota = await srv.call_tool(
+                "cache_control",
+                {
+                    "action": "refresh",
+                    "mgmt_name": "mds1",
+                    "scope": "domains",
+                    "domain": "D0",
+                    "domains": ["D1", "D2"],
+                    "mode": "force",
+                },
+            )
+            assert res_quota.is_error is True
+            payload_q = json.loads(res_quota.content[0].text)  # type: ignore[union-attr]
+            assert payload_q["error_code"] == "rate_limit_exceeded"
+            assert payload_q["retry_after_seconds"] == 0.0
+            _g1, live_dq1 = qm._get_buckets(cid)
+            assert len(live_dq1) == 0
+            assert not any(c[1] == "show-domains" for c in fake_api.calls)
+
+            # 2. Combined domain='D0' + 50 distinct domains in 'domains' -> 51 > MAX_MCP_EXPLICIT_DOMAINS=50 rejected
+            res_cap = await srv.call_tool(
+                "cache_control",
+                {
+                    "action": "refresh",
+                    "mgmt_name": "mds1",
+                    "scope": "domains",
+                    "domain": "D0",
+                    "domains": [f"D{i}" for i in range(1, 51)],
+                    "mode": "cache",
+                },
+            )
+            assert res_cap.is_error is True
+            assert "at most 50 explicit domains" in res_cap.content[0].text  # type: ignore[union-attr]
+
+            # 3. Duplicate overlap domain='D0' + domains=['D0', 'D1'] -> C=2 <= L=2 succeeds
+            res_ok = await srv.call_tool(
+                "cache_control",
+                {
+                    "action": "refresh",
+                    "mgmt_name": "mds1",
+                    "scope": "domains",
+                    "domain": "D0",
+                    "domains": ["D0", "D1"],
+                    "mode": "cache",
+                },
+            )
+            assert res_ok.is_error is False, res_ok
+            payload_ok = json.loads(res_ok.content[0].text)  # type: ignore[union-attr]
+            assert sorted(payload_ok["domains"]) == ["D0", "D1"]

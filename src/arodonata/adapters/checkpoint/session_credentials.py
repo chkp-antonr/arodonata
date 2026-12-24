@@ -6,8 +6,16 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any, assert_never
 
+from pydantic import SecretStr
+
 from arodonata.core.config import ArodonataSettings, ServerEndpointConfig
-from arodonata.core.context import AuthContext, get_auth_context, get_user_context
+from arodonata.core.context import (
+    _PEPPER_UNSET,
+    AuthContext,
+    _PepperUnsetType,
+    get_auth_context,
+    get_user_context,
+)
 from arodonata.core.domain_target import Cma, DomainTarget, GlobalDomain, SmsLocal, SystemData
 from arodonata.core.errors import InvalidCredentialsError, MissingConfigurationError
 from arodonata.core.models.common import ApiCallResult
@@ -68,8 +76,9 @@ async def resolve_auth_credentials(
     explicit_auth: AuthContext | None = None,
 ) -> AuthContext:
     """Resolve authentication credentials from explicit override, `contextvars`, `AuthProvider`, or static settings."""
+    pepper = settings.sid_cache_encryption_key
     if explicit_auth is not None:
-        if (mgmt_name, explicit_auth.identity_key) in evicted_identities:
+        if (mgmt_name, explicit_auth.identity_key_for(pepper)) in evicted_identities:
             raise InvalidCredentialsError(
                 f"Credentials for {_principal_label(explicit_auth)!r} on {mgmt_name!r} were previously rejected and evicted."
             )
@@ -77,7 +86,7 @@ async def resolve_auth_credentials(
 
     ctx_auth = get_auth_context()
     if ctx_auth is not None:
-        if (mgmt_name, ctx_auth.identity_key) in evicted_identities:
+        if (mgmt_name, ctx_auth.identity_key_for(pepper)) in evicted_identities:
             raise InvalidCredentialsError(
                 f"Credentials for {_principal_label(ctx_auth)!r} on {mgmt_name!r} were previously rejected and evicted."
             )
@@ -86,7 +95,7 @@ async def resolve_auth_credentials(
     if auth_provider is not None:
         user_ctx = get_user_context()
         provided = await auth_provider.get_credentials(mgmt_name, domain, user=user_ctx)
-        if (mgmt_name, provided.identity_key) in evicted_identities:
+        if (mgmt_name, provided.identity_key_for(pepper)) in evicted_identities:
             raise InvalidCredentialsError(
                 f"Credentials for {_principal_label(provided)!r} on {mgmt_name!r} were previously rejected and evicted."
             )
@@ -127,13 +136,14 @@ def is_sid_entry_usable(
     *,
     now: datetime,
     session_expire_seconds: float,
+    sid_cache_encryption_key: SecretStr | str | None | _PepperUnsetType = _PEPPER_UNSET,
 ) -> bool:
-    """Return `True` if `entry` is fresh and belongs to the exact same `auth.identity_key` (`C4`)."""
+    """Return `True` if `entry` is fresh and belongs to the exact same credential identity (`C4`)."""
     if not is_sid_entry_fresh(entry, now=now, session_expire_seconds=session_expire_seconds):
         return False
     if not entry.auth_identity:
         return False
-    return entry.auth_identity == auth.identity_key
+    return entry.auth_identity == auth.identity_key_for(sid_cache_encryption_key)
 
 
 async def handle_invalid_credentials(
@@ -150,9 +160,10 @@ async def handle_invalid_credentials(
 ) -> None:
     """Evict cached SID and credentials, notify `AuthProvider`, and raise `InvalidCredentialsError`."""
     evictor = evict_sid_fn or cache.evict_sid
-    await evictor(mgmt_name, dom_key, auth_identity=auth.identity_key)
+    auth_id = auth.identity_key_for(settings.sid_cache_encryption_key)
+    await evictor(mgmt_name, dom_key, auth_identity=auth_id)
     if settings.auth_mode == "dynamic" or get_auth_context() is not None or auth_provider is not None:
-        evicted_identities.add((mgmt_name, auth.identity_key))
+        evicted_identities.add((mgmt_name, auth_id))
 
     exc = InvalidCredentialsError(
         f"Authentication to {mgmt_name!r} ({dom_key!r}) rejected by server: "

@@ -11,10 +11,10 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from enum import StrEnum
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import arlogi
-from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_serializer
 
 from arodonata.core.errors import (
     REDACTED_PLACEHOLDER,
@@ -109,6 +109,13 @@ def _derive_credential_identity_digest(
     return dk.hex()[:24]
 
 
+class _PepperUnsetType:
+    """Sentinel distinguishing omitted pepper from explicit `None` or empty string."""
+
+
+_PEPPER_UNSET: Final[_PepperUnsetType] = _PepperUnsetType()
+
+
 class AuthContext(BaseModel):
     """Runtime authentication credentials propagated via `contextvars`."""
 
@@ -130,10 +137,17 @@ class AuthContext(BaseModel):
         if not has_key and not has_user_pass:
             raise MissingConfigurationError("AuthContext requires either api_key or both username and password.")
 
-    @property
-    def identity_key(self) -> str:
-        """Stable cryptographic identifier bound to the resolved credentials (`C4`)."""
-        pepper_raw = os.environ.get("ARODONATA_SID_CACHE_KEY", "").encode("utf-8")
+    def identity_key_for(self, pepper: SecretStr | str | None | _PepperUnsetType = _PEPPER_UNSET) -> str:
+        """Stable cryptographic identifier bound to resolved credentials and an explicit or env pepper (`C4`)."""
+        if isinstance(pepper, _PepperUnsetType):
+            pepper_str = os.environ.get("ARODONATA_SID_CACHE_KEY", "")
+        elif isinstance(pepper, SecretStr):
+            pepper_str = pepper.get_secret_value()
+        elif isinstance(pepper, str):
+            pepper_str = pepper
+        else:
+            pepper_str = ""
+        pepper_raw = pepper_str.encode("utf-8")
         pepper_hash = hashlib.sha256(pepper_raw).digest()
         principal = self.user_id or self.username or "api_key"
         if self.api_key:
@@ -154,6 +168,11 @@ class AuthContext(BaseModel):
             pepper_hash,
         )
         return f"{principal}:{digest}"
+
+    @property
+    def identity_key(self) -> str:
+        """Stable cryptographic identifier bound to the resolved credentials (`C4`)."""
+        return self.identity_key_for()
 
     def __repr__(self) -> str:
         pw = REDACTED_PLACEHOLDER if self.password else None
@@ -1445,6 +1464,90 @@ def update_overlay_from_command(
             overlay.record_object_delete(uid=uid_str, name=name_str, obj_type=target_type)
 
 
+class WriteSessionCommandTracker:
+    """Shared WriteSession mutation, overlay, checkpoint, indeterminate-publish, and invalidation tracker.
+
+    Consolidates the command-tracking lifecycle across `AMgmtClient.api_call()` and
+    `ClientLifecycleMixin.api_call()` so both paths enforce `ADR-001` / `INV-WS-002` identically.
+    """
+
+    def __init__(
+        self,
+        *,
+        target_ws: WriteSession | None,
+        active_ws: WriteSession | None,
+        clean_cmd: str,
+        payload: dict[str, Any] | None,
+        mgmt_name: str,
+        domain: str | None,
+        track_mutation: bool = True,
+        update_overlay: bool = True,
+        invalidate_domain_fn: Callable[[str, str | None], None] | None = None,
+    ) -> None:
+        self._target_ws = target_ws
+        self._clean_cmd = clean_cmd
+        self._payload = payload
+        self._mgmt_name = mgmt_name
+        self._eff_domain = domain or (active_ws.domain_name if active_ws is not None else None)
+        self._update_overlay = update_overlay
+        self._invalidate_domain_fn = invalidate_domain_fn
+        self._tracked_mut = track_mutation and target_ws is not None and is_write_session_mutating_command(clean_cmd)
+
+    def begin(self) -> None:
+        """Mark the target `WriteSession` as having an in-flight mutation before dispatch."""
+        if self._tracked_mut and self._target_ws is not None:
+            self._target_ws.begin_mutation()
+
+    def on_exception(self, exc: BaseException, *, allow_presend_rollback: bool = False) -> None:
+        """Finish mutation tracking and handle indeterminate publish outcomes on exception."""
+        if self._tracked_mut and self._target_ws is not None:
+            presend = allow_presend_rollback and is_presend_failure(exc)
+            self._target_ws.finish_mutation(presend_failed=presend)
+            self._tracked_mut = False
+        if self._clean_cmd == "publish" and classify_publish_outcome(exc) in (
+            PublishOutcomeKind.INDETERMINATE,
+            PublishOutcomeKind.PARTIAL_FAILURE,
+        ):
+            if self._target_ws is not None and self._target_ws.state == WriteSessionState.ACTIVE:
+                self._target_ws.mark_publish_indeterminate()
+            if self._invalidate_domain_fn is not None:
+                self._invalidate_domain_fn(self._mgmt_name, self._eff_domain)
+
+    def on_result(self, res: ApiCallResult) -> None:
+        """Finish mutation tracking, update overlay/checkpoints, and handle publish outcomes on result."""
+        if self._tracked_mut and self._target_ws is not None:
+            self._target_ws.finish_mutation(presend_failed=False)
+            self._tracked_mut = False
+
+        if self._update_overlay and self._target_ws is not None:
+            update_overlay_from_command(self._target_ws.overlay, self._clean_cmd, self._payload, res)
+            if self._clean_cmd == "publish" and res.success:
+                self._target_ws.record_checkpoint_publish()
+            elif (
+                self._clean_cmd == "discard" and res.success and is_self_discard_payload(self._target_ws, self._payload)
+            ):
+                self._target_ws.record_checkpoint_discard()
+
+        if self._clean_cmd == "publish":
+            outcome = classify_publish_outcome(res)
+            if (
+                outcome in (PublishOutcomeKind.INDETERMINATE, PublishOutcomeKind.PARTIAL_FAILURE)
+                and self._target_ws is not None
+                and self._target_ws.state == WriteSessionState.ACTIVE
+            ):
+                self._target_ws.mark_publish_indeterminate()
+            if (
+                outcome
+                in (
+                    PublishOutcomeKind.PUBLISHED,
+                    PublishOutcomeKind.INDETERMINATE,
+                    PublishOutcomeKind.PARTIAL_FAILURE,
+                )
+                and self._invalidate_domain_fn is not None
+            ):
+                self._invalidate_domain_fn(self._mgmt_name, self._eff_domain)
+
+
 __all__ = [
     "NON_OVERLAY_MUTATION_TARGETS",
     "SERVICE_COMMAND_TYPES",
@@ -1455,6 +1558,7 @@ __all__ = [
     "SessionOverlay",
     "UserContext",
     "WriteSession",
+    "WriteSessionCommandTracker",
     "WriteSessionState",
     "auth_context",
     "classify_publish_outcome",

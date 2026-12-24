@@ -118,6 +118,7 @@ async def _raise_hydration_cache_error(
     settings: ArodonataSettings,
     cache: Any,
     mgmt_names: Sequence[str],
+    api: Any = None,
 ) -> None:
     known_secrets: list[str] = []
     seen_secrets: set[str] = set()
@@ -132,7 +133,7 @@ async def _raise_hydration_cache_error(
             continue
         for sid in collect_active_write_sids(m_name):
             _add(sid)
-        for sid in await collect_known_sids(cache, m_name):
+        for sid in await collect_known_sids(cache, m_name, api=api):
             _add(sid)
     if settings.gateway_ssh_password is not None:
         _add(settings.gateway_ssh_password.get_secret_value())
@@ -172,7 +173,13 @@ async def hydrate_domains_and_vsx_parents(
             )
             if fail_on_parent_hydration_error and outcome.failed_domains:
                 mgmts = [mgmt_name] if mgmt_name is not None else list(settings.servers.keys())
-                await _raise_hydration_cache_error(outcome, settings=settings, cache=cache, mgmt_names=mgmts)
+                await _raise_hydration_cache_error(
+                    outcome,
+                    settings=settings,
+                    cache=cache,
+                    mgmt_names=mgmts,
+                    api=getattr(asset_service, "_api", None),
+                )
             all_mgmt_assets = await cache.get_assets(mgmt_name=mgmt_name)
         return all_mgmt_assets
 
@@ -191,7 +198,13 @@ async def hydrate_domains_and_vsx_parents(
             mode="smart",
         )
         if fail_on_parent_hydration_error and outcome.failed_domains:
-            await _raise_hydration_cache_error(outcome, settings=settings, cache=cache, mgmt_names=target_mgmts)
+            await _raise_hydration_cache_error(
+                outcome,
+                settings=settings,
+                cache=cache,
+                mgmt_names=target_mgmts,
+                api=getattr(asset_service, "_api", None),
+            )
         all_mgmt_assets = await cache.get_assets(mgmt_name=mgmt_name)
         cached_doms_by_mgmt = defaultdict(set)
         for asset in all_mgmt_assets:
@@ -261,7 +274,11 @@ async def hydrate_domains_and_vsx_parents(
                         failed_doms = getattr(dom_outcome, "failed_domains", None)
                         if dom_outcome is not None and failed_doms:
                             await _raise_hydration_cache_error(
-                                dom_outcome, settings=settings, cache=cache, mgmt_names=[m_name]
+                                dom_outcome,
+                                settings=settings,
+                                cache=cache,
+                                mgmt_names=[m_name],
+                                api=getattr(asset_service, "_api", None),
                             )
                         raise CacheError(
                             f"Cannot validate cross-domain VSX parent domain(s) for {m_name}: "
@@ -319,7 +336,13 @@ async def hydrate_domains_and_vsx_parents(
             mode="smart",
         )
         if fail_on_parent_hydration_error and outcome.failed_domains:
-            await _raise_hydration_cache_error(outcome, settings=settings, cache=cache, mgmt_names=[m_name])
+            await _raise_hydration_cache_error(
+                outcome,
+                settings=settings,
+                cache=cache,
+                mgmt_names=[m_name],
+                api=getattr(asset_service, "_api", None),
+            )
 
     return await cache.get_assets(mgmt_name=mgmt_name)
 

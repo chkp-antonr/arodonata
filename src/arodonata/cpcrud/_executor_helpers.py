@@ -8,8 +8,15 @@ from datetime import datetime
 from typing import Any
 
 import arlogi
+from pydantic import SecretStr
 
-from arodonata.core.context import AuthContext, UserContext, shielded_best_effort
+from arodonata.core.context import (
+    _PEPPER_UNSET,
+    AuthContext,
+    UserContext,
+    _PepperUnsetType,
+    shielded_best_effort,
+)
 from arodonata.core.errors import ValidationError, redact_sid
 from arodonata.core.events import CPCRUDActionEvent, CPCRUDEvent
 from arodonata.core.models.common import to_naive_utc
@@ -41,12 +48,33 @@ ALLOWED_COMMAND_MAP: dict[tuple[str, Outcome], str] = {
 }
 
 
+def _extract_sid_pepper_from_api(api: Any) -> SecretStr | str | None | _PepperUnsetType:
+    """Return `settings.sid_cache_encryption_key` when `api` exposes settings, else `_PEPPER_UNSET`."""
+    if api is None:
+        return _PEPPER_UNSET
+    settings = getattr(api, "settings", None)
+    if settings is None:
+        settings = getattr(api, "_settings", None)
+    if settings is not None and hasattr(settings, "sid_cache_encryption_key"):
+        val: SecretStr | str | None = settings.sid_cache_encryption_key
+        return val
+    return _PEPPER_UNSET
+
+
 def _resolve_executor_owner_key(
     resolved_auth: AuthContext | None,
     resolved_user: UserContext | None,
+    *,
+    api: Any = None,
+    sid_cache_encryption_key: SecretStr | str | None | _PepperUnsetType = _PEPPER_UNSET,
 ) -> str:
     """Derive a non-colliding staged-session owner key from both `AuthContext` and `UserContext`."""
-    auth_key = resolved_auth.identity_key if resolved_auth is not None else ""
+    pepper = (
+        _extract_sid_pepper_from_api(api)
+        if isinstance(sid_cache_encryption_key, _PepperUnsetType)
+        else sid_cache_encryption_key
+    )
+    auth_key = resolved_auth.identity_key_for(pepper) if resolved_auth is not None else ""
     user_key = ""
     if resolved_user is not None:
         cid = (

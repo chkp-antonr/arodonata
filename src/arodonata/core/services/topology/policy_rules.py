@@ -79,7 +79,7 @@ async def _load_domain_package_snapshot(
     except ServerIdentityError:
         raise
     except Exception as exc:
-        known_sids = await collect_known_sids(cache, mgmt_name) or None
+        known_sids = await collect_known_sids(cache, mgmt_name, api=getattr(rulebase_refresh, "_api", None)) or None
         logger.debug(
             f"Lightweight package refresh skipped during topology extraction on {mgmt_name}:{domain_name}: "
             f"{redact_sid(str(exc), known_sids=known_sids)}",

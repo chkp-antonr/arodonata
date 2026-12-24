@@ -314,7 +314,7 @@ class SessionCleaner:
                 domain=dom_key,
             )
             return False
-        identity = resolved_auth.identity_key
+        identity = resolved_auth.identity_key_for(self._settings.sid_cache_encryption_key)
 
         # Open a dedicated session to inspect/discard stale sessions (never recurse on max-sessions)
         try:
@@ -463,41 +463,44 @@ class SessionCleaner:
                     completed_pages = True
                     break
 
-            if truncated and discard_targets:
-                # DA-012 (SCN-SESS-024-4): discards are the dangerous direction — when session
-                # discovery was incomplete, skip every discard so partially observed ownership can
-                # never lead to discarding a session whose full context was missed.
-                logger.warning(
-                    f"Suppressing {len(discard_targets)} session discard(s) on '{mgmt_name}:{dom_key}': "
-                    "show-sessions discovery was incomplete.",
-                    mgmt_name=mgmt_name,
-                    domain=dom_key,
-                    suppressed_discards=len(discard_targets),
-                )
-            else:
-                for target_uid, cached_entry in discard_targets:
-                    await self._discard_and_evict(
-                        mgmt_name=mgmt_name,
-                        dom_key=dom_key,
-                        pinned_ip=pinned_ip,
-                        mds_ip=mds_ip,
-                        port=port,
-                        sid=sid,
-                        tls_identity_host=tls_identity_host,
-                        target_uid=target_uid,
-                        cached_entry=cached_entry,
-                    )
-
-            if completed_pages:
-                return True
-            if not truncated:
+            if not completed_pages and not truncated:
                 logger.warning(
                     f"Session cleanup truncated on '{mgmt_name}:{dom_key}': reached {max_cleanup_pages}-page ceiling at offset {offset}.",
                     mgmt_name=mgmt_name,
                     domain=dom_key,
                     offset=offset,
                 )
-            return False
+                truncated = True
+
+            if not completed_pages:
+                if discard_targets:
+                    # DA-012 / DA-017 (SCN-SESS-024-4): discards are the dangerous direction – when
+                    # session discovery was incomplete (including 200-page ceiling exhaustion), skip
+                    # every discard so partially observed ownership can never lead to discarding a
+                    # session whose full context was missed.
+                    logger.warning(
+                        f"Suppressing {len(discard_targets)} session discard(s) on '{mgmt_name}:{dom_key}': "
+                        "show-sessions discovery was incomplete.",
+                        mgmt_name=mgmt_name,
+                        domain=dom_key,
+                        suppressed_discards=len(discard_targets),
+                    )
+                return False
+
+            for target_uid, cached_entry in discard_targets:
+                await self._discard_and_evict(
+                    mgmt_name=mgmt_name,
+                    dom_key=dom_key,
+                    pinned_ip=pinned_ip,
+                    mds_ip=mds_ip,
+                    port=port,
+                    sid=sid,
+                    tls_identity_host=tls_identity_host,
+                    target_uid=target_uid,
+                    cached_entry=cached_entry,
+                )
+
+            return True
         finally:
             await asyncio.shield(self._login_coordinator.logout_sid(mgmt_name, sid, server_ip=server_ip))
 

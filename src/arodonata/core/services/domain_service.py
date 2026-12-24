@@ -467,6 +467,11 @@ class DomainService:
         existing_domains = await self._cache.get_domains(mgmt_name, include_global=True)
         known_sids = await collect_known_sids(self._cache, mgmt_name, api=self._api) or None
 
+        async def _get_known_sids() -> list[str] | None:
+            refreshed = await collect_known_sids(self._cache, mgmt_name, api=self._api)
+            merged = list(dict.fromkeys([*(refreshed or ()), *(known_sids or ())]))
+            return merged or None
+
         async def _exec_cmd(cmd: str, payload: dict[str, Any]) -> ApiCallResult:
             return await self._api.api_call(mgmt_name, cmd, payload, domain=None)
 
@@ -480,6 +485,7 @@ class DomainService:
             need_mdss_for_global=False,
             now_fn=self._now,
             known_sids=known_sids,
+            get_known_sids=_get_known_sids,
             log=logger,
         )
         res = discovery.res
@@ -564,7 +570,12 @@ class DomainService:
             discovered.append(global_dom)
 
         if discovery.is_partial:
-            partial_msg = redact_sid(discovery.partial_error or "show-domains pagination incomplete")
+            refreshed_partial = await collect_known_sids(self._cache, mgmt_name, api=self._api)
+            post_known = list(dict.fromkeys([*(refreshed_partial or ()), *(known_sids or ())])) or None
+            partial_msg = redact_sid(
+                discovery.partial_error or "show-domains pagination incomplete",
+                known_sids=post_known,
+            )
             logger.warning(
                 f"Partial domain discovery on '{mgmt_name}' ({default_host or mgmt_name}): {partial_msg}",
                 mgmt_name=mgmt_name,
