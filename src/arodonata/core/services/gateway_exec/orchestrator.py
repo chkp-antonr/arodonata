@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -12,7 +11,7 @@ from typing import Any
 from weakref import WeakKeyDictionary
 
 from arodonata.core.config import ArodonataSettings
-from arodonata.core.context import normalize_domain_key, shielded_best_effort
+from arodonata.core.context import shielded_best_effort
 from arodonata.core.errors import ServerIdentityError, ValidationError
 from arodonata.core.models.common import to_naive_utc, utc_now
 from arodonata.core.models.gateway_exec import (
@@ -35,7 +34,11 @@ from arodonata.core.services.gateway_exec._coalescer import (
     is_vs_target,
     target_node_key,
 )
-from arodonata.core.services.gateway_exec._cprid_executor import logout_cprid_sessions
+from arodonata.core.services.gateway_exec._cprid_executor import (
+    extract_prioritized_exception,
+    logout_cprid_sessions,
+    make_cprid_session_getter,
+)
 from arodonata.core.services.gateway_exec._gaia_snippets import validate_vs_token
 from arodonata.core.services.gateway_exec._hydration import (
     ExecCachePort,
@@ -287,18 +290,11 @@ class GatewayExecutionService:
         call_ssh_sem = asyncio.Semaphore(eff_ssh_conc) if eff_ssh_conc < ssh_ceiling else None
         call_cprid_sems: dict[str, asyncio.Semaphore] = {}
         cprid_sessions: dict[tuple[str, str], tuple[str, str]] = {}
-        cprid_session_locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
-
-        async def _get_cprid_session(m_name: str, d_name: str) -> tuple[str, str]:
-            key = (m_name, normalize_domain_key(d_name))
-            async with cprid_session_locks[key]:
-                if key not in cprid_sessions:
-                    cprid_sessions[key] = await self._api.create_dedicated_session(
-                        m_name,
-                        domain=d_name,
-                        session_name="arodonata-gateway-exec",
-                    )
-                return cprid_sessions[key]
+        _get_cprid_session = make_cprid_session_getter(
+            self._api,
+            cprid_sessions,
+            session_name="arodonata-gateway-exec",
+        )
 
         transport_order, registry = build_transport_registry(
             self._transports,
@@ -450,10 +446,12 @@ class GatewayExecutionService:
                 async with asyncio.TaskGroup() as tg:
                     tasks = [tg.create_task(_run_target(t)) for t in targets]
                 nodes = [t.result() for t in tasks]
-            except* ServerIdentityError as eg:
-                pending_exc = eg.exceptions[0]
-            except* Exception as eg:
-                pending_exc = eg.exceptions[0]
+            except BaseExceptionGroup as eg:
+                extracted = extract_prioritized_exception(eg)
+                if isinstance(extracted, (ServerIdentityError, Exception)):
+                    pending_exc = extracted
+                else:
+                    raise
         finally:
             await logout_cprid_sessions(self._api, cprid_sessions)
 
@@ -552,18 +550,11 @@ class GatewayExecutionService:
         call_ssh_sem = asyncio.Semaphore(eff_ssh_conc) if eff_ssh_conc < ssh_ceiling else None
         call_cprid_sems: dict[str, asyncio.Semaphore] = {}
         cprid_sessions: dict[tuple[str, str], tuple[str, str]] = {}
-        cprid_session_locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
-
-        async def _get_cprid_session(m_name: str, d_name: str) -> tuple[str, str]:
-            key = (m_name, normalize_domain_key(d_name))
-            async with cprid_session_locks[key]:
-                if key not in cprid_sessions:
-                    cprid_sessions[key] = await self._api.create_dedicated_session(
-                        m_name,
-                        domain=d_name,
-                        session_name="arodonata-gateway-adhoc",
-                    )
-                return cprid_sessions[key]
+        _get_cprid_session = make_cprid_session_getter(
+            self._api,
+            cprid_sessions,
+            session_name="arodonata-gateway-adhoc",
+        )
 
         transport_order, registry = build_transport_registry(
             self._transports,
@@ -614,10 +605,12 @@ class GatewayExecutionService:
                 async with asyncio.TaskGroup() as tg:
                     tasks = [tg.create_task(_run_target(t)) for t in targets]
                 nodes = [t.result() for t in tasks]
-            except* ServerIdentityError as eg:
-                pending_exc = eg.exceptions[0]
-            except* Exception as eg:
-                pending_exc = eg.exceptions[0]
+            except BaseExceptionGroup as eg:
+                extracted = extract_prioritized_exception(eg)
+                if isinstance(extracted, (ServerIdentityError, Exception)):
+                    pending_exc = extracted
+                else:
+                    raise
         finally:
             await logout_cprid_sessions(self._api, cprid_sessions)
 

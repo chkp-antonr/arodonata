@@ -24,6 +24,7 @@ from arodonata.adapters.storage.tables import (
     TopologyAnnotationRecord,
     TopologyNetworkExclusionRecord,
 )
+from arodonata.core.errors import ValidationError
 from arodonata.core.models.domains import DomainSyncState
 from arodonata.core.models.topology import (
     GatewayTopologyEntry,
@@ -307,6 +308,8 @@ class TopologyCacheMixin(SqlCacheBase):
     ) -> list[TopologyNetworkExclusion]:
         """Query persistent global and per-gateway network exclusions from `arodonata_topology_network_exclusions`."""
         span_attrs(mgmt_name=mgmt_name, domain=domain_name, scope=scope)
+        if scope is not None and (not isinstance(scope, str) or scope not in ("global", "gateway")):
+            raise ValidationError("scope must be 'global' or 'gateway' when provided.")
         async with self._db.session() as session:
             stmt = select(TopologyNetworkExclusionRecord)
             if enabled_only:

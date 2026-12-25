@@ -304,3 +304,29 @@ def test_contract_schema_v2_check_kind_location_enforcement(tmp_path: Path) -> N
         test_rel_path="tests/property/test_secret_canary.py",
     )
     assert _MOD.run_checks(tmp_path) == []
+
+
+@pytest.mark.spec("SCN-ITEST-045-2")
+@pytest.mark.parametrize(
+    "import_stmt",
+    [
+        "from arodonata import mcp",
+        "from arodonata import mcp as m",
+        "from .. import mcp",
+        "from .. import mcp as m",
+    ],
+)
+def test_forbidden_parent_package_and_relative_submodule_imports_rejected(
+    tmp_path: Path,
+    import_stmt: str,
+) -> None:
+    """SCN-ITEST-045-2 (DA-014): `from <pkg> import <submod>` and relative `from .. import <submod>` are caught."""
+    _write_fixture_repo(
+        tmp_path,
+        source_code=f"{import_stmt}\n\nclass SampleService:\n    async def run(self) -> None:\n        pass\n",
+        contract_overrides={
+            "boundaries": {"forbidden_imports": ["arodonata.mcp"]},
+        },
+    )
+    findings = _MOD.run_checks(tmp_path)
+    assert any("arodonata.mcp" in f for f in findings), findings

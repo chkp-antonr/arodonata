@@ -1,7 +1,7 @@
 component: GatewayExecutionService
 symbol: arodonata.core.services.gateway_exec.orchestrator.GatewayExecutionService
 intent: Orchestrate read-only and ad-hoc command execution across Check Point gateways via SSH and CPRID ports with deterministic static framing, fail-closed parsing, split concurrency ceilings, and SID scrubbing.
-adr: [ADR-005, ADR-010, ADR-014]
+adr: [ADR-005, ADR-010, ADR-014, ADR-019]
 boundaries:
   forbidden_imports:
     - arodonata.adapters           # transport and CLI only via GatewayCliPort / GatewayTransportPort

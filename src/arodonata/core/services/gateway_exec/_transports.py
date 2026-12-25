@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
 from arodonata.core.errors import ServerIdentityError
 from arodonata.core.models.gateway_exec import GatewayCommandBundle
 from arodonata.core.models.scripts import CpridScriptMode
 from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
 from arodonata.core.ports import ApiPort, GatewayCliCallable, GatewayCliPort, GatewayTransportPort
-from arodonata.core.services.gateway_exec._coalescer import target_execution_domain
-from arodonata.core.services.gateway_exec._cprid_executor import CpridExecutor, scrub_known_sids
+from arodonata.core.services.gateway_exec._cprid_executor import (
+    CpridExecutor,
+    acquire_shared_and_narrowing,
+    invoke_gateway_cli,
+    run_with_auto_script_mode,
+    scrub_known_sids,
+)
 from arodonata.core.services.gateway_exec._hydration import has_valid_bundle_payload
 from arodonata.core.services.gateway_exec.parser import parse_bundle_stdout
 from arodonata.core.services.gateway_exec.resolver import is_non_sic_target
@@ -65,10 +69,7 @@ class CliPortGatewayTransport:
     ) -> GatewayCliResult:
         _ = (bundle, repository_script_name)
         try:
-            if isinstance(self._cli, GatewayCliPort):
-                raw = await self._cli.execute_command(target, script, timeout=timeout)
-            else:
-                raw = await asyncio.wait_for(self._cli(target, script), timeout=timeout)
+            raw = await invoke_gateway_cli(self._cli, target, script, timeout=timeout)
         except ServerIdentityError:
             raise
         except TimeoutError:
@@ -81,6 +82,7 @@ class CliPortGatewayTransport:
                 executor=self._name,
                 error_code="cli_timeout",
                 error_message=msg,
+                dispatch_phase="unknown",
             )
         except Exception as exc:
             return GatewayCliResult(
@@ -224,44 +226,12 @@ class CpridGatewayTransport:
             return await self._run_repository(target, script_name=eff_repo_name, timeout=timeout)
 
         if self._cprid_script_mode == "auto":
-            exec_domain = target_execution_domain(target)
-            resolved = self._auto_mode_resolver.get_resolved(target.mgmt_name, exec_domain)
-            if resolved == "inline":
-                return await self._run_inline(target, script, timeout=timeout, script_label=eff_repo_name)
-            if resolved == "repository":
-                return await self._run_repository(target, script_name=eff_repo_name, timeout=timeout)
-
-            is_prober = await self._auto_mode_resolver.acquire_probe_turn(target.mgmt_name, exec_domain)
-            if not is_prober:
-                resolved = self._auto_mode_resolver.get_resolved(target.mgmt_name, exec_domain)
-                if resolved == "inline":
-                    return await self._run_inline(target, script, timeout=timeout, script_label=eff_repo_name)
-                return await self._run_repository(target, script_name=eff_repo_name, timeout=timeout)
-
-            probe_exc: BaseException | None = None
-            try:
-                repo_res = await self._run_repository(target, script_name=eff_repo_name, timeout=timeout)
-                should_fallback = repo_res.error_code in (
-                    "repository_script_not_found",
-                    "repository_script_unsupported",
-                )
-                self._auto_mode_resolver.resolve_probe(
-                    target.mgmt_name,
-                    exec_domain,
-                    "inline" if should_fallback else "repository",
-                )
-                if should_fallback:
-                    return await self._run_inline(target, script, timeout=timeout, script_label=eff_repo_name)
-                return repo_res
-            except BaseException as exc:
-                probe_exc = exc
-                raise
-            finally:
-                self._auto_mode_resolver.abort_probe_if_unresolved(
-                    target.mgmt_name,
-                    exec_domain,
-                    exc=probe_exc,
-                )
+            return await run_with_auto_script_mode(
+                target,
+                auto_mode_resolver=self._auto_mode_resolver,
+                run_repo=lambda: self._run_repository(target, script_name=eff_repo_name, timeout=timeout),
+                run_inline=lambda: self._run_inline(target, script, timeout=timeout, script_label=eff_repo_name),
+            )
 
         return await self._run_inline(target, script, timeout=timeout, script_label=eff_repo_name)
 
@@ -319,20 +289,6 @@ def build_transport_registry(
     order.extend(custom_names)
     order.append("cprid")
     return order, registry
-
-
-@asynccontextmanager
-async def acquire_shared_and_narrowing(
-    shared_sem: asyncio.Semaphore,
-    narrowing_sem: asyncio.Semaphore | None,
-) -> AsyncIterator[None]:
-    """Acquire per-call narrowing semaphore outer-first before the shared ceiling semaphore."""
-    if narrowing_sem is not None:
-        async with narrowing_sem, shared_sem:
-            yield
-    else:
-        async with shared_sem:
-            yield
 
 
 async def invoke_transport(
@@ -483,8 +439,8 @@ async def execute_over_chain(
 
     if (
         is_non_sic_target(target)
-        and (skipped_non_sic_cprid or "cprid" in transport_order)
-        and (last_res is None or not last_res.success)
+        and skipped_non_sic_cprid
+        and (last_res is None or is_verified_pre_dispatch_failure(last_res))
     ):
         err_msg = (
             "; ".join(errors)

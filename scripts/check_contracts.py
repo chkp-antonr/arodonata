@@ -201,14 +201,16 @@ def _collect_imported_modules(tree: ast.AST, module_dotted: str, is_package: boo
                 found.append((alias.name, node.lineno))
         elif isinstance(node, ast.ImportFrom):
             if node.level == 0:
-                if node.module:
-                    found.append((node.module, node.lineno))
+                resolved = node.module or ""
             else:
                 up = node.level - 1
                 base = pkg_parts[: len(pkg_parts) - up] if up <= len(pkg_parts) else []
                 resolved = ".".join([*base, node.module]) if node.module else ".".join(base)
-                if resolved:
-                    found.append((resolved, node.lineno))
+            if resolved:
+                found.append((resolved, node.lineno))
+                for alias in node.names:
+                    if alias.name != "*":
+                        found.append((f"{resolved}.{alias.name}", node.lineno))
     return found
 
 

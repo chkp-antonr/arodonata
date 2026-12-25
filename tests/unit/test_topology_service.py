@@ -6796,7 +6796,8 @@ async def test_coalesced_leader_error_redacted_unconditionally_without_known_sid
         fallback_to_cprid=False,
         timeout=1.0,
         eff_cprid_concurrency=1,
-        eff_ssh_concurrency=1,
+        cprid_ceiling=1,
+        call_cprid_sems={},
         eff_script_mode="repository",
         eff_script_name="route_collection",
         repository_script_args_fn=None,
@@ -6807,7 +6808,7 @@ async def test_coalesced_leader_error_redacted_unconditionally_without_known_sid
         coalescer=_LeaderFailingCoalescer(),  # type: ignore[arg-type]
         get_node_lock=lambda *_args: asyncio.Lock(),
         get_semaphore=lambda *_args: asyncio.Semaphore(1),
-        get_ssh_semaphore=lambda _n: asyncio.Semaphore(1),
+        get_ssh_semaphore=lambda: asyncio.Semaphore(1),
         known_sids=(),
     )
     assert result.success is False

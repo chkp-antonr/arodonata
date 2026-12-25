@@ -1283,3 +1283,188 @@ async def test_parent_hydration_slot_hints_string_domains_and_secret_redaction()
         assert len(res) == 1 and res[0].node_domain_name == "Dom-Slot-Core"
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-007-2", "SCN-TOPO-007-3")
+@pytest.mark.asyncio
+async def test_collect_gateway_routes_callable_timeout_unified_mds_ceiling_and_strict_concurrency() -> None:
+    """DA-013 / DA-016: hanging GatewayCliCallable times out (and falls back when enabled), differing concurrency shares one per-MDS ceiling, and invalid concurrency raises ValidationError."""
+    from arodonata.core.errors import ValidationError
+    from arodonata.core.services.object_service import ObjectService
+
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        settings = ArodonataSettings(
+            mgmt_name="mds1",
+            mgmt_ip="10.0.0.1",
+            api_key="k",
+            route_collect_concurrency=2,
+        )
+        gws = [
+            Asset.from_cp_dict(
+                "mds1",
+                dom,
+                {
+                    "uid": f"u-{dom.lower()}-{i}",
+                    "name": f"gw-{dom.lower()}-{i}",
+                    "type": "simple-gateway",
+                    "ipv4-address": f"10.0.{idx}.{i}",
+                },
+            )
+            for idx, dom in enumerate(("DomA", "DomB"), start=1)
+            for i in (1, 2)
+        ]
+        await cache.replace_domain_assets("mds1", "DomA", [g for g in gws if g.domain_name == "DomA"])
+        await cache.replace_domain_assets("mds1", "DomB", [g for g in gws if g.domain_name == "DomB"])
+
+        fake_api = _FleetFakeApi(cprid_delay=0.04)
+        dom_svc = DomainService(settings=settings, api=fake_api, cache=cache, lock_port=lock_port)
+        coord = DomainSyncCoordinator(
+            settings=settings, api=fake_api, cache=cache, lock_port=lock_port, domain_service=dom_svc
+        )
+        asset_svc = AssetRefreshService(settings=settings, api=fake_api, cache=cache, coordinator=coord)
+        topo_svc = TopologyService(
+            settings=settings,
+            api=fake_api,
+            cache=cache,
+            coordinator=coord,
+            asset_service=asset_svc,
+            object_service=ObjectService(settings=settings, api=fake_api, cache=cache, coordinator=coord),
+        )
+
+        # 1. Invalid concurrency values fail closed with ValidationError before any transport call
+        for bad_conc in (0, -1, True, False):
+            with pytest.raises(ValidationError):
+                await topo_svc.collect_gateway_routes(mgmt_name="mds1", domain="DomA", concurrency=bad_conc)
+
+        # 2. Hanging GatewayCliCallable times out with cli_timeout when fallback_to_cprid=False
+        async def _hang_cli(_target: GatewayCliTarget, _script: str) -> str:
+            await asyncio.sleep(5.0)
+            return "never"
+
+        out_no_fb = await topo_svc.collect_gateway_routes(
+            mgmt_name="mds1",
+            domain="DomA",
+            gateways=["gw-doma-1"],
+            gateway_cli=_hang_cli,
+            fallback_to_cprid=False,
+            timeout=0.05,
+        )
+        assert out_no_fb.failed_gateways == 1
+        assert out_no_fb.gateways[0].error_code == "cli_timeout"
+        assert "timed out after 0.05s" in (out_no_fb.gateways[0].error or "")
+
+        # 3. Hanging GatewayCliCallable falls back to CPRID cleanly when fallback_to_cprid=True
+        out_fb = await topo_svc.collect_gateway_routes(
+            mgmt_name="mds1",
+            domain="DomA",
+            gateways=["gw-doma-1"],
+            gateway_cli=_hang_cli,
+            fallback_to_cprid=True,
+            timeout=0.05,
+        )
+        assert out_fb.succeeded_gateways == 1
+        assert out_fb.gateways[0].executor == "cprid"
+
+        # 4. Concurrent collect_gateway_routes() calls with differing concurrency respect single per-MDS ceiling (2)
+        active = 0
+        max_active = 0
+        orig_api_call = fake_api.api_call
+
+        async def _tracked_api_call(
+            mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kw: Any
+        ) -> Any:
+            nonlocal active, max_active
+            if command == "run-script":
+                active += 1
+                max_active = max(max_active, active)
+                try:
+                    return await orig_api_call(mgmt_name, command, payload, **kw)
+                finally:
+                    active -= 1
+            return await orig_api_call(mgmt_name, command, payload, **kw)
+
+        fake_api.api_call = _tracked_api_call  # type: ignore[method-assign]
+        res_a, res_b = await asyncio.gather(
+            topo_svc.collect_gateway_routes(mgmt_name="mds1", domain="DomA", concurrency=None),
+            topo_svc.collect_gateway_routes(mgmt_name="mds1", domain="DomB", concurrency=3),
+        )
+        assert res_a.succeeded_gateways == 2
+        assert res_b.succeeded_gateways == 2
+        assert max_active <= 2
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-020-3")
+@pytest.mark.asyncio
+async def test_collect_gateway_routes_taskgroup_preserves_unwrapped_server_identity_error() -> None:
+    """DA-005 / SCN-TOPO-020-3: multi-gateway TaskGroup propagates unwrapped ServerIdentityError even when a sibling raises RuntimeError."""
+    from arodonata.core.errors import UnknownServerCertificateError
+    from arodonata.core.services.object_service import ObjectService
+
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+        gw1 = Asset.from_cp_dict(
+            "mds1",
+            "DomA",
+            {"uid": "u-id-1", "name": "gw-id-1", "type": "simple-gateway", "ipv4-address": "10.1.0.1"},
+        )
+        gw2 = Asset.from_cp_dict(
+            "mds1",
+            "DomA",
+            {"uid": "u-id-2", "name": "gw-id-2", "type": "simple-gateway", "ipv4-address": "10.1.0.2"},
+        )
+        await cache.replace_domain_assets("mds1", "DomA", [gw1, gw2])
+
+        fake_api = _FleetFakeApi(cprid_delay=0.0)
+        dom_svc = DomainService(settings=settings, api=fake_api, cache=cache, lock_port=lock_port)
+        coord = DomainSyncCoordinator(
+            settings=settings, api=fake_api, cache=cache, lock_port=lock_port, domain_service=dom_svc
+        )
+        asset_svc = AssetRefreshService(settings=settings, api=fake_api, cache=cache, coordinator=coord)
+        topo_svc = TopologyService(
+            settings=settings,
+            api=fake_api,
+            cache=cache,
+            coordinator=coord,
+            asset_service=asset_svc,
+            object_service=ObjectService(settings=settings, api=fake_api, cache=cache, coordinator=coord),
+        )
+
+        orig_get_lock = topo_svc._get_route_node_lock
+
+        class _BoomLock:
+            async def __aenter__(self) -> None:
+                await asyncio.sleep(0.01)
+                raise RuntimeError("sibling route task boom")
+
+            async def __aexit__(self, *_a: Any) -> None:
+                return None
+
+        def _patched_lock(mgmt_key: str, node_key: str) -> Any:
+            if "u-id-2" in node_key:
+                return _BoomLock()
+            return orig_get_lock(mgmt_key, node_key)
+
+        async def _id_fail_cli(target: GatewayCliTarget, _script: str) -> str:
+            await asyncio.sleep(0.01)
+            raise UnknownServerCertificateError(f"{target.node_name}:22 SHA256:mitm-topo")
+
+        topo_svc._get_route_node_lock = _patched_lock  # type: ignore[method-assign]
+        with pytest.raises(UnknownServerCertificateError):
+            await topo_svc.collect_gateway_routes(
+                mgmt_name="mds1",
+                domain="DomA",
+                gateway_cli=_id_fail_cli,
+                fallback_to_cprid=False,
+            )
+    finally:
+        await db.close()

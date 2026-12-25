@@ -5797,7 +5797,7 @@ Gateway execution SHALL support an ordered pluggable transport chain (default `[
 **Intent**: Provide fast, zero-MDS-load multiplexed SSH execution out of the box behind `arodonata[ssh]` with strict host-key verification and safe failover resilience.\
 **Non-goals**: Supporting interactive `/etc/cli.sh` PTY login shells lacking `/bin/bash`.
 
-`AsyncSshGatewayCliAdapter` (`arodonata[ssh]`) SHALL pool `asyncssh` connections per `(host, port, username)` over `/bin/bash -s` with idle TTL cleanup and deterministic `close()`, enforce `SshHostKeyVerifier` (`known_hosts`/`tofu`/`strict`) failing closed on mismatches, and permit stale mid-stream retry by default only for declarative bundles (`bundle is not None`) and pre-exec `ChannelOpenError`, never re-executing ad-hoc scripts after command dispatch.
+`AsyncSshGatewayCliAdapter` (`arodonata[ssh]`) SHALL pool `asyncssh` connections per `(host, port, username)` over `/bin/bash -s` with idle TTL cleanup and deterministic `close()`, enforce `SshHostKeyVerifier` (`known_hosts`/`tofu`/`strict`), and allow stale retry only for bundles or pre-exec `ChannelOpenError`, preserving accurate `dispatch_phase` and `connect_timeout` on retries.
 
 #### Scenario: SCN-GWEXEC-007-1 — Connection pool reuses multiplexed SSH connections and disposes cleanly on close
 
@@ -5815,17 +5815,17 @@ Gateway execution SHALL support an ordered pluggable transport chain (default `[
 #### Scenario: SCN-GWEXEC-007-3 — Broken pooled connection triggers eviction and single fresh reconnect on SMO failover
 
 - **GIVEN** an active pooled SSH connection to an ElasticXL SMO VIP whose underlying peer fails over on reuse
-- **WHEN** `AsyncSshGatewayCliAdapter` executes a declarative bundle (`bundle is not None`) or hits pre-exec `ChannelOpenError` vs. an ad-hoc script (`bundle is None` / `allow_stale_retry=False`) encountering post-dispatch `BrokenPipeError`
+- **WHEN** `AsyncSshGatewayCliAdapter` executes a declarative bundle (`bundle is not None`) or hits pre-exec `ChannelOpenError` vs. an ad-hoc script (`bundle is None` / `allow_stale_retry=False`) encountering post-dispatch `BrokenPipeError`, including when the stale retry fails during reconnect (`fresh_entry is None`) or hits `ChannelOpenError` after a post-dispatch first failure
 - **THEN** declarative bundles and pre-exec `ChannelOpenError` SHALL evict the dead connection and retry once on a fresh connection, whereas ad-hoc scripts SHALL evict without re-executing
-- **AND** every unsuccessful `GatewayCliResult` returned by the adapter SHALL carry `dispatch_phase` classification (`pre_dispatch` before the script reached the gateway, `post_dispatch` after command dispatch, `unknown` when unclassified)
+- **AND** every unsuccessful `GatewayCliResult` returned by the adapter SHALL carry accurate `dispatch_phase` classification (`pre_dispatch` when reconnect fails after a pre-exec `ChannelOpenError` with `self._connect_timeout`, `post_dispatch` whenever the initial attempt already passed dispatch even if the retry hits `ChannelOpenError`, `unknown` when unclassified)
 
 ### Requirement: Gateway Execution Shell Safety, Fail-Closed Outcomes, Transport Isolation, and SSH Hardening
 
 **ID**: REQ-GWEXEC-008\
-**Intent**: Prevent remote shell command injection, fail-open execution telemetry, custom transport TaskGroup aborts, and SSH pool/host-key/trust-store security regressions.\
+**Intent**: Prevent remote shell command injection, fail-open execution telemetry, custom transport TaskGroup aborts, clobbered non-SIC post-dispatch SSH errors, and SSH pool/host-key/trust-store security regressions.\
 **Non-goals**: Changing `GatewayCommandBundle` public field defaults or adding interactive SSH shells (`REQ-GWEXEC-001`, `REQ-GWEXEC-007`).
 
-Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`_emit_explicit_vs_list_block`, `compile_adhoc_vs_wrapped_script`), fail closed on failed `gexec`/bundle/VS-wrapped ad-hoc outcomes and single-VS slicing, isolate custom `GatewayTransportPort` exceptions per target, serialize SSH pool `close()`/retries while translating `HostKeyNotVerifiable` into `ServerIdentityError`, and enforce POSIX trust-store/lock-file checks.
+Gateway VS compilation SHALL quote all `vs_name`/`vs_scope` values, fail closed on `gexec`/bundle/VS-wrapped ad-hoc errors and single-VS slicing, preserve post-dispatch SSH errors on non-SIC targets, isolate custom transport exceptions while propagating unwrapped `ServerIdentityError` across `TaskGroup`, serialize SSH `close()`/retries, and enforce POSIX trust-store checks.
 
 #### Scenario: SCN-GWEXEC-008-1 — Explicit VS scope and ad-hoc VS wrapper reject and quote unsafe VS names
 
@@ -5843,10 +5843,10 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 
 #### Scenario: SCN-GWEXEC-008-3 — Custom GatewayTransportPort non-identity exceptions isolate per target and fall back cleanly
 
-- **GIVEN** a pluggable `GatewayTransportPort` raising an unexpected exception (other than `ServerIdentityError`) for one gateway while a secondary transport is configured
+- **GIVEN** a pluggable `GatewayTransportPort` raising an unexpected exception (other than `ServerIdentityError`) for one gateway while a secondary transport is configured, OR sibling tasks in a `TaskGroup` simultaneously raising `ServerIdentityError` and a non-identity `Exception`
 - **WHEN** `GatewayExecutionService` executes across a multi-gateway fleet
 - **THEN** `_execute_over_chain()` SHALL catch non-identity exceptions as failed `GatewayCliResult` entries so secondary transport fallback runs and sibling fleet targets are never aborted by `TaskGroup`
-- **AND** `ServerIdentityError` SHALL continue propagating fail-closed immediately without fallback
+- **AND** `ServerIdentityError` SHALL continue propagating unwrapped and fail-closed immediately without fallback and without being overwritten by any sibling exception
 
 #### Scenario: SCN-GWEXEC-008-4 — AsyncSshGatewayCliAdapter enforces pool close/retry safety, HostKeyNotVerifiable fail-closed, and POSIX trust-store hygiene
 
@@ -5857,9 +5857,9 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 
 #### Scenario: SCN-GWEXEC-008-5 — Empty or marker-less VS-wrapped ad-hoc stdout fails closed as bundle_output_malformed without duplicate execution
 
-- **GIVEN** `run_gateway_script(..., wrap_vs_context=True, fallback=True)` whose transport reports `success=True` with empty stdout, or with non-empty stdout that contains no VS/command/error markers and therefore parses to an SGM map without any command, VS result, or error
+- **GIVEN** `run_gateway_script(..., wrap_vs_context=True, fallback=True)` (including on non-SIC targets with default `["ssh", "cprid"]` transport order) whose transport reports `success=True` with empty stdout, or with non-empty stdout that contains no VS/command/error markers and therefore parses to an SGM map without any command, VS result, or error
 - **WHEN** the transport chain validates the successful wrapped result
-- **THEN** the result SHALL be replaced by `success=False`, `error_code="bundle_output_malformed"`, non-zero `exit_code`, and `dispatch_phase="post_dispatch"`
+- **THEN** the result SHALL be replaced by `success=False`, `error_code="bundle_output_malformed"`, non-zero `exit_code`, and `dispatch_phase="post_dispatch"` (never overwritten by `non_sic_requires_ssh` on non-SIC targets)
 - **AND** because the wrapper already executed on the gateway, the `REQ-GWEXEC-005` ad-hoc gate SHALL block any next-transport re-execution of the same script
 
 ### Requirement: Allow-List Validation of Virtual System Names and Scope Tokens
@@ -5929,7 +5929,7 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 **Intent**: Eliminate SSH silent signal-exit success, SSRF/DNS-rebinding exposure, `known_hosts` injection/TOCTOU/symlink/event-loop-blocking hazards, unbounded output OOM, and cancellation leaks.\
 **Non-goals**: Changing `SshHostKeyVerifier.verify()` from synchronous to async or adding interactive SSH PTY support (`REQ-GWEXEC-007`).
 
-`AsyncSshGatewayCliAdapter` SHALL map `exit_status=None` to `ssh_signal_terminated`, `TimeoutError` to `ssh_timeout`, enforce optional `PeerAddressPolicy` pinning (`PeerAddressBlockedError` without CPRID fallback), optional `max_output_bytes`, `allow_stale_retry`, and cancellation-safe `close()`. Host/`key_type` checks and `known_hosts` verifiers SHALL reject newline/control injection, refuse symlinks (`TrustStoreError`), use `O_NOFOLLOW` + `fstat`, and serialize per-host TOFU connects.
+`AsyncSshGatewayCliAdapter` SHALL map `exit_status=None` to `ssh_signal_terminated`, `TimeoutError` to `ssh_timeout`, enforce `PeerAddressPolicy` pinning, `max_output_bytes`, `allow_stale_retry`, and cancel-safe `close()`. Post-dispatch SSH and `fallback=False` failures on non-SIC targets SHALL preserve `error_code`/`dispatch_phase`. Trust stores SHALL reject injection/symlinks and serialize TOFU.
 
 #### Scenario: SCN-GWEXEC-011-1 — Signal-terminated and timed-out SSH commands fail closed with explicit error codes
 
@@ -5939,9 +5939,9 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 
 #### Scenario: SCN-GWEXEC-011-2 — PeerAddressPolicy pins resolved SSH IP and fails closed without CPRID fallback
 
-- **GIVEN** an `AsyncSshGatewayCliAdapter(..., peer_address_policy=policy)` targeting a hostname or IP blocked by `policy` or unpinned when `require_pinned_hostnames=True`
-- **WHEN** `execute()` or `GatewayExecutionService.collect_gateway_commands(..., fallback=True)` connects
-- **THEN** allowed hostnames SHALL connect to the policy-pinned IP literal while verifying host keys against logical `(host, port)`, and blocked peers SHALL raise `PeerAddressBlockedError` before TCP connect without falling back to CPRID
+- **GIVEN** an `AsyncSshGatewayCliAdapter(..., peer_address_policy=policy)` targeting a hostname or IP blocked by `policy` or unpinned when `require_pinned_hostnames=True`, including when a sibling task in the same `TaskGroup` raises a non-identity `Exception`
+- **WHEN** `execute()` or `GatewayExecutionService.collect_gateway_commands(..., fallback=True)` or `run_gateway_script(..., fallback=True)` connects
+- **THEN** allowed hostnames SHALL connect to the policy-pinned IP literal while verifying host keys against logical `(host, port)`, and blocked peers SHALL raise unwrapped `PeerAddressBlockedError` before TCP connect without falling back to CPRID and without being overwritten by sibling exceptions
 
 #### Scenario: SCN-GWEXEC-011-3 — Host/key-type injection guard, symlink/TOCTOU refusal, and loop-scoped per-host TOFU serialization
 
@@ -5951,9 +5951,9 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 
 #### Scenario: SCN-GWEXEC-011-4 — Bounded SSH output cap and cancellation-safe pool close
 
-- **GIVEN** an `AsyncSshGatewayCliAdapter(..., max_output_bytes=N)` receiving output exceeding `N` bytes or `adapter.close()` cancelled mid-cleanup across pooled connections
-- **WHEN** `execute()` or `close()` runs
-- **THEN** oversized output SHALL be bounded fail-closed without unbounded memory growth, and `close()` SHALL finish closing every pooled connection before re-raising `CancelledError`
+- **GIVEN** an `AsyncSshGatewayCliAdapter(..., max_output_bytes=N)` receiving output exceeding `N` bytes, a non-SIC target encountering post-dispatch SSH errors (`ssh_timeout`, `ssh_output_limit_exceeded`, `ssh_signal_terminated`) or `fallback=False` failures, or `adapter.close()` cancelled mid-cleanup across pooled connections
+- **WHEN** `execute()`, `execute_over_chain()`, or `close()` runs
+- **THEN** oversized output SHALL be bounded fail-closed without unbounded memory growth, post-dispatch SSH errors and `fallback=False` failures on non-SIC targets SHALL preserve their original `error_code` and `dispatch_phase` (synthesizing `non_sic_requires_ssh` only when CPRID was actually skipped on a non-SIC target with no prior dispatch), and `close()` SHALL finish closing every pooled connection before re-raising `CancelledError`
 
 #### Scenario: SCN-GWEXEC-011-5 — Run-only SSH connections under max_output_bytes fail closed pre-dispatch without buffering or dispatching
 
@@ -5968,7 +5968,7 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 **Intent**: Ensure closed orchestrators, cancelled coalescer flights, callable transports, shared concurrency pools, CPRID/script task decoders, and offline bootstrap generation fail closed without leaks or race bypasses.\
 **Non-goals**: Altering `GatewayTransportPort` or `GatewayCliPort` method signatures (`REQ-GWEXEC-005`).
 
-`GatewayExecutionService` SHALL reject post-`close()` calls fail-closed, close transports before raising `CancelledError`, bound callables by `timeout`, and enforce shared SSH/CPRID semaphores. Multi-VS coalescing SHALL reclaim cancelled/failed slots without unretrieved-future warnings. CPRID/script decoding SHALL fail closed on empty `tasks`, missing `status`, or failed outer `task_status`, and `build_mgmt_cli_bootstrap_script()` SHALL raise `ValidationError` on errored statuses.
+`GatewayExecutionService` SHALL reject post-`close()` calls, close transports before raising `CancelledError`, bound callables by `timeout`, and enforce shared SSH/CPRID ceilings. Coalescing SHALL reclaim cancelled/failed slots cleanly. CPRID/script decoding SHALL fail closed on empty `tasks`, non-dict `task-details`, or failed outer `task_status`; bootstrap SHALL reject errored statuses.
 
 #### Scenario: SCN-GWEXEC-012-1 — Closed GatewayExecutionService, cancellation-safe close, callable timeout, and unified semaphores
 
@@ -5984,10 +5984,10 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 
 #### Scenario: SCN-GWEXEC-012-3 — CPRID and ScriptRepositoryService task decoders fail closed on empty or contradictory statuses
 
-- **GIVEN** a `run-script` response with `{"tasks": []}` (including `{"tasks": [], "responseMessage": "b2s="}` and `{"tasks": [], "output": "ok"}` shapes), a present `tasks` value that is not a list, a task entry lacking `"status"`, or an outer `task["status"] == "failed"` paired with `detail["statusCode"] == "succeeded"`
+- **GIVEN** a `run-script` response with `{"tasks": []}` (including `{"tasks": [], "responseMessage": "b2s="}` and `{"tasks": [], "output": "ok"}` shapes), a present `tasks` value that is not a list, a failed task whose `task-details` contains only non-dict items (such as `{"tasks": [{"status": "failed", "task-details": [None]}], "output": "ok"}` or alongside a succeeded sibling task), a task entry lacking `"status"`, or an outer `task["status"] == "failed"` paired with `detail["statusCode"] == "succeeded"`
 - **WHEN** `decode_cprid_task_output()` or `_decode_run_script_tasks()` decodes the response
-- **THEN** a present `tasks` value that is not a list, or a list containing no valid task dicts, SHALL fail closed with `cprid_empty_payload` before any top-level `responseMessage`/`response-message`/`output` is considered
-- **AND** decoding SHALL return `success=False` (`cprid_empty_payload` / `task_failed`) and never allow an inner `"succeeded"` detail to override a failed outer `task_status`
+- **THEN** a present `tasks` key SHALL NEVER trigger legacy top-level `responseMessage`/`response-message`/`output` synthesis, and a task whose `task-details` contains no `dict` entries SHALL fall through to a task-level `ScriptTargetExecutionResult` preserving outer `task_status`
+- **AND** decoding SHALL return `success=False` (`cprid_empty_payload` / `task_failed`) and never allow an inner `"succeeded"` detail or sibling succeeded task to override a failed outer `task_status`
 - **AND** payloads where the `"tasks"` key is entirely absent SHALL keep their legacy top-level decoding behavior
 
 #### Scenario: SCN-GWEXEC-012-4 — Offline mgmt_cli bootstrap fails closed on errored RepositoryScriptStatus
@@ -6191,10 +6191,10 @@ For VSX Virtual Systems (`virtual-system`, `CpmiVsNetobj`, `CpmiVsClusterNetobj`
 ### Requirement: Live Gateway Route Collection via SSH Dependency Injection and CPRID Fallback
 
 **ID**: REQ-TOPO-007\
-**Intent**: Collect live gateway routing tables safely via injected SSH or `cprid` fallback with VSX context checks and route-scale protection.\
+**Intent**: Collect live gateway routing tables safely via injected SSH or `cprid` fallback with VSX context checks, callable timeout enforcement, unified per-MDS concurrency ceilings, and route-scale protection.\
 **Non-goals**: CPRID script mode selection (`REQ-TOPO-008`) or targeted gateway filtering (`REQ-TOPO-009`).
 
-`TopologyService.collect_gateway_routes()` SHALL collect live IPv4 routing tables (`connected_route`, `gaia_static_route`, `clish_route`, `bgp_route`, `ospf_route`, and `0.0.0.0/0` default routes) via an injected `GatewayCliPort` (or async SSH bash callback) first, falling back to Management API `run-script` (`cprid` with `show-task` polling) when absent or failing under `fallback_to_cprid=True`.
+`TopologyService.collect_gateway_routes()` SHALL collect live IPv4 routes via `GatewayCliPort` or timeout-bounded `GatewayCliCallable` first, falling back to `run-script` (`cprid`) under `fallback_to_cprid=True`. Per-call `concurrency` SHALL be validated strictly (rejecting `bool`/`<= 0`) and bounded by a single shared per-MDS CPRID ceiling semaphore with outer-first narrowing.
 
 #### Scenario: SCN-TOPO-007-1 — Cluster and VSX Virtual System route collection via SSH DI and vsenv context switching
 
@@ -6205,15 +6205,15 @@ For VSX Virtual Systems (`virtual-system`, `CpmiVsNetobj`, `CpmiVsClusterNetobj`
 
 #### Scenario: SCN-TOPO-007-2 — Automatic fallback from SSH callback to Management API run-script
 
-- **GIVEN** an injected SSH `gateway_cli` callback that raises a connection error for a remote gateway while `fallback_to_cprid=True`
+- **GIVEN** an injected SSH `gateway_cli` callback that raises a connection error or hangs past `timeout` for a remote gateway while `fallback_to_cprid=True` (or `fallback_to_cprid=False`)
 - **WHEN** `collect_gateway_routes()` runs
-- **THEN** `TopologyService` SHALL run the route collection script via Management API `run-script`, poll `show-task`, Base64-decode `task-details[].responseMessage`, and parse the routes
+- **THEN** a hanging `GatewayCliCallable` SHALL time out via `asyncio.wait_for(..., timeout=timeout)` and produce a non-empty `SSH CLI execution timed out after <timeout>s.` error with `error_code="cli_timeout"` when `fallback_to_cprid=False`
+- **AND** when `fallback_to_cprid=True`, `TopologyService` SHALL run the route collection script via Management API `run-script`, poll `show-task`, Base64-decode `task-details[].responseMessage`, and parse the routes
 
 #### Scenario: SCN-TOPO-007-3 — Per-physical-node VSX serialization, MDS concurrency cap, and single-flight route collection
 
-- **WHEN** `collect_gateway_routes()` runs across multiple Virtual Systems sharing `VS0` alongside independent gateways, or when identical calls overlap concurrently
-- **THEN** CLI/`cprid` execution SHALL be serialized per physical `node_uid` on `VS0` without blocking independent gateways up to `route_collect_concurrency`
-- **AND** identical concurrent calls SHALL coalesce into a single in-flight collection
+- **WHEN** `collect_gateway_routes()` runs across multiple Virtual Systems sharing `VS0` alongside independent gateways, when concurrent calls target the same MDS with differing `concurrency` arguments, when `concurrency` is `bool` or `<= 0`, or when identical calls overlap concurrently
+- **THEN** CLI/`cprid` execution SHALL be serialized per physical `node_uid` on `VS0` without blocking independent gateways, concurrent calls with differing `concurrency` values SHALL share one per-MDS ceiling semaphore sized to `settings.effective_gateway_cprid_concurrency` (with outer-first call-scoped narrowing when `concurrency < ceiling`), invalid `concurrency` (`bool`, `0`, `< 0`) SHALL raise `ValidationError` before any transport call, and identical concurrent calls SHALL coalesce into a single in-flight collection
 
 #### Scenario: SCN-TOPO-007-4 — Large routing table cap and clish bypass protect gateways holding BGP full-view tables
 
@@ -6480,10 +6480,10 @@ The cache layer SHALL persist `TopologyAnnotation` records in `arodonata_topolog
 ### Requirement: Modular Topology Package Compatibility, Boundary SID Redaction, and Fail-Fast TLS Identity Propagation
 
 **ID**: REQ-TOPO-020\
-**Intent**: Guarantee backward-compatible shim re-exports and logger method hooking for the modular `arodonata.core.services.topology` package, enforce SID redaction at model and service boundaries, and fail fast on `ServerIdentityError` across live route collection and targeted refresh.\
+**Intent**: Guarantee backward-compatible shim re-exports and logger method hooking for the modular `arodonata.core.services.topology` package, enforce SID redaction at model and service boundaries, and fail fast on unwrapped `ServerIdentityError` across live route collection and targeted refresh.\
 **Non-goals**: Internal submodule file naming beyond public `topology` / shim compatibility (`REQ-CLIENT-018`).
 
-`arodonata.core.services.topology_service` and `arodonata.core.services.route_collector` SHALL serve as backward-compatible re-export shims for `arodonata.core.services.topology` with shared `logger` identity while omitting internal `collect_gateway_routes` from `topology.__all__`; model boundaries, `ScriptRepositoryService`, live route collection, and targeted refresh SHALL redact SIDs; and `ServerIdentityError` SHALL propagate fail-fast while preserving `None` SSH fallback error parity.
+`topology_service` and `route_collector` SHALL re-export `arodonata.core.services.topology` with shared `logger` identity while omitting internal `collect_gateway_routes` from `__all__`; boundary models, `ScriptRepositoryService`, route collection, and targeted refresh SHALL redact SIDs; and unwrapped `ServerIdentityError` SHALL propagate fail-fast even across multi-exception `TaskGroup` runs.
 
 #### Scenario: SCN-TOPO-020-1 — Shims preserve exact re-export identity and logger method interception while omitting internal orchestration exports
 
@@ -6497,8 +6497,8 @@ The cache layer SHALL persist `TopologyAnnotation` records in `arodonata_topolog
 
 #### Scenario: SCN-TOPO-020-3 — Fatal ServerIdentityError propagates fail-fast across route collection and targeted refresh with SSH None fallback parity
 
-- **GIVEN** a `ServerIdentityError` raised during SSH execution, inline or repository `cprid`, `AutoScriptModeResolver` probing, multi-gateway `collect_gateway_routes`, or multi-domain targeted `stream_refresh_topology(gateways=...)` / `refresh_topology(gateways=...)`
-- **THEN** `ServerIdentityError` SHALL propagate immediately, cancel sibling route-collection tasks, preserve domain `routes` sync states (no `"failed"` downgrade), skip unvisited domains in targeted refresh without emitting `DomainSyncFailedEvent`, log out any opened dedicated sessions, and omit spurious SSH error prefixes when `gateway_cli` returns `None` during `cprid` fallback
+- **GIVEN** a `ServerIdentityError` raised during SSH execution, inline or repository `cprid`, `AutoScriptModeResolver` probing, multi-gateway `collect_gateway_routes` (including when a sibling task in the same `TaskGroup` simultaneously raises a non-identity `Exception`), or multi-domain targeted `stream_refresh_topology(gateways=...)` / `refresh_topology(gateways=...)`
+- **THEN** the unwrapped `ServerIdentityError` (never re-wrapped in an `ExceptionGroup` and never overwritten by a sibling exception) SHALL propagate immediately, cancel sibling route-collection tasks, preserve domain `routes` sync states (no `"failed"` downgrade), skip unvisited domains in targeted refresh without emitting `DomainSyncFailedEvent`, log out any opened dedicated sessions, and omit spurious SSH error prefixes when `gateway_cli` returns `None` during `cprid` fallback
 
 ### Requirement: Domain-Scoped Route Sync Atomicity, VSX Coalescing Isolation, and Manual Prefix Parity
 
@@ -6693,10 +6693,10 @@ Gateway-filtered `delete_topology_network_exclusions()` SHALL preserve global/wi
 ### Requirement: Targeted Route Failure Surfacing, Fail-Closed Malformed CLI Parsing, Safe Unfiltered Delete Guards, and Default Parity
 
 **ID**: REQ-TOPO-029\
-**Intent**: Prevent failed targeted route refreshes and marker-less empty CLI output from reporting success or wiping cached live routes, block accidental all-row exclusion/annotation wipes, and eliminate `include_global` default drift during reconciliation.\
+**Intent**: Prevent failed targeted route refreshes and marker-less empty CLI output from reporting success or wiping cached live routes, block accidental all-row exclusion/annotation wipes via empty/invalid filter arguments, and eliminate `include_global` default drift during reconciliation.\
 **Non-goals**: Changing LPM/ECMP scoring (`REQ-TOPO-004`) or VSX route script formatting (`REQ-TOPO-007`).
 
-Targeted `refresh_topology(collect_routes=True)` SHALL record domains with `failed_gateways > 0` in `failed_domains` with redacted logs, empty/marker-less non-VSX CLI output and empty CPRID payloads SHALL fail closed without deleting cached live routes, unfiltered deletes SHALL require explicit confirmation, and `reconcile_gateway_topology()` SHALL forward `include_global`.
+Targeted `refresh_topology(collect_routes=True)` SHALL record `failed_gateways > 0` domains in `failed_domains` with redacted logs, empty/marker-less CLI output and CPRID payloads SHALL fail closed without wiping live routes, unfiltered deletes SHALL validate all filter/scope/bool args fail-closed before confirmation guards, and `reconcile_gateway_topology()` SHALL forward `include_global`.
 
 #### Scenario: SCN-TOPO-029-1 — Targeted refresh_topology(collect_routes=True) surfaces route collection failures
 
@@ -6712,9 +6712,10 @@ Targeted `refresh_topology(collect_routes=True)` SHALL record domains with `fail
 
 #### Scenario: SCN-TOPO-029-3 — Unfiltered exclusion/annotation deletes require confirmation and reconcile forwards include_global
 
-- **GIVEN** a library call to `delete_topology_network_exclusions()` or `delete_topology_annotations()` with `ids=None` and all filter/scope parameters `None`, OR `reconcile_gateway_topology(domain=None, collect_routes=True)`
+- **GIVEN** a library call to `delete_topology_network_exclusions()` or `delete_topology_annotations()` with `ids=None` and all filter/scope parameters `None`, OR with empty/whitespace/non-`str` `mgmt_name`/`domain`/`gateway_uid`/`scope`, invalid or miscased `scope` (outside `{"global", "gateway"}`), or non-`bool` `all`, OR `reconcile_gateway_topology(domain=None, collect_routes=True)`
 - **WHEN** deletion or reconciliation runs
-- **THEN** unfiltered all-`None` deletion SHALL raise `ValidationError` unless `all=True` or `scope="global"` is explicitly passed, preserving the non-reseeded global default
+- **THEN** invalid or empty filter/scope/bool inputs and unfiltered all-`None` deletion (unless `all=True` or `scope="global"` is explicitly passed) SHALL raise `ValidationError` before querying or deleting any rows, preserving all existing annotations and exclusions including the non-reseeded global `192.0.2.0/24` default
+- **AND** `TopologyCacheMixin.get_topology_network_exclusions()` SHALL defensively reject any non-`None` `scope` outside `{"global", "gateway"}` with `ValidationError`
 - **AND** `reconcile_gateway_topology()` SHALL forward `include_global=(domain == "Global")` to `collect_gateway_routes()` and align client/service defaults
 
 ### Requirement: VSX Netns-Safe Bundle Execution, Environment Sourcing, and L3 VS CLISH Collection
@@ -7114,7 +7115,7 @@ Only non-external routing-defined interfaces SHALL emit `resolved_by_routing` (`
 **Intent**: Opt into cached live routes strictly on non-external routing-defined interfaces during static-filtered prediction.\
 **Non-goals**: Synthesizing static entries in `extractor.py` or triggering live MDSM/SSH/CPRID calls.
 
-`find_affected_gateways()` SHALL accept keyword-only `include_routing_defined_live_routes: bool = False` (fail-closed `ValidationError` on non-`bool`), scoping cached `LIVE_ROUTE_SOURCES` to non-external routing-defined interfaces by 4-tuple with hybrid LPM, scoring, external fallback, and tie-break guards.
+`find_affected_gateways()` SHALL accept keyword-only `include_routing_defined_live_routes: bool = False` (fail-closed `ValidationError` on non-`bool`), scoping cached `LIVE_ROUTE_SOURCES` to non-external routing-defined interfaces by 4-tuple with hybrid single-tier LPM propagated through `_score_interface_group()`, scoring, external fallback, and tie-break guards.
 
 #### Scenario: SCN-TOPO-045-1 — Selective cached live route inclusion strictly on non-external routing-defined interfaces scoped by 4-tuple
 
@@ -7125,10 +7126,10 @@ Only non-external routing-defined interfaces SHALL emit `resolved_by_routing` (`
 
 #### Scenario: SCN-TOPO-045-2 — Hybrid mode honors exclusions, prefix caps, scoring/LPM guards, static-first external fallback, deterministic tie-breaking, zero API/CLI calls, and fail-closed bool validation
 
-- **GIVEN** a gateway combining static-mode interfaces, routing-defined live routes, exclusions, prefix caps, annotations, cluster drift, and external interfaces
+- **GIVEN** a gateway combining static-mode interfaces, routing-defined live routes (including a narrower static prefix and a broader live route sharing the same interface), exclusions, prefix caps, annotations, cluster drift, and external interfaces
 - **WHEN** `find_affected_gateways(..., source_types=STATIC_TOPOLOGY_SOURCES, include_routing_defined_live_routes=True)` executes (or is passed a non-`bool`)
 - **THEN** retained live routes SHALL honor exclusions (`192.0.2.0/24` and gateway exclusions), `min_internal_prefix_len`, `min_internal_ipv6_prefix_len`, `min_confidence`, `include_annotations`, and `include_standby`, with zero extra MDSM API or CLI calls
-- **AND** sibling static interfaces SHALL incur zero false `conflict_missing_in_live_routes` penalties, narrower static `/24` SHALL beat broader live BGP `/16`, static `external_interface` SHALL beat live `0.0.0.0/0` (falling back to live `0.0.0.0/0` when absent), `connected_route` SHALL deterministically beat `ospf_route` on identical CIDRs, and non-`bool` inputs SHALL raise `ValidationError`
+- **AND** sibling static interfaces SHALL incur zero false `conflict_missing_in_live_routes` penalties, narrower static `/24` SHALL beat broader live BGP `/16` both across interfaces and on the same interface under `prefer_live_tier=False`, static `external_interface` SHALL beat live `0.0.0.0/0` (falling back to live `0.0.0.0/0` when absent), `connected_route` SHALL deterministically beat `ospf_route` on identical CIDRs, and non-`bool` inputs SHALL raise `ValidationError`
 
 
 ---
@@ -8268,7 +8269,7 @@ The repository SHALL keep architecture decision records with a unique number, a 
 **Intent**: Turn the boundaries, lifecycle, and invariants of core services into machine-checked contracts so that drift between documentation, code, and tests fails CI.\
 **Non-goals**: Proving invariants hold at runtime; the gate checks that each invariant has a dedicated test, not that the test is sufficient.
 
-The repository SHALL keep class contracts naming a component symbol, its public methods, forbidden imports, invariants, external assumptions, and decision records. A repository gate SHALL fail when a symbol or listed method is missing, when the component module imports a forbidden module, when an invariant has no test marked with its ID or a marker cites an unknown invariant, or when a cited assumption or decision record does not exist.
+The repository SHALL keep class contracts naming a component symbol, public methods, forbidden imports, invariants, external assumptions, and ADRs. A repository gate SHALL fail on missing symbols/methods, forbidden imports (including `from <pkg> import <submod>` and relative `from .. import <submod>` aliases), untraceable/unknown invariants, or unresolved EA/ADR references.
 
 #### Scenario: SCN-ITEST-045-1 — Missing symbol or public method is rejected
 
@@ -8279,7 +8280,7 @@ The repository SHALL keep class contracts naming a component symbol, its public 
 #### Scenario: SCN-ITEST-045-2 — Forbidden import is rejected
 
 - **GIVEN** a contract forbidding a module prefix
-- **WHEN** the component module imports that module at any scope
+- **WHEN** the component module imports that module at any scope via `import`, `from <forbidden> import ...`, `from <parent> import <forbidden_submod>` (with or without `as` alias), or relative `from .. import <forbidden_submod>`
 - **THEN** the gate SHALL exit non-zero naming the contract and the import
 
 #### Scenario: SCN-ITEST-045-3 — Every invariant is traced to a marked test
@@ -8761,10 +8762,10 @@ Dataset `v1.5.6` SHALL provide deterministic PQC, HTTPS, VPN, CA, and interopera
 ### Requirement: Deterministic Dataset v1.5.4 Built-In Log Fixtures and Rolling-Window Materialization
 
 **ID**: REQ-ITEST-061\
-**Intent**: Provide deterministic, gateway- and rule-referenced HTTPS Inspection PQC dual-leg, canonical R82.20 `blade: "VPN"` IKE negotiation, and Firewall/VPN/IPS/Application Control/Audit log fixtures whose rolling windows stay non-empty on any date, aligned to R82.20 SmartLog field names and live ClusterXL Active-Up `orig` attribution.\
-**Non-goals**: Altering any of the 9 legacy manifest counts, 10 Wave M2 PQC/HTTPS/VPN/CA counts, `total_https_inspection_logs` (`48`), `total_audit_logs` (`18`), `total_vpn_ike_logs` (`20`), or adding metadata-empty `Session` rows to HTTPS Inspection fixtures.
+**Intent**: Provide realistic, deterministic HTTPS Inspection PQC, canonical R82.20 `blade: "VPN"` IKE negotiation (including ClusterXL active-member `orig` and SPI correlation), Firewall, IPS, App Control, and Audit log datasets with relative-age timestamps so replay tests never rot with wall-clock time.\
+**Non-goals**: Recording or shipping real customer SmartLog dumps.
 
-Dataset `v1.5.6` SHALL generate deterministic per-domain log fixtures (`logs/<domain>.json`) using `relative_age_seconds` offsets covering HTTPS Inspection PQC postures, Bypass, TLS failure, `Control`, canonical R82.20 `blade: "VPN"` IKE negotiation records (hybrid PQC and classical, ClusterXL orig = active member), Firewall, `VPN-1 & FireWall-1`, IPS, Application Control, and Audit logs (`total_logs=176`, `total_https_inspection_logs=48`, `total_audit_logs=18`, `total_vpn_ike_logs=20`).
+Dataset `v1.5.6` SHALL generate deterministic per-domain log fixtures (`logs/<domain>.json`, `total_logs=176`, `total_https_inspection_logs=48`, `total_audit_logs=18`, `total_vpn_ike_logs=20`) with `relative_age_seconds` covering HTTPS Inspection PQC, Bypass, TLS failure, `Control`, canonical `blade: "VPN"` IKE, Firewall, IPS, App Control, and Audit. `show-logs` filters SHALL allow optional horizontal whitespace after `:` while rejecting dangling `field:`.
 
 #### Scenario: SCN-ITEST-061-1 — Dataset v1.5.2 preserves all 9 legacy, 10 Wave M2, HTTPS, and Audit counts while adding deterministic cross-referenced VPN IKE log fixtures
 
@@ -8777,8 +8778,8 @@ Dataset `v1.5.6` SHALL generate deterministic per-domain log fixtures (`logs/<do
 
 - **GIVEN** the generated dataset loaded into `FileReplayApiMock` on `v2.2`
 - **WHEN** `show-logs` is queried in each PQC-active domain (`Branch`, `Perimeter`, `DC_Pod`, `Partner_DMZ`) with `blade:"HTTPS Inspection"`
-- **THEN** the emulator SHALL expose both-leg `both_legs_pqc` (client and gateway legs ML-KEM), `gw_upgrades_to_pqc`, `gw_downgrades_from_pqc`, and `both_legs_classical` records with R82.20 SmartLog field names, plus Bypass (non-PQC destination, no `type`), TLS-failure, and `type: "Control"` records
-- **AND** filters `blade:"HTTPS Inspection" AND NOT type:Control`, `client_to_gateway_group: "X25519MLKEM768"`, `gateway_to_server_group: "X25519MLKEM768"`, `type: "Bypass"`, `action: "Reject"`, and `action: "Accept" AND blade:"HTTPS Inspection"` SHALL match the expected deterministic records
+- **THEN** the emulator SHALL expose both-leg `both_legs_pqc` (client and gateway legs ML-KEM), `gw_upgrades_to_pqc`, `gw_downgrades_from_pqc`, and `both_legs_classical` records with R82.20 SmartLog field names, plus Bypass (`type: "Session"`, `https_inspection_action: "Bypass"`, non-PQC destination), TLS-failure (`action: "Drop"`), and `type: "Control"` records (`EA-044`)
+- **AND** spaced and unspaced filters `blade:"HTTPS Inspection" AND NOT type:Control`, `client_to_gateway_group: "X25519MLKEM768"`, `gateway_to_server_group: "X25519MLKEM768"`, `https_inspection_action: "Bypass"`, `action: "Drop" AND blade:"HTTPS Inspection"`, `action: "Reject"`, and `action: "Accept" AND blade:"HTTPS Inspection"` SHALL match the expected deterministic records while dangling `field:` before EOF, `)`, or boolean operators (`AND`/`OR`/`NOT`) SHALL fail closed with `LogFilterSyntaxError`
 
 #### Scenario: SCN-ITEST-061-3 — Relative-age timestamps materialize cleanly across all rolling-window and custom time frames with optional reference_time
 
@@ -8790,7 +8791,7 @@ Dataset `v1.5.6` SHALL generate deterministic per-domain log fixtures (`logs/<do
 
 - **GIVEN** the dataset `v1.5.6` loaded into `FileReplayApiMock` and `CheckPointReplayHttpServer`
 - **WHEN** `show-logs` is queried with `blade:"VPN"` (canonical R82.20 SmartLog blade) in each PQC-active domain
-- **THEN** the emulator SHALL return 5 deterministic IKE records per domain (3 hybrid PQC Meshed + 2 classical Star) carrying `vpn_feature_name: "IKE"`, `scheme: "IKEv2 [UDP (IPv4)]"`, `description`, `methods: list[str]` (`AKE1: ML-KEM 1024.` on the hybrid Intermediate record, empty on the classical one), IP-literal `peer_gateway`, `peer_gateway_attr`, `cookiei`/`cookier` (`cookier` absent on the Initial record), `srckeyid`/`dstkeyid` on the Auth record, and `ike_ids` on every record, while `blade:"IPsec VPN"` SHALL return `0`
+- **THEN** the emulator SHALL return 5 deterministic IKE records per domain (3 hybrid PQC Meshed + 2 classical Star) carrying `vpn_feature_name: "IKE"`, `scheme: "IKEv2 [UDP (IPv4)]"`, `description`, `methods: list[str]` (`AKE1: ML-KEM 1024.` on the hybrid Intermediate record, empty on the classical one), IP-literal `peer_gateway`, `peer_gateway_attr`, `cookiei`/`cookier` (`cookier` absent on the Initial record), and `srckeyid`/`dstkeyid`/`ike_ids` on the Auth records (`EA-049`), while `blade:"IPsec VPN"` SHALL return `0`
 - **AND** the `Perimeter` ClusterXL hybrid PQC VPN IKE logs (`log-perimeter-vpn-ike-001..003`) SHALL carry `orig == "perim-edge-1a"` (the active cluster member) and SHALL never carry the parent cluster object name `"perim-edge-cluster"`, while standalone and Virtual System domains keep their unchanged `orig`
 - **AND** the `srckeyid`/`dstkeyid` of the hybrid PQC Auth record SHALL equal the deterministic `Out SPI`/`In SPI` values emitted by the built-in `vpn tu tlist` responder for that domain (SPI correlation, `EA-049`)
 - **AND** the same records SHALL be returned with identical counts and fields through the authenticated HTTPS seam
@@ -11915,7 +11916,7 @@ assumptions: [EA-002, EA-T1, EA-T3]
 component: AsyncSshGatewayCliAdapter
 symbol: arodonata.adapters.ssh.asyncssh_adapter.AsyncSshGatewayCliAdapter
 intent: Pooled, multiplexed SSH gateway CLI transport with PeerAddressPolicy SSRF pinning, symlink/TOCTOU-safe host-key verification, loop-scoped TOFU serialization, bounded output capture, and safe retry boundaries.
-adr: [ADR-005, ADR-010]
+adr: [ADR-005, ADR-010, ADR-019]
 boundaries:
   forbidden_imports:
     - aiohttp
@@ -12182,7 +12183,7 @@ assumptions: [EA-009, EA-010, EA-025, EA-S5]
 component: GatewayExecutionService
 symbol: arodonata.core.services.gateway_exec.orchestrator.GatewayExecutionService
 intent: Orchestrate read-only and ad-hoc command execution across Check Point gateways via SSH and CPRID ports with deterministic static framing, fail-closed parsing, split concurrency ceilings, and SID scrubbing.
-adr: [ADR-005, ADR-010, ADR-014]
+adr: [ADR-005, ADR-010, ADR-014, ADR-019]
 boundaries:
   forbidden_imports:
     - arodonata.adapters           # transport and CLI only via GatewayCliPort / GatewayTransportPort
@@ -12424,7 +12425,7 @@ invariants:
     statement: ensure_repository_script and delete_repository_script isolate writes inside active or dedicated WriteSessions without mutating shared overlays on permission/unsupported failures, and validate all script names, bodies, limits, and timeouts strictly rejecting bool/<=0/NaN/NUL.
     check_kind: property
   - id: INV-SCRIPT-003
-    statement: 'CPRID and repository run-script task decoders fail closed on empty {"tasks": []}, missing/blank task["status"], or failed outer task_status even when detail["statusCode"] == "succeeded", and scrub regex/explicit SIDs unconditionally across stdout, stderr, args, and errors.'
+    statement: 'CPRID and repository run-script task decoders fail closed on empty {"tasks": []}, non-dict task-details fall-through to outer task_status without top-level output synthesis when "tasks" is present, missing/blank task["status"], or failed outer task_status even when detail["statusCode"] == "succeeded", and scrub regex/explicit SIDs unconditionally across stdout, stderr, args, and errors.'
     check_kind: property
 public_contracts:
   - method: get_repository_script
@@ -12514,7 +12515,7 @@ boundaries:
     - sqlmodel                     # No direct SQLModel table coupling in topology domain
     - aiohttp                      # No direct HTTP client coupling in topology domain
 concurrency:
-  model: per-engine loop-scoped single-flight coalescing (_run_single_flight) for refresh_topology and collect_gateway_routes with bounded per-management/SSH semaphores and per-node asyncio.Lock serialization
+  model: per-engine loop-scoped single-flight coalescing (_run_single_flight) for refresh_topology and collect_gateway_routes with a single shared per-management CPRID ceiling semaphore and shared SSH ceiling semaphore plus optional call-scoped outer-first narrowing (ADR-014) and per-node asyncio.Lock serialization
   cancel_cleanup: CancelledError propagates cleanly without setting exceptions on unowned shared futures; single-flight slot pops on owner exit and partial failures (failed_domains) are never marked reusable
 invariants:
   - id: INV-TOPO-001
@@ -12530,7 +12531,7 @@ invariants:
     statement: Gaia/Linux/gclish route parsers (parse_ip_route_show, parse_clish_show_route, parse_combined_cli_routes_with_status, parse_vsx_bundle_output) handle malformed, %scope, bare ::, default dev, and oversized stdout without unhandled exceptions, preserve IPv6 under independent per-AF max_routes quotas, and populate interface_ipv6 cleanly in routes_to_topology_entries.
     check_kind: property
   - id: INV-TOPO-005
-    statement: GatewayCliResult, GatewayRouteCollectionStatus, and refresh_topology(collect_routes=True) failures scrub known SIDs, reject bool/out-of-range filter bounds fail-closed, and reject unfiltered delete_topology_annotations/delete_topology_network_exclusions without explicit filter or all=True.
+    statement: GatewayCliResult, GatewayRouteCollectionStatus, and refresh_topology(collect_routes=True) failures scrub known SIDs, reject bool/out-of-range filter bounds and concurrency overrides fail-closed, and reject empty/invalid filter/scope/bool inputs and unfiltered delete_topology_annotations/delete_topology_network_exclusions without explicit filter or all=True.
     check_kind: property
   - id: INV-TOPO-006
     statement: Topology extraction, refresh, diagnostics, cold-topology fallback, and rulebase index loading execute zero unfiltered whole-domain cache.get_objects() calls (O(referenced closure) chunked <=500 BFS, 0 DB object reads on mode="force", fail-closed ValidationError when force_object_refresh=True with allow_live_detail=False and objects=None), keeping peak tracemalloc allocation < 25 MB on 20,000+ host caches.

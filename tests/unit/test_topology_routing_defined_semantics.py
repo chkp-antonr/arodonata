@@ -934,3 +934,128 @@ async def test_hybrid_exclusions_prefix_caps_scoring_lpm_external_tiebreak_and_v
         assert smart_calls_true <= smart_calls_false
         assert all(c["command"] != "run-script" for c in mock_api.call_log[calls_before_true:])
         assert cli_calls == []
+
+
+@pytest.mark.spec("SCN-TOPO-045-2")
+@pytest.mark.invariant("INV-TOPO-007")
+async def test_hybrid_same_interface_narrower_static_beats_broader_live_route() -> None:
+    """SCN-TOPO-045-2 (DA-035): under prefer_live_tier=False, a narrower static /24 beats a broader live /16 on the SAME interface."""
+    mock_api = FileReplayApiMock()
+    async with ArodonataClient(settings=_make_settings(), api=mock_api) as client:
+        gw = Asset(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            uid="gw-same-if",
+            name="gw-same-if",
+            type="simple-gateway",
+            is_policy_target=True,
+            interfaces=[
+                _make_if_dict("eth0", ipv4="10.1.0.1", mask_len=24, behind_mode="specific"),
+                _make_if_dict("eth1", behind_mode="network defined by routing"),
+                _make_if_dict("eth2", behind_mode="specific"),
+            ],
+        )
+        await client.cache.upsert_assets([gw])
+        entries = [
+            _make_entry(
+                gw_uid="gw-same-if",
+                gw_name="gw-same-if",
+                if_name="eth0",
+                cidr="10.1.0.0/24",
+                source_type="interface_specific",
+            ),
+            # eth1 carries BOTH a narrower static /24 AND a broader live /16
+            _make_entry(
+                gw_uid="gw-same-if",
+                gw_name="gw-same-if",
+                if_name="eth1",
+                cidr="10.10.1.0/24",
+                source_type="vs_static_route",
+            ),
+            _make_entry(
+                gw_uid="gw-same-if",
+                gw_name="gw-same-if",
+                if_name="eth1",
+                cidr="10.10.0.0/16",
+                source_type="bgp_route",
+            ),
+            # eth2 carries an intermediate /20 static route
+            _make_entry(
+                gw_uid="gw-same-if",
+                gw_name="gw-same-if",
+                if_name="eth2",
+                cidr="10.10.0.0/20",
+                source_type="interface_specific",
+            ),
+        ]
+        await client.cache.replace_domain_topology("mds1", "Corp", entries)
+
+        cands = await client.find_affected_gateways(
+            "10.1.0.10",
+            "10.10.1.5",
+            mgmt_name="mds1",
+            domain="Corp",
+            source_types=STATIC_TOPOLOGY_SOURCES,
+            include_routing_defined_live_routes=True,
+            include_policy_inferred=False,
+            cache_mode="cache",
+        )
+        assert len(cands) == 1
+        assert cands[0].matched_flows
+        assert cands[0].matched_flows[0].dst_interface == "eth1"
+        assert cands[0].matched_flows[0].dst_matched_cidr == "10.10.1.0/24"
+
+
+@pytest.mark.spec("SCN-TOPO-045-1")
+@pytest.mark.invariant("INV-TOPO-007")
+@pytest.mark.parametrize(
+    ("behind_mode", "expected_missing_routes"),
+    [
+        ("network defined by routing", True),
+        ("defined by routes", True),
+        ("routes", True),
+        ("route", True),
+        ("network defined by the interface ip and net mask", False),
+        ("specific", False),
+        ("not defined", True),
+        ("", True),
+    ],
+)
+def test_policy_rules_routing_behind_mode_uses_canonical_helper(
+    behind_mode: str,
+    expected_missing_routes: bool,
+) -> None:
+    """SCN-TOPO-045-1 (DA-035): policy_rules._is_one_arm_or_incomplete_topology_gateway uses canonical _is_routing_defined_behind_mode()."""
+    from arodonata.core.services.topology.policy_rules import _is_one_arm_or_incomplete_topology_gateway
+
+    gw = Asset(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="gw-pr",
+        name="gw-pr",
+        type="simple-gateway",
+        is_policy_target=True,
+        interfaces=[
+            _make_if_dict("eth0", ipv4="198.51.100.1", mask_len=24, is_external=True),
+            _make_if_dict("eth1", ipv4="10.1.0.1", mask_len=24, behind_mode=behind_mode),
+        ],
+    )
+    entries = [
+        _make_entry(
+            gw_uid="gw-pr",
+            gw_name="gw-pr",
+            if_name="eth0",
+            cidr="0.0.0.0/0",
+            source_type="external_interface",
+            zone="external",
+        ),
+        _make_entry(
+            gw_uid="gw-pr",
+            gw_name="gw-pr",
+            if_name="eth1",
+            cidr="10.1.0.0/24",
+            source_type="interface_connected",
+            zone="internal",
+        ),
+    ]
+    assert _is_one_arm_or_incomplete_topology_gateway(gw, entries) is expected_missing_routes

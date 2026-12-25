@@ -437,3 +437,88 @@ async def test_unfiltered_delete_requires_all_true_or_scope_global(tmp_path: Pat
         assert await client.delete_topology_annotations(all=True) == 0
     finally:
         await client.close()
+
+
+@pytest.mark.spec("SCN-TOPO-029-3")
+async def test_delete_topology_guards_reject_empty_invalid_filters_and_non_bool_all(tmp_path: Path) -> None:
+    """SCN-TOPO-029-3 (DA-003): empty/whitespace/invalid filters, scope, and non-bool all fail closed without wiping rows."""
+    from arodonata.core.errors import ValidationError
+
+    settings = ArodonataSettings(
+        mgmt_name="mds1",
+        mgmt_ip="10.0.0.1",
+        api_key="secret",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'del_guard_strict.db'}",
+    )
+    client = ArodonataClient(settings)
+    await client.initialize(run_startup_cleanup=False)
+    try:
+        await client.upsert_topology_annotations(
+            [
+                TopologyAnnotation(
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    gateway_uid="gw-1",
+                    gateway_name="gw-1",
+                    interface_name="eth0",
+                    cidr_or_range="10.1.0.0/24",
+                    disposition="manual",
+                    comment="keep me",
+                )
+            ]
+        )
+        await client.upsert_topology_network_exclusions(
+            [
+                TopologyNetworkExclusion(
+                    scope="gateway",
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    gateway_uid="gw-1",
+                    gateway_name="gw-1",
+                    cidr_or_range="10.99.0.0/16",
+                    comment="keep gw exclusion",
+                )
+            ]
+        )
+
+        # Annotations: empty/whitespace/non-str filters and non-bool all must raise ValidationError
+        for bad_kwargs in (
+            {"gateway_uid": ""},
+            {"gateway_uid": "   "},
+            {"mgmt_name": ""},
+            {"domain": "   "},
+            {"all": 1},
+            {"all": "true"},
+        ):
+            with pytest.raises(ValidationError):
+                await client.delete_topology_annotations(**bad_kwargs)  # type: ignore[arg-type]
+
+        # Exclusions: empty/whitespace/miscased/bogus scope, empty gateway_uid, and non-bool all must raise ValidationError
+        for bad_kwargs in (
+            {"gateway_uid": ""},
+            {"gateway_uid": "   "},
+            {"scope": ""},
+            {"scope": "Gateway"},
+            {"scope": "GLOBAL"},
+            {"scope": "bogus"},
+            {"domain": "Corp", "scope": "bogus"},
+            {"mgmt_name": ""},
+            {"all": 1},
+            {"all": "true"},
+        ):
+            with pytest.raises(ValidationError):
+                await client.delete_topology_network_exclusions(**bad_kwargs)  # type: ignore[arg-type]
+
+        # Defensive cache layer guard rejects invalid scope directly
+        for bad_scope in ("", "Gateway", "bogus"):
+            with pytest.raises(ValidationError):
+                await client._cache.get_topology_network_exclusions(scope=bad_scope)
+
+        # Verify zero rows were deleted (including seeded global 192.0.2.0/24)
+        remaining_anns = await client.get_topology_annotations(mgmt_name="mds1", domain="Corp")
+        assert len(remaining_anns) == 1
+        remaining_excs = await client.get_topology_network_exclusions(include_global=True)
+        assert any(e.scope == "global" and e.cidr_or_range == "192.0.2.0/24" for e in remaining_excs)
+        assert any(e.scope == "gateway" and e.cidr_or_range == "10.99.0.0/16" for e in remaining_excs)
+    finally:
+        await client.close()

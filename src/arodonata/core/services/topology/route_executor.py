@@ -15,10 +15,13 @@ from arodonata.core.ports import ApiPort, GatewayCliCallable, GatewayCliPort
 from arodonata.core.services.gateway_exec._coalescer import target_execution_domain
 from arodonata.core.services.gateway_exec._cprid_executor import (
     CpridExecutor,
+    acquire_shared_and_narrowing,
     finalize_cli_result,
     format_cli_error,
+    invoke_gateway_cli,
     make_cprid_error_result,
     merge_known_sids,
+    run_with_auto_script_mode,
     scrub_known_sids,
 )
 from arodonata.core.services.script_service import ScriptRepositoryService
@@ -75,10 +78,7 @@ async def _execute_ssh_gateway_cli(
 ) -> tuple[GatewayCliResult | None, str | None]:
     """Execute `script` over injected `gateway_cli`, returning `(result_or_None, ssh_error)`."""
     try:
-        if isinstance(gateway_cli, GatewayCliPort):
-            raw_res = await gateway_cli.execute_command(target, script, timeout=timeout)
-        else:
-            raw_res = await gateway_cli(target, script)
+        raw_res = await invoke_gateway_cli(gateway_cli, target, script, timeout=timeout)
 
         if isinstance(raw_res, str):
             if VSX_BUNDLE_START_MARKER in raw_res:
@@ -214,6 +214,23 @@ async def _execute_ssh_gateway_cli(
             return None, ssh_err
     except ServerIdentityError:
         raise
+    except TimeoutError:
+        ssh_err = f"SSH CLI execution timed out after {timeout:g}s."
+        if not fallback_to_cprid:
+            return (
+                GatewayCliResult(
+                    success=False,
+                    stdout="",
+                    stderr=ssh_err,
+                    exit_code=1,
+                    executor="ssh",
+                    error_code="cli_timeout",
+                    error_message=ssh_err,
+                    dispatch_phase="unknown",
+                ),
+                ssh_err,
+            )
+        return None, ssh_err
     except Exception as exc:
         ssh_err = str(exc)
         if not fallback_to_cprid:
@@ -475,6 +492,7 @@ async def execute_gateway_cli(
     known_sids: Sequence[str] | None = None,
     ssh_semaphore: asyncio.Semaphore | None = None,
     cprid_semaphore: asyncio.Semaphore | None = None,
+    cprid_narrowing_semaphore: asyncio.Semaphore | None = None,
 ) -> GatewayCliResult:
     """Execute `script` on `target` via injected `gateway_cli` (SSH) with optional `cprid` `run-script` fallback."""
     ssh_error: str | None = None
@@ -502,7 +520,7 @@ async def execute_gateway_cli(
 
     async def _run_inline() -> GatewayCliResult:
         if cprid_semaphore is not None:
-            async with cprid_semaphore:
+            async with acquire_shared_and_narrowing(cprid_semaphore, cprid_narrowing_semaphore):
                 return await _run_inline_cprid(
                     target,
                     script,
@@ -524,7 +542,7 @@ async def execute_gateway_cli(
 
     async def _run_repo() -> GatewayCliResult:
         if cprid_semaphore is not None:
-            async with cprid_semaphore:
+            async with acquire_shared_and_narrowing(cprid_semaphore, cprid_narrowing_semaphore):
                 return await _run_repository_cprid(
                     target,
                     api=api,
@@ -557,48 +575,19 @@ async def execute_gateway_cli(
         exec_domain = target_execution_domain(target)
         exec_dom_key = normalize_domain_key(exec_domain)
         if auto_mode_resolver is not None:
-            resolved = auto_mode_resolver.get_resolved(target.mgmt_name, exec_domain)
-            if resolved == "inline":
-                return await _run_inline()
-            if resolved == "repository":
-                return await _run_repo()
 
-            is_prober = preclaimed_auto_probe or await auto_mode_resolver.acquire_probe_turn(
-                target.mgmt_name,
-                exec_domain,
+            def _mark_fallback() -> None:
+                if domain_fallback_inline is not None:
+                    domain_fallback_inline[(target.mgmt_name, exec_dom_key)] = True
+
+            return await run_with_auto_script_mode(
+                target,
+                auto_mode_resolver=auto_mode_resolver,
+                run_repo=_run_repo,
+                run_inline=_run_inline,
+                preclaimed_probe=preclaimed_auto_probe,
+                on_fallback_inline=_mark_fallback if domain_fallback_inline is not None else None,
             )
-            if not is_prober:
-                resolved = auto_mode_resolver.get_resolved(target.mgmt_name, exec_domain)
-                if resolved == "inline":
-                    return await _run_inline()
-                return await _run_repo()
-
-            probe_exc: BaseException | None = None
-            try:
-                repo_res = await _run_repo()
-                should_fallback = repo_res.error_code in (
-                    "repository_script_not_found",
-                    "repository_script_unsupported",
-                )
-                auto_mode_resolver.resolve_probe(
-                    target.mgmt_name,
-                    exec_domain,
-                    "inline" if should_fallback else "repository",
-                )
-                if should_fallback:
-                    if domain_fallback_inline is not None:
-                        domain_fallback_inline[(target.mgmt_name, exec_dom_key)] = True
-                    return await _run_inline()
-                return repo_res
-            except BaseException as exc:
-                probe_exc = exc
-                raise
-            finally:
-                auto_mode_resolver.abort_probe_if_unresolved(
-                    target.mgmt_name,
-                    exec_domain,
-                    exc=probe_exc,
-                )
 
         dom_key = (target.mgmt_name, exec_dom_key)
         if domain_fallback_inline is not None and domain_fallback_inline.get(dom_key):

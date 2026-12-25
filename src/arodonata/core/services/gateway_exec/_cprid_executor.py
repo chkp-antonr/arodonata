@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Any
+from collections import defaultdict
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
+from typing import TYPE_CHECKING, Any
 
-from arodonata.core.context import shielded_best_effort
+from arodonata.core.context import normalize_domain_key, shielded_best_effort
 from arodonata.core.errors import (
     AuthenticationError,
     RepositoryScriptError,
@@ -16,16 +18,20 @@ from arodonata.core.errors import (
     ServerIdentityError,
     SessionError,
     SessionStateError,
+    ValidationError,
     is_script_permission_error,
     is_unsupported_script_command_error,
     redact_sid,
 )
 from arodonata.core.models.scripts import RepositoryScriptExecutionOutcome, decode_base64_task_message
 from arodonata.core.models.topology import GatewayCliResult, GatewayCliTarget
-from arodonata.core.ports import ApiPort
+from arodonata.core.ports import ApiPort, GatewayCliCallable, GatewayCliPort
 from arodonata.core.services.gateway_exec._coalescer import target_execution_domain
 from arodonata.core.services.script_service import ScriptRepositoryService
 from arodonata.core.services.sync.probe import collect_active_write_sids
+
+if TYPE_CHECKING:
+    from arodonata.core.services.topology.route_scripts import AutoScriptModeResolver
 
 
 def decode_cprid_task_output(data: dict[str, Any]) -> tuple[bool, str, str]:
@@ -453,13 +459,171 @@ class CpridExecutor:
             )
 
 
+def validate_positive_int(value: Any, *, label: str, minimum: int = 1, maximum: int | None = None) -> int:
+    """Validate integer parameter bounds strictly rejecting booleans."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{label} must be an integer (got {value!r}).")
+    if value < minimum or (maximum is not None and value > maximum):
+        bound_desc = f"[{minimum}, {maximum}]" if maximum is not None else f">= {minimum}"
+        raise ValidationError(f"{label} must be {bound_desc} (got {value!r}).")
+    return value
+
+
+def scrub_exception_preserving_type[E: BaseException](exc: E, known_secrets: Sequence[str] | None) -> E:
+    """Scrub secrets from `exc.args` and `.message` in-place while preserving exception type and metadata."""
+    known = list(known_secrets) if known_secrets else None
+    if exc.args:
+        exc.args = tuple(redact_sid(arg, known_sids=known) if isinstance(arg, str) else arg for arg in exc.args)
+    msg_attr = getattr(exc, "message", None)
+    if isinstance(msg_attr, str):
+        with suppress(Exception):  # pragma: no cover - frozen dataclass/slot exceptions
+            exc.message = redact_sid(msg_attr, known_sids=known)  # type: ignore[attr-defined]
+    return exc
+
+
+def extract_prioritized_exception(eg: BaseExceptionGroup[BaseException]) -> BaseException:
+    """Walk nested `BaseExceptionGroup` leaves and return the first `ServerIdentityError`, else first `Exception`."""
+    leaves: list[BaseException] = []
+
+    def _collect(group: BaseExceptionGroup[BaseException]) -> None:
+        for item in group.exceptions:
+            if isinstance(item, BaseExceptionGroup):
+                _collect(item)
+            else:
+                leaves.append(item)
+
+    _collect(eg)
+    for leaf in leaves:
+        if isinstance(leaf, ServerIdentityError):
+            return leaf
+    for leaf in leaves:
+        if isinstance(leaf, Exception):
+            return leaf
+    return leaves[0]
+
+
+async def invoke_gateway_cli(
+    cli: GatewayCliPort | GatewayCliCallable,
+    target: GatewayCliTarget,
+    script: str,
+    *,
+    timeout: float,
+) -> GatewayCliResult | str:
+    """Invoke a `GatewayCliPort` or timeout-bounded `GatewayCliCallable`."""
+    if isinstance(cli, GatewayCliPort):
+        return await cli.execute_command(target, script, timeout=timeout)
+    return await asyncio.wait_for(cli(target, script), timeout=timeout)
+
+
+@asynccontextmanager
+async def acquire_shared_and_narrowing(
+    shared_sem: asyncio.Semaphore,
+    narrowing_sem: asyncio.Semaphore | None,
+) -> AsyncIterator[None]:
+    """Acquire optional per-call narrowing semaphore outside the shared ceiling semaphore (deadlock-free)."""
+    if narrowing_sem is not None:
+        async with narrowing_sem, shared_sem:
+            yield
+    else:
+        async with shared_sem:
+            yield
+
+
+def make_cprid_session_getter(
+    api: ApiPort,
+    sessions: dict[tuple[str, str], tuple[str, str]],
+    *,
+    session_name: str,
+) -> Callable[[str, str], Awaitable[tuple[str, str]]]:
+    """Return a locked per-`(mgmt_name, normalized_domain)` dedicated CPRID session getter."""
+    session_locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
+
+    async def _get_cprid_session(m_name: str, d_name: str) -> tuple[str, str]:
+        key = (m_name, normalize_domain_key(d_name))
+        async with session_locks[key]:
+            if key not in sessions:
+                created = await api.create_dedicated_session(
+                    m_name,
+                    domain=d_name,
+                    session_name=session_name,
+                )
+                # Register immediately after creation with zero intermediate awaits so
+                # caller cancellation never orphans a dedicated SID from finally logout.
+                sessions[key] = created
+            return sessions[key]
+
+    return _get_cprid_session
+
+
+async def run_with_auto_script_mode(
+    target: GatewayCliTarget,
+    *,
+    auto_mode_resolver: AutoScriptModeResolver,
+    run_repo: Callable[[], Awaitable[GatewayCliResult]],
+    run_inline: Callable[[], Awaitable[GatewayCliResult]],
+    preclaimed_probe: bool = False,
+    on_fallback_inline: Callable[[], None] | None = None,
+) -> GatewayCliResult:
+    """Execute CPRID `auto` mode using `AutoScriptModeResolver` with probe-turn serialization."""
+    exec_domain = target_execution_domain(target)
+    resolved = auto_mode_resolver.get_resolved(target.mgmt_name, exec_domain)
+    if resolved == "inline":
+        return await run_inline()
+    if resolved == "repository":
+        return await run_repo()
+
+    is_prober = preclaimed_probe or await auto_mode_resolver.acquire_probe_turn(
+        target.mgmt_name,
+        exec_domain,
+    )
+    if not is_prober:
+        resolved = auto_mode_resolver.get_resolved(target.mgmt_name, exec_domain)
+        if resolved == "inline":
+            return await run_inline()
+        return await run_repo()
+
+    probe_exc: BaseException | None = None
+    try:
+        repo_res = await run_repo()
+        should_fallback = repo_res.error_code in (
+            "repository_script_not_found",
+            "repository_script_unsupported",
+        )
+        auto_mode_resolver.resolve_probe(
+            target.mgmt_name,
+            exec_domain,
+            "inline" if should_fallback else "repository",
+        )
+        if should_fallback:
+            if on_fallback_inline is not None:
+                on_fallback_inline()
+            return await run_inline()
+        return repo_res
+    except BaseException as exc:
+        probe_exc = exc
+        raise
+    finally:
+        auto_mode_resolver.abort_probe_if_unresolved(
+            target.mgmt_name,
+            exec_domain,
+            exc=probe_exc,
+        )
+
+
 __all__ = [
     "CpridExecutor",
+    "acquire_shared_and_narrowing",
     "decode_cprid_task_output",
+    "extract_prioritized_exception",
     "finalize_cli_result",
     "format_cli_error",
+    "invoke_gateway_cli",
     "logout_cprid_sessions",
     "make_cprid_error_result",
+    "make_cprid_session_getter",
     "merge_known_sids",
+    "run_with_auto_script_mode",
+    "scrub_exception_preserving_type",
     "scrub_known_sids",
+    "validate_positive_int",
 ]

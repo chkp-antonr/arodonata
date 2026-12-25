@@ -1871,3 +1871,163 @@ def test_decode_cprid_task_output_fails_closed_on_present_invalid_tasks() -> Non
     )
     assert ok_legacy is True
     assert out_legacy == "hi"
+
+
+@pytest.mark.spec("SCN-GWEXEC-008-3", "SCN-GWEXEC-011-2")
+@pytest.mark.asyncio
+async def test_taskgroup_preserves_unwrapped_server_identity_error_over_sibling_exception() -> None:
+    """DA-005: when sibling TaskGroup tasks raise ServerIdentityError and RuntimeError together, unwrapped ServerIdentityError wins."""
+    from arodonata.core.errors import UnknownServerCertificateError
+    from arodonata.core.models.gateway_exec import GatewayCommand, RawSshTarget
+
+    db, _cache, _api, svc = await _make_exec_service()
+    try:
+        from arodonata.core.services.gateway_exec._cprid_executor import extract_prioritized_exception
+
+        # 1. Direct nested BaseExceptionGroup prioritization check
+        nested = BaseExceptionGroup(
+            "outer",
+            [
+                RuntimeError("sibling failure"),
+                ExceptionGroup("inner", [UnknownServerCertificateError("gw1:22 SHA256:nested")]),
+            ],
+        )
+        winner = extract_prioritized_exception(nested)
+        assert isinstance(winner, UnknownServerCertificateError)
+
+        # 2. Live orchestrator TaskGroup: patch _get_node_lock so sibling 2 raises RuntimeError in TaskGroup
+        #    while sibling 1 raises UnknownServerCertificateError simultaneously.
+        raw_targets = [
+            RawSshTarget(host="host-a", name="host-a"),
+            RawSshTarget(host="host-b", name="host-b"),
+        ]
+        orig_get_node_lock = svc._get_node_lock
+
+        class _ExplodingLock:
+            async def __aenter__(self) -> None:
+                await asyncio.sleep(0.01)
+                raise RuntimeError("sibling taskgroup failure")
+
+            async def __aexit__(self, *_a: Any) -> None:
+                return None
+
+        def _patched_lock(mgmt_key: str, node_key: str) -> Any:
+            if "host-b" in node_key:
+                return _ExplodingLock()
+            return orig_get_node_lock(mgmt_key, node_key)
+
+        async def _id_fail_cli(target: GatewayCliTarget, _cmd: str) -> GatewayCliResult:
+            await asyncio.sleep(0.01)
+            raise UnknownServerCertificateError(f"{target.node_name}:22 SHA256:mitm")
+
+        svc._get_node_lock = _patched_lock  # type: ignore[method-assign]
+        bundle = GatewayCommandBundle(
+            name="id_prio",
+            commands={"ver": GatewayCommand(command="echo ok", sgm_scope="local")},
+        )
+        with pytest.raises(UnknownServerCertificateError):
+            await svc.collect_gateway_commands(bundle, raw_targets=raw_targets, gateway_cli=_id_fail_cli)
+        with pytest.raises(UnknownServerCertificateError):
+            await svc.run_gateway_script("echo ok", raw_targets=raw_targets, gateway_cli=_id_fail_cli)
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-GWEXEC-008-5", "SCN-GWEXEC-011-4")
+@pytest.mark.asyncio
+async def test_non_sic_target_preserves_post_dispatch_ssh_errors_and_fallback_false() -> None:
+    """DA-012: execute_over_chain() preserves post-dispatch SSH error_code/dispatch_phase and fallback=False on non-SIC targets."""
+    from arodonata.core.models.gateway_exec import RawSshTarget
+
+    db, _cache, _api, svc = await _make_exec_service()
+    try:
+        raw_target = [RawSshTarget(host="192.0.2.99", name="mds-host")]
+
+        # 1. Post-dispatch ssh_timeout and ssh_output_limit_exceeded preserved on non-SIC target
+        for code in ("ssh_timeout", "ssh_output_limit_exceeded", "ssh_signal_terminated"):
+
+            async def _post_fail_cli(_t: GatewayCliTarget, _cmd: str, _c: str = code) -> GatewayCliResult:
+                return GatewayCliResult(
+                    success=False,
+                    stdout="",
+                    stderr=f"failed: {_c}",
+                    exit_code=1,
+                    executor="ssh",
+                    error_code=_c,
+                    error_message=f"failed: {_c}",
+                    dispatch_phase="post_dispatch",
+                )
+
+            out = await svc.run_gateway_script("echo hi", raw_targets=raw_target, gateway_cli=_post_fail_cli)
+            assert out.failed_targets == 1
+            assert out.nodes[0].error_code == code
+
+        # 2. bundle_output_malformed on VS-wrapped ad-hoc script preserved on non-SIC target
+        async def _markerless_cli(_t: GatewayCliTarget, _cmd: str) -> GatewayCliResult:
+            return GatewayCliResult(success=True, stdout="no markers here\n", stderr="", exit_code=0, executor="ssh")
+
+        out_malformed = await svc.run_gateway_script(
+            "echo hi",
+            raw_targets=raw_target,
+            wrap_vs_context=True,
+            gateway_cli=_markerless_cli,
+        )
+        assert out_malformed.failed_targets == 1
+        assert out_malformed.nodes[0].error_code == "bundle_output_malformed"
+
+        # 3. fallback=False preserves SSH error_code instead of rewriting to non_sic_requires_ssh
+        async def _pre_fail_cli(_t: GatewayCliTarget, _cmd: str) -> GatewayCliResult:
+            return GatewayCliResult(
+                success=False,
+                stdout="",
+                stderr="connection refused",
+                exit_code=1,
+                executor="ssh",
+                error_code="ssh_connect_failed",
+                error_message="connection refused",
+                dispatch_phase="pre_dispatch",
+            )
+
+        out_no_fb = await svc.run_gateway_script(
+            "echo hi",
+            raw_targets=raw_target,
+            fallback=False,
+            gateway_cli=_pre_fail_cli,
+        )
+        assert out_no_fb.failed_targets == 1
+        assert out_no_fb.nodes[0].error_code == "ssh_connect_failed"
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-GWEXEC-012-1")
+@pytest.mark.asyncio
+async def test_adhoc_callable_timeout_does_not_fallback_to_cprid() -> None:
+    """Gate A W5: timed-out GatewayCliCallable stamps dispatch_phase='unknown' so ad-hoc run_gateway_script(fallback=True) never re-executes on CPRID."""
+    db, cache, api, svc = await _make_exec_service()
+    try:
+        gw = Asset.from_cp_dict(
+            "mds1",
+            "DomA",
+            {"uid": "u-timeout-gw", "name": "gw-timeout", "type": "simple-gateway", "ipv4-address": "10.0.0.5"},
+        )
+        await cache.replace_domain_assets("mds1", "DomA", [gw])
+
+        async def _hanging_cli(_t: GatewayCliTarget, _cmd: str) -> GatewayCliResult:
+            await asyncio.sleep(5.0)
+            return GatewayCliResult(success=True, stdout="never", exit_code=0, executor="ssh")
+
+        out = await svc.run_gateway_script(
+            "echo once",
+            mgmt_name="mds1",
+            domain="DomA",
+            gateways=["gw-timeout"],
+            gateway_cli=_hanging_cli,
+            fallback=True,
+            timeout=0.05,
+        )
+        assert out.failed_targets == 1
+        assert out.nodes[0].error_code == "cli_timeout"
+        assert not any(cmd == "run-script" for _, cmd, _ in api.calls)
+    finally:
+        await db.close()

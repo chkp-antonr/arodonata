@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from typing import Any, Protocol
 
 from arodonata.core.config import ArodonataSettings
-from arodonata.core.errors import ValidationError, redact_sid
+from arodonata.core.errors import ValidationError
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.gateway_exec import (
     GatewayCommandBundle,
@@ -21,6 +20,12 @@ from arodonata.core.ports import AssetCachePort, SidCachePort
 from arodonata.core.primitives import normalize_str_sequence
 from arodonata.core.services.asset_service import AssetRefreshService
 from arodonata.core.services.gateway_exec._coalescer import is_vs_target
+from arodonata.core.services.gateway_exec._cprid_executor import (
+    scrub_exception_preserving_type as scrub_exception_preserving_type,
+)
+from arodonata.core.services.gateway_exec._cprid_executor import (
+    validate_positive_int as validate_positive_int,
+)
 from arodonata.core.services.gateway_exec._parent_hydration import (
     hydrate_domains_and_vsx_parents,
 )
@@ -58,16 +63,6 @@ def validate_positive_timeout(value: Any, *, label: str) -> float:
     if math.isnan(fval) or math.isinf(fval) or fval <= 0:
         raise ValidationError(f"{label} must be a finite number > 0 (got {value!r}).")
     return fval
-
-
-def validate_positive_int(value: Any, *, label: str, minimum: int = 1, maximum: int | None = None) -> int:
-    """Validate integer parameter bounds strictly rejecting booleans."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValidationError(f"{label} must be an integer (got {value!r}).")
-    if value < minimum or (maximum is not None and value > maximum):
-        bound_desc = f"[{minimum}, {maximum}]" if maximum is not None else f">= {minimum}"
-        raise ValidationError(f"{label} must be {bound_desc} (got {value!r}).")
-    return value
 
 
 def validate_optional_repo_script_name(value: str | None) -> str | None:
@@ -162,18 +157,6 @@ async def collect_known_secrets(
     for sid in extra_sids or ():
         _add(sid)
     return secrets or None
-
-
-def scrub_exception_preserving_type[E: BaseException](exc: E, known_secrets: Sequence[str] | None) -> E:
-    """Scrub secrets from `exc.args` and `.message` in-place while preserving exception type and metadata."""
-    known = list(known_secrets) if known_secrets else None
-    if exc.args:
-        exc.args = tuple(redact_sid(arg, known_sids=known) if isinstance(arg, str) else arg for arg in exc.args)
-    msg_attr = getattr(exc, "message", None)
-    if isinstance(msg_attr, str):
-        with suppress(Exception):  # pragma: no cover - frozen dataclass/slot exceptions
-            exc.message = redact_sid(msg_attr, known_sids=known)  # type: ignore[attr-defined]
-    return exc
 
 
 async def resolve_orchestrator_targets(

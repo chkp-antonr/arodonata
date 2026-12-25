@@ -985,3 +985,111 @@ async def test_ssh_peer_address_policy_loopback_logical_host_and_tofu_concurrenc
         tofu_inj.verify("10.0.0.1\nevil.com", 22, "ssh-ed25519", "SHA256:abc", b"raw")
     with pytest.raises(TrustStoreError):
         tofu_inj.verify("10.0.0.1", 22, "ssh-ed25519\nevil", "SHA256:abc", b"raw")
+
+
+@pytest.mark.spec("SCN-GWEXEC-007-3")
+@pytest.mark.asyncio
+async def test_stale_retry_reconnect_and_post_dispatch_channel_open_phase_classification() -> None:
+    """SCN-GWEXEC-007-3 (DA-031): stale-retry reconnect preserves pre_dispatch + connect_timeout; post-dispatch retry never flips to pre_dispatch."""
+    target = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="DomA",
+        gateway_uid="u-retry",
+        gateway_name="retry-gw",
+        gateway_type="simple-gateway",
+        node_uid="u-retry",
+        node_name="retry-gw",
+        node_ipv4="192.0.2.55",
+    )
+
+    # Direction 1: reused conn raises pre-exec ChannelOpenError; reconnect fails (fresh_entry is None) with TimeoutError
+    class _FirstOkThenChannelOpenConn:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def run(self, command: str, *, input: str | None = None) -> SimpleNamespace:
+            _ = (command, input)
+            self.calls += 1
+            if self.calls == 1:
+                return SimpleNamespace(stdout="warmed\n", stderr="", exit_status=0, exit_signal=None)
+            raise asyncssh.ChannelOpenError(1, "channel open refused")
+
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    connect_count = 0
+
+    async def _connect_then_timeout(*_a: Any, **_kw: Any) -> _FirstOkThenChannelOpenConn:
+        nonlocal connect_count
+        connect_count += 1
+        if connect_count == 1:
+            return _FirstOkThenChannelOpenConn()
+        raise TimeoutError()
+
+    adapter_pre = AsyncSshGatewayCliAdapter(
+        username="admin",
+        connect_timeout=7.5,
+        connect_fn=_connect_then_timeout,
+    )
+    try:
+        warm = await adapter_pre.execute(target, "echo warm", timeout=42.0)
+        assert warm.success is True
+        res_reconnect = await adapter_pre.execute(target, "echo probe", timeout=42.0)
+        assert res_reconnect.success is False
+        assert res_reconnect.error_code == "ssh_timeout"
+        assert res_reconnect.dispatch_phase == "pre_dispatch"
+        assert "7.5s" in (res_reconnect.stderr or "")
+        assert "42s" not in (res_reconnect.stderr or "")
+    finally:
+        await adapter_pre.close()
+
+    # Direction 2: reused conn raises post-dispatch BrokenPipeError with allow_stale_retry=True;
+    # fresh conn raises ChannelOpenError -> must remain post_dispatch (never flipped to pre_dispatch)
+    class _BrokenThenChannelOpenConn:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+            self.calls = 0
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def run(self, command: str, *, input: str | None = None) -> SimpleNamespace:
+            _ = (command, input)
+            self.calls += 1
+            if self.mode == "first":
+                if self.calls == 1:
+                    return SimpleNamespace(stdout="warmed\n", stderr="", exit_status=0, exit_signal=None)
+                raise BrokenPipeError("peer reset mid-stream")
+            raise asyncssh.ChannelOpenError(1, "fresh channel open refused")
+
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    conn_idx = 0
+
+    async def _connect_post_then_chan(*_a: Any, **_kw: Any) -> _BrokenThenChannelOpenConn:
+        nonlocal conn_idx
+        conn_idx += 1
+        return _BrokenThenChannelOpenConn("first" if conn_idx == 1 else "second")
+
+    adapter_post = AsyncSshGatewayCliAdapter(
+        username="admin",
+        connect_timeout=5.0,
+        connect_fn=_connect_post_then_chan,
+    )
+    try:
+        assert (await adapter_post.execute(target, "echo warm", timeout=30.0)).success is True
+        res_post = await adapter_post.execute(target, "echo retry", timeout=30.0, allow_stale_retry=True)
+        assert res_post.success is False
+        assert res_post.dispatch_phase == "post_dispatch"
+    finally:
+        await adapter_post.close()
