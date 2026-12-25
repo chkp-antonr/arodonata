@@ -1,6 +1,6 @@
 # Arodonata v2 — Concepts, Architecture & User Guide
 
-This document is the consolidated narrative guide to **Arodonata v2 (`2.12.1`)**: hexagonal architecture, the 22 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
+This document is the consolidated narrative guide to **Arodonata v2 (`2.12.2`)**: hexagonal architecture, the 22 `arodonata_*` SQLModel cache tables, incremental sync, isolated write sessions with `SessionOverlay`, the declarative `CPCRUD` engine, auditable change reports, mock/replay testing, Check Point API & operational quirks, and the consolidated Model Context Protocol (MCP) server.
 
 
 ---
@@ -339,7 +339,7 @@ await client.discard_staged_session("mdsm-prod", "Domain4", session_uid=staged.s
 
 # Arodonata v2: Capabilities & Downstream Integration Guide
 
-**Version:** 2.12.1 · **Status:** Canonical Architecture Specification · **Date:** December 2026
+**Version:** 2.12.2 · **Status:** Canonical Architecture Specification · **Date:** December 2026
 
 ## 1. Executive Summary & Architectural Role
 
@@ -3484,7 +3484,7 @@ Operational rules and field-proven edge cases for building Check Point automatio
 
 ---
 
-## Project Changelog (v2.12.1)
+## Project Changelog (v2.12.2)
 
 *(source: `docs/CHANGELOG.md`)*
 
@@ -3494,6 +3494,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## v2.12.2 (2026-12-25)
+
+### Fixed
+
+- **sessions,tls,mcp** (`#198`): `WriteSession` indeterminate publish tracking (`WriteSessionCommandTracker`), trailing-dot FQDN TLS canonicalization & `TrustStore` collision guard, multi-server MCP SID redaction, linear-time quoted-secret & mapping-key redaction, `AuthContext.identity_key_for()` pepper precedence, `SessionCleaner` 200-page ceiling guard, `LoginCoordinator` SID metadata cleanup, and MCP `domain`+`domains` quota/cap merge (Audit Wave 1).
+- **cpcrud** (`#199`): cleanup-rule lowercase `'any'` guard fix, unnamed auto-name schema/validator relaxation (`REQ-CPCRUD-038`/`039`) + conflict/empty-name fail-closed guards, `_planner_where_used.py` extraction under 700 LOC cap, staged publish `ADR-001` indeterminate/`CancelledError`/`GeneratorExit` handling, and retry warning folding (Audit Wave 2).
+- **rulebase,reports,pager,locks** (`#200`): cold-cache `RefreshOutcome` live-fallback & `RULEBASE_REFRESH_FAILED` warnings, `collect_domain_rulebase_snapshot` `show-*-layers` metadata enrichment & self-parenting guard (`EA-052`), context-aware layer prefix selection in change reports, fail-closed `_coerce_page_int` pagination parsing, cancel-resilient lock/asset/rate-limiter cleanup, and SQL `exclude_global` pushdown in `SearchService` (Audit Wave 3).
+- **topology,gwexec,scripts,testing** (`#201`): fail-closed topology annotation/exclusion delete guards, `TaskGroup` `BaseExceptionGroup` `ServerIdentityError` priority & SID scrubbing, non-SIC post-dispatch SSH error preservation, consolidated shared SSH/CPRID transport & per-MDS ceiling/narrowing semaphores, fail-closed `ScriptRepositoryService` task-details decoding, `AsyncSshGatewayCliAdapter` stale-retry `dispatch_phase`, hybrid LPM `prefer_live_tier=False`, `check_contracts.py` `from pkg import submod` AST gate, `ADR-019` contract headers, and `show-logs` spaced `field: value` tokenizer alignment (Audit Wave 4).
 
 ## v2.12.1 (2026-12-23)
 
