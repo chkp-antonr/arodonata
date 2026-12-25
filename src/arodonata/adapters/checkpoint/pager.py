@@ -53,30 +53,45 @@ PageCaller = Callable[[dict[str, Any]], Awaitable[ApiCallResult]]
 PageStopPredicate = Callable[[list[dict[str, Any]]], bool]
 
 
-def _coerce_page_total(raw_total: Any, *, command: str, offset: int) -> int:
-    """Parse a page `total` fail-closed: reject `bool`, unparseable, fractional, and negative values.
+def _coerce_page_int(
+    raw_value: Any,
+    *,
+    field_name: str,
+    command: str,
+    offset: int,
+    min_value: int = 0,
+) -> int:
+    """Parse a pagination integer field fail-closed: reject `bool`, unparseable, fractional, and out-of-range values.
 
-    DA-004 (`SCN-TRANS-006-6`): integer values and integer-valued floats (`5.0`) are accepted,
-    numeric strings only when they parse to exact integers; anything else is a continuity violation.
+    `SCN-TRANS-006-6`: integer values, integer-valued floats (`5.0`), and exact integer strings are
+    accepted; `bool`, fractional floats, negative/out-of-range ints, and dicts/lists/non-numeric
+    values raise `_DiscontinuityError`.
     """
-    if isinstance(raw_total, bool):
-        raise _DiscontinuityError(f"Non-integer 'total' (bool) for {command!r} at offset {offset}.")
-    if isinstance(raw_total, int):
-        page_total = raw_total
-    elif isinstance(raw_total, float):
-        if not raw_total.is_integer():
-            raise _DiscontinuityError(f"Fractional 'total' {raw_total!r} for {command!r} at offset {offset}.")
-        page_total = int(raw_total)
-    else:
+    if isinstance(raw_value, bool):
+        raise _DiscontinuityError(f"Non-integer {field_name!r} (bool) for {command!r} at offset {offset}.")
+    if isinstance(raw_value, int):
+        parsed = raw_value
+    elif isinstance(raw_value, float):
+        if not raw_value.is_integer():
+            raise _DiscontinuityError(f"Fractional {field_name!r} {raw_value!r} for {command!r} at offset {offset}.")
+        parsed = int(raw_value)
+    elif isinstance(raw_value, str):
         try:
-            page_total = int(str(raw_total).strip())
-        except (TypeError, ValueError):
+            parsed = int(raw_value.strip())
+        except ValueError:
             raise _DiscontinuityError(
-                f"Non-integer 'total' {raw_total!r} for {command!r} at offset {offset}."
+                f"Non-integer {field_name!r} {raw_value!r} for {command!r} at offset {offset}."
             ) from None
-    if page_total < 0:
-        raise _DiscontinuityError(f"Negative 'total' {page_total} for {command!r} at offset {offset}.")
-    return page_total
+    else:
+        raise _DiscontinuityError(f"Non-integer {field_name!r} {raw_value!r} for {command!r} at offset {offset}.")
+    if parsed < min_value:
+        raise _DiscontinuityError(f"Negative {field_name!r} {parsed} for {command!r} at offset {offset}.")
+    return parsed
+
+
+def _coerce_page_total(raw_total: Any, *, command: str, offset: int) -> int:
+    """Parse a page `total` fail-closed via `_coerce_page_int`."""
+    return _coerce_page_int(raw_total, field_name="total", command=command, offset=offset, min_value=0)
 
 
 def _unpack_task_details_page(data: dict[str, Any]) -> dict[str, Any]:
@@ -326,15 +341,25 @@ async def _run_single_pagination_pass(
 
         expected_from = offset + 1
         expected_to = offset + len(items)
-        if raw_from is not None and int(raw_from) != expected_from:
+        parsed_from = (
+            _coerce_page_int(raw_from, field_name="from", command=command, offset=offset, min_value=0)
+            if raw_from is not None
+            else None
+        )
+        parsed_to = (
+            _coerce_page_int(raw_to, field_name="to", command=command, offset=offset, min_value=0)
+            if raw_to is not None
+            else None
+        )
+        if parsed_from is not None and parsed_from != expected_from:
             raise _DiscontinuityError(
                 f"Pagination 'from' discontinuity for {command!r} at offset {offset}: "
-                f"expected from={expected_from}, got from={raw_from}."
+                f"expected from={expected_from}, got from={parsed_from}."
             )
-        if raw_to is not None and int(raw_to) != expected_to:
+        if parsed_to is not None and parsed_to != expected_to:
             raise _DiscontinuityError(
                 f"Pagination 'to' discontinuity for {command!r} at offset {offset}: "
-                f"expected to={expected_to}, got to={raw_to}."
+                f"expected to={expected_to}, got to={parsed_to}."
             )
 
         boundary_duplicates_detected = False
@@ -381,11 +406,19 @@ async def _run_single_pagination_pass(
                 else win_res.data
             )
             win_total = win_data.get("total")
-            if win_total is not None and int(win_total) != expected_total:
-                raise _DiscontinuityError(
-                    f"Total count changed during boundary recovery for {command!r}: "
-                    f"expected {expected_total}, got {win_total}."
+            if win_total is not None:
+                parsed_win_total = _coerce_page_int(
+                    win_total,
+                    field_name="total",
+                    command=command,
+                    offset=win_offset,
+                    min_value=0,
                 )
+                if parsed_win_total != expected_total:
+                    raise _DiscontinuityError(
+                        f"Total count changed during boundary recovery for {command!r}: "
+                        f"expected {expected_total}, got {parsed_win_total}."
+                    )
             win_items = _extract_page_items(win_data, collection_key=collection_key)
             for idx, w_item in enumerate(win_items):
                 w_uid = _get_item_identity(w_item, win_offset + idx, is_task_query=is_task_query)
@@ -398,7 +431,7 @@ async def _run_single_pagination_pass(
                             total=expected_total or 0,
                         )
 
-        effective_to = int(raw_to) if raw_to is not None else expected_to
+        effective_to = parsed_to if parsed_to is not None else expected_to
         if effective_to <= offset:
             raise _DiscontinuityError(
                 f"Pagination failed to advance for {command!r}: offset={offset}, to={effective_to}."

@@ -23,6 +23,7 @@ from typing import Any, Protocol, assert_never
 
 from arodonata.core.errors import ServerIdentityError, redact_sid
 from arodonata.core.models.common import utc_now
+from arodonata.core.models.domains import RefreshOutcome
 from arodonata.core.models.rulebase import DomainRulebaseSnapshot
 from arodonata.core.ports import ApiPort, RulebaseCachePort, SyncStatePort
 from arodonata.core.telemetry import span_attrs, traced
@@ -36,7 +37,7 @@ from arodonata.reports.models import (
     SessionChangeReport,
     _normalize_known_sids,
 )
-from arodonata.rulebase.models import LocationContext, RuleLocation
+from arodonata.rulebase.models import LayerPrefixLocation, LocationContext, RuleLocation
 from arodonata.rulebase.numbering import locate_rules_in_snapshot
 from arodonata.rulebase.refresh import collect_domain_rulebase_snapshot
 
@@ -126,6 +127,34 @@ def _select_best_rule_location(rc: RuleChangeEntry, matched_locs: list[RuleLocat
     return pkg_locs[0] if pkg_locs else candidates[0]
 
 
+def _select_best_layer_prefix(
+    rc: RuleChangeEntry,
+    prefixes: list[LayerPrefixLocation],
+    *,
+    preferred_package_uid: str | None = None,
+    preferred_package_name: str | None = None,
+) -> LayerPrefixLocation:
+    """Narrow `prefixes` by package/layer context before preferring `LocationContext.PACKAGE`."""
+    candidates = prefixes
+    eff_pkg_uid = preferred_package_uid or rc.package_uid
+    if eff_pkg_uid:
+        by_pkg_uid = [p for p in candidates if p.package_uid == eff_pkg_uid]
+        if by_pkg_uid:
+            candidates = by_pkg_uid
+    eff_pkg_name = preferred_package_name or rc.package_name
+    if eff_pkg_name:
+        pkg_low = eff_pkg_name.strip().lower()
+        by_pkg_name = [p for p in candidates if p.package_name and p.package_name.strip().lower() == pkg_low]
+        if by_pkg_name:
+            candidates = by_pkg_name
+    if rc.layer_uid:
+        by_layer = [p for p in candidates if p.layer_uid == rc.layer_uid]
+        if by_layer:
+            candidates = by_layer
+    pkg_locs = [p for p in candidates if p.context == LocationContext.PACKAGE]
+    return pkg_locs[0] if pkg_locs else candidates[0]
+
+
 def _apply_snapshot_locations_to_rules(
     rule_changes: list[RuleChangeEntry],
     snapshot: DomainRulebaseSnapshot,
@@ -154,7 +183,13 @@ def _apply_snapshot_locations_to_rules(
                 elif best.layer_uid and best.layer_uid in locations.layer_prefixes:
                     p_locs = locations.layer_prefixes[best.layer_uid]
                     if p_locs:
-                        layer_prefix = p_locs[0].prefix
+                        best_prefix = _select_best_layer_prefix(
+                            rc,
+                            p_locs,
+                            preferred_package_uid=best.package_uid,
+                            preferred_package_name=best.package_name,
+                        )
+                        layer_prefix = best_prefix.prefix
                 prefixed_old = (
                     f"{layer_prefix}{rc.old_rule_number}"
                     if (
@@ -191,7 +226,7 @@ def _apply_snapshot_locations_to_rules(
 
         prefixes = locations.layer_prefixes.get(rc.layer_uid or "") or locations.layer_prefixes.get(rc.layer_name or "")
         if prefixes:
-            p_loc = prefixes[0]
+            p_loc = _select_best_layer_prefix(rc, prefixes)
             if not rc.package_uid and p_loc.package_uid:
                 rc.package_uid = p_loc.package_uid
             if not rc.package_name and p_loc.package_name:
@@ -458,11 +493,41 @@ async def _resolve_fallback_placement_decision(
         and not is_system_or_empty_domain
     ):
         try:
-            await refresh_rulebase_fn(mgmt_name, clean_domain)
-            warmed_via_coordinator = True
+            outcome = await refresh_rulebase_fn(mgmt_name, clean_domain)
             cached_snapshot = await cache.get_domain_rulebase(mgmt_name, domain_name)
             sync_state = await cache.get_sync_state(mgmt_name, domain_name, "rulebase", "*")
             has_cached_rules = _snapshot_has_rules_or_layers(cached_snapshot)
+
+            failed_detail: str | None = None
+            if isinstance(outcome, RefreshOutcome) and outcome.failed_domains:
+                raw_detail = "; ".join(f"{k}: {v}" for k, v in outcome.failed_domains.items())
+                failed_detail = redact_sid(raw_detail, known_sids=known_sids)
+            elif sync_state is not None and sync_state.status == "failed" and not has_cached_rules:
+                raw_detail = sync_state.last_error or "rulebase sync state status is 'failed'"
+                failed_detail = redact_sid(raw_detail, known_sids=known_sids)
+
+            skipped_cold = (
+                isinstance(outcome, RefreshOutcome)
+                and bool(outcome.skipped_domains)
+                and not has_cached_rules
+                and (sync_state is None or sync_state.status != "ok")
+            )
+
+            if failed_detail is not None:
+                warnings.append(
+                    ReportWarning(
+                        code=ReportWarningCode.RULEBASE_REFRESH_FAILED,
+                        mgmt_name=mgmt_name,
+                        domain=domain_name,
+                        session_uid=session_report.session_uid,
+                        message=f"Rulebase refresh failed for domain {clean_domain!r}: {failed_detail}",
+                    )
+                )
+                warmed_via_coordinator = False
+            elif skipped_cold:
+                warmed_via_coordinator = False
+            else:
+                warmed_via_coordinator = True
         except ServerIdentityError:
             raise
         except Exception as exc:

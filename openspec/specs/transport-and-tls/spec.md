@@ -184,9 +184,9 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 
 #### Scenario: SCN-TRANS-006-6 — Malformed, contradictory, or missing pagination metadata fails closed
 
-- **GIVEN** a page payload with `total` present but non-integer, `bool`, or negative, or with `total == 0` alongside a non-empty `objects` list, or with `total` absent while `from`/`to` markers are present, pagination is mid-listing, or the first page is full (`len(objects) == limit`)
+- **GIVEN** a page payload with `total`, `from`, `to`, or boundary-recovery `total` carrying non-integer, `dict`/`list`, `bool`, fractional float, or negative values, or with `total == 0` alongside a non-empty `objects` list, or with `total` absent while `from`/`to` markers are present, pagination is mid-listing, or the first page is full (`len(objects) == limit`)
 - **WHEN** `paginate_objects()` inspects the page metadata
-- **THEN** it SHALL treat the page as a continuity violation (restart once, then `code="paging_inconsistent"`) instead of returning `success=True` with an empty or truncated object list
+- **THEN** it SHALL treat the page as a continuity violation (restart once, then `code="paging_inconsistent"`) instead of raising uncaught `ValueError`/`TypeError` or returning `success=True` with coerced booleans, truncated floats, or an incomplete object list
 - **AND** the non-paginated single-shot fast return SHALL apply only on the first page with no established expected total, no `from`/`to` markers present, and a non-full page
 - **AND** a legitimate empty listing (`total == 0` with no items) SHALL still return `success=True, objects=[], total=0`, and typed full cache reloads SHALL never receive a successful incomplete set that could prune valid cache rows
 

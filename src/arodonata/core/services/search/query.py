@@ -356,12 +356,14 @@ async def describe_objects_impl(
     )
     cache_domain_filter = target_domains[0] if target_domains and len(target_domains) == 1 else None
     cache_domains_filter = target_domains if (target_domains is not None and len(target_domains) != 1) else None
+    eff_exclude_global = not want_global_dom and target_domains is None
     scan_cap = _resolve_max_cache_scan_rows(svc)
 
     objects = await svc._cache.get_objects(
         mgmt_name=mgmt_name,
         domain_name=cache_domain_filter,
         domains=cache_domains_filter,
+        exclude_global=eff_exclude_global,
         limit=scan_cap + 1,
     )
     _enforce_scan_cap(objects, scan_cap, entity_label="objects")
@@ -369,6 +371,7 @@ async def describe_objects_impl(
         mgmt_name=mgmt_name,
         domain_name=cache_domain_filter,
         domains=cache_domains_filter,
+        exclude_global=eff_exclude_global,
         limit=scan_cap + 1,
     )
     _enforce_scan_cap(services, scan_cap, entity_label="services")
@@ -376,6 +379,7 @@ async def describe_objects_impl(
         mgmt_name=mgmt_name,
         domain_name=cache_domain_filter,
         domains=cache_domains_filter,
+        exclude_global=eff_exclude_global,
         limit=scan_cap + 1,
     )
     _enforce_scan_cap(assets, scan_cap, entity_label="assets")
@@ -625,6 +629,7 @@ async def query_objects_impl(
         push_protocol = None
     push_tags: tuple[str, ...] | None = tuple(str(t) for t in tags) if tags else None
     push_scan_budget = (scan_cap + 1) * _POST_FILTER_SCAN_FACTOR
+    eff_exclude_global = not want_global_dom and target_domains is None
     combined_items: list[CPObject | CPService | Asset] = []
     if want_objects:
         obj_query = ObjectQuery(
@@ -636,6 +641,7 @@ async def query_objects_impl(
             name_pattern=push_name_pattern,
             match_identifiers=True,
             raw_filters=norm_raw_filters,
+            exclude_global=eff_exclude_global,
             limit=scan_cap + 1,
             max_scanned_rows=push_scan_budget,
         )
@@ -662,6 +668,7 @@ async def query_objects_impl(
             port=push_port,
             protocol=push_protocol,
             raw_filters=norm_raw_filters,
+            exclude_global=eff_exclude_global,
             limit=scan_cap + 1,
             max_scanned_rows=push_scan_budget,
         )
@@ -686,6 +693,7 @@ async def query_objects_impl(
             platforms=platforms,
             is_policy_target=is_policy_target,
             is_execution_target=is_execution_target,
+            exclude_global=eff_exclude_global,
             limit=scan_cap + 1,
         )
         _enforce_scan_cap(assets, scan_cap, entity_label="assets")

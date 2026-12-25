@@ -843,3 +843,109 @@ async def test_vsx_generic_objects_fail_closed_and_pending_reconcile_marker(tmp_
     cleared = await cache.get_sync_state("mds1", "__global__", "assets", "vsx_reconcile_pending")
     assert cleared is not None and cleared.object_count == 0 and cleared.status == "ok"
     await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-023-4")
+@pytest.mark.asyncio
+async def test_asset_service_cancel_resilient_vsx_reconciliation_cleanup() -> None:
+    """SCN-CACHE-023-4 (DA-021): Cancellation during AssetRefreshService VSX cleanup finishes reconcile and propagates."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from arodonata.core.config import ArodonataSettings
+    from arodonata.core.models.domains import RefreshOutcome
+    from arodonata.core.services.asset_service import AssetRefreshService
+
+    reconcile_started = asyncio.Event()
+    reconcile_unblock = asyncio.Event()
+    reconcile_finished = False
+
+    class _BoomCoord:
+        async def ensure(self, *, handler: Any, **_kw: Any) -> RefreshOutcome:
+            probe = SimpleNamespace(
+                mgmt_name="mds1",
+                domain=SimpleNamespace(name="Corp"),
+                probe_started_at=None,
+                remote_published_at=None,
+                remote_session_uid=None,
+            )
+
+            async def _noop_emit(_ev: Any) -> None:
+                return None
+
+            await handler(probe, _noop_emit)
+            raise RuntimeError("mid-refresh failure")
+
+        async def stream_ensure(self, *, handler: Any, **_kw: Any) -> Any:
+            probe = SimpleNamespace(
+                mgmt_name="mds1",
+                domain=SimpleNamespace(name="Corp"),
+                probe_started_at=None,
+                remote_published_at=None,
+                remote_session_uid=None,
+            )
+
+            async def _noop_emit(_ev: Any) -> None:
+                return None
+
+            await handler(probe, _noop_emit)
+            yield SimpleNamespace(event_type="domain_synced")
+
+    class _FakeCache:
+        async def replace_domain_assets(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    class _FakeApi:
+        async def api_query(self, *_a: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(success=True, objects=[], error_message=None, code=None)
+
+    svc = AssetRefreshService(
+        settings=ArodonataSettings(),
+        api=_FakeApi(),  # type: ignore[arg-type]
+        cache=_FakeCache(),  # type: ignore[arg-type]
+        coordinator=_BoomCoord(),  # type: ignore[arg-type]
+    )
+
+    async def _slow_reconcile(_mgmt_name: str | None) -> None:
+        nonlocal reconcile_finished
+        reconcile_started.set()
+        await reconcile_unblock.wait()
+        reconcile_finished = True
+
+    svc._reconcile_cross_domain_vsx = _slow_reconcile  # type: ignore[method-assign]
+
+    # 1. refresh_assets() finally cleanup completes under cancellation and propagates CancelledError
+    task1 = asyncio.create_task(svc.refresh_assets(mgmt_name="mds1", mode="force"))
+    await reconcile_started.wait()
+    task1.cancel()
+    await asyncio.sleep(0.02)
+    assert not task1.done()
+    assert reconcile_finished is False
+
+    reconcile_unblock.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task1
+    assert reconcile_finished is True
+
+    # 2. stream_refresh_assets() early break + cancel during finally cleanup finishes reconcile and propagates
+    reconcile_started.clear()
+    reconcile_unblock.clear()
+    reconcile_finished = False
+
+    async def _consume_and_break() -> None:
+        gen = svc.stream_refresh_assets(mgmt_name="mds1", mode="force")
+        try:
+            async for _ev in gen:
+                break
+        finally:
+            await gen.aclose()
+
+    task2 = asyncio.create_task(_consume_and_break())
+    await reconcile_started.wait()
+    task2.cancel()
+    await asyncio.sleep(0.02)
+    assert not task2.done()
+    reconcile_unblock.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task2
+    assert reconcile_finished is True

@@ -762,3 +762,48 @@ async def test_login_gate_slot_equal_deadline_fails_before_reserving_next_slot()
 
     assert sleeps == []
     assert gate._next_slot_at["10.0.0.6"] == pytest.approx(saved_next_slot)
+
+
+@pytest.mark.spec("SCN-CACHE-023-4")
+async def test_rate_limiter_slot_cancel_resilient_db_release_frees_local_slot() -> None:
+    """SCN-CACHE-023-4 (DA-021): Cancellation during RateLimiter.slot() DB release completes release and frees local FIFO slot."""
+    release_started = asyncio.Event()
+    release_unblock = asyncio.Event()
+    release_finished = False
+
+    class _SlowReleaseLockPort:
+        async def acquire(self, _lock_key: str, **_kw: Any) -> bool:
+            return True
+
+        async def release(self, _lock_key: str, **_kw: Any) -> bool:
+            nonlocal release_finished
+            release_started.set()
+            await release_unblock.wait()
+            release_finished = True
+            return True
+
+    rl = RateLimiter(
+        concurrent_limit=1,
+        slot_timeout=1.0,
+        lock_port=_SlowReleaseLockPort(),  # type: ignore[arg-type]
+    )
+
+    async def _hold_slot() -> None:
+        async with rl.slot("10.0.0.77"):
+            pass
+
+    task = asyncio.create_task(_hold_slot())
+    await release_started.wait()
+    task.cancel()
+    await asyncio.sleep(0.02)
+    assert not task.done()
+    assert release_finished is False
+
+    release_unblock.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert release_finished is True
+
+    # Local FIFO slot was freed in the outer finally and is immediately re-acquirable
+    async with rl.slot("10.0.0.77", timeout=0.2) as slot_idx:
+        assert slot_idx == 0

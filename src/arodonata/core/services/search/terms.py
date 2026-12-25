@@ -419,6 +419,7 @@ async def search_objects_impl(
     want_global = include_global or (domain_list is not None and "Global" in domain_list)
     cache_domain_filter = domain_list[0] if domain_list and len(domain_list) == 1 else None
     cache_domains_filter = domain_list if (domain_list is not None and len(domain_list) != 1) else None
+    eff_exclude_global = not want_global and domain_list is None
     scan_cap = _resolve_max_cache_scan_rows(svc)
 
     part = partition_entity_types(types, expand_gateway_family=True)
@@ -467,6 +468,7 @@ async def search_objects_impl(
             domain_name=cache_domain_filter,
             domains=cache_domains_filter,
             types=push_obj_types,
+            exclude_global=eff_exclude_global,
             limit=scan_cap + 1,
         )
         _enforce_scan_cap(all_cached, scan_cap, entity_label="objects")
@@ -507,6 +509,7 @@ async def search_objects_impl(
             domain_name=cache_domain_filter,
             domains=cache_domains_filter,
             types=push_asset_types,
+            exclude_global=eff_exclude_global,
             limit=scan_cap + 1,
         )
         _enforce_scan_cap(cached_assets, scan_cap, entity_label="assets")
@@ -544,6 +547,7 @@ async def search_objects_impl(
                 domain_name=cache_domain_filter,
                 domains=cache_domains_filter,
                 types=["group", "group-with-exclusion"],
+                exclude_global=eff_exclude_global,
                 limit=scan_cap + 1,
             )
             _enforce_scan_cap(cached_groups, scan_cap, entity_label="objects")

@@ -289,3 +289,71 @@ async def test_lock_acquisition_error_reports_actual_holder_and_expires_at() -> 
         assert await holder_mgr.release(key, owner_id="worker-holder-A") is True
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-023-4")
+async def test_sql_lock_adapter_cancel_resilient_release_completes_without_detaching() -> None:
+    """SCN-CACHE-023-4 (DA-021): Cancellation during SqlLockAdapter.lock() release awaits DB delete and propagates cancel."""
+    import asyncio
+
+    db = DatabaseManager(engine=None)
+    await db.initialize()
+    try:
+        mgr = DatabaseLockManager(db, default_owner_id="worker-cancel")
+        orig_release = mgr.release
+        release_started = asyncio.Event()
+        release_unblock = asyncio.Event()
+        release_finished = False
+
+        async def _slow_release(lock_key: str, *, owner_id: str | None = None) -> bool:
+            nonlocal release_finished
+            release_started.set()
+            await release_unblock.wait()
+            res = await orig_release(lock_key, owner_id=owner_id)
+            release_finished = True
+            return res
+
+        mgr.release = _slow_release  # type: ignore[method-assign]
+
+        # 1. Cancel arriving during normal-exit release finishes DB delete before unwinding and propagates CancelledError
+        async def _hold_and_exit() -> None:
+            async with mgr.lock("cancel-key-1", ttl_seconds=60.0):
+                pass
+
+        task1 = asyncio.create_task(_hold_and_exit())
+        await release_started.wait()
+        task1.cancel()
+        await asyncio.sleep(0.02)
+        assert not task1.done()
+        assert release_finished is False
+
+        release_unblock.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task1
+        assert release_finished is True
+        # Lock row is actually deleted (re-acquirable immediately by another owner)
+        assert await mgr.acquire("cancel-key-1", ttl_seconds=60.0, owner_id="other-owner") is True
+        assert await orig_release("cancel-key-1", owner_id="other-owner") is True
+
+        # 2. Cancel arriving during release after non-cancel body error does not detach release or swallow CancelledError
+        release_started.clear()
+        release_unblock.clear()
+        release_finished = False
+
+        async def _hold_and_raise() -> None:
+            async with mgr.lock("cancel-key-2", ttl_seconds=60.0):
+                raise ValueError("body boom")
+
+        task2 = asyncio.create_task(_hold_and_raise())
+        await release_started.wait()
+        task2.cancel()
+        await asyncio.sleep(0.02)
+        assert not task2.done()
+        release_unblock.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task2
+        assert release_finished is True
+        assert await mgr.acquire("cancel-key-2", ttl_seconds=60.0, owner_id="other-owner") is True
+        assert await orig_release("cancel-key-2", owner_id="other-owner") is True
+    finally:
+        await db.close()
