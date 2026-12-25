@@ -1,7 +1,7 @@
 component: AsyncSshGatewayCliAdapter
 symbol: arodonata.adapters.ssh.asyncssh_adapter.AsyncSshGatewayCliAdapter
 intent: Pooled, multiplexed SSH gateway CLI transport with PeerAddressPolicy SSRF pinning, symlink/TOCTOU-safe host-key verification, loop-scoped TOFU serialization, bounded output capture, and safe retry boundaries.
-adr: [ADR-005, ADR-010]
+adr: [ADR-005, ADR-010, ADR-019]
 boundaries:
   forbidden_imports:
     - aiohttp

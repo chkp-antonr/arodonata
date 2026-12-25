@@ -23,7 +23,7 @@ invariants:
     statement: ensure_repository_script and delete_repository_script isolate writes inside active or dedicated WriteSessions without mutating shared overlays on permission/unsupported failures, and validate all script names, bodies, limits, and timeouts strictly rejecting bool/<=0/NaN/NUL.
     check_kind: property
   - id: INV-SCRIPT-003
-    statement: 'CPRID and repository run-script task decoders fail closed on empty {"tasks": []}, missing/blank task["status"], or failed outer task_status even when detail["statusCode"] == "succeeded", and scrub regex/explicit SIDs unconditionally across stdout, stderr, args, and errors.'
+    statement: 'CPRID and repository run-script task decoders fail closed on empty {"tasks": []}, non-dict task-details fall-through to outer task_status without top-level output synthesis when "tasks" is present, missing/blank task["status"], or failed outer task_status even when detail["statusCode"] == "succeeded", and scrub regex/explicit SIDs unconditionally across stdout, stderr, args, and errors.'
     check_kind: property
 public_contracts:
   - method: get_repository_script

@@ -596,6 +596,7 @@ class AsyncSshGatewayCliAdapter:
             await self._evict_entry(key, entry)
             raise
         except Exception as exc:
+            first_pre_dispatch = _is_pre_exec_channel_error(exc, self._ssh_mod)
             if self._should_retry_stale(
                 exc,
                 is_reused=is_reused,
@@ -612,14 +613,18 @@ class AsyncSshGatewayCliAdapter:
                         await self._evict_entry(key, fresh_entry)
                     raise
                 except Exception as retry_exc:
-                    if fresh_entry is not None and (
-                        isinstance(retry_exc, TimeoutError) or _is_stale_connection_error(retry_exc, self._ssh_mod)
-                    ):
+                    if fresh_entry is None:
+                        return self._format_failure_result(
+                            retry_exc,
+                            timeout=self._connect_timeout,
+                            pre_dispatch=first_pre_dispatch,
+                        )
+                    if isinstance(retry_exc, TimeoutError) or _is_stale_connection_error(retry_exc, self._ssh_mod):
                         await self._evict_entry(key, fresh_entry)
                     return self._format_failure_result(
                         retry_exc,
                         timeout=eff_timeout,
-                        pre_dispatch=_is_pre_exec_channel_error(retry_exc, self._ssh_mod),
+                        pre_dispatch=(first_pre_dispatch and _is_pre_exec_channel_error(retry_exc, self._ssh_mod)),
                     )
 
             if isinstance(exc, TimeoutError) or _is_stale_connection_error(exc, self._ssh_mod):
@@ -627,7 +632,7 @@ class AsyncSshGatewayCliAdapter:
             return self._format_failure_result(
                 exc,
                 timeout=eff_timeout,
-                pre_dispatch=_is_pre_exec_channel_error(exc, self._ssh_mod),
+                pre_dispatch=first_pre_dispatch,
             )
 
     async def execute_command(

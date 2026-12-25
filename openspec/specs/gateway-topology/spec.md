@@ -114,10 +114,10 @@ For VSX Virtual Systems (`virtual-system`, `CpmiVsNetobj`, `CpmiVsClusterNetobj`
 ### Requirement: Live Gateway Route Collection via SSH Dependency Injection and CPRID Fallback
 
 **ID**: REQ-TOPO-007\
-**Intent**: Collect live gateway routing tables safely via injected SSH or `cprid` fallback with VSX context checks and route-scale protection.\
+**Intent**: Collect live gateway routing tables safely via injected SSH or `cprid` fallback with VSX context checks, callable timeout enforcement, unified per-MDS concurrency ceilings, and route-scale protection.\
 **Non-goals**: CPRID script mode selection (`REQ-TOPO-008`) or targeted gateway filtering (`REQ-TOPO-009`).
 
-`TopologyService.collect_gateway_routes()` SHALL collect live IPv4 routing tables (`connected_route`, `gaia_static_route`, `clish_route`, `bgp_route`, `ospf_route`, and `0.0.0.0/0` default routes) via an injected `GatewayCliPort` (or async SSH bash callback) first, falling back to Management API `run-script` (`cprid` with `show-task` polling) when absent or failing under `fallback_to_cprid=True`.
+`TopologyService.collect_gateway_routes()` SHALL collect live IPv4 routes via `GatewayCliPort` or timeout-bounded `GatewayCliCallable` first, falling back to `run-script` (`cprid`) under `fallback_to_cprid=True`. Per-call `concurrency` SHALL be validated strictly (rejecting `bool`/`<= 0`) and bounded by a single shared per-MDS CPRID ceiling semaphore with outer-first narrowing.
 
 #### Scenario: SCN-TOPO-007-1 — Cluster and VSX Virtual System route collection via SSH DI and vsenv context switching
 
@@ -128,15 +128,15 @@ For VSX Virtual Systems (`virtual-system`, `CpmiVsNetobj`, `CpmiVsClusterNetobj`
 
 #### Scenario: SCN-TOPO-007-2 — Automatic fallback from SSH callback to Management API run-script
 
-- **GIVEN** an injected SSH `gateway_cli` callback that raises a connection error for a remote gateway while `fallback_to_cprid=True`
+- **GIVEN** an injected SSH `gateway_cli` callback that raises a connection error or hangs past `timeout` for a remote gateway while `fallback_to_cprid=True` (or `fallback_to_cprid=False`)
 - **WHEN** `collect_gateway_routes()` runs
-- **THEN** `TopologyService` SHALL run the route collection script via Management API `run-script`, poll `show-task`, Base64-decode `task-details[].responseMessage`, and parse the routes
+- **THEN** a hanging `GatewayCliCallable` SHALL time out via `asyncio.wait_for(..., timeout=timeout)` and produce a non-empty `SSH CLI execution timed out after <timeout>s.` error with `error_code="cli_timeout"` when `fallback_to_cprid=False`
+- **AND** when `fallback_to_cprid=True`, `TopologyService` SHALL run the route collection script via Management API `run-script`, poll `show-task`, Base64-decode `task-details[].responseMessage`, and parse the routes
 
 #### Scenario: SCN-TOPO-007-3 — Per-physical-node VSX serialization, MDS concurrency cap, and single-flight route collection
 
-- **WHEN** `collect_gateway_routes()` runs across multiple Virtual Systems sharing `VS0` alongside independent gateways, or when identical calls overlap concurrently
-- **THEN** CLI/`cprid` execution SHALL be serialized per physical `node_uid` on `VS0` without blocking independent gateways up to `route_collect_concurrency`
-- **AND** identical concurrent calls SHALL coalesce into a single in-flight collection
+- **WHEN** `collect_gateway_routes()` runs across multiple Virtual Systems sharing `VS0` alongside independent gateways, when concurrent calls target the same MDS with differing `concurrency` arguments, when `concurrency` is `bool` or `<= 0`, or when identical calls overlap concurrently
+- **THEN** CLI/`cprid` execution SHALL be serialized per physical `node_uid` on `VS0` without blocking independent gateways, concurrent calls with differing `concurrency` values SHALL share one per-MDS ceiling semaphore sized to `settings.effective_gateway_cprid_concurrency` (with outer-first call-scoped narrowing when `concurrency < ceiling`), invalid `concurrency` (`bool`, `0`, `< 0`) SHALL raise `ValidationError` before any transport call, and identical concurrent calls SHALL coalesce into a single in-flight collection
 
 #### Scenario: SCN-TOPO-007-4 — Large routing table cap and clish bypass protect gateways holding BGP full-view tables
 
@@ -403,10 +403,10 @@ The cache layer SHALL persist `TopologyAnnotation` records in `arodonata_topolog
 ### Requirement: Modular Topology Package Compatibility, Boundary SID Redaction, and Fail-Fast TLS Identity Propagation
 
 **ID**: REQ-TOPO-020\
-**Intent**: Guarantee backward-compatible shim re-exports and logger method hooking for the modular `arodonata.core.services.topology` package, enforce SID redaction at model and service boundaries, and fail fast on `ServerIdentityError` across live route collection and targeted refresh.\
+**Intent**: Guarantee backward-compatible shim re-exports and logger method hooking for the modular `arodonata.core.services.topology` package, enforce SID redaction at model and service boundaries, and fail fast on unwrapped `ServerIdentityError` across live route collection and targeted refresh.\
 **Non-goals**: Internal submodule file naming beyond public `topology` / shim compatibility (`REQ-CLIENT-018`).
 
-`arodonata.core.services.topology_service` and `arodonata.core.services.route_collector` SHALL serve as backward-compatible re-export shims for `arodonata.core.services.topology` with shared `logger` identity while omitting internal `collect_gateway_routes` from `topology.__all__`; model boundaries, `ScriptRepositoryService`, live route collection, and targeted refresh SHALL redact SIDs; and `ServerIdentityError` SHALL propagate fail-fast while preserving `None` SSH fallback error parity.
+`topology_service` and `route_collector` SHALL re-export `arodonata.core.services.topology` with shared `logger` identity while omitting internal `collect_gateway_routes` from `__all__`; boundary models, `ScriptRepositoryService`, route collection, and targeted refresh SHALL redact SIDs; and unwrapped `ServerIdentityError` SHALL propagate fail-fast even across multi-exception `TaskGroup` runs.
 
 #### Scenario: SCN-TOPO-020-1 — Shims preserve exact re-export identity and logger method interception while omitting internal orchestration exports
 
@@ -420,8 +420,8 @@ The cache layer SHALL persist `TopologyAnnotation` records in `arodonata_topolog
 
 #### Scenario: SCN-TOPO-020-3 — Fatal ServerIdentityError propagates fail-fast across route collection and targeted refresh with SSH None fallback parity
 
-- **GIVEN** a `ServerIdentityError` raised during SSH execution, inline or repository `cprid`, `AutoScriptModeResolver` probing, multi-gateway `collect_gateway_routes`, or multi-domain targeted `stream_refresh_topology(gateways=...)` / `refresh_topology(gateways=...)`
-- **THEN** `ServerIdentityError` SHALL propagate immediately, cancel sibling route-collection tasks, preserve domain `routes` sync states (no `"failed"` downgrade), skip unvisited domains in targeted refresh without emitting `DomainSyncFailedEvent`, log out any opened dedicated sessions, and omit spurious SSH error prefixes when `gateway_cli` returns `None` during `cprid` fallback
+- **GIVEN** a `ServerIdentityError` raised during SSH execution, inline or repository `cprid`, `AutoScriptModeResolver` probing, multi-gateway `collect_gateway_routes` (including when a sibling task in the same `TaskGroup` simultaneously raises a non-identity `Exception`), or multi-domain targeted `stream_refresh_topology(gateways=...)` / `refresh_topology(gateways=...)`
+- **THEN** the unwrapped `ServerIdentityError` (never re-wrapped in an `ExceptionGroup` and never overwritten by a sibling exception) SHALL propagate immediately, cancel sibling route-collection tasks, preserve domain `routes` sync states (no `"failed"` downgrade), skip unvisited domains in targeted refresh without emitting `DomainSyncFailedEvent`, log out any opened dedicated sessions, and omit spurious SSH error prefixes when `gateway_cli` returns `None` during `cprid` fallback
 
 ### Requirement: Domain-Scoped Route Sync Atomicity, VSX Coalescing Isolation, and Manual Prefix Parity
 
@@ -616,10 +616,10 @@ Gateway-filtered `delete_topology_network_exclusions()` SHALL preserve global/wi
 ### Requirement: Targeted Route Failure Surfacing, Fail-Closed Malformed CLI Parsing, Safe Unfiltered Delete Guards, and Default Parity
 
 **ID**: REQ-TOPO-029\
-**Intent**: Prevent failed targeted route refreshes and marker-less empty CLI output from reporting success or wiping cached live routes, block accidental all-row exclusion/annotation wipes, and eliminate `include_global` default drift during reconciliation.\
+**Intent**: Prevent failed targeted route refreshes and marker-less empty CLI output from reporting success or wiping cached live routes, block accidental all-row exclusion/annotation wipes via empty/invalid filter arguments, and eliminate `include_global` default drift during reconciliation.\
 **Non-goals**: Changing LPM/ECMP scoring (`REQ-TOPO-004`) or VSX route script formatting (`REQ-TOPO-007`).
 
-Targeted `refresh_topology(collect_routes=True)` SHALL record domains with `failed_gateways > 0` in `failed_domains` with redacted logs, empty/marker-less non-VSX CLI output and empty CPRID payloads SHALL fail closed without deleting cached live routes, unfiltered deletes SHALL require explicit confirmation, and `reconcile_gateway_topology()` SHALL forward `include_global`.
+Targeted `refresh_topology(collect_routes=True)` SHALL record `failed_gateways > 0` domains in `failed_domains` with redacted logs, empty/marker-less CLI output and CPRID payloads SHALL fail closed without wiping live routes, unfiltered deletes SHALL validate all filter/scope/bool args fail-closed before confirmation guards, and `reconcile_gateway_topology()` SHALL forward `include_global`.
 
 #### Scenario: SCN-TOPO-029-1 — Targeted refresh_topology(collect_routes=True) surfaces route collection failures
 
@@ -635,9 +635,10 @@ Targeted `refresh_topology(collect_routes=True)` SHALL record domains with `fail
 
 #### Scenario: SCN-TOPO-029-3 — Unfiltered exclusion/annotation deletes require confirmation and reconcile forwards include_global
 
-- **GIVEN** a library call to `delete_topology_network_exclusions()` or `delete_topology_annotations()` with `ids=None` and all filter/scope parameters `None`, OR `reconcile_gateway_topology(domain=None, collect_routes=True)`
+- **GIVEN** a library call to `delete_topology_network_exclusions()` or `delete_topology_annotations()` with `ids=None` and all filter/scope parameters `None`, OR with empty/whitespace/non-`str` `mgmt_name`/`domain`/`gateway_uid`/`scope`, invalid or miscased `scope` (outside `{"global", "gateway"}`), or non-`bool` `all`, OR `reconcile_gateway_topology(domain=None, collect_routes=True)`
 - **WHEN** deletion or reconciliation runs
-- **THEN** unfiltered all-`None` deletion SHALL raise `ValidationError` unless `all=True` or `scope="global"` is explicitly passed, preserving the non-reseeded global default
+- **THEN** invalid or empty filter/scope/bool inputs and unfiltered all-`None` deletion (unless `all=True` or `scope="global"` is explicitly passed) SHALL raise `ValidationError` before querying or deleting any rows, preserving all existing annotations and exclusions including the non-reseeded global `192.0.2.0/24` default
+- **AND** `TopologyCacheMixin.get_topology_network_exclusions()` SHALL defensively reject any non-`None` `scope` outside `{"global", "gateway"}` with `ValidationError`
 - **AND** `reconcile_gateway_topology()` SHALL forward `include_global=(domain == "Global")` to `collect_gateway_routes()` and align client/service defaults
 
 ### Requirement: VSX Netns-Safe Bundle Execution, Environment Sourcing, and L3 VS CLISH Collection
@@ -1037,7 +1038,7 @@ Only non-external routing-defined interfaces SHALL emit `resolved_by_routing` (`
 **Intent**: Opt into cached live routes strictly on non-external routing-defined interfaces during static-filtered prediction.\
 **Non-goals**: Synthesizing static entries in `extractor.py` or triggering live MDSM/SSH/CPRID calls.
 
-`find_affected_gateways()` SHALL accept keyword-only `include_routing_defined_live_routes: bool = False` (fail-closed `ValidationError` on non-`bool`), scoping cached `LIVE_ROUTE_SOURCES` to non-external routing-defined interfaces by 4-tuple with hybrid LPM, scoring, external fallback, and tie-break guards.
+`find_affected_gateways()` SHALL accept keyword-only `include_routing_defined_live_routes: bool = False` (fail-closed `ValidationError` on non-`bool`), scoping cached `LIVE_ROUTE_SOURCES` to non-external routing-defined interfaces by 4-tuple with hybrid single-tier LPM propagated through `_score_interface_group()`, scoring, external fallback, and tie-break guards.
 
 #### Scenario: SCN-TOPO-045-1 — Selective cached live route inclusion strictly on non-external routing-defined interfaces scoped by 4-tuple
 
@@ -1048,7 +1049,7 @@ Only non-external routing-defined interfaces SHALL emit `resolved_by_routing` (`
 
 #### Scenario: SCN-TOPO-045-2 — Hybrid mode honors exclusions, prefix caps, scoring/LPM guards, static-first external fallback, deterministic tie-breaking, zero API/CLI calls, and fail-closed bool validation
 
-- **GIVEN** a gateway combining static-mode interfaces, routing-defined live routes, exclusions, prefix caps, annotations, cluster drift, and external interfaces
+- **GIVEN** a gateway combining static-mode interfaces, routing-defined live routes (including a narrower static prefix and a broader live route sharing the same interface), exclusions, prefix caps, annotations, cluster drift, and external interfaces
 - **WHEN** `find_affected_gateways(..., source_types=STATIC_TOPOLOGY_SOURCES, include_routing_defined_live_routes=True)` executes (or is passed a non-`bool`)
 - **THEN** retained live routes SHALL honor exclusions (`192.0.2.0/24` and gateway exclusions), `min_internal_prefix_len`, `min_internal_ipv6_prefix_len`, `min_confidence`, `include_annotations`, and `include_standby`, with zero extra MDSM API or CLI calls
-- **AND** sibling static interfaces SHALL incur zero false `conflict_missing_in_live_routes` penalties, narrower static `/24` SHALL beat broader live BGP `/16`, static `external_interface` SHALL beat live `0.0.0.0/0` (falling back to live `0.0.0.0/0` when absent), `connected_route` SHALL deterministically beat `ospf_route` on identical CIDRs, and non-`bool` inputs SHALL raise `ValidationError`
+- **AND** sibling static interfaces SHALL incur zero false `conflict_missing_in_live_routes` penalties, narrower static `/24` SHALL beat broader live BGP `/16` both across interfaces and on the same interface under `prefer_live_tier=False`, static `external_interface` SHALL beat live `0.0.0.0/0` (falling back to live `0.0.0.0/0` when absent), `connected_route` SHALL deterministically beat `ospf_route` on identical CIDRs, and non-`bool` inputs SHALL raise `ValidationError`

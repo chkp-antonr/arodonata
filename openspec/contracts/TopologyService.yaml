@@ -13,7 +13,7 @@ boundaries:
     - sqlmodel                     # No direct SQLModel table coupling in topology domain
     - aiohttp                      # No direct HTTP client coupling in topology domain
 concurrency:
-  model: per-engine loop-scoped single-flight coalescing (_run_single_flight) for refresh_topology and collect_gateway_routes with bounded per-management/SSH semaphores and per-node asyncio.Lock serialization
+  model: per-engine loop-scoped single-flight coalescing (_run_single_flight) for refresh_topology and collect_gateway_routes with a single shared per-management CPRID ceiling semaphore and shared SSH ceiling semaphore plus optional call-scoped outer-first narrowing (ADR-014) and per-node asyncio.Lock serialization
   cancel_cleanup: CancelledError propagates cleanly without setting exceptions on unowned shared futures; single-flight slot pops on owner exit and partial failures (failed_domains) are never marked reusable
 invariants:
   - id: INV-TOPO-001
@@ -29,7 +29,7 @@ invariants:
     statement: Gaia/Linux/gclish route parsers (parse_ip_route_show, parse_clish_show_route, parse_combined_cli_routes_with_status, parse_vsx_bundle_output) handle malformed, %scope, bare ::, default dev, and oversized stdout without unhandled exceptions, preserve IPv6 under independent per-AF max_routes quotas, and populate interface_ipv6 cleanly in routes_to_topology_entries.
     check_kind: property
   - id: INV-TOPO-005
-    statement: GatewayCliResult, GatewayRouteCollectionStatus, and refresh_topology(collect_routes=True) failures scrub known SIDs, reject bool/out-of-range filter bounds fail-closed, and reject unfiltered delete_topology_annotations/delete_topology_network_exclusions without explicit filter or all=True.
+    statement: GatewayCliResult, GatewayRouteCollectionStatus, and refresh_topology(collect_routes=True) failures scrub known SIDs, reject bool/out-of-range filter bounds and concurrency overrides fail-closed, and reject empty/invalid filter/scope/bool inputs and unfiltered delete_topology_annotations/delete_topology_network_exclusions without explicit filter or all=True.
     check_kind: property
   - id: INV-TOPO-006
     statement: Topology extraction, refresh, diagnostics, cold-topology fallback, and rulebase index loading execute zero unfiltered whole-domain cache.get_objects() calls (O(referenced closure) chunked <=500 BFS, 0 DB object reads on mode="force", fail-closed ValidationError when force_object_refresh=True with allow_live_detail=False and objects=None), keeping peak tracemalloc allocation < 25 MB on 20,000+ host caches.

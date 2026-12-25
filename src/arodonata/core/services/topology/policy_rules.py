@@ -21,6 +21,7 @@ from arodonata.core.services.sync.probe import collect_known_sids
 from arodonata.core.services.topology._object_loader import _load_targeted_objects_from_cache
 from arodonata.core.services.topology._shared import (
     _ExpandedPolicyRule,
+    _is_routing_defined_behind_mode,
     _NormalizedInterface,
     _ResolvedEndpointInterval,
     _TopologyServiceCachePort,
@@ -582,7 +583,9 @@ def _is_one_arm_or_incomplete_topology_gateway(
             or e.source_type == "vs_static_route"
             for e in if_entries
         )
-        if ("routing" in mode_lower or not mode_lower or "not defined" in mode_lower) and not has_routes:
+        if (
+            _is_routing_defined_behind_mode(nif.behind_mode) or not mode_lower or "not defined" in mode_lower
+        ) and not has_routes:
             return True
     return False
 

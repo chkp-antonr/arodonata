@@ -41,6 +41,7 @@ from arodonata.core.ports import (
 )
 from arodonata.core.primitives import parse_cidr_or_range_bounds
 from arodonata.core.services.asset_service import AssetRefreshService
+from arodonata.core.services.gateway_exec._cprid_executor import validate_positive_int
 from arodonata.core.services.object_service import ObjectService
 from arodonata.core.services.script_service import ScriptRepositoryService
 from arodonata.core.services.sync_coordinator import DomainSyncCoordinator, resolve_engine_registry
@@ -127,24 +128,21 @@ class TopologyService:
     def _get_route_collect_flights(self) -> dict[tuple[Any, ...], asyncio.Future[RouteCollectionOutcome]]:
         return self._get_topology_registry().state().route_collect_flights
 
-    def _get_route_collect_semaphore(self, mgmt_key: str, limit: int) -> asyncio.Semaphore:
-        eff_limit = max(1, int(limit))
-        sem_key = (mgmt_key, eff_limit)
+    def _get_route_collect_semaphore(self, mgmt_key: str) -> asyncio.Semaphore:
+        eff_limit = max(1, int(self._settings.effective_gateway_cprid_concurrency))
         store = self._get_topology_registry().state().route_collect_sems
-        sem = store.get(sem_key)
+        sem = store.get(mgmt_key)
         if sem is None:
             sem = asyncio.Semaphore(eff_limit)
-            store[sem_key] = sem
+            store[mgmt_key] = sem
         return sem
 
-    def _get_route_ssh_semaphore(self, limit: int) -> asyncio.Semaphore:
-        eff_limit = max(1, int(limit))
-        store = self._get_topology_registry().state().route_ssh_sems
-        sem = store.get(eff_limit)
-        if sem is None:
-            sem = asyncio.Semaphore(eff_limit)
-            store[eff_limit] = sem
-        return sem
+    def _get_route_ssh_semaphore(self) -> asyncio.Semaphore:
+        eff_limit = max(1, int(self._settings.gateway_ssh_concurrency))
+        state = self._get_topology_registry().state()
+        if state.route_ssh_sem is None:
+            state.route_ssh_sem = asyncio.Semaphore(eff_limit)
+        return state.route_ssh_sem
 
     def _get_route_node_lock(self, mgmt_key: str, node_key: str) -> asyncio.Lock:
         lock_key = (mgmt_key, node_key)
@@ -430,6 +428,8 @@ class TopologyService:
         repository_script_args_fn: RepositoryScriptArgsCallable | None = None,
     ) -> RouteCollectionOutcome:
         """Collect live IPv4 routing tables (`ip -4 route show` and `clish -c "show route"`) from gateways via SSH DI or `cprid` `run-script`."""
+        if concurrency is not None:
+            concurrency = validate_positive_int(concurrency, label="concurrency")
         return await _route_collection.collect_gateway_routes(
             settings=self._settings,
             api=self._api,

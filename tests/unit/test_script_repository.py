@@ -1713,3 +1713,61 @@ def test_decode_run_script_tasks_present_invalid_tasks_never_synthesizes_top_lev
         assert outcome.success is False, data
         assert outcome.error_code == "cprid_empty_payload", data
         assert outcome.targets == [], data
+
+
+@pytest.mark.spec("SCN-GWEXEC-012-3")
+def test_decode_run_script_tasks_failed_non_dict_task_details_fails_closed() -> None:
+    """SCN-GWEXEC-012-3 (DA-015): failed tasks with non-dict `task-details` preserve outer `task_status` and never flip to success."""
+    from base64 import b64encode
+
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.core.services.scripts.execution import _decode_run_script_tasks
+
+    # Scenario A: single failed task with [None] details + top-level output must NOT synthesize success=True
+    res_a = ApiCallResult(
+        success=True,
+        status_code=200,
+        data={"tasks": [{"status": "failed", "task-details": [None]}], "output": "ok"},
+    )
+    out_a = _decode_run_script_tasks(
+        res_a,
+        mgmt_name="mds1",
+        dom_key="Corp",
+        ref="demo",
+        args_str="",
+        target_list=["gw1"],
+        known_sids=None,
+    )
+    assert out_a.success is False
+    assert len(out_a.targets) == 1
+    assert out_a.targets[0].success is False
+    assert out_a.targets[0].status == "failed"
+
+    # Scenario B: multi-task payload with one failed non-dict task-details + one succeeded task -> overall_ok=False
+    res_b = ApiCallResult(
+        success=True,
+        status_code=200,
+        data={
+            "tasks": [
+                {"task-id": "t1", "status": "failed", "task-details": ["err"]},
+                {
+                    "task-id": "t2",
+                    "status": "succeeded",
+                    "task-details": [{"statusCode": "succeeded", "responseMessage": b64encode(b"ok").decode("ascii")}],
+                },
+            ]
+        },
+    )
+    out_b = _decode_run_script_tasks(
+        res_b,
+        mgmt_name="mds1",
+        dom_key="Corp",
+        ref="demo",
+        args_str="",
+        target_list=["gw1", "gw2"],
+        known_sids=None,
+    )
+    assert out_b.success is False
+    assert len(out_b.targets) == 2
+    assert out_b.targets[0].success is False
+    assert out_b.targets[1].success is True

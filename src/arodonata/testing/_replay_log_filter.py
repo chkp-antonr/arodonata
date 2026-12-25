@@ -158,7 +158,9 @@ def _tokenize(expr: str) -> list[_Token]:
         word, next_idx = _read_bare(expr, idx)
         if next_idx < n and expr[next_idx] == ":":
             val_start = next_idx + 1
-            if val_start >= n or expr[val_start] in " \t\r\n()":
+            while val_start < n and expr[val_start] in " \t":
+                val_start += 1
+            if val_start >= n or expr[val_start] in "\r\n()":
                 raise LogFilterSyntaxError(f"Missing value after '{word}:'")
             if expr[val_start] == '"':
                 val, idx = _read_quoted(expr, val_start)
@@ -166,7 +168,7 @@ def _tokenize(expr: str) -> list[_Token]:
                     raise LogFilterSyntaxError(f"Empty quoted value after '{word}:'")
             else:
                 val, idx = _read_bare(expr, val_start)
-                if not val:
+                if not val or val.upper() in ("AND", "OR", "NOT") or (idx < n and expr[idx] == ":"):
                     raise LogFilterSyntaxError(f"Missing value after '{word}:'")
             tokens.append(_Token("FIELD_TERM", field=word, value=val))
             continue

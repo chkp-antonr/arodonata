@@ -168,7 +168,7 @@ Gateway execution SHALL support an ordered pluggable transport chain (default `[
 **Intent**: Provide fast, zero-MDS-load multiplexed SSH execution out of the box behind `arodonata[ssh]` with strict host-key verification and safe failover resilience.\
 **Non-goals**: Supporting interactive `/etc/cli.sh` PTY login shells lacking `/bin/bash`.
 
-`AsyncSshGatewayCliAdapter` (`arodonata[ssh]`) SHALL pool `asyncssh` connections per `(host, port, username)` over `/bin/bash -s` with idle TTL cleanup and deterministic `close()`, enforce `SshHostKeyVerifier` (`known_hosts`/`tofu`/`strict`) failing closed on mismatches, and permit stale mid-stream retry by default only for declarative bundles (`bundle is not None`) and pre-exec `ChannelOpenError`, never re-executing ad-hoc scripts after command dispatch.
+`AsyncSshGatewayCliAdapter` (`arodonata[ssh]`) SHALL pool `asyncssh` connections per `(host, port, username)` over `/bin/bash -s` with idle TTL cleanup and deterministic `close()`, enforce `SshHostKeyVerifier` (`known_hosts`/`tofu`/`strict`), and allow stale retry only for bundles or pre-exec `ChannelOpenError`, preserving accurate `dispatch_phase` and `connect_timeout` on retries.
 
 #### Scenario: SCN-GWEXEC-007-1 — Connection pool reuses multiplexed SSH connections and disposes cleanly on close
 
@@ -186,17 +186,17 @@ Gateway execution SHALL support an ordered pluggable transport chain (default `[
 #### Scenario: SCN-GWEXEC-007-3 — Broken pooled connection triggers eviction and single fresh reconnect on SMO failover
 
 - **GIVEN** an active pooled SSH connection to an ElasticXL SMO VIP whose underlying peer fails over on reuse
-- **WHEN** `AsyncSshGatewayCliAdapter` executes a declarative bundle (`bundle is not None`) or hits pre-exec `ChannelOpenError` vs. an ad-hoc script (`bundle is None` / `allow_stale_retry=False`) encountering post-dispatch `BrokenPipeError`
+- **WHEN** `AsyncSshGatewayCliAdapter` executes a declarative bundle (`bundle is not None`) or hits pre-exec `ChannelOpenError` vs. an ad-hoc script (`bundle is None` / `allow_stale_retry=False`) encountering post-dispatch `BrokenPipeError`, including when the stale retry fails during reconnect (`fresh_entry is None`) or hits `ChannelOpenError` after a post-dispatch first failure
 - **THEN** declarative bundles and pre-exec `ChannelOpenError` SHALL evict the dead connection and retry once on a fresh connection, whereas ad-hoc scripts SHALL evict without re-executing
-- **AND** every unsuccessful `GatewayCliResult` returned by the adapter SHALL carry `dispatch_phase` classification (`pre_dispatch` before the script reached the gateway, `post_dispatch` after command dispatch, `unknown` when unclassified)
+- **AND** every unsuccessful `GatewayCliResult` returned by the adapter SHALL carry accurate `dispatch_phase` classification (`pre_dispatch` when reconnect fails after a pre-exec `ChannelOpenError` with `self._connect_timeout`, `post_dispatch` whenever the initial attempt already passed dispatch even if the retry hits `ChannelOpenError`, `unknown` when unclassified)
 
 ### Requirement: Gateway Execution Shell Safety, Fail-Closed Outcomes, Transport Isolation, and SSH Hardening
 
 **ID**: REQ-GWEXEC-008\
-**Intent**: Prevent remote shell command injection, fail-open execution telemetry, custom transport TaskGroup aborts, and SSH pool/host-key/trust-store security regressions.\
+**Intent**: Prevent remote shell command injection, fail-open execution telemetry, custom transport TaskGroup aborts, clobbered non-SIC post-dispatch SSH errors, and SSH pool/host-key/trust-store security regressions.\
 **Non-goals**: Changing `GatewayCommandBundle` public field defaults or adding interactive SSH shells (`REQ-GWEXEC-001`, `REQ-GWEXEC-007`).
 
-Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`_emit_explicit_vs_list_block`, `compile_adhoc_vs_wrapped_script`), fail closed on failed `gexec`/bundle/VS-wrapped ad-hoc outcomes and single-VS slicing, isolate custom `GatewayTransportPort` exceptions per target, serialize SSH pool `close()`/retries while translating `HostKeyNotVerifiable` into `ServerIdentityError`, and enforce POSIX trust-store/lock-file checks.
+Gateway VS compilation SHALL quote all `vs_name`/`vs_scope` values, fail closed on `gexec`/bundle/VS-wrapped ad-hoc errors and single-VS slicing, preserve post-dispatch SSH errors on non-SIC targets, isolate custom transport exceptions while propagating unwrapped `ServerIdentityError` across `TaskGroup`, serialize SSH `close()`/retries, and enforce POSIX trust-store checks.
 
 #### Scenario: SCN-GWEXEC-008-1 — Explicit VS scope and ad-hoc VS wrapper reject and quote unsafe VS names
 
@@ -214,10 +214,10 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 
 #### Scenario: SCN-GWEXEC-008-3 — Custom GatewayTransportPort non-identity exceptions isolate per target and fall back cleanly
 
-- **GIVEN** a pluggable `GatewayTransportPort` raising an unexpected exception (other than `ServerIdentityError`) for one gateway while a secondary transport is configured
+- **GIVEN** a pluggable `GatewayTransportPort` raising an unexpected exception (other than `ServerIdentityError`) for one gateway while a secondary transport is configured, OR sibling tasks in a `TaskGroup` simultaneously raising `ServerIdentityError` and a non-identity `Exception`
 - **WHEN** `GatewayExecutionService` executes across a multi-gateway fleet
 - **THEN** `_execute_over_chain()` SHALL catch non-identity exceptions as failed `GatewayCliResult` entries so secondary transport fallback runs and sibling fleet targets are never aborted by `TaskGroup`
-- **AND** `ServerIdentityError` SHALL continue propagating fail-closed immediately without fallback
+- **AND** `ServerIdentityError` SHALL continue propagating unwrapped and fail-closed immediately without fallback and without being overwritten by any sibling exception
 
 #### Scenario: SCN-GWEXEC-008-4 — AsyncSshGatewayCliAdapter enforces pool close/retry safety, HostKeyNotVerifiable fail-closed, and POSIX trust-store hygiene
 
@@ -228,9 +228,9 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 
 #### Scenario: SCN-GWEXEC-008-5 — Empty or marker-less VS-wrapped ad-hoc stdout fails closed as bundle_output_malformed without duplicate execution
 
-- **GIVEN** `run_gateway_script(..., wrap_vs_context=True, fallback=True)` whose transport reports `success=True` with empty stdout, or with non-empty stdout that contains no VS/command/error markers and therefore parses to an SGM map without any command, VS result, or error
+- **GIVEN** `run_gateway_script(..., wrap_vs_context=True, fallback=True)` (including on non-SIC targets with default `["ssh", "cprid"]` transport order) whose transport reports `success=True` with empty stdout, or with non-empty stdout that contains no VS/command/error markers and therefore parses to an SGM map without any command, VS result, or error
 - **WHEN** the transport chain validates the successful wrapped result
-- **THEN** the result SHALL be replaced by `success=False`, `error_code="bundle_output_malformed"`, non-zero `exit_code`, and `dispatch_phase="post_dispatch"`
+- **THEN** the result SHALL be replaced by `success=False`, `error_code="bundle_output_malformed"`, non-zero `exit_code`, and `dispatch_phase="post_dispatch"` (never overwritten by `non_sic_requires_ssh` on non-SIC targets)
 - **AND** because the wrapper already executed on the gateway, the `REQ-GWEXEC-005` ad-hoc gate SHALL block any next-transport re-execution of the same script
 
 ### Requirement: Allow-List Validation of Virtual System Names and Scope Tokens
@@ -300,7 +300,7 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 **Intent**: Eliminate SSH silent signal-exit success, SSRF/DNS-rebinding exposure, `known_hosts` injection/TOCTOU/symlink/event-loop-blocking hazards, unbounded output OOM, and cancellation leaks.\
 **Non-goals**: Changing `SshHostKeyVerifier.verify()` from synchronous to async or adding interactive SSH PTY support (`REQ-GWEXEC-007`).
 
-`AsyncSshGatewayCliAdapter` SHALL map `exit_status=None` to `ssh_signal_terminated`, `TimeoutError` to `ssh_timeout`, enforce optional `PeerAddressPolicy` pinning (`PeerAddressBlockedError` without CPRID fallback), optional `max_output_bytes`, `allow_stale_retry`, and cancellation-safe `close()`. Host/`key_type` checks and `known_hosts` verifiers SHALL reject newline/control injection, refuse symlinks (`TrustStoreError`), use `O_NOFOLLOW` + `fstat`, and serialize per-host TOFU connects.
+`AsyncSshGatewayCliAdapter` SHALL map `exit_status=None` to `ssh_signal_terminated`, `TimeoutError` to `ssh_timeout`, enforce `PeerAddressPolicy` pinning, `max_output_bytes`, `allow_stale_retry`, and cancel-safe `close()`. Post-dispatch SSH and `fallback=False` failures on non-SIC targets SHALL preserve `error_code`/`dispatch_phase`. Trust stores SHALL reject injection/symlinks and serialize TOFU.
 
 #### Scenario: SCN-GWEXEC-011-1 — Signal-terminated and timed-out SSH commands fail closed with explicit error codes
 
@@ -310,9 +310,9 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 
 #### Scenario: SCN-GWEXEC-011-2 — PeerAddressPolicy pins resolved SSH IP and fails closed without CPRID fallback
 
-- **GIVEN** an `AsyncSshGatewayCliAdapter(..., peer_address_policy=policy)` targeting a hostname or IP blocked by `policy` or unpinned when `require_pinned_hostnames=True`
-- **WHEN** `execute()` or `GatewayExecutionService.collect_gateway_commands(..., fallback=True)` connects
-- **THEN** allowed hostnames SHALL connect to the policy-pinned IP literal while verifying host keys against logical `(host, port)`, and blocked peers SHALL raise `PeerAddressBlockedError` before TCP connect without falling back to CPRID
+- **GIVEN** an `AsyncSshGatewayCliAdapter(..., peer_address_policy=policy)` targeting a hostname or IP blocked by `policy` or unpinned when `require_pinned_hostnames=True`, including when a sibling task in the same `TaskGroup` raises a non-identity `Exception`
+- **WHEN** `execute()` or `GatewayExecutionService.collect_gateway_commands(..., fallback=True)` or `run_gateway_script(..., fallback=True)` connects
+- **THEN** allowed hostnames SHALL connect to the policy-pinned IP literal while verifying host keys against logical `(host, port)`, and blocked peers SHALL raise unwrapped `PeerAddressBlockedError` before TCP connect without falling back to CPRID and without being overwritten by sibling exceptions
 
 #### Scenario: SCN-GWEXEC-011-3 — Host/key-type injection guard, symlink/TOCTOU refusal, and loop-scoped per-host TOFU serialization
 
@@ -322,9 +322,9 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 
 #### Scenario: SCN-GWEXEC-011-4 — Bounded SSH output cap and cancellation-safe pool close
 
-- **GIVEN** an `AsyncSshGatewayCliAdapter(..., max_output_bytes=N)` receiving output exceeding `N` bytes or `adapter.close()` cancelled mid-cleanup across pooled connections
-- **WHEN** `execute()` or `close()` runs
-- **THEN** oversized output SHALL be bounded fail-closed without unbounded memory growth, and `close()` SHALL finish closing every pooled connection before re-raising `CancelledError`
+- **GIVEN** an `AsyncSshGatewayCliAdapter(..., max_output_bytes=N)` receiving output exceeding `N` bytes, a non-SIC target encountering post-dispatch SSH errors (`ssh_timeout`, `ssh_output_limit_exceeded`, `ssh_signal_terminated`) or `fallback=False` failures, or `adapter.close()` cancelled mid-cleanup across pooled connections
+- **WHEN** `execute()`, `execute_over_chain()`, or `close()` runs
+- **THEN** oversized output SHALL be bounded fail-closed without unbounded memory growth, post-dispatch SSH errors and `fallback=False` failures on non-SIC targets SHALL preserve their original `error_code` and `dispatch_phase` (synthesizing `non_sic_requires_ssh` only when CPRID was actually skipped on a non-SIC target with no prior dispatch), and `close()` SHALL finish closing every pooled connection before re-raising `CancelledError`
 
 #### Scenario: SCN-GWEXEC-011-5 — Run-only SSH connections under max_output_bytes fail closed pre-dispatch without buffering or dispatching
 
@@ -339,7 +339,7 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 **Intent**: Ensure closed orchestrators, cancelled coalescer flights, callable transports, shared concurrency pools, CPRID/script task decoders, and offline bootstrap generation fail closed without leaks or race bypasses.\
 **Non-goals**: Altering `GatewayTransportPort` or `GatewayCliPort` method signatures (`REQ-GWEXEC-005`).
 
-`GatewayExecutionService` SHALL reject post-`close()` calls fail-closed, close transports before raising `CancelledError`, bound callables by `timeout`, and enforce shared SSH/CPRID semaphores. Multi-VS coalescing SHALL reclaim cancelled/failed slots without unretrieved-future warnings. CPRID/script decoding SHALL fail closed on empty `tasks`, missing `status`, or failed outer `task_status`, and `build_mgmt_cli_bootstrap_script()` SHALL raise `ValidationError` on errored statuses.
+`GatewayExecutionService` SHALL reject post-`close()` calls, close transports before raising `CancelledError`, bound callables by `timeout`, and enforce shared SSH/CPRID ceilings. Coalescing SHALL reclaim cancelled/failed slots cleanly. CPRID/script decoding SHALL fail closed on empty `tasks`, non-dict `task-details`, or failed outer `task_status`; bootstrap SHALL reject errored statuses.
 
 #### Scenario: SCN-GWEXEC-012-1 — Closed GatewayExecutionService, cancellation-safe close, callable timeout, and unified semaphores
 
@@ -355,10 +355,10 @@ Gateway VS compilation SHALL safely quote all `vs_name` and `vs_scope` values (`
 
 #### Scenario: SCN-GWEXEC-012-3 — CPRID and ScriptRepositoryService task decoders fail closed on empty or contradictory statuses
 
-- **GIVEN** a `run-script` response with `{"tasks": []}` (including `{"tasks": [], "responseMessage": "b2s="}` and `{"tasks": [], "output": "ok"}` shapes), a present `tasks` value that is not a list, a task entry lacking `"status"`, or an outer `task["status"] == "failed"` paired with `detail["statusCode"] == "succeeded"`
+- **GIVEN** a `run-script` response with `{"tasks": []}` (including `{"tasks": [], "responseMessage": "b2s="}` and `{"tasks": [], "output": "ok"}` shapes), a present `tasks` value that is not a list, a failed task whose `task-details` contains only non-dict items (such as `{"tasks": [{"status": "failed", "task-details": [None]}], "output": "ok"}` or alongside a succeeded sibling task), a task entry lacking `"status"`, or an outer `task["status"] == "failed"` paired with `detail["statusCode"] == "succeeded"`
 - **WHEN** `decode_cprid_task_output()` or `_decode_run_script_tasks()` decodes the response
-- **THEN** a present `tasks` value that is not a list, or a list containing no valid task dicts, SHALL fail closed with `cprid_empty_payload` before any top-level `responseMessage`/`response-message`/`output` is considered
-- **AND** decoding SHALL return `success=False` (`cprid_empty_payload` / `task_failed`) and never allow an inner `"succeeded"` detail to override a failed outer `task_status`
+- **THEN** a present `tasks` key SHALL NEVER trigger legacy top-level `responseMessage`/`response-message`/`output` synthesis, and a task whose `task-details` contains no `dict` entries SHALL fall through to a task-level `ScriptTargetExecutionResult` preserving outer `task_status`
+- **AND** decoding SHALL return `success=False` (`cprid_empty_payload` / `task_failed`) and never allow an inner `"succeeded"` detail or sibling succeeded task to override a failed outer `task_status`
 - **AND** payloads where the `"tasks"` key is entirely absent SHALL keep their legacy top-level decoding behavior
 
 #### Scenario: SCN-GWEXEC-012-4 — Offline mgmt_cli bootstrap fails closed on errored RepositoryScriptStatus

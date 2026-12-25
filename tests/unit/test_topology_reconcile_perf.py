@@ -269,7 +269,7 @@ async def test_lazy_executor_aggregate_reconcile_and_route_collection_offload(
                 now_fn=lambda: datetime.now(UTC).replace(tzinfo=None),
                 route_collect_flights={},
                 get_node_lock=lambda _m, _k: asyncio.Lock(),
-                get_semaphore=lambda _m, _c: asyncio.Semaphore(4),
+                get_semaphore=lambda _m: asyncio.Semaphore(4),
                 gateway_cli=_fake_cli,
                 mgmt_name="mds1",
                 domain="Corp",

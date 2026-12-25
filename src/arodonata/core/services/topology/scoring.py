@@ -494,6 +494,7 @@ def _score_interface_group(
     internal_live_entries: Sequence[GatewayTopologyEntry] | None = None,
     internal_static_entries: Sequence[GatewayTopologyEntry] | None = None,
     ann_by_if_wildcard: dict[str, TopologyAnnotation] | None = None,
+    prefer_live_tier: bool = True,
 ) -> tuple[GatewayTopologyEntry, float, bool, list[ConfidenceDelta], list[str]]:
     """Compute the cumulative clamped `[0.0, 1.0]` confidence score and deltas for `matching_entries` on `if_name`."""
     eff_if_trust_map = if_trust_static or {}
@@ -502,7 +503,7 @@ def _score_interface_group(
     best_entry = min(
         matching_entries,
         key=lambda e: (
-            0 if e.source_type in (*LIVE_ROUTE_SOURCES, "manual") else 1,
+            0 if (not prefer_live_tier or e.source_type in (*LIVE_ROUTE_SOURCES, "manual")) else 1,
             (e.ip_last_int - e.ip_first_int),
             -e.prefix_len,
             _SOURCE_TYPE_PRECEDENCE.get(e.source_type, 99),
@@ -710,6 +711,7 @@ def _locate_intervals_on_gateway(
                 if_trust_static=eff_if_trust_map,
                 internal_live_entries=af_internal_live,
                 internal_static_entries=af_internal_static,
+                prefer_live_tier=prefer_live_tier,
             )
             best_span = best_e.ip_last_int - best_e.ip_first_int
             best_plen = best_e.prefix_len
@@ -768,6 +770,7 @@ def _locate_intervals_on_gateway(
                 if_trust_static=eff_if_trust_map,
                 internal_live_entries=af_internal_live,
                 internal_static_entries=af_internal_static,
+                prefer_live_tier=prefer_live_tier,
             )
             matches.append(
                 _InterfaceMatch(

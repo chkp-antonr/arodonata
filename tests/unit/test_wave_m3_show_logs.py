@@ -892,3 +892,62 @@ async def test_builtin_vpn_ike_logs_pqc_and_classical_correlation_and_https_seam
                 assert p_json["total"] == 5
                 assert {e["orig"] for e in p_json["logs"]} == {"perim-edge-1a", "perim-dmz-gw-01"}
                 assert all(e["orig"] != "perim-edge-cluster" for e in p_json["logs"])
+
+
+@pytest.mark.spec("SCN-ITEST-061-2")
+async def test_show_logs_spaced_and_tab_filters_and_fail_closed_dangling_colon() -> None:
+    """SCN-ITEST-061-2 (DA-026): spaced/tabbed `field: value` queries match canonical fixtures; dangling `field:` fails closed."""
+    from arodonata.testing._replay_log_filter import LogFilterSyntaxError, compile_log_filter
+
+    mock = _make_mock(api_version="v2.2")
+    sid, _ = await mock.create_dedicated_session("mds", domain="Branch")
+
+    # All documented spaced and tab-separated queries must succeed and match deterministic fixture counts
+    for flt, min_expected in (
+        ('blade:"HTTPS Inspection" AND NOT type:Control', 1),
+        ('client_to_gateway_group: "X25519MLKEM768"', 1),
+        ('gateway_to_server_group: "X25519MLKEM768"', 1),
+        ('https_inspection_action: "Bypass"', 1),
+        ('action: "Drop" AND blade:"HTTPS Inspection"', 1),
+        ('action: "Reject"', 1),
+        ('action: "Accept" AND blade:"HTTPS Inspection"', 1),
+        ('blade:\t"HTTPS Inspection"', 1),
+    ):
+        res = await mock.api_call(
+            "mds",
+            "show-logs",
+            {"new-query": {"filter": flt, "time-frame": "all-time"}},
+            domain="Branch",
+            sid=sid,
+        )
+        assert res.success, f"Filter failed: {flt!r} -> {res}"
+        assert res.data["total"] >= min_expected, f"Filter returned 0: {flt!r}"
+
+    # Verify Bypass record carries canonical type="Session" + https_inspection_action="Bypass"
+    bypass_res = await mock.api_call(
+        "mds",
+        "show-logs",
+        {"new-query": {"filter": 'https_inspection_action: "Bypass"', "time-frame": "all-time"}},
+        domain="Branch",
+        sid=sid,
+    )
+    assert bypass_res.success and bypass_res.data["logs"]
+    assert all(
+        row.get("type") == "Session" and row.get("https_inspection_action") == "Bypass"
+        for row in bypass_res.data["logs"]
+    )
+
+    # Dangling `field:` before EOF, `)`, newline, case-insensitive boolean operators, or next `other:` must fail closed
+    for bad_expr in (
+        "action:",
+        "action:   ",
+        "(action: )",
+        "action:\nAccept",
+        "action: AND blade:VPN",
+        "action: and blade:VPN",
+        "action: or blade:VPN",
+        "action: not blade:VPN",
+        "action: blade:VPN",
+    ):
+        with pytest.raises(LogFilterSyntaxError):
+            compile_log_filter(bad_expr)

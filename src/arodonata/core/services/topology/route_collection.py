@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any
 
 from arodonata.core.config import ArodonataSettings
-from arodonata.core.context import get_write_session, normalize_domain_key
+from arodonata.core.context import get_write_session
 from arodonata.core.errors import ServerIdentityError, redact_sid
 from arodonata.core.models.assets import Asset
 from arodonata.core.models.domains import DomainSyncState
@@ -32,7 +32,13 @@ from arodonata.core.services.gateway_exec._coalescer import (
     target_execution_domain,
     target_node_key,
 )
-from arodonata.core.services.gateway_exec._cprid_executor import logout_cprid_sessions
+from arodonata.core.services.gateway_exec._cprid_executor import (
+    extract_prioritized_exception,
+    logout_cprid_sessions,
+    make_cprid_session_getter,
+    scrub_exception_preserving_type,
+    validate_positive_int,
+)
 from arodonata.core.services.gateway_exec._parent_hydration import hydrate_domains_and_vsx_parents
 from arodonata.core.services.script_service import ScriptRepositoryService
 from arodonata.core.services.sync.probe import collect_known_sids
@@ -80,7 +86,8 @@ async def _execute_coalesced_target(
     fallback_to_cprid: bool,
     timeout: float,
     eff_cprid_concurrency: int,
-    eff_ssh_concurrency: int,
+    cprid_ceiling: int,
+    call_cprid_sems: dict[str, asyncio.Semaphore],
     eff_script_mode: CpridScriptMode,
     eff_script_name: str,
     repository_script_args_fn: RepositoryScriptArgsCallable | None,
@@ -90,8 +97,8 @@ async def _execute_coalesced_target(
     auto_mode_resolver: AutoScriptModeResolver,
     coalescer: VsxNodeCoalescer[GatewayCliResult],
     get_node_lock: Callable[[str, str], Any],
-    get_semaphore: Callable[[str, int], Any],
-    get_ssh_semaphore: Callable[[int], asyncio.Semaphore],
+    get_semaphore: Callable[[str], Any],
+    get_ssh_semaphore: Callable[[], asyncio.Semaphore],
     known_sids: Sequence[str] | None = None,
 ) -> tuple[GatewayCliTarget, GatewayCliResult]:
     """Execute or coalesce a single target's CLI route collection across concurrent VSX/SMO targets."""
@@ -104,8 +111,13 @@ async def _execute_coalesced_target(
         preclaimed: bool,
     ) -> GatewayCliResult:
         node_lock = get_node_lock(target.mgmt_name, node_key)
-        mgmt_sem = get_semaphore(target.mgmt_name, eff_cprid_concurrency)
-        ssh_sem = get_ssh_semaphore(eff_ssh_concurrency)
+        mgmt_sem = get_semaphore(target.mgmt_name)
+        narrow_sem = (
+            call_cprid_sems.setdefault(target.mgmt_name, asyncio.Semaphore(eff_cprid_concurrency))
+            if eff_cprid_concurrency < cprid_ceiling
+            else None
+        )
+        ssh_sem = get_ssh_semaphore()
         # Acquire per-node lock BEFORE transport semaphores so multiple VSX Virtual Systems
         # hosted on the same physical VSX chassis serialize cleanly without starving other gateways.
         async with node_lock:
@@ -136,6 +148,7 @@ async def _execute_coalesced_target(
                 known_sids=known_sids,
                 ssh_semaphore=ssh_sem,
                 cprid_semaphore=mgmt_sem,
+                cprid_narrowing_semaphore=narrow_sem,
             )
 
     def _make_leader_error(exc: BaseException) -> GatewayCliResult:
@@ -455,8 +468,8 @@ async def collect_gateway_routes(
     now_fn: Callable[[], datetime],
     route_collect_flights: dict[tuple[Any, ...], asyncio.Future[RouteCollectionOutcome]],
     get_node_lock: Callable[[str, str], asyncio.Lock],
-    get_semaphore: Callable[[str, int], asyncio.Semaphore],
-    get_ssh_semaphore: Callable[[int], asyncio.Semaphore] | None = None,
+    get_semaphore: Callable[[str], asyncio.Semaphore],
+    get_ssh_semaphore: Callable[[], asyncio.Semaphore] | None = None,
     mgmt_name: str | None = None,
     domain: str | None = None,
     domains: Sequence[str] | str | None = None,
@@ -471,15 +484,16 @@ async def collect_gateway_routes(
     repository_script_args_fn: RepositoryScriptArgsCallable | None = None,
 ) -> RouteCollectionOutcome:
     """Collect live IPv4 routing tables (`ip -4 route show` and `clish -c "show route"`) from gateways via SSH DI or `cprid` `run-script`."""
+    cprid_ceiling = max(1, int(settings.effective_gateway_cprid_concurrency))
     eff_cprid_concurrency = (
-        max(1, int(concurrency)) if concurrency is not None else settings.effective_gateway_cprid_concurrency
+        validate_positive_int(concurrency, label="concurrency") if concurrency is not None else cprid_ceiling
     )
     eff_ssh_concurrency = max(1, int(settings.gateway_ssh_concurrency))
-    eff_get_ssh_semaphore: Callable[[int], asyncio.Semaphore]
+    eff_get_ssh_semaphore: Callable[[], asyncio.Semaphore]
     if get_ssh_semaphore is None:
         local_ssh_sem = asyncio.Semaphore(eff_ssh_concurrency)
 
-        def _local_get_ssh_semaphore(_limit: int) -> asyncio.Semaphore:
+        def _local_get_ssh_semaphore() -> asyncio.Semaphore:
             return local_ssh_sem
 
         eff_get_ssh_semaphore = _local_get_ssh_semaphore
@@ -547,7 +561,7 @@ async def collect_gateway_routes(
             fallback_to_cprid=fallback_to_cprid,
             timeout=timeout,
             eff_cprid_concurrency=eff_cprid_concurrency,
-            eff_ssh_concurrency=eff_ssh_concurrency,
+            cprid_ceiling=cprid_ceiling,
             eff_script_mode=eff_script_mode,
             eff_script_name=eff_script_name,
             repository_script_args_fn=repository_script_args_fn,
@@ -566,8 +580,8 @@ async def _collect_gateway_routes_impl(
     default_gateway_cli: GatewayCliPort | GatewayCliCallable | None,
     now_fn: Callable[[], datetime],
     get_node_lock: Callable[[str, str], asyncio.Lock],
-    get_semaphore: Callable[[str, int], asyncio.Semaphore],
-    get_ssh_semaphore: Callable[[int], asyncio.Semaphore],
+    get_semaphore: Callable[[str], asyncio.Semaphore],
+    get_ssh_semaphore: Callable[[], asyncio.Semaphore],
     mgmt_name: str | None,
     domain_set: set[str] | None,
     gw_tokens: set[str],
@@ -576,7 +590,7 @@ async def _collect_gateway_routes_impl(
     fallback_to_cprid: bool,
     timeout: float,
     eff_cprid_concurrency: int,
-    eff_ssh_concurrency: int,
+    cprid_ceiling: int,
     eff_script_mode: CpridScriptMode,
     eff_script_name: str,
     repository_script_args_fn: RepositoryScriptArgsCallable | None,
@@ -633,18 +647,12 @@ async def _collect_gateway_routes_impl(
             return pkg_snapshots_by_dom[key]
 
     cprid_sessions: dict[tuple[str, str], tuple[str, str]] = {}
-    cprid_session_locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
-
-    async def _get_cprid_session(m_name: str, d_name: str) -> tuple[str, str]:
-        key = (m_name, normalize_domain_key(d_name))
-        async with cprid_session_locks[key]:
-            if key not in cprid_sessions:
-                cprid_sessions[key] = await api.create_dedicated_session(
-                    m_name,
-                    domain=d_name,
-                    session_name="arodonata-route-collect",
-                )
-            return cprid_sessions[key]
+    _get_cprid_session = make_cprid_session_getter(
+        api,
+        cprid_sessions,
+        session_name="arodonata-route-collect",
+    )
+    call_cprid_sems: dict[str, asyncio.Semaphore] = {}
 
     auto_mode_resolver = AutoScriptModeResolver()
     gw_targets_map: dict[str, list[GatewayCliTarget]] = {
@@ -669,7 +677,8 @@ async def _collect_gateway_routes_impl(
             fallback_to_cprid=fallback_to_cprid,
             timeout=timeout,
             eff_cprid_concurrency=eff_cprid_concurrency,
-            eff_ssh_concurrency=eff_ssh_concurrency,
+            cprid_ceiling=cprid_ceiling,
+            call_cprid_sems=call_cprid_sems,
             eff_script_mode=eff_script_mode,
             eff_script_name=eff_script_name,
             repository_script_args_fn=repository_script_args_fn,
@@ -714,10 +723,27 @@ async def _collect_gateway_routes_impl(
             async with asyncio.TaskGroup() as tg:
                 target_tasks = [tg.create_task(_run_target(t, known_sids=pre_known_sids)) for t in cli_targets]
             target_results = [t.result() for t in target_tasks]
-        except* ServerIdentityError as eg:
-            raise eg.exceptions[0] from None
-        except* Exception as eg:
-            raise eg.exceptions[0] from None
+        except BaseExceptionGroup as eg:
+            extracted = extract_prioritized_exception(eg)
+            if isinstance(extracted, ServerIdentityError):
+                raise extracted from None
+            if isinstance(extracted, Exception):
+                fallback_sids = list(pre_known_sids or []) + [sid for sid, _ in cprid_sessions.values() if sid]
+                try:
+                    err_sids = (
+                        await collect_known_sids(
+                            cache,
+                            gw_asset.mgmt_name,
+                            api=api,
+                            extra_sids=[sid for sid, _ in cprid_sessions.values() if sid],
+                        )
+                        or fallback_sids
+                        or None
+                    )
+                except Exception:
+                    err_sids = fallback_sids or None
+                raise scrub_exception_preserving_type(extracted, err_sids) from None
+            raise
         known_sids = (
             await collect_known_sids(
                 cache,
@@ -825,17 +851,37 @@ async def _collect_gateway_routes_impl(
             node_errors=node_errors,
         )
 
+    pending_exc: BaseException | None = None
     try:
         try:
             async with asyncio.TaskGroup() as tg:
                 gw_tasks = [tg.create_task(_collect_for_gateway(gw)) for gw in sorted_gateways]
             results = [t.result() for t in gw_tasks]
-        except* ServerIdentityError as eg:
-            raise eg.exceptions[0] from None
-        except* Exception as eg:
-            raise eg.exceptions[0] from None
+        except BaseExceptionGroup as eg:
+            extracted = extract_prioritized_exception(eg)
+            if isinstance(extracted, (ServerIdentityError, Exception)):
+                pending_exc = extracted
+            else:
+                raise
     finally:
         await logout_cprid_sessions(api, cprid_sessions)
+
+    if pending_exc is not None:
+        if isinstance(pending_exc, ServerIdentityError):
+            raise pending_exc from None
+        extra_sids = [sid for sid, _ in cprid_sessions.values() if sid]
+        err_sids: list[str] = []
+        seen_err_sids: set[str] = set()
+        for m_name in sorted({gw.mgmt_name for gw in sorted_gateways}):
+            try:
+                sids_for_mgmt = await collect_known_sids(cache, m_name, api=api, extra_sids=extra_sids)
+            except Exception:
+                sids_for_mgmt = extra_sids
+            for sid in sids_for_mgmt:
+                if sid and sid not in seen_err_sids:
+                    seen_err_sids.add(sid)
+                    err_sids.append(sid)
+        raise scrub_exception_preserving_type(pending_exc, err_sids or extra_sids or None) from None
 
     return await _finalize_domain_route_sync_states(
         results,

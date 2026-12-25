@@ -3920,6 +3920,37 @@ Build a scrubbed failure `GatewayCliResult` for a `cprid` execution exception.
 
 Log out cached dedicated CPRID sessions in a cancellation-safe loop.
 
+##### `def validate_positive_int(value: Any, *, label: str, minimum: int = 1, maximum: int | None = None) -> int`
+
+Validate integer parameter bounds strictly rejecting booleans.
+
+##### `def scrub_exception_preserving_type(exc: E, known_secrets: Sequence[str] | None) -> E`
+
+Scrub secrets from `exc.args` and `.message` in-place while preserving exception type and metadata.
+
+##### `def extract_prioritized_exception(eg: BaseExceptionGroup[BaseException]) -> BaseException`
+
+Walk nested `BaseExceptionGroup` leaves and return the first `ServerIdentityError`, else first `Exception`.
+
+##### `async def invoke_gateway_cli(cli: GatewayCliPort | GatewayCliCallable, target: GatewayCliTarget, script: str, *, timeout: float) -> GatewayCliResult | str`
+
+Invoke a `GatewayCliPort` or timeout-bounded `GatewayCliCallable`.
+
+##### `async def acquire_shared_and_narrowing(shared_sem: asyncio.Semaphore, narrowing_sem: asyncio.Semaphore | None) -> AsyncIterator[None]`
+
+```python
+@asynccontextmanager
+```
+Acquire optional per-call narrowing semaphore outside the shared ceiling semaphore (deadlock-free).
+
+##### `def make_cprid_session_getter(api: ApiPort, sessions: dict[tuple[str, str], tuple[str, str]], *, session_name: str) -> Callable[[str, str], Awaitable[tuple[str, str]]]`
+
+Return a locked per-`(mgmt_name, normalized_domain)` dedicated CPRID session getter.
+
+##### `async def run_with_auto_script_mode(target: GatewayCliTarget, *, auto_mode_resolver: AutoScriptModeResolver, run_repo: Callable[[], Awaitable[GatewayCliResult]], run_inline: Callable[[], Awaitable[GatewayCliResult]], preclaimed_probe: bool = False, on_fallback_inline: Callable[[], None] | None = None) -> GatewayCliResult`
+
+Execute CPRID `auto` mode using `AutoScriptModeResolver` with probe-turn serialization.
+
 #### class `CpridExecutor`
 
 Shared CPRID inline and repository `run-script` executor used by `gateway_exec` and `topology`.
@@ -3974,10 +4005,6 @@ Validation, target hydration, secret collection, and result assembly helpers for
 
 Validate finite positive numeric timeout, rejecting booleans, NaN, and Inf.
 
-##### `def validate_positive_int(value: Any, *, label: str, minimum: int = 1, maximum: int | None = None) -> int`
-
-Validate integer parameter bounds strictly rejecting booleans.
-
 ##### `def validate_optional_repo_script_name(value: str | None) -> str | None`
 
 Reject whitespace-only or NUL-containing `repository_script_name` overrides.
@@ -3997,10 +4024,6 @@ Return True when parsed bundle SGMs contain at least one command, VS result, or 
 ##### `async def collect_known_secrets(*, settings: ArodonataSettings, cache: ExecCachePort, mgmt_names: Sequence[str], api: Any = None, extra_sids: Sequence[str] | None = None, secret_sources: Sequence[Any] = ()) -> list[str] | None`
 
 Collect SSH credentials, active write SIDs, cache SIDs, and adapter secrets for log/error redaction.
-
-##### `def scrub_exception_preserving_type(exc: E, known_secrets: Sequence[str] | None) -> E`
-
-Scrub secrets from `exc.args` and `.message` in-place while preserving exception type and metadata.
 
 ##### `async def resolve_orchestrator_targets(*, settings: ArodonataSettings, cache: AssetCachePort, asset_service: AssetRefreshService, mgmt_name: str | None, domain: str | None, domains: Sequence[str] | str | None, gateways: Sequence[str] | str | None, raw_targets: Sequence[RawSshTarget | Mapping[str, Any] | str] | None, include_global: bool, include_non_sic: bool, fail_on_parent_hydration_error: bool = False) -> list[GatewayCliTarget]`
 
@@ -4049,13 +4072,6 @@ Return True only when an unsuccessful result provably occurred before the script
 ##### `def build_transport_registry(base_transports: Mapping[str, GatewayTransportPort], *, registered_cli: GatewayCliPort | GatewayCliCallable | None, eff_cli: GatewayCliPort | GatewayCliCallable | None, api: ApiPort, script_service: ScriptRepositoryService, eff_cprid_mode: CpridScriptMode, eff_repo_name: str | None, cprid_session_getter: Callable[[str, str], Awaitable[tuple[str, str]]], auto_mode_resolver: AutoScriptModeResolver, transports_arg: Sequence[str | GatewayTransportPort] | None) -> tuple[list[str], dict[str, GatewayTransportPort]]`
 
 Resolve ordered transport names and transport map for an execution run.
-
-##### `async def acquire_shared_and_narrowing(shared_sem: asyncio.Semaphore, narrowing_sem: asyncio.Semaphore | None) -> AsyncIterator[None]`
-
-```python
-@asynccontextmanager
-```
-Acquire per-call narrowing semaphore outer-first before the shared ceiling semaphore.
 
 ##### `async def invoke_transport(tr: GatewayTransportPort, target: GatewayCliTarget, script: str, *, timeout: float, bundle: GatewayCommandBundle | None, repository_script_name: str | None, allow_stale_retry: bool | None) -> GatewayCliResult`
 
@@ -5096,7 +5112,7 @@ Multi-gateway live IPv4 route collection orchestration and sync-state persistenc
 
 #### Module-Level Functions
 
-##### `async def collect_gateway_routes(*, settings: ArodonataSettings, api: ApiPort, cache: _TopologyServiceCachePort, asset_service: AssetRefreshService, rulebase_refresh: RulebaseRefreshPort | None, script_service: ScriptRepositoryService, default_gateway_cli: GatewayCliPort | GatewayCliCallable | None, now_fn: Callable[[], datetime], route_collect_flights: dict[tuple[Any, ...], asyncio.Future[RouteCollectionOutcome]], get_node_lock: Callable[[str, str], asyncio.Lock], get_semaphore: Callable[[str, int], asyncio.Semaphore], get_ssh_semaphore: Callable[[int], asyncio.Semaphore] | None = None, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, include_global: bool = True, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 30.0, concurrency: int | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, repository_script_args_fn: RepositoryScriptArgsCallable | None = None) -> RouteCollectionOutcome`
+##### `async def collect_gateway_routes(*, settings: ArodonataSettings, api: ApiPort, cache: _TopologyServiceCachePort, asset_service: AssetRefreshService, rulebase_refresh: RulebaseRefreshPort | None, script_service: ScriptRepositoryService, default_gateway_cli: GatewayCliPort | GatewayCliCallable | None, now_fn: Callable[[], datetime], route_collect_flights: dict[tuple[Any, ...], asyncio.Future[RouteCollectionOutcome]], get_node_lock: Callable[[str, str], asyncio.Lock], get_semaphore: Callable[[str], asyncio.Semaphore], get_ssh_semaphore: Callable[[], asyncio.Semaphore] | None = None, mgmt_name: str | None = None, domain: str | None = None, domains: Sequence[str] | str | None = None, gateways: Sequence[str] | str | None = None, include_global: bool = True, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 30.0, concurrency: int | None = None, cprid_script_mode: CpridScriptMode | None = None, repository_script_name: str | None = None, repository_script_args_fn: RepositoryScriptArgsCallable | None = None) -> RouteCollectionOutcome`
 
 Collect live IPv4 routing tables (`ip -4 route show` and `clish -c "show route"`) from gateways via SSH DI or `cprid` `run-script`.
 
@@ -5106,7 +5122,7 @@ Live CLI execution (`SSH` + `cprid` inline and repository `run-script` fallback)
 
 #### Module-Level Functions
 
-##### `async def execute_gateway_cli(target: GatewayCliTarget, script: str, *, api: ApiPort, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 30.0, cprid_session_getter: Callable[[str, str], Awaitable[tuple[str, str]]] | None = None, cprid_script_mode: CpridScriptMode = 'inline', repository_script_name: str = DEFAULT_ROUTE_COLLECT_REPOSITORY_SCRIPT_NAME, repository_script_args_fn: RepositoryScriptArgsCallable | None = None, max_routes: int | None = None, script_service: ScriptRepositoryService | None = None, domain_fallback_inline: dict[tuple[str, str], bool] | None = None, auto_mode_resolver: AutoScriptModeResolver | None = None, preclaimed_auto_probe: bool = False, known_sids: Sequence[str] | None = None, ssh_semaphore: asyncio.Semaphore | None = None, cprid_semaphore: asyncio.Semaphore | None = None) -> GatewayCliResult`
+##### `async def execute_gateway_cli(target: GatewayCliTarget, script: str, *, api: ApiPort, gateway_cli: GatewayCliPort | GatewayCliCallable | None = None, fallback_to_cprid: bool = True, timeout: float = 30.0, cprid_session_getter: Callable[[str, str], Awaitable[tuple[str, str]]] | None = None, cprid_script_mode: CpridScriptMode = 'inline', repository_script_name: str = DEFAULT_ROUTE_COLLECT_REPOSITORY_SCRIPT_NAME, repository_script_args_fn: RepositoryScriptArgsCallable | None = None, max_routes: int | None = None, script_service: ScriptRepositoryService | None = None, domain_fallback_inline: dict[tuple[str, str], bool] | None = None, auto_mode_resolver: AutoScriptModeResolver | None = None, preclaimed_auto_probe: bool = False, known_sids: Sequence[str] | None = None, ssh_semaphore: asyncio.Semaphore | None = None, cprid_semaphore: asyncio.Semaphore | None = None, cprid_narrowing_semaphore: asyncio.Semaphore | None = None) -> GatewayCliResult`
 
 Execute `script` on `target` via injected `gateway_cli` (SSH) with optional `cprid` `run-script` fallback.
 

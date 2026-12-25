@@ -546,6 +546,28 @@ async def upsert_topology_annotations(
     return normalized
 
 
+def _validate_optional_non_empty_str(value: str | None, *, label: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"{label} must be a non-empty string when provided.")
+    return value
+
+
+def _validate_strict_bool(value: bool, *, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValidationError(f"{label} must be a bool, got {type(value).__name__}.")
+    return value
+
+
+def _validate_optional_exclusion_scope(scope: str | None) -> str | None:
+    if scope is None:
+        return None
+    if not isinstance(scope, str) or scope not in ("global", "gateway"):
+        raise ValidationError("scope must be 'global' or 'gateway' when provided.")
+    return scope
+
+
 async def delete_topology_annotations(
     cache: _TopologyServiceCachePort,
     annotation_ids: Sequence[str] | str | None = None,
@@ -559,14 +581,18 @@ async def delete_topology_annotations(
     if annotation_ids is not None:
         ids = [annotation_ids] if isinstance(annotation_ids, str) else list(annotation_ids)
         return await cache.delete_topology_annotations(ids)
-    if mgmt_name is None and domain is None and gateway_uid is None and not all:
+    eff_mgmt = _validate_optional_non_empty_str(mgmt_name, label="mgmt_name")
+    eff_domain = _validate_optional_non_empty_str(domain, label="domain")
+    eff_gateway_uid = _validate_optional_non_empty_str(gateway_uid, label="gateway_uid")
+    eff_all = _validate_strict_bool(all, label="all")
+    if eff_mgmt is None and eff_domain is None and eff_gateway_uid is None and not eff_all:
         raise ValidationError(
             "Refusing unfiltered delete_topology_annotations() without annotation_ids, filter, or all=True."
         )
     matching = await cache.get_topology_annotations(
-        mgmt_name=mgmt_name,
-        domain_name=domain,
-        gateway_uids=[gateway_uid] if gateway_uid else None,
+        mgmt_name=eff_mgmt,
+        domain_name=eff_domain,
+        gateway_uids=[eff_gateway_uid] if eff_gateway_uid is not None else None,
     )
     if not matching:
         return 0
@@ -642,22 +668,27 @@ async def delete_topology_network_exclusions(
     if exclusion_ids is not None:
         ids = [exclusion_ids] if isinstance(exclusion_ids, str) else list(exclusion_ids)
         return await cache.delete_topology_network_exclusions(ids)
-    if scope is None and mgmt_name is None and domain is None and gateway_uid is None and not all:
+    eff_scope = _validate_optional_exclusion_scope(scope)
+    eff_mgmt = _validate_optional_non_empty_str(mgmt_name, label="mgmt_name")
+    eff_domain = _validate_optional_non_empty_str(domain, label="domain")
+    eff_gateway_uid = _validate_optional_non_empty_str(gateway_uid, label="gateway_uid")
+    eff_all = _validate_strict_bool(all, label="all")
+    if eff_scope is None and eff_mgmt is None and eff_domain is None and eff_gateway_uid is None and not eff_all:
         raise ValidationError(
             "Refusing unfiltered delete_topology_network_exclusions() without exclusion_ids, scope, filter, or all=True."
         )
-    effective_scope = scope
-    if effective_scope is None and (mgmt_name is not None or domain is not None or gateway_uid is not None):
+    effective_scope = eff_scope
+    if effective_scope is None and (eff_mgmt is not None or eff_domain is not None or eff_gateway_uid is not None):
         effective_scope = "gateway"
     matching = await cache.get_topology_network_exclusions(
-        mgmt_name=mgmt_name,
-        domain_name=domain,
+        mgmt_name=eff_mgmt,
+        domain_name=eff_domain,
         scope=effective_scope,
-        gateway_uids=[gateway_uid] if gateway_uid else None,
+        gateway_uids=[eff_gateway_uid] if eff_gateway_uid is not None else None,
         include_global=(effective_scope != "gateway"),
     )
-    if mgmt_name is not None:
-        matching = [item for item in matching if item.mgmt_name == mgmt_name]
+    if eff_mgmt is not None:
+        matching = [item for item in matching if item.mgmt_name == eff_mgmt]
     if not matching:
         return 0
     return await cache.delete_topology_network_exclusions([item.id for item in matching])
