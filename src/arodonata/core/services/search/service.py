@@ -198,6 +198,7 @@ class SearchService:
             types=types,
             names=names,
             uids=uids,
+            exclude_global=(not include_global and domain is None),
             limit=limit,
         )
         if not include_global and domain is None:
@@ -266,6 +267,7 @@ class SearchService:
             mgmt_name=mgmt_name,
             domain_name=domain,
             types=types,
+            exclude_global=(not include_global and domain is None),
             limit=limit,
         )
         if not include_global and domain is None:

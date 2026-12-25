@@ -2594,10 +2594,10 @@ SQLite cache initialization MUST resolve `file:` URI paths, reject symlinks, and
 ### Requirement: Fail-Fast Non-Transient Lock Errors, Bounded Incremental Sync, Cooldown Preservation, and Multi-Domain Queries
 
 **ID**: REQ-CACHE-023\
-**Intent**: Prevent non-transient DB faults from causing 15-minute lock spin-waits, bound smart-fast show-changes polling, honor discovery failure cooldowns after invalidation, and honor domains filters in query_objects.\
+**Intent**: Prevent non-transient DB faults from causing lock spin-waits, prevent detached DB/lock cleanup on cancellation, bound smart-fast show-changes polling, honor discovery failure cooldowns, and honor domains filters in query_objects.\
 **Non-goals**: Altering distributed lock table DDL (`REQ-CACHE-003`) or smart-fast object-type change detection rules (`REQ-CACHE-005`).
 
-Distributed lock operations MUST re-raise non-transient database errors immediately instead of treating them as lock contention. Per-server domain invalidation MUST still honor the 5-second failure cooldown after a subsequent `show-domains` failure. `smart-fast` incremental sync MUST enforce a bounded `show-changes` page ceiling before falling back to full reload. `query_objects()` MUST apply `domains=[...]` across `aggregate="describe"` and multi-domain list/count queries.
+Distributed lock operations MUST re-raise non-transient database errors immediately and complete release/reconciliation cleanup within a bounded cancel-resilient wait without detaching DB writes or swallowing `CancelledError`. Per-server domain invalidation MUST honor the 5-second failure cooldown. `smart-fast` incremental sync MUST enforce a bounded `show-changes` page ceiling. `query_objects()` MUST apply `domains=[...]` across `describe` and list/count queries.
 
 #### Scenario: SCN-CACHE-023-1 — Non-transient lock DB errors fail fast and post-invalidation discovery errors honor cooldown
 
@@ -2618,6 +2618,13 @@ Distributed lock operations MUST re-raise non-transient database errors immediat
 - **WHEN** `query_objects()` is called with `domains=["Domain1", "Domain2"]` and `aggregate="describe"`, or with `domain_name="Domain1", domains=["Domain1", "Domain2"]`
 - **THEN** `describe` SHALL evaluate cold-cache state and aggregate totals strictly across `"Domain1"` and `"Domain2"`
 - **AND** list/count queries SHALL return rows from both `"Domain1"` and `"Domain2"` rather than dropping sibling domains
+
+#### Scenario: SCN-CACHE-023-4 — Cancel-resilient bounded cleanup prevents detached DB writes in lock release, VSX reconciliation, and rate-limiter slots
+
+- **GIVEN** an active `SqlLockAdapter.lock()`, `AssetRefreshService.refresh_assets()`/`stream_refresh_assets()` VSX reconciliation cleanup, or `RateLimiter.slot()` releasing a DB slot lock when `asyncio.CancelledError` arrives during cleanup
+- **WHEN** the coroutine unwinds through its `finally` block
+- **THEN** the inner release or reconciliation task SHALL complete within its bounded deadline before unwinding (never detaching a live DB write)
+- **AND** pending `CancelledError` SHALL propagate cleanly while non-transient lock release errors still propagate when `body_err is None` and never mask an active `body_err`
 
 ### Requirement: Sync Lock-Loss Abort, Bounded Local Cache Queries, and Formal VSX Port Contract
 
@@ -3097,13 +3104,10 @@ When bound to a caller-supplied external SQLite `AsyncEngine`, `DatabaseManager`
 ### Requirement: Structured Predicate Pushdown Before the Cache Scan Cap in `query_objects`
 
 **ID**: REQ-CACHE-040\
-**Intent**: Selective filters must not trigger false scan-cap failures.\
+**Intent**: Selective filters and `include_global=False` exclusions must not trigger false scan-cap failures.\
 **Non-goals**: Asset pushdown (`REQ-CACHE-024`) or the scan-cap ceiling value.
 
-`query_objects()` SHALL always forward pushdown-safe structured predicates to typed cache queries
-with `limit = max_cache_scan_rows + 1` before the scan-cap check, never under-fetching the Python
-post-filter. Cache `name_pattern` SHALL match `name` or the composite identifier columns
-identically in SQL and Python.
+`query_objects()`, `describe_objects()`, `search_objects()`, and `SearchService` fallback find helpers SHALL forward pushdown-safe structured predicates and `exclude_global=True` (when `include_global=False` and no explicit domain filter is given) to typed cache queries before scan-cap enforcement. Cache `name_pattern` SHALL match `name` or composite identifier columns identically in SQL and Python.
 
 #### Scenario: SCN-CACHE-040-1 — Selective predicate over a cache larger than the scan cap returns the match
 
@@ -3144,8 +3148,13 @@ identically in SQL and Python.
 - **WHEN** `query_objects()` runs with pushed `tags`/`name_pattern`/`port`/`protocol` predicates
 - **THEN** staged overlay items SHALL remain visible in the result, SHALL be filtered by the same
   Python predicates, and SHALL not be dropped or double-counted by the scan cap
-- **AND** edited staged items SHALL surface with their final state even when the SQL pushdown
-  excluded the stale pre-edit base row
+
+#### Scenario: SCN-CACHE-040-5 — SQL exclude_global pushdown prevents Global rows from tripping scan-cap errors
+
+- **GIVEN** a cache with `max_cache_scan_rows=100` where `"Global"` contains more than 100 objects, services, or assets and local CMA `"Corp"` contains a few rows
+- **WHEN** `query_objects(include_global=False)`, `describe_objects(include_global=False)`, or `search_objects(..., include_global=False)` runs with no explicit domain filter
+- **THEN** SQL queries SHALL push `exclude_global=True` before applying `limit = scan_cap + 1` and `max_scanned_rows`
+- **AND** all three calls SHALL succeed and return only `"Corp"` data without raising a false scan-cap `ValidationError`
 
 
 ---
@@ -3450,17 +3459,17 @@ Markdown cell and inline sanitizers across reports and rulebase filters MUST esc
 ### Requirement: Change Report Rulebase Refresh Failure Live Fallback and Warning Visibility
 
 **ID**: REQ-REPORT-012\
-**Intent**: Ensure failed coordinator rulebase warming during change-report placement still attempts read-only live published-rulebase fallback and records SID-redacted warnings.\
+**Intent**: Ensure failed or skipped coordinator rulebase warming on a cold cache during change-report placement still attempts read-only live published-rulebase fallback and records SID-redacted warnings on failure.\
 **Non-goals**: Changing placement numbering rules (`REQ-REPORT-003`) or HTML/Markdown escaping (`REQ-REPORT-002`).
 
-When coordinator rulebase warming fails during change-report placement, the placement resolver SHALL leave `warmed_via_coordinator` unset, fall back to read-only live published-rulebase collection, and append SID-redacted `ReportWarning` entries for refresh and fallback failures.
+When coordinator rulebase warming raises an exception, returns a `RefreshOutcome` with non-empty `failed_domains`, leaves `sync_state.status == "failed"` with an empty snapshot, or skips a cold cache via `skipped_domains` (`sync_state is None`, no cached rules), placement SHALL keep `warmed_via_coordinator` `False`, run read-only live published-rulebase fallback, and append SID-redacted `ReportWarning` entries for failures.
 
 #### Scenario: SCN-REPORT-012-1 — Failed coordinator rulebase warming falls through to live published-rulebase fallback with ReportWarning
 
-- **GIVEN** `get_change_report()` running against a cold cache where `refresh_rulebase_fn()` raises an error (other than `ServerIdentityError`)
+- **GIVEN** `get_change_report()` running against a cold cache where `refresh_rulebase_fn()` raises a non-identity error, returns `RefreshOutcome(failed_domains=...)`, leaves `sync_state.status == "failed"` with an empty snapshot, or returns `RefreshOutcome(skipped_domains=...)` on a cold unwarmed cache
 - **WHEN** placement resolves rulebase numbering
 - **THEN** `warmed_via_coordinator` SHALL remain `False` so `collect_domain_rulebase_snapshot()` still executes as a read-only live fallback
-- **AND** SID-redacted `ReportWarning` entries SHALL be recorded in `report.warnings` for refresh failure (and any live-fallback failure)
+- **AND** SID-redacted `ReportWarning` entries (`rulebase_refresh_failed` / `rulebase_fallback_failed`) SHALL be recorded in `report.warnings` for refresh and fallback failures (with `known_sids` scrubbed)
 
 ### Requirement: Offline Landscape A4 PDF Evidence Rendering
 
@@ -3543,10 +3552,10 @@ Report operations (`ChangeOp`), output formats (`ReportFormatKind`), numbering s
 ### Requirement: PDF/Markdown Hardening, Accurate Collector/Placement Logic, and End-to-End known_sids Hygiene
 
 **ID**: REQ-REPORT-016\
-**Intent**: Eliminate ReportLab XML corruption, PDF layout crashes, Markdown inline-code/table escapes, false NAT classifications, premature range early-stops, silent inverted range bounds, unsafe bool/int coercions, ambiguous rule placement, and incomplete SID redaction (including mapping keys).\
+**Intent**: Eliminate ReportLab XML corruption, PDF layout crashes, Markdown inline-code/table escapes, false NAT classifications, premature range early-stops, silent inverted range bounds, unsafe bool/int coercions, ambiguous rule/prefix placement, and incomplete SID redaction.\
 **Non-goals**: Splitting the PDF renderer module or changing Check Point `show-changes` polling intervals (`REQ-REPORT-013`, `REQ-REPORT-014`).
 
-PDF rendering SHALL transliterate symbols before XML escaping, avoid overflowing `KeepTogether`, and strip footer newlines; Markdown SHALL split inline tokens before flattening and escape pipes/brackets; collectors and placement SHALL use exact rulebase tokens, monotone early-stop, `range_bounds_inverted` warnings, safe bool/int parsing, package/layer-filtered placement, and `known_sids` redaction across mapping keys and values.
+PDF rendering SHALL transliterate symbols before XML escaping, avoid overflowing `KeepTogether`, and strip footer newlines; Markdown SHALL split inline tokens before flattening and escape pipes/brackets; collectors and placement SHALL use exact rulebase tokens, monotone early-stop, `range_bounds_inverted` warnings, safe bool/int parsing, package/layer-filtered rule and prefix placement, and `known_sids` redaction across mapping keys and values.
 
 #### Scenario: SCN-REPORT-016-1 — PDF renderer preserves valid XML markup, avoids KeepTogether LayoutError, and strips footer newlines
 
@@ -3564,10 +3573,10 @@ PDF rendering SHALL transliterate symbols before XML escaping, avoid overflowing
 
 #### Scenario: SCN-REPORT-016-3 — Collector, plan_report, and placement fix NAT misclassification, non-monotone early-stop, inverted bounds, bool/int parsing, and location filtering
 
-- **GIVEN** objects/rules named `"destination"`, non-monotone `show-sessions` pages (`[T10, T12, T8]`), inverted `RangeScope` bounds (`from_session` newer than `to_session`), string `"false"` or `bool` `locks`, uppercase `"Rule-Number"` diffs, or multi-package `locate_rules_in_snapshot` matches
+- **GIVEN** objects/rules named `"destination"`, non-monotone `show-sessions` pages (`[T10, T12, T8]`), inverted `RangeScope` bounds (`from_session` newer than `to_session`), string `"false"` or `bool` `locks`, uppercase `"Rule-Number"` diffs, or multi-package shared-layer `locate_rules_in_snapshot` matches and `layer_prefixes`
 - **WHEN** `collect_change_report()`, `build_change_report_from_plan()`, or `apply_session_rule_placement()` executes
 - **THEN** exact/token rulebase matching SHALL classify `"destination"` as `"access"` (never `"nat"`), `_build_range_stop_predicate()` SHALL require non-increasing timestamps across the whole page before stopping early, and inverted `RangeScope` bounds SHALL emit a `range_bounds_inverted` warning on all internal collection paths
-- **AND** string booleans (`"false"`) SHALL parse to `False`, non-numeric/`bool` `locks` SHALL default safely without crashing, move detection SHALL match `rule-number`/`position` case-insensitively, and placement SHALL filter `matched_locs` using truthiness checks on `package_uid`/`package_name`/`layer_uid` (treating `""` as absent) when present
+- **AND** string booleans (`"false"`) SHALL parse to `False`, non-numeric/`bool` `locks` SHALL default safely without crashing, move detection SHALL match `rule-number`/`position` case-insensitively, and placement SHALL filter both `matched_locs` and `layer_prefixes` by `package_uid`/`package_name`/`layer_uid` (preferring `LocationContext.PACKAGE`) so deleted and modified top-level/inline shared-layer rules receive accurate prefixes, package attribution, and `moved` flags
 
 #### Scenario: SCN-REPORT-016-4 — End-to-end known_sids redaction covers warnings, raw responses, placement, and all 4 output formats
 
@@ -9681,10 +9690,10 @@ Rulebase and section matching MUST fall back to name comparisons ONLY when the t
 ### Requirement: UID-Strict Single-Package Layer Resolution and Explicit Global Layer Classification
 
 **ID**: REQ-RULE-012\
-**Intent**: Prevent Global/Local layer name collisions and `Global*`-prefixed local layer names from corrupting single-package rulebase sync and SmartConsole numbering.\
+**Intent**: Prevent Global/Local layer name collisions, compact package stubs, and `Global*`-prefixed local layer names from corrupting rulebase sync, placeholder parenting, and SmartConsole numbering.\
 **Non-goals**: Altering placeholder expansion offsets (`REQ-RULE-003`) or rule pagination limits (`REQ-RULE-005`).
 
-Single-package rulebase collection MUST match embedded package layer metadata by exact UID precedence before falling back to layer name when UIDs do not conflict. Global-layer classification MUST honor explicit `is-global` booleans and explicit non-Global `domain` metadata before applying the `"global*"` name-prefix heuristic.
+Rulebase collection MUST match package layer metadata by UID precedence, enrich compact `show-packages` stubs with `show-*-layers` metadata before `pkg_domain_layers` classification, merge non-empty `raw_meta` on duplicate layer keys, honor explicit `is-global`/`domain` metadata over name heuristics, and never self-assign or self-parent a layer on placeholders.
 
 #### Scenario: SCN-RULE-012-1 — Single-package sync distinguishes Local and Global layers sharing the same name
 
@@ -9698,6 +9707,13 @@ Single-package rulebase collection MUST match embedded package layer metadata by
 - **GIVEN** a local layer named `"Global_Internet"` carrying `domain={"name": "Corp", "domain-type": "domain"}` or `is-global=False`
 - **WHEN** rulebase collection classifies the layer
 - **THEN** the layer SHALL be classified as local (`is_global=False`) and included in local package rulebase numbering
+
+#### Scenario: SCN-RULE-012-3 — Domain snapshot collection enriches compact package stubs with show-*-layers metadata and prevents placeholder self-parenting
+
+- **GIVEN** a domain where `show-packages` embeds compact layer stubs (`uid`, `name="Network"`, `position`) for both Global and Local layers while `show-access-layers`/`show-https-layers`/`show-threat-layers` carry full `domain`, `is-global`, `shared`, and `implicit-cleanup-action` metadata
+- **WHEN** `collect_domain_rulebase_snapshot()` collects the domain and `number_layer_rulebase()` expands the Global placeholder
+- **THEN** package-attached layers SHALL retain `is_global`, `shared`, and `implicit_cleanup_action` from `show-*-layers` without discarding `raw_meta` on duplicate keys
+- **AND** placeholder fallback resolution SHALL exclude `eff_uid`, never self-parent `parent_layer_uid = eff_uid`, and accurately expand the Local `"Network"` layer
 
 ### Requirement: Indexed Rulebase Location, Total-Less Advancing Paging, and Missing-Package Handling
 
@@ -10781,9 +10797,9 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 
 #### Scenario: SCN-TRANS-006-6 — Malformed, contradictory, or missing pagination metadata fails closed
 
-- **GIVEN** a page payload with `total` present but non-integer, `bool`, or negative, or with `total == 0` alongside a non-empty `objects` list, or with `total` absent while `from`/`to` markers are present, pagination is mid-listing, or the first page is full (`len(objects) == limit`)
+- **GIVEN** a page payload with `total`, `from`, `to`, or boundary-recovery `total` carrying non-integer, `dict`/`list`, `bool`, fractional float, or negative values, or with `total == 0` alongside a non-empty `objects` list, or with `total` absent while `from`/`to` markers are present, pagination is mid-listing, or the first page is full (`len(objects) == limit`)
 - **WHEN** `paginate_objects()` inspects the page metadata
-- **THEN** it SHALL treat the page as a continuity violation (restart once, then `code="paging_inconsistent"`) instead of returning `success=True` with an empty or truncated object list
+- **THEN** it SHALL treat the page as a continuity violation (restart once, then `code="paging_inconsistent"`) instead of raising uncaught `ValueError`/`TypeError` or returning `success=True` with coerced booleans, truncated floats, or an incomplete object list
 - **AND** the non-paginated single-shot fast return SHALL apply only on the first page with no established expected total, no `from`/`to` markers present, and a non-full page
 - **AND** a legitimate empty listing (`total == 0` with no items) SHALL still return `success=True, objects=[], total=0`, and typed full cache reloads SHALL never receive a successful incomplete set that could prune valid cache rows
 
@@ -13278,4 +13294,12 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
     note: "Observed on live R82.10/R82.20 MDSM mds6 (Cross-Repo Ripple Brief Wave A); `GatewayExecutionService` already marks `log_server` targets `is_sic_managed=False` and dispatches them as single-target calls, so only direct multi-target callers are exposed. Deferred live-lab verification task tracked in openspec/changes/archive/2026-12-20-audit-wave2-testing-and-quirks/tasks.md (task 6.1, still unchecked)."
   quirks_doc: "4. MDSM Global Domain & Failover Semantics"
   refs: [REQ-GWEXEC-004, REQ-GWEXEC-015, REQ-ITEST-051]
+
+- id: EA-052
+  statement: Check Point `show-packages` embeds compact layer stubs (`uid`, `name`, `type`, `position`) under `access-layers`/`https-layers`/`threat-layers` that omit `domain`, `is-global`, `shared`, `implicit-cleanup-action`, and `parent-layer`, whereas `show-access-layers`/`show-https-layers`/`show-threat-layers` return full layer objects keyed by the same `uid`.
+  status: unverified
+  evidence:
+    none: true
+    note: "Matches enterprise raw dataset fixtures (`tests/fixtures/enterprise_raw_dataset/domains/Partner_DMZ/show-packages.json` and `Perimeter/show-packages.json`) alongside full `show-*-layers` responses; pending a dedicated live-lab probe in `tests/integration/b1/`."
+  refs: [REQ-RULE-012]
 ```

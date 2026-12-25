@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any
@@ -23,6 +23,73 @@ from arodonata.core.telemetry import span_attrs, traced
 
 logger = get_logger(__name__)
 _MAX_TRANSIENT_RETRIES = 3
+_LOCK_RELEASE_TIMEOUT_S = 30.0
+
+
+async def _await_cancel_resilient_release(
+    awaitable: Awaitable[Any],
+    *,
+    lock_key: str,
+    timeout: float = _LOCK_RELEASE_TIMEOUT_S,
+) -> tuple[BaseException | None, asyncio.CancelledError | None]:
+    """Await distributed lock release under bounded cancel protection without detaching DB writes."""
+    task = asyncio.ensure_future(awaitable)
+    pending_cancel: asyncio.CancelledError | None = None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not task.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            task.cancel()
+            try:
+                await asyncio.wait({task}, timeout=0.05)
+            except asyncio.CancelledError as drain_exc:
+                if pending_cancel is None:
+                    pending_cancel = drain_exc
+            if task.done() and not task.cancelled():
+                task.exception()
+            elif not task.done():
+                task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            logger.warning(
+                f"Distributed lock release timed out after {timeout}s for {lock_key!r} during shielded cleanup."
+            )
+            return (
+                TimeoutError(f"Distributed lock release timed out after {timeout}s for {lock_key!r}."),
+                pending_cancel,
+            )
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+            break
+        except TimeoutError:
+            task.cancel()
+            try:
+                await asyncio.wait({task}, timeout=0.05)
+            except asyncio.CancelledError as drain_exc:
+                if pending_cancel is None:
+                    pending_cancel = drain_exc
+            if task.done() and not task.cancelled():
+                task.exception()
+            elif not task.done():
+                task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            logger.warning(
+                f"Distributed lock release timed out after {timeout}s for {lock_key!r} during shielded cleanup."
+            )
+            return (
+                TimeoutError(f"Distributed lock release timed out after {timeout}s for {lock_key!r}."),
+                pending_cancel,
+            )
+        except asyncio.CancelledError as exc:
+            if pending_cancel is None:
+                pending_cancel = exc
+        except BaseException as exc:
+            return exc, pending_cancel
+    try:
+        task.result()
+    except asyncio.CancelledError as exc:
+        return None, pending_cancel or exc
+    except BaseException as exc:
+        return exc, pending_cancel
+    return None, pending_cancel
 
 
 def _is_transient_db_error(exc: BaseException) -> bool:
@@ -351,16 +418,27 @@ class SqlLockAdapter:
             body_err = exc
             raise
         finally:
-            try:
-                await asyncio.shield(self.release(lock_key, owner_id=resolved_owner))
-            except BaseException as rel_exc:
+            rel_err, pending_cancel = await _await_cancel_resilient_release(
+                self.release(lock_key, owner_id=resolved_owner),
+                lock_key=lock_key,
+            )
+            if rel_err is not None:
                 if body_err is not None:
                     logger.warning(
                         f"Distributed lock release failed after body exception for {lock_key!r}: "
-                        f"{redact_sid(str(rel_exc))}"
+                        f"{redact_sid(str(rel_err))}"
+                    )
+                elif pending_cancel is not None:
+                    logger.warning(
+                        f"Distributed lock release failed during cancellation for {lock_key!r}: "
+                        f"{redact_sid(str(rel_err))}"
                     )
                 else:
-                    raise
+                    raise rel_err
+            if pending_cancel is not None:
+                if body_err is not None and not isinstance(body_err, asyncio.CancelledError):
+                    raise pending_cancel from body_err
+                raise pending_cancel
 
 
 DatabaseLockManager = SqlLockAdapter

@@ -2739,3 +2739,172 @@ async def test_pushdown_accepted_divergence_sqlite_data_side_unicode_fold_is_doc
         assert res["total"] == 0
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-040-5")
+async def test_exclude_global_sql_pushdown_prevents_false_scan_cap_errors() -> None:
+    """SCN-CACHE-040-5 (DA-018): SQL exclude_global=True pushdown prevents Global rows from tripping scan-cap errors."""
+    db, cache, search = await _wave4_cap_env(cap=100)
+    try:
+        await _wave4_seed_corp(cache)
+        await cache.upsert_domains(
+            [
+                DomainInfo(
+                    id="mds1:Global",
+                    mgmt_name="mds1",
+                    uid="dom-global",
+                    name="Global",
+                    domain_type="global domain",
+                )
+            ]
+        )
+        # Seed >100 Global objects, services, and assets alongside 2 Corp rows of each
+        global_objs = [
+            CPObject(
+                id=f"mds1:Global:g-host-{i}",
+                object_id=f"mds1:Global:GHost{i}",
+                uid=f"g-host-{i}",
+                name=f"GHost{i}",
+                type="host",
+                mgmt_name="mds1",
+                domain_name="Global",
+                ipv4_address=f"10.99.{i // 250}.{i % 250 + 1}",
+            )
+            for i in range(105)
+        ]
+        corp_objs = [
+            CPObject(
+                id="mds1:Corp:c-host-1",
+                object_id="mds1:Corp:CorpWeb1",
+                uid="c-host-1",
+                name="CorpWeb1",
+                type="host",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                ipv4_address="10.1.1.1",
+            ),
+            CPObject(
+                id="mds1:Corp:c-host-2",
+                object_id="mds1:Corp:CorpWeb2",
+                uid="c-host-2",
+                name="CorpWeb2",
+                type="host",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                ipv4_address="10.1.1.2",
+            ),
+        ]
+        global_svcs = [
+            CPService(
+                id=f"mds1:Global:g-svc-{i}",
+                service_id=f"mds1:Global:GSvc{i}",
+                uid=f"g-svc-{i}",
+                name=f"GSvc{i}",
+                type="service-tcp",
+                mgmt_name="mds1",
+                domain_name="Global",
+                port=str(2000 + i),
+                protocol="tcp",
+            )
+            for i in range(105)
+        ]
+        corp_svcs = [
+            CPService(
+                id="mds1:Corp:c-svc-1",
+                service_id="mds1:Corp:CorpSvc1",
+                uid="c-svc-1",
+                name="CorpSvc1",
+                type="service-tcp",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                port="8443",
+                protocol="tcp",
+            )
+        ]
+        global_assets = [
+            Asset(
+                id=f"mds1:Global:g-gw-{i}",
+                asset_id=f"mds1:Global:GGw{i}",
+                uid=f"g-gw-{i}",
+                name=f"GGw{i}",
+                type="simple-gateway",
+                mgmt_name="mds1",
+                domain_name="Global",
+                ipv4_address=f"10.88.0.{i + 1}",
+            )
+            for i in range(105)
+        ]
+        corp_assets = [
+            Asset(
+                id="mds1:Corp:c-gw-1",
+                asset_id="mds1:Corp:CorpGw1",
+                uid="c-gw-1",
+                name="CorpGw1",
+                type="simple-gateway",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                ipv4_address="10.1.1.254",
+            )
+        ]
+        await cache.replace_domain_objects("mds1", "Global", global_objs, types=["host"])
+        await cache.replace_domain_objects("mds1", "Corp", corp_objs, types=["host"])
+        await cache.replace_domain_services("mds1", "Global", global_svcs, types=["service-tcp"])
+        await cache.replace_domain_services("mds1", "Corp", corp_svcs, types=["service-tcp"])
+        await cache.replace_domain_assets("mds1", "Global", global_assets)
+        await cache.replace_domain_assets("mds1", "Corp", corp_assets)
+
+        # 1. query_objects(include_global=False) succeeds across objects, services, and assets
+        q_obj = await search.query_objects(mgmt_name="mds1", include_global=False, cache_mode="cache")
+        assert q_obj["total"] == 2
+        assert all(item["domain_name"] == "Corp" for item in q_obj["objects"])
+
+        q_svc = await search.query_objects(
+            mgmt_name="mds1", types=["service-tcp"], include_global=False, cache_mode="cache"
+        )
+        assert q_svc["total"] == 1
+        assert [item["name"] for item in q_svc["objects"]] == ["CorpSvc1"]
+
+        q_asset = await search.query_objects(
+            mgmt_name="mds1", types=["simple-gateway"], include_global=False, cache_mode="cache"
+        )
+        assert q_asset["total"] == 1
+        assert [item["name"] for item in q_asset["objects"]] == ["CorpGw1"]
+
+        # 2. describe_objects(include_global=False) succeeds without false scan-cap error
+        d_res = await search.describe_objects(mgmt_name="mds1", include_global=False)
+        assert d_res["total_objects"] == 2
+        assert d_res["total_services"] == 1
+        assert d_res["total_assets"] == 1
+        assert d_res["domains"] == ["Corp"]
+
+        # 3. search_objects(..., include_global=False) succeeds for both objects and assets
+        s_obj = await search.search_objects("10.1.1.1", mgmt_name="mds1", include_global=False, cache_mode="cache")
+        assert [m.name for m in s_obj.matches] == ["CorpWeb1"]
+
+        s_asset = await search.search_objects(
+            "10.1.1.254",
+            mgmt_name="mds1",
+            types=["simple-gateway"],
+            include_global=False,
+            cache_mode="cache",
+        )
+        assert [m.name for m in s_asset.matches] == ["CorpGw1"]
+
+        # 4. Fallback find helpers (_get_services_for_find / _get_assets_for_find) push exclude_global=True
+        search_no_sub = SearchService(
+            settings=search._settings,
+            cache=cache,
+            object_service=search._object_service,
+            service_cache=None,
+            asset_service=None,
+        )
+        found_svcs = await search_no_sub._get_services_for_find(
+            mgmt_name="mds1", domain=None, types=None, include_global=False, limit=5
+        )
+        assert [s.name for s in found_svcs] == ["CorpSvc1"]
+        found_assets = await search_no_sub._get_assets_for_find(
+            mgmt_name="mds1", domain=None, types=None, include_global=False, limit=5
+        )
+        assert [a.name for a in found_assets] == ["CorpGw1"]
+    finally:
+        await db.close()

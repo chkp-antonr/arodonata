@@ -602,3 +602,11 @@
     note: "Observed on live R82.10/R82.20 MDSM mds6 (Cross-Repo Ripple Brief Wave A); `GatewayExecutionService` already marks `log_server` targets `is_sic_managed=False` and dispatches them as single-target calls, so only direct multi-target callers are exposed. Deferred live-lab verification task tracked in openspec/changes/archive/2026-12-20-audit-wave2-testing-and-quirks/tasks.md (task 6.1, still unchecked)."
   quirks_doc: "4. MDSM Global Domain & Failover Semantics"
   refs: [REQ-GWEXEC-004, REQ-GWEXEC-015, REQ-ITEST-051]
+
+- id: EA-052
+  statement: Check Point `show-packages` embeds compact layer stubs (`uid`, `name`, `type`, `position`) under `access-layers`/`https-layers`/`threat-layers` that omit `domain`, `is-global`, `shared`, `implicit-cleanup-action`, and `parent-layer`, whereas `show-access-layers`/`show-https-layers`/`show-threat-layers` return full layer objects keyed by the same `uid`.
+  status: unverified
+  evidence:
+    none: true
+    note: "Matches enterprise raw dataset fixtures (`tests/fixtures/enterprise_raw_dataset/domains/Partner_DMZ/show-packages.json` and `Perimeter/show-packages.json`) alongside full `show-*-layers` responses; pending a dedicated live-lab probe in `tests/integration/b1/`."
+  refs: [REQ-RULE-012]

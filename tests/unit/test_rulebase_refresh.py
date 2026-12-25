@@ -1081,3 +1081,171 @@ def test_collector_helpers_normalize_nat_policy_positions_and_global_metadata() 
     )
     assert nat_pkgs == []
     assert [(pl.layer_uid, pl.position) for pl in pkg_layers] == [("l-badpos", 1), ("l-boolpos", 2)]
+
+
+@pytest.mark.spec("SCN-RULE-012-3")
+@pytest.mark.asyncio
+async def test_collect_domain_rulebase_snapshot_enriches_package_stubs_and_prevents_self_parenting() -> None:
+    """SCN-RULE-012-3 (DA-007): Enrich compact show-packages stubs from show-*-layers and guard self-parenting."""
+    from arodonata.core.models.common import ApiCallResult, ApiQueryResult
+    from arodonata.rulebase.collector import collect_domain_rulebase_snapshot
+    from arodonata.rulebase.numbering import number_layer_rulebase
+
+    class _StubbedPackageApi:
+        async def api_query(self, mgmt_name: str, command: str, **kwargs: Any) -> ApiQueryResult:
+            _ = (mgmt_name, kwargs)
+            if command == "show-packages":
+                # Compact embedded layer stubs omitting domain, is-global, shared, implicit-cleanup-action (EA-052)
+                return ApiQueryResult(
+                    success=True,
+                    objects=[
+                        {
+                            "uid": "pkg-std",
+                            "name": "Standard",
+                            "nat-policy": False,
+                            "access-layers": [
+                                {"uid": "uid-global-net", "name": "Network", "type": "access-layer", "position": 1},
+                                {"uid": "uid-local-net", "name": "Network", "type": "access-layer", "position": 2},
+                            ],
+                            "https-layers": [
+                                {
+                                    "uid": "uid-global-https",
+                                    "name": "HTTPS_Default",
+                                    "type": "https-layer",
+                                    "position": 1,
+                                },
+                            ],
+                        }
+                    ],
+                    total=1,
+                )
+            if command == "show-access-layers":
+                return ApiQueryResult(
+                    success=True,
+                    objects=[
+                        {
+                            "uid": "uid-global-net",
+                            "name": "Network",
+                            "domain": {"name": "Global", "domain-type": "global domain"},
+                            "shared": True,
+                            "implicit-cleanup-action": "drop",
+                        },
+                        {
+                            "uid": "uid-local-net",
+                            "name": "Network",
+                            "domain": {"name": "Corp", "domain-type": "domain"},
+                            "shared": False,
+                            "implicit-cleanup-action": "accept",
+                        },
+                    ],
+                    total=2,
+                )
+            if command == "show-https-layers":
+                return ApiQueryResult(
+                    success=True,
+                    objects=[
+                        {
+                            "uid": "uid-global-https",
+                            "name": "HTTPS_Default",
+                            "domain": {"name": "Global", "domain-type": "global domain"},
+                            "shared": True,
+                        }
+                    ],
+                    total=1,
+                )
+            if command == "show-threat-layers":
+                return ApiQueryResult(success=True, objects=[], total=0)
+            return ApiQueryResult(success=True, objects=[], total=0)
+
+        async def api_call(self, mgmt_name: str, command: str, payload: Any = None, **kwargs: Any) -> ApiCallResult:
+            _ = (mgmt_name, kwargs)
+            p = payload or {}
+            uid = p.get("uid") or p.get("name")
+            if command == "show-access-rulebase" and uid == "uid-global-net":
+                # Global layer has a placeholder omitting domain-layer so fallback pkg_domain_layers runs
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "uid": "uid-global-net",
+                        "name": "Network",
+                        "from": 1,
+                        "to": 2,
+                        "total": 2,
+                        "rulebase": [
+                            {"uid": "g-r1", "name": "Global_Pre", "type": "access-rule", "rule-number": 1},
+                            {"uid": "g-ph", "name": "Domain_Placeholder", "type": "place-holder", "rule-number": 2},
+                        ],
+                        "objects-dictionary": [],
+                    },
+                )
+            if command == "show-access-rulebase" and uid == "uid-local-net":
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "uid": "uid-local-net",
+                        "name": "Network",
+                        "from": 1,
+                        "to": 1,
+                        "total": 1,
+                        "rulebase": [
+                            {"uid": "l-r1", "name": "Local_Allow", "type": "access-rule", "rule-number": 1},
+                        ],
+                        "objects-dictionary": [],
+                    },
+                )
+            if command == "show-https-rulebase" and uid == "uid-global-https":
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "uid": "uid-global-https",
+                        "name": "HTTPS_Default",
+                        "from": 1,
+                        "to": 1,
+                        "total": 1,
+                        "rulebase": [
+                            {"uid": "h-r1", "name": "HTTPS_Inspect", "type": "https-rule", "rule-number": 1},
+                        ],
+                        "objects-dictionary": [],
+                    },
+                )
+            return ApiCallResult(success=True, status_code=200, data={"rulebase": [], "total": 0})
+
+    from arodonata.testing.contract import ContractCheckingApiPort
+
+    snap = await collect_domain_rulebase_snapshot(
+        ContractCheckingApiPort(_StubbedPackageApi()),  # type: ignore[arg-type]
+        "mds1",
+        "Corp",
+    )
+    layers_by_uid = {l_entry.uid: l_entry for l_entry in snap.layers}
+
+    global_net = layers_by_uid["uid-global-net"]
+    local_net = layers_by_uid["uid-local-net"]
+    global_https = layers_by_uid["uid-global-https"]
+
+    # Rich show-*-layers metadata preserved on package-attached layers
+    assert global_net.is_global is True
+    assert global_net.shared is True
+    assert global_net.implicit_cleanup_action == "drop"
+    assert global_net.parent_layer_uid != "uid-global-net"
+
+    assert local_net.is_global is False
+    assert local_net.implicit_cleanup_action == "accept"
+    assert local_net.parent_layer_uid == "uid-global-net"
+
+    assert global_https.is_global is True
+    assert global_https.shared is True
+
+    # Placeholder points to Local Network (not self) and standalone number_layer_rulebase expands it
+    ph_rule = next(r for r in snap.access_rules if r.uid == "g-ph")
+    assert ph_rule.placeholder_domain_layer_uid == "uid-local-net"
+
+    numbered = number_layer_rulebase(snap, "uid-global-net", expand_placeholders=True)
+    assert [(r.uid, r.rule_number) for r in numbered.flat_rules] == [
+        ("g-r1", "1"),
+        ("g-ph", "2"),
+        ("l-r1", "2.1"),
+    ]

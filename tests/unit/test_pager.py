@@ -536,3 +536,55 @@ async def test_integer_valued_floats_numeric_strings_and_nonpaginated_fast_path_
     res = await paginate_objects("show-object-by-name", nonpaginated, limit=15)
     assert res.success is True
     assert len(res.objects) == 2
+
+
+@pytest.mark.spec("SCN-TRANS-006-6")
+@pytest.mark.parametrize("bad_val", ["bad", {}, [], True, False, -1, 1.9])
+async def test_malformed_from_to_and_boundary_recovery_total_fail_closed(bad_val: Any) -> None:
+    """SCN-TRANS-006-6 (DA-011): Malformed from, to, and boundary-recovery total fail closed as paging_inconsistent."""
+
+    # 1. Malformed `from`
+    async def bad_from(_payload: dict[str, Any]) -> ApiCallResult:
+        return ApiCallResult(
+            success=True,
+            data={"objects": [{"uid": "u1"}], "from": bad_val, "to": 1, "total": 1},
+        )
+
+    res_from = await paginate_objects("show-hosts", bad_from, limit=10)
+    assert res_from.success is False
+    assert res_from.code == "paging_inconsistent"
+
+    # 2. Malformed `to`
+    async def bad_to(_payload: dict[str, Any]) -> ApiCallResult:
+        return ApiCallResult(
+            success=True,
+            data={"objects": [{"uid": "u1"}], "from": 1, "to": bad_val, "total": 1},
+        )
+
+    res_to = await paginate_objects("show-hosts", bad_to, limit=10)
+    assert res_to.success is False
+    assert res_to.code == "paging_inconsistent"
+
+    # 3. Malformed `total` during boundary recovery (triggered by duplicate UID on page 2)
+    async def bad_boundary_total(payload: dict[str, Any]) -> ApiCallResult:
+        offset = int(payload["offset"])
+        limit = int(payload["limit"])
+        if limit == 20:  # BOUNDARY_WINDOW_RADIUS * 2
+            return ApiCallResult(
+                success=True,
+                data={"objects": [{"uid": "u1"}, {"uid": "u2"}], "total": bad_val},
+            )
+        if offset == 0:
+            return ApiCallResult(
+                success=True,
+                data={"objects": [{"uid": "u1"}], "from": 1, "to": 1, "total": 2},
+            )
+        # Duplicate u1 on page 2 triggers boundary recovery
+        return ApiCallResult(
+            success=True,
+            data={"objects": [{"uid": "u1"}], "from": 2, "to": 2, "total": 2},
+        )
+
+    res_win = await paginate_objects("show-hosts", bad_boundary_total, limit=1)
+    assert res_win.success is False
+    assert res_win.code == "paging_inconsistent"

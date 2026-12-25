@@ -508,10 +508,10 @@ SQLite cache initialization MUST resolve `file:` URI paths, reject symlinks, and
 ### Requirement: Fail-Fast Non-Transient Lock Errors, Bounded Incremental Sync, Cooldown Preservation, and Multi-Domain Queries
 
 **ID**: REQ-CACHE-023\
-**Intent**: Prevent non-transient DB faults from causing 15-minute lock spin-waits, bound smart-fast show-changes polling, honor discovery failure cooldowns after invalidation, and honor domains filters in query_objects.\
+**Intent**: Prevent non-transient DB faults from causing lock spin-waits, prevent detached DB/lock cleanup on cancellation, bound smart-fast show-changes polling, honor discovery failure cooldowns, and honor domains filters in query_objects.\
 **Non-goals**: Altering distributed lock table DDL (`REQ-CACHE-003`) or smart-fast object-type change detection rules (`REQ-CACHE-005`).
 
-Distributed lock operations MUST re-raise non-transient database errors immediately instead of treating them as lock contention. Per-server domain invalidation MUST still honor the 5-second failure cooldown after a subsequent `show-domains` failure. `smart-fast` incremental sync MUST enforce a bounded `show-changes` page ceiling before falling back to full reload. `query_objects()` MUST apply `domains=[...]` across `aggregate="describe"` and multi-domain list/count queries.
+Distributed lock operations MUST re-raise non-transient database errors immediately and complete release/reconciliation cleanup within a bounded cancel-resilient wait without detaching DB writes or swallowing `CancelledError`. Per-server domain invalidation MUST honor the 5-second failure cooldown. `smart-fast` incremental sync MUST enforce a bounded `show-changes` page ceiling. `query_objects()` MUST apply `domains=[...]` across `describe` and list/count queries.
 
 #### Scenario: SCN-CACHE-023-1 — Non-transient lock DB errors fail fast and post-invalidation discovery errors honor cooldown
 
@@ -532,6 +532,13 @@ Distributed lock operations MUST re-raise non-transient database errors immediat
 - **WHEN** `query_objects()` is called with `domains=["Domain1", "Domain2"]` and `aggregate="describe"`, or with `domain_name="Domain1", domains=["Domain1", "Domain2"]`
 - **THEN** `describe` SHALL evaluate cold-cache state and aggregate totals strictly across `"Domain1"` and `"Domain2"`
 - **AND** list/count queries SHALL return rows from both `"Domain1"` and `"Domain2"` rather than dropping sibling domains
+
+#### Scenario: SCN-CACHE-023-4 — Cancel-resilient bounded cleanup prevents detached DB writes in lock release, VSX reconciliation, and rate-limiter slots
+
+- **GIVEN** an active `SqlLockAdapter.lock()`, `AssetRefreshService.refresh_assets()`/`stream_refresh_assets()` VSX reconciliation cleanup, or `RateLimiter.slot()` releasing a DB slot lock when `asyncio.CancelledError` arrives during cleanup
+- **WHEN** the coroutine unwinds through its `finally` block
+- **THEN** the inner release or reconciliation task SHALL complete within its bounded deadline before unwinding (never detaching a live DB write)
+- **AND** pending `CancelledError` SHALL propagate cleanly while non-transient lock release errors still propagate when `body_err is None` and never mask an active `body_err`
 
 ### Requirement: Sync Lock-Loss Abort, Bounded Local Cache Queries, and Formal VSX Port Contract
 
@@ -1011,13 +1018,10 @@ When bound to a caller-supplied external SQLite `AsyncEngine`, `DatabaseManager`
 ### Requirement: Structured Predicate Pushdown Before the Cache Scan Cap in `query_objects`
 
 **ID**: REQ-CACHE-040\
-**Intent**: Selective filters must not trigger false scan-cap failures.\
+**Intent**: Selective filters and `include_global=False` exclusions must not trigger false scan-cap failures.\
 **Non-goals**: Asset pushdown (`REQ-CACHE-024`) or the scan-cap ceiling value.
 
-`query_objects()` SHALL always forward pushdown-safe structured predicates to typed cache queries
-with `limit = max_cache_scan_rows + 1` before the scan-cap check, never under-fetching the Python
-post-filter. Cache `name_pattern` SHALL match `name` or the composite identifier columns
-identically in SQL and Python.
+`query_objects()`, `describe_objects()`, `search_objects()`, and `SearchService` fallback find helpers SHALL forward pushdown-safe structured predicates and `exclude_global=True` (when `include_global=False` and no explicit domain filter is given) to typed cache queries before scan-cap enforcement. Cache `name_pattern` SHALL match `name` or composite identifier columns identically in SQL and Python.
 
 #### Scenario: SCN-CACHE-040-1 — Selective predicate over a cache larger than the scan cap returns the match
 
@@ -1058,5 +1062,10 @@ identically in SQL and Python.
 - **WHEN** `query_objects()` runs with pushed `tags`/`name_pattern`/`port`/`protocol` predicates
 - **THEN** staged overlay items SHALL remain visible in the result, SHALL be filtered by the same
   Python predicates, and SHALL not be dropped or double-counted by the scan cap
-- **AND** edited staged items SHALL surface with their final state even when the SQL pushdown
-  excluded the stale pre-edit base row
+
+#### Scenario: SCN-CACHE-040-5 — SQL exclude_global pushdown prevents Global rows from tripping scan-cap errors
+
+- **GIVEN** a cache with `max_cache_scan_rows=100` where `"Global"` contains more than 100 objects, services, or assets and local CMA `"Corp"` contains a few rows
+- **WHEN** `query_objects(include_global=False)`, `describe_objects(include_global=False)`, or `search_objects(..., include_global=False)` runs with no explicit domain filter
+- **THEN** SQL queries SHALL push `exclude_global=True` before applying `limit = scan_cap + 1` and `max_scanned_rows`
+- **AND** all three calls SHALL succeed and return only `"Corp"` data without raising a false scan-cap `ValidationError`

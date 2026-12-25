@@ -4019,3 +4019,396 @@ async def test_end_to_end_known_sids_redaction_across_all_formats() -> None:
             assert all(secret not in w.message for w in bundle.report.warnings)
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-REPORT-012-1")
+@pytest.mark.asyncio
+async def test_placement_refresh_outcome_failed_and_cold_skipped_run_live_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCN-REPORT-012-1 (DA-006): RefreshOutcome failed_domains/skipped_domains on cold cache run live fallback."""
+    from arodonata.core.errors import REDACTED_PLACEHOLDER
+    from arodonata.core.models.domains import RefreshOutcome
+    from arodonata.reports.models import ReportWarning, RuleChangeEntry, SessionChangeReport
+    from arodonata.reports.placement import apply_session_rule_placement
+
+    class _ColdCache:
+        def __init__(self, sync_state: DomainSyncState | None = None) -> None:
+            self._sync_state = sync_state
+
+        async def get_domain_rulebase(self, mgmt: str, domain: str | None) -> DomainRulebaseSnapshot:
+            return DomainRulebaseSnapshot(mgmt_name=mgmt, domain_name=domain or "")
+
+        async def get_sync_state(
+            self, _mgmt: str, _domain: str | None, _scope: str, _item_type: str
+        ) -> DomainSyncState | None:
+            return self._sync_state
+
+    class _DummyApi:
+        pass
+
+    secret_sid = "opaque_bare_sid_da006_9911"
+    live_calls: list[str | None] = []
+
+    async def _fake_collect_live(
+        _api: Any,
+        mgmt_name: str,
+        domain_name: str | None,
+        **_kwargs: Any,
+    ) -> DomainRulebaseSnapshot:
+        live_calls.append(domain_name)
+        return DomainRulebaseSnapshot(
+            mgmt_name=mgmt_name,
+            domain_name=domain_name or "",
+            layers=[
+                RulebaseLayerEntry(
+                    mgmt_name=mgmt_name,
+                    domain_name=domain_name or "",
+                    rulebase_type="access",
+                    uid="layer-1",
+                    name="Network",
+                )
+            ],
+            package_layers=[
+                RulebasePackageLayerEntry(
+                    mgmt_name=mgmt_name,
+                    domain_name=domain_name or "",
+                    package_uid="pkg-1",
+                    package_name="Standard",
+                    rulebase_type="access",
+                    layer_uid="layer-1",
+                    layer_name="Network",
+                    position=1,
+                )
+            ],
+            access_rules=[
+                AccessRuleEntry(
+                    mgmt_name=mgmt_name,
+                    domain_name=domain_name or "",
+                    uid="rule-1",
+                    name="Allow-Web",
+                    layer_uid="layer-1",
+                    layer_name="Network",
+                    position=1,
+                )
+            ],
+        )
+
+    monkeypatch.setattr("arodonata.reports.placement.collect_domain_rulebase_snapshot", _fake_collect_live)
+
+    # 1. RefreshOutcome with failed_domains -> emits redacted RULEBASE_REFRESH_FAILED + runs live fallback
+    async def _outcome_failed_refresh(_mgmt: str, _domain: str) -> RefreshOutcome:
+        return RefreshOutcome(
+            scope="rulebase",
+            failed_domains={"mds1:Corp": f"Shared session dirty ({secret_sid})"},
+        )
+
+    rep_fail = SessionChangeReport(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        session_uid="sess-fail",
+        rule_changes=[
+            RuleChangeEntry(
+                uid="rule-1",
+                name="Allow-Web",
+                operation="added",
+                rulebase_type="access",
+                package_name="Standard",
+                layer_uid="layer-1",
+                layer_name="Network",
+            )
+        ],
+    )
+    warnings_fail: list[ReportWarning] = []
+    await apply_session_rule_placement(
+        rep_fail,
+        api=_DummyApi(),  # type: ignore[arg-type]
+        cache=_ColdCache(),
+        warnings=warnings_fail,
+        refresh_rulebase_fn=_outcome_failed_refresh,
+        known_sids=[secret_sid],
+    )
+    assert live_calls == ["Corp"]
+    assert rep_fail.numbering_source == "live_published"
+    assert rep_fail.rule_changes[0].rule_number == "1"
+    refresh_warns = [w for w in warnings_fail if w.code == "rulebase_refresh_failed"]
+    assert len(refresh_warns) == 1
+    assert secret_sid not in refresh_warns[0].message
+    assert REDACTED_PLACEHOLDER in refresh_warns[0].message
+
+    # 2. RefreshOutcome with skipped_domains on cold cache (lock contention) -> runs live fallback without failure warning
+    live_calls.clear()
+
+    async def _outcome_skipped_refresh(_mgmt: str, _domain: str) -> RefreshOutcome:
+        return RefreshOutcome(scope="rulebase", skipped_domains=["mds1:Corp"])
+
+    rep_skip = SessionChangeReport(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        session_uid="sess-skip",
+        rule_changes=[
+            RuleChangeEntry(
+                uid="rule-1",
+                name="Allow-Web",
+                operation="added",
+                rulebase_type="access",
+                package_name="Standard",
+                layer_uid="layer-1",
+                layer_name="Network",
+            )
+        ],
+    )
+    warnings_skip: list[ReportWarning] = []
+    await apply_session_rule_placement(
+        rep_skip,
+        api=_DummyApi(),  # type: ignore[arg-type]
+        cache=_ColdCache(),
+        warnings=warnings_skip,
+        refresh_rulebase_fn=_outcome_skipped_refresh,
+    )
+    assert live_calls == ["Corp"]
+    assert rep_skip.numbering_source == "live_published"
+    assert rep_skip.rule_changes[0].rule_number == "1"
+    assert [w for w in warnings_skip if w.code == "rulebase_refresh_failed"] == []
+
+    # 3. sync_state.status == "failed" with empty snapshot -> emits RULEBASE_REFRESH_FAILED + runs live fallback
+    live_calls.clear()
+
+    async def _none_refresh(_mgmt: str, _domain: str) -> None:
+        return None
+
+    failed_state = DomainSyncState(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        scope="rulebase",
+        item_type="*",
+        status="failed",
+        last_error=f"db error {secret_sid}",
+    )
+    rep_state_fail = SessionChangeReport(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        session_uid="sess-state-fail",
+        rule_changes=[
+            RuleChangeEntry(
+                uid="rule-1",
+                name="Allow-Web",
+                operation="added",
+                rulebase_type="access",
+                package_name="Standard",
+                layer_uid="layer-1",
+                layer_name="Network",
+            )
+        ],
+    )
+    warnings_state_fail: list[ReportWarning] = []
+    await apply_session_rule_placement(
+        rep_state_fail,
+        api=_DummyApi(),  # type: ignore[arg-type]
+        cache=_ColdCache(sync_state=failed_state),
+        warnings=warnings_state_fail,
+        refresh_rulebase_fn=_none_refresh,
+        known_sids=[secret_sid],
+    )
+    assert live_calls == ["Corp"]
+    assert rep_state_fail.numbering_source == "live_published"
+    state_warns = [w for w in warnings_state_fail if w.code == "rulebase_refresh_failed"]
+    assert len(state_warns) == 1
+    assert secret_sid not in state_warns[0].message
+
+
+@pytest.mark.spec("SCN-REPORT-016-3")
+def test_placement_shared_layer_prefix_selection_across_multiple_packages() -> None:
+    """SCN-REPORT-016-3 (DA-024): Shared layers across multiple packages pick context-matched layer_prefixes."""
+    from arodonata.reports.models import RuleChangeEntry
+    from arodonata.reports.placement import _apply_snapshot_locations_to_rules
+
+    # Pkg_A: Shared_Sub is inline under rule 2 (prefix "2.")
+    # Pkg_B: Shared_Sub is top-level (prefix "") and Shared_Sub2 is inline under rule 5 (prefix "5.")
+    snapshot = DomainRulebaseSnapshot(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        package_layers=[
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-a-uid",
+                package_name="Pkg_A",
+                rulebase_type="access",
+                layer_uid="layer-a-top",
+                layer_name="A_Top",
+                position=1,
+            ),
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-b-uid",
+                package_name="Pkg_B",
+                rulebase_type="access",
+                layer_uid="shared-sub",
+                layer_name="Shared_Sub",
+                position=1,
+            ),
+            RulebasePackageLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_uid="pkg-b-uid",
+                package_name="Pkg_B",
+                rulebase_type="access",
+                layer_uid="layer-b-top",
+                layer_name="B_Top",
+                position=2,
+            ),
+        ],
+        layers=[
+            RulebaseLayerEntry(
+                mgmt_name="mds1", domain_name="Corp", uid="layer-a-top", name="A_Top", rulebase_type="access"
+            ),
+            RulebaseLayerEntry(
+                mgmt_name="mds1", domain_name="Corp", uid="layer-b-top", name="B_Top", rulebase_type="access"
+            ),
+            RulebaseLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="shared-sub",
+                name="Shared_Sub",
+                rulebase_type="access",
+                shared=True,
+            ),
+            RulebaseLayerEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="shared-sub-2",
+                name="Shared_Sub_2",
+                rulebase_type="access",
+                shared=True,
+            ),
+        ],
+        access_rules=[
+            # Pkg_A top layer: rule 1 normal, rule 2 inline -> shared-sub, rule 3 inline -> shared-sub-2
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="a-r1",
+                name="A1",
+                layer_uid="layer-a-top",
+                layer_name="A_Top",
+                position=1,
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="a-r2",
+                name="A2_Inline",
+                layer_uid="layer-a-top",
+                layer_name="A_Top",
+                position=2,
+                inline_layer_uid="shared-sub",
+                inline_layer_name="Shared_Sub",
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="a-r3",
+                name="A3_Inline2",
+                layer_uid="layer-a-top",
+                layer_name="A_Top",
+                position=3,
+                inline_layer_uid="shared-sub-2",
+                inline_layer_name="Shared_Sub_2",
+            ),
+            # Shared_Sub has 1 rule (top-level rule "1" in Pkg_B, inline "2.1" in Pkg_A)
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="shared-r1",
+                name="SharedRule1",
+                layer_uid="shared-sub",
+                layer_name="Shared_Sub",
+                position=1,
+            ),
+            # Pkg_B layer-b-top (starts at rule 2 because shared-sub has 1 rule):
+            # rules 2, 3, 4 normal, rule 5 inline -> shared-sub-2 (prefix "5.")
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="b-r1",
+                name="B1",
+                layer_uid="layer-b-top",
+                layer_name="B_Top",
+                position=1,
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="b-r2",
+                name="B2",
+                layer_uid="layer-b-top",
+                layer_name="B_Top",
+                position=2,
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="b-r3",
+                name="B3",
+                layer_uid="layer-b-top",
+                layer_name="B_Top",
+                position=3,
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="b-r4",
+                name="B4_Inline2",
+                layer_uid="layer-b-top",
+                layer_name="B_Top",
+                position=4,
+                inline_layer_uid="shared-sub-2",
+                inline_layer_name="Shared_Sub_2",
+            ),
+            AccessRuleEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                uid="shared2-r2",
+                name="Shared2Rule2",
+                layer_uid="shared-sub-2",
+                layer_name="Shared_Sub_2",
+                position=2,
+            ),
+        ],
+    )
+
+    # 1. Modified unmoved top-level rule in Pkg_B (Shared_Sub is inline under 2. in Pkg_A, top-level in Pkg_B)
+    mod_pkg_b = RuleChangeEntry(
+        uid="shared-r1",
+        name="SharedRule1",
+        operation="modified",
+        rulebase_type="access",
+        package_name="Pkg_B",
+        layer_uid="shared-sub",
+        layer_name="Shared_Sub",
+        old_rule_number="1",
+    )
+    # 2. Deleted rule in Shared_Sub_2 for Pkg_B (inline under 3. in Pkg_A, inline under 5. in Pkg_B)
+    del_pkg_b = RuleChangeEntry(
+        uid="deleted-shared2-r1",
+        name="DeletedRule",
+        operation="deleted",
+        rulebase_type="access",
+        package_name="Pkg_B",
+        layer_uid="shared-sub-2",
+        layer_name="Shared_Sub_2",
+        old_rule_number="1",
+    )
+
+    _apply_snapshot_locations_to_rules([mod_pkg_b, del_pkg_b], snapshot)
+
+    assert mod_pkg_b.rule_number == "1"
+    assert mod_pkg_b.old_rule_number == "1"
+    assert mod_pkg_b.moved is False
+    assert mod_pkg_b.package_uid == "pkg-b-uid"
+
+    assert del_pkg_b.rule_number == "4.1"
+    assert del_pkg_b.old_rule_number == "4.1"
+    assert del_pkg_b.package_uid == "pkg-b-uid"

@@ -8,7 +8,6 @@ Provides:
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import datetime
@@ -17,6 +16,7 @@ from typing import Any
 import arlogi
 
 from arodonata.core.config import ArodonataSettings
+from arodonata.core.context import shielded_best_effort
 from arodonata.core.errors import LockAcquisitionError
 from arodonata.core.events import DomainSyncProgressEvent, SyncProgressEvent
 from arodonata.core.models.assets import Asset
@@ -261,8 +261,10 @@ class AssetRefreshService:
                 yield event
         finally:
             if mode != "cache" and wrote_any and not reconcile_attempted:
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await asyncio.shield(self._reconcile_cross_domain_vsx(mgmt_name))
+                await shielded_best_effort(
+                    self._reconcile_cross_domain_vsx(mgmt_name),
+                    label=f"asset_service.reconcile_cross_domain_vsx({mgmt_name or '*'})",
+                )
 
     @traced
     async def refresh_assets(
@@ -305,8 +307,10 @@ class AssetRefreshService:
             return outcome
         finally:
             if mode != "cache" and wrote_any and not reconcile_attempted:
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await asyncio.shield(self._reconcile_cross_domain_vsx(mgmt_name))
+                await shielded_best_effort(
+                    self._reconcile_cross_domain_vsx(mgmt_name),
+                    label=f"asset_service.reconcile_cross_domain_vsx({mgmt_name or '*'})",
+                )
 
     async def _sync_domain_assets(
         self,

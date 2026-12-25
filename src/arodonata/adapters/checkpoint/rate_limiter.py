@@ -12,11 +12,12 @@ import time
 import uuid
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from typing import Any, TypeVar
 
 import arlogi
 
+from arodonata.core.context import shielded_best_effort
 from arodonata.core.errors import AuthenticationError, LockAcquisitionError, RateLimitTimeoutError
 from arodonata.core.ports import LockPort
 from arodonata.core.primitives import canonicalize_host
@@ -185,8 +186,10 @@ class RateLimiter:
             try:
                 if db_lock_info is not None and self._lock_port is not None:
                     lock_key, owner_id = db_lock_info
-                    with suppress(Exception):
-                        await asyncio.shield(self._lock_port.release(lock_key, owner_id=owner_id))
+                    await shielded_best_effort(
+                        self._lock_port.release(lock_key, owner_id=owner_id),
+                        label=f"rate_limiter.release({lock_key})",
+                    )
             finally:
                 self._release_local_fifo_slot(target_ip, local_slot)
 

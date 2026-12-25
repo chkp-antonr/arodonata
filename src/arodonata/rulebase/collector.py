@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -60,12 +60,23 @@ async def _fetch_domain_packages_raw(
     )
 
 
+def _merge_layer_meta(target: dict[str, Any], incoming: Mapping[str, Any]) -> None:
+    """Merge non-empty metadata fields from `incoming` into `target` without discarding existing non-empty values."""
+    for key, val in incoming.items():
+        if val is None or val == "" or val == {} or val == []:
+            continue
+        existing = target.get(key)
+        if key not in target or existing is None or existing == "" or existing == {} or existing == []:
+            target[key] = dict(val) if isinstance(val, Mapping) else val
+
+
 def _extract_package_layers_and_seeds(
     mgmt_name: str,
     domain_name: str,
     packages: Sequence[dict[str, Any]],
     *,
     now: datetime,
+    layer_meta_by_uid: Mapping[tuple[RulebaseType, str], Mapping[str, Any]] | None = None,
 ) -> tuple[
     list[RulebasePackageLayerEntry],
     list[tuple[str, str]],
@@ -127,14 +138,19 @@ def _extract_package_layers_and_seeds(
                         updated_at=now,
                     )
                 )
-                if r_type == "access" and not _is_global_layer(l_dict, domain_name):
+                enriched_meta = dict(l_dict)
+                if layer_meta_by_uid is not None:
+                    full_meta = layer_meta_by_uid.get((r_type, l_uid))
+                    if full_meta is not None:
+                        _merge_layer_meta(enriched_meta, full_meta)
+                if r_type == "access" and not _is_global_layer(enriched_meta, domain_name):
                     pkg_domain_layers.setdefault(pkg_name, []).append((l_uid, l_name))
                 initial_layers.append(
                     _QueuedLayer(
                         rulebase_type=r_type,
                         layer_uid=l_uid,
                         layer_name=l_name,
-                        raw_meta=dict(l_dict),
+                        raw_meta=enriched_meta,
                         package_uid=pkg_uid,
                         package_name=pkg_name,
                     )
@@ -257,13 +273,38 @@ async def _traverse_rulebase_layers(
         visited_layer_uids.add(key_id)
         q_key = (item.rulebase_type, key_id)
         if q_key in queued_by_key:
+            queued_item = queued_by_key[q_key]
+            if item.raw_meta:
+                _merge_layer_meta(queued_item.raw_meta, item.raw_meta)
             existing_entry = layers_by_key.get(q_key)
-            if existing_entry is not None and item.parent_rule_uid and not existing_entry.parent_rule_uid:
-                existing_entry.parent_layer_uid = item.parent_layer_uid
-                existing_entry.parent_rule_uid = item.parent_rule_uid
-            elif item.parent_rule_uid and not queued_by_key[q_key].parent_rule_uid:
-                queued_by_key[q_key].parent_layer_uid = item.parent_layer_uid
-                queued_by_key[q_key].parent_rule_uid = item.parent_rule_uid
+            if existing_entry is not None:
+                if item.raw_meta:
+                    _merge_layer_meta(existing_entry.raw_data, item.raw_meta)
+                    has_explicit_global_meta = any(
+                        k in existing_entry.raw_data for k in ("is-global", "is_global", "domain")
+                    )
+                    existing_entry.is_global = (
+                        _is_global_layer(existing_entry.raw_data, domain_name)
+                        if has_explicit_global_meta
+                        else (existing_entry.is_global or _is_global_layer(existing_entry.raw_data, domain_name))
+                    )
+                    existing_entry.shared = bool(existing_entry.raw_data.get("shared", False))
+                    if existing_entry.raw_data.get("implicit-cleanup-action"):
+                        existing_entry.implicit_cleanup_action = str(existing_entry.raw_data["implicit-cleanup-action"])
+                    if not existing_entry.parent_layer_uid and existing_entry.raw_data.get("parent-layer"):
+                        raw_parent = str(existing_entry.raw_data["parent-layer"])
+                        if raw_parent != existing_entry.uid:
+                            existing_entry.parent_layer_uid = raw_parent
+                if (
+                    item.parent_rule_uid
+                    and not existing_entry.parent_rule_uid
+                    and item.parent_layer_uid != existing_entry.uid
+                ):
+                    existing_entry.parent_layer_uid = item.parent_layer_uid
+                    existing_entry.parent_rule_uid = item.parent_rule_uid
+            elif item.parent_rule_uid and not queued_item.parent_rule_uid and item.parent_layer_uid != key_id:
+                queued_item.parent_layer_uid = item.parent_layer_uid
+                queued_item.parent_rule_uid = item.parent_rule_uid
             return
         queued_item = _QueuedLayer(
             rulebase_type=item.rulebase_type,
@@ -327,15 +368,19 @@ async def _traverse_rulebase_layers(
                 paged = pkg_paged
                 is_global = True
 
+        raw_parent = str(q.raw_meta["parent-layer"]) if q.raw_meta.get("parent-layer") else None
+        eff_parent_layer = q.parent_layer_uid if q.parent_layer_uid != eff_uid else None
+        if eff_parent_layer is None and raw_parent != eff_uid:
+            eff_parent_layer = raw_parent
+
         layers_by_key[(q.rulebase_type, eff_uid)] = RulebaseLayerEntry(
             mgmt_name=mgmt_name,
             domain_name=domain_name,
             uid=eff_uid,
             name=eff_name,
             rulebase_type=q.rulebase_type,
-            parent_layer_uid=q.parent_layer_uid
-            or (str(q.raw_meta["parent-layer"]) if q.raw_meta.get("parent-layer") else None),
-            parent_rule_uid=q.parent_rule_uid,
+            parent_layer_uid=eff_parent_layer,
+            parent_rule_uid=q.parent_rule_uid if eff_parent_layer is not None else None,
             is_global=is_global,
             shared=bool(q.raw_meta.get("shared", False)),
             implicit_cleanup_action=(
@@ -356,10 +401,16 @@ async def _traverse_rulebase_layers(
                 if dom_layer_uid and dom_layer_uid in paged.objects_dictionary:
                     dom_layer_name = str(paged.objects_dictionary[dom_layer_uid].get("name") or dom_layer_uid)
                 elif not dom_layer_uid and pkg_lookup_key and pkg_domain_layers.get(pkg_lookup_key):
-                    dom_layer_uid, dom_layer_name = pkg_domain_layers[pkg_lookup_key][0]
-                    ar = ar.model_copy(update={"placeholder_domain_layer_uid": dom_layer_uid})
+                    candidates = [
+                        (cand_uid, cand_name)
+                        for cand_uid, cand_name in pkg_domain_layers[pkg_lookup_key]
+                        if cand_uid != eff_uid
+                    ]
+                    if candidates:
+                        dom_layer_uid, dom_layer_name = candidates[0]
+                        ar = ar.model_copy(update={"placeholder_domain_layer_uid": dom_layer_uid})
 
-                if dom_layer_uid:
+                if dom_layer_uid and dom_layer_uid != eff_uid:
                     _enqueue_layer(
                         _QueuedLayer(
                             rulebase_type="access",
@@ -559,12 +610,42 @@ async def collect_domain_rulebase_snapshot(
         strict=False,
         rbac_denied_out=rbac_denied,
     )
+
+    layer_list_specs: tuple[tuple[RulebaseType, str], ...] = (
+        ("access", "show-access-layers"),
+        ("https", "show-https-layers"),
+        ("threat", "show-threat-layers"),
+    )
+    layer_meta_by_uid: dict[tuple[RulebaseType, str], dict[str, Any]] = {}
+    standalone_layer_seeds: list[_QueuedLayer] = []
+    for r_type, list_cmd in layer_list_specs:
+        raw_list = await list_collection_with_fallback(
+            api,
+            mgmt_name,
+            domain_name,
+            list_cmd,
+            sid=sid,
+            server_ip=server_ip,
+            strict=False,
+            rbac_denied_out=rbac_denied,
+        )
+        for l_dict in raw_list:
+            if l_uid := str(l_dict.get("uid") or l_dict.get("name") or ""):
+                meta_copy = dict(l_dict)
+                if l_dict.get("uid"):
+                    layer_meta_by_uid[(r_type, str(l_dict["uid"]))] = meta_copy
+                standalone_layer_seeds.append(
+                    _QueuedLayer(r_type, l_uid, str(l_dict.get("name") or l_uid), raw_meta=meta_copy)
+                )
+
     package_layers, nat_packages, initial_layers, pkg_domain_layers = _extract_package_layers_and_seeds(
         mgmt_name,
         domain_name,
         packages,
         now=now,
+        layer_meta_by_uid=layer_meta_by_uid,
     )
+    initial_layers.extend(standalone_layer_seeds)
 
     sections_by_key: dict[tuple[str, str], RulebaseSectionEntry] = {}
     nat_rules_by_key: dict[tuple[str, str], NatRuleEntry] = {}
@@ -585,28 +666,6 @@ async def collect_domain_rulebase_snapshot(
             sections_by_key[(sec.layer_uid, sec.uid)] = sec
         for nr in nat_paged.nat_rules:
             nat_rules_by_key[(nr.package_uid, nr.uid)] = nr
-
-    layer_list_specs: tuple[tuple[RulebaseType, str], ...] = (
-        ("access", "show-access-layers"),
-        ("https", "show-https-layers"),
-        ("threat", "show-threat-layers"),
-    )
-    for r_type, list_cmd in layer_list_specs:
-        raw_list = await list_collection_with_fallback(
-            api,
-            mgmt_name,
-            domain_name,
-            list_cmd,
-            sid=sid,
-            server_ip=server_ip,
-            strict=False,
-            rbac_denied_out=rbac_denied,
-        )
-        for l_dict in raw_list:
-            if l_uid := str(l_dict.get("uid") or l_dict.get("name") or ""):
-                initial_layers.append(
-                    _QueuedLayer(r_type, l_uid, str(l_dict.get("name") or l_uid), raw_meta=dict(l_dict))
-                )
 
     traversed = await _traverse_rulebase_layers(
         api,
