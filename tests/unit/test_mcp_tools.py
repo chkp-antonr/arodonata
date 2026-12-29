@@ -4586,3 +4586,316 @@ async def test_scn_mcp_019_4_search_and_query_charge_every_scope_under_final_eff
         assert all(charged for _, _, charged in seen_e)
         assert quota_e.live_bucket_count("anonymous") == 1  # deduped intra-invocation charge
         monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", real_enforce)
+
+
+@pytest.mark.spec("SCN-MCP-022-1")
+@pytest.mark.asyncio
+async def test_domain_omitted_force_show_rulebase_charges_proportional_fanout_quota() -> None:
+    """DA-006 (SCN-MCP-022-1): show_rulebase(domain=None, layer=..., cache_mode="force") charges proportional multi-domain fan-out quota and rejects when the fan-out exceeds the live limit."""
+    from arodonata.core.models.domains import DomainInfo
+    from arodonata.mcp.quota import MCPToolQuotaManager
+
+    fake_api = MCPFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret")
+    async with ArodonataClient(settings, api=fake_api) as client:
+        await client.cache.upsert_domains(
+            [
+                DomainInfo(mgmt_name="mds1", uid="d1", name="DomA"),
+                DomainInfo(mgmt_name="mds1", uid="d2", name="DomB"),
+            ]
+        )
+        quota = MCPToolQuotaManager(live_rate_limit_per_minute=5)
+        server = create_mcp_server(client, auth_mode="host", quota_manager=quota)
+
+        # 1. First force run charges the proportional fan-out: 2 cached domains x 2 scopes (package + rulebase) = 4 live slots.
+        await server.call_tool(
+            "show_rulebase", {"mgmt_name": "mds1", "layer": "nonexistent-layer", "cache_mode": "force"}
+        )
+        assert quota.live_bucket_count("anonymous") == 4
+
+        # 2. Same window, fan-out cost now exceeds what the remaining live quota can cover -> upfront rejection.
+        calls_before = len(fake_api.calls)
+        denied = await server.call_tool(
+            "show_rulebase", {"mgmt_name": "mds1", "layer": "nonexistent-layer", "cache_mode": "force"}
+        )
+        assert denied.is_error is True
+        assert "rate_limit_exceeded" in _get_tool_text(denied)
+        assert quota.live_bucket_count("anonymous") == 4  # pre-charged guard slot rolled back, no slot leak
+        assert len(fake_api.calls) == calls_before  # rejected before any live Management API call
+
+
+@pytest.mark.spec("SCN-MCP-023-1")
+@pytest.mark.asyncio
+async def test_store_batch_awaits_bounded_cleanup_before_propagating_cancellation_and_cap_failure() -> None:
+    """DA-014 (SCN-MCP-023-1): store_batch() awaits shielded cleanup to completion before CancelledError or the capacity ToolFailure propagates."""
+    import asyncio
+
+    from arodonata.cpcrud.models import StagedSessionInfo
+    from arodonata.mcp.tools._cpcrud_registry import StagedSessionRegistry
+
+    discarded_uids: list[str] = []
+    slow_discard_entered = asyncio.Event()
+    allow_slow_discard = asyncio.Event()
+
+    class _FakeCpcrud:
+        async def discard_staged_session(
+            self,
+            _m: str,
+            _d: str,
+            *,
+            session_uid: str,
+            sid: str | None = None,
+            server_ip: str | None = None,
+            force_disconnect: bool = False,
+        ) -> Any:
+            _ = (sid, server_ip, force_disconnect)
+            discarded_uids.append(session_uid)
+            if session_uid == "slow-1":
+                slow_discard_entered.set()
+                await allow_slow_discard.wait()
+            return ApiCallResult(success=True, data={})
+
+    class _FakeCache:
+        async def list_sids(self, **_kw: Any) -> list[Any]:
+            return []
+
+    class _FakeClient:
+        cpcrud = _FakeCpcrud()
+        cache = _FakeCache()
+
+    def _info(suid: str) -> StagedSessionInfo:
+        return StagedSessionInfo(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            sid=f"sid-{suid}",
+            server_ip="10.0.0.1",
+            session_uid=suid,
+            owner_key="caller-1",
+        )
+
+    fake_client = _FakeClient()
+
+    # 1. Mid-eviction cancellation: cleanup must complete INLINE (bounded shielded wait), i.e. both popped
+    #    sessions are already discarded when the CancelledError surfaces (no detached tail task).
+    registry = StagedSessionRegistry(max_entries=2)
+    registry.sessions[("caller-1", "mds1", "Corp", "slow-1")] = _info("slow-1")
+    registry.sessions[("caller-1", "mds1", "Corp", "tail-2")] = _info("tail-2")
+    task_ev = asyncio.create_task(registry.store_batch(fake_client, "caller-1", [_info("new-1"), _info("new-2")]))  # type: ignore[arg-type]
+    await slow_discard_entered.wait()
+    task_ev.cancel()
+    allow_slow_discard.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task_ev
+    assert discarded_uids == ["slow-1", "tail-2"]  # no grace sleep: cleanup was awaited before re-raise
+
+    # 2. Cancellation during the capacity-rejection discard of the new batch: the new sessions are fully
+    #    discarded before the CancelledError surfaces instead of leaking open server sessions.
+    discarded_uids.clear()
+    slow_discard_entered.clear()
+    allow_slow_discard.clear()
+    registry_cap = StagedSessionRegistry(max_entries=1)
+    task_cap = asyncio.create_task(
+        registry_cap.store_batch(fake_client, "caller-1", [_info("slow-1"), _info("fast-2")])
+    )  # type: ignore[arg-type]
+    await slow_discard_entered.wait()
+    task_cap.cancel()
+    allow_slow_discard.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task_cap
+    assert discarded_uids == ["slow-1", "fast-2"]
+
+    # 3. Plain capacity rejection: ToolFailure raised only after every new batch session was discarded.
+    discarded_uids.clear()
+    with pytest.raises(ToolFailure, match="capacity"):
+        await registry_cap.store_batch(fake_client, "caller-1", [_info("cap-3"), _info("cap-4")])  # type: ignore[arg-type]
+    assert discarded_uids == ["cap-3", "cap-4"]
+
+
+@pytest.mark.spec("SCN-MCP-021-3")
+@pytest.mark.asyncio
+async def test_api_call_propagates_server_identity_error_from_logout_sid_fail_closed() -> None:
+    """DA-014 (SCN-MCP-021-3): _api_call_impl propagates ServerIdentityError from shielded logout_sid() fail-closed instead of returning tool success."""
+    from arodonata.core.errors import ServerIdentityError
+    from arodonata.core.models.domains import DomainInfo
+
+    class _IdentityFailLogoutApi(MCPFakeApi):
+        async def create_dedicated_session(self, *_a: Any, **_kw: Any) -> tuple[str, str]:
+            return ("sid-idfail", "10.0.0.1")
+
+        async def logout_sid(self, _mgmt: str, sid: str, **_kw: Any) -> bool:
+            raise ServerIdentityError(f"peer identity changed while logging out {sid}")
+
+    fake_api = _IdentityFailLogoutApi()
+    async with ArodonataClient(
+        ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k1"), api=fake_api
+    ) as client:
+        await client.cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d1", name="Corp")])
+        server = create_mcp_server(client, auth_mode="host", allow_write_api=True)
+        res = await server.call_tool(
+            "api_call",
+            {
+                "mgmt_name": "mds1",
+                "domain": "Corp",
+                "command": "add-host",
+                "payload": {"name": "H_idfail", "ipv4-address": "10.77.0.1"},
+            },
+        )
+        # The mutating command executed, but the ServerIdentityError from the dedicated-session logout
+        # must fail the call closed rather than being swallowed into a successful tool result.
+        assert any(c[1] == "add-host" for c in fake_api.calls)
+        assert res.is_error is True
+        assert "ServerIdentityError" in _get_tool_text(res)
+
+
+@pytest.mark.spec("SCN-MCP-016-1")
+@pytest.mark.asyncio
+async def test_multi_mds_shared_global_cold_on_one_server_charges_live_quota() -> None:
+    """DA-017 (SCN-MCP-016-1): with mgmt_name=None, every configured server owning a shared 'Global' domain is freshness-checked; mds2 cold charges live quota, all-warm charges nothing."""
+    from arodonata.core.models.common import utc_now
+    from arodonata.core.models.domains import DomainInfo, DomainSyncState
+    from arodonata.mcp.errors import json_tool_result, mcp_tool_guard
+    from arodonata.mcp.quota import MCPToolQuotaManager
+    from arodonata.mcp.tools._cache import _enforce_live_quota_if_sync_required
+
+    settings = ArodonataSettings(
+        mgmt_names=["mds1", "mds2"],
+        mgmt_servers=["10.0.0.1", "10.0.0.2"],
+        api_keys=["secret1", "secret2"],
+        cache_ttl=300,
+    )
+    async with ArodonataClient(settings, api=MCPFakeApi()) as client:
+        await client.cache.upsert_domains(
+            [
+                DomainInfo(mgmt_name="mds1", uid="g1", name="Global", is_global=True),
+                DomainInfo(mgmt_name="mds2", uid="g2", name="Global", is_global=True),
+            ]
+        )
+        fresh_t = utc_now().replace(microsecond=0)
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1", domain_name="Global", scope="objects", item_type="*", synced_at=fresh_t, status="ok"
+            )
+        )
+        quota = MCPToolQuotaManager(live_rate_limit_per_minute=5)
+
+        @mcp_tool_guard("shared_global_probe", lambda: client, quota_manager=quota, is_live_tool=False)
+        async def _probe() -> CallToolResult:
+            charged = await _enforce_live_quota_if_sync_required(
+                client, None, "Global", "objects", "smart", include_global=True
+            )
+            return json_tool_result({"sync_required": charged})
+
+        # mds1:Global warm but mds2:Global cold -> shared-domain fan-out MUST charge live quota (DA-017).
+        res_cold = await _probe()
+        assert res_cold.is_error is False
+        assert _parse_tool_json(res_cold)["sync_required"] is True
+        assert quota.live_bucket_count("anonymous") == 1
+
+        # Every owning server warm -> pure cache answer with an additional zero live charge.
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds2", domain_name="Global", scope="objects", item_type="*", synced_at=fresh_t, status="ok"
+            )
+        )
+        res_warm = await _probe()
+        assert res_warm.is_error is False
+        assert _parse_tool_json(res_warm)["sync_required"] is False
+        assert quota.live_bucket_count("anonymous") == 1
+
+
+@pytest.mark.spec("SCN-MCP-017-1", "SCN-MCP-016-1")
+@pytest.mark.asyncio
+async def test_combined_domain_and_domains_upgrades_cold_scope_charges_quota_and_ages_dom_b(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA-017 (SCN-MCP-017-1/SCN-MCP-016-1): domain="DomA" + domains=["DomB"] upgrades the cold DomB slice to smart, charges quota under the upgraded mode, and reports cache_age_seconds for DomB."""
+    from datetime import timedelta
+
+    import arodonata.mcp.tools.objects as objects_mod
+    from arodonata.core.models.common import utc_now
+    from arodonata.core.models.domains import DomainInfo, DomainSyncState
+    from arodonata.core.models.objects import CPObject
+    from arodonata.mcp.quota import MCPToolQuotaManager
+
+    real_enforce = objects_mod._enforce_live_quota_if_sync_required
+    fake_api = MCPFakeApi()
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret", cache_ttl=3600)
+    async with ArodonataClient(settings, api=fake_api) as client:
+        fresh_t = utc_now().replace(microsecond=0)
+        await client.cache.upsert_domains(
+            [
+                DomainInfo(mgmt_name="mds1", uid="da", name="DomA"),
+                DomainInfo(mgmt_name="mds1", uid="db", name="DomB"),
+            ]
+        )
+        # DomA warm (state + rows), DomB cold (domain row only, never synchronized).
+        await client.cache.upsert_objects(
+            [
+                CPObject.from_cp_dict(
+                    "mds1", "DomA", {"uid": "h-a1", "name": "Web_DomA", "type": "host", "ipv4-address": "10.1.1.1"}
+                )
+            ]
+        )
+        await client.cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1", domain_name="DomA", scope="objects", item_type="*", synced_at=fresh_t, status="ok"
+            )
+        )
+        quota = MCPToolQuotaManager(live_rate_limit_per_minute=10)
+        server = create_mcp_server(client, auth_mode="host", quota_manager=quota)
+        seen: list[tuple[str, str, bool]] = []
+
+        async def spy(cli: Any, mgmt: Any, dom: Any, scope: Any, mode: Any, **kw: Any) -> bool:
+            charged = await real_enforce(cli, mgmt, dom, scope, mode, **kw)
+            seen.append((str(scope), str(mode), charged))
+            return charged
+
+        monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", spy)
+        try:
+            # Phase 1: cold DomB must upgrade the scope to "smart" despite the warm singular DomA
+            # selector (pre-fix the `domain is None and domains` guard skipped the cold check) and the
+            # quota charge must run under the upgraded mode.
+            res_cold = await server.call_tool(
+                "search_objects",
+                {"query": "Web", "domain": "DomA", "domains": ["DomB"], "cache_mode": "cache"},
+            )
+            assert res_cold.is_error is False, _get_tool_text(res_cold)
+            assert seen == [("objects", "smart", True)]
+            assert quota.live_bucket_count("anonymous") == 1
+
+            # Phase 2: both selectors initialized (DomB warm-but-stale) -> pure "cache" run with zero
+            # extra charge, and cache_age_seconds must report the touched DomB slice age (pre-fix the
+            # `domain_name="DomA"` state query filtered every DomB row away and returned None).
+            seen.clear()
+            stale_t = utc_now().replace(microsecond=0) - timedelta(seconds=600)
+            await client.cache.upsert_domains(
+                [
+                    DomainInfo(mgmt_name="mds1", uid="da", name="DomA"),
+                    DomainInfo(mgmt_name="mds1", uid="db", name="DomB"),
+                ]
+            )
+            await client.cache.upsert_objects(
+                [
+                    CPObject.from_cp_dict(
+                        "mds1", "DomB", {"uid": "h-b1", "name": "Web_DomB", "type": "host", "ipv4-address": "10.2.2.2"}
+                    )
+                ]
+            )
+            await client.cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1", domain_name="DomB", scope="objects", item_type="*", synced_at=stale_t, status="ok"
+                )
+            )
+            res_warm = await server.call_tool(
+                "search_objects",
+                {"query": "Web", "domain": "DomA", "domains": ["DomB"], "cache_mode": "cache"},
+            )
+        finally:
+            monkeypatch.setattr(objects_mod, "_enforce_live_quota_if_sync_required", real_enforce)
+
+        assert res_warm.is_error is False, _get_tool_text(res_warm)
+        assert seen == [("objects", "cache", False)]
+        assert quota.live_bucket_count("anonymous") == 1  # no additional live charge for the warm run
+        data = _parse_tool_json(res_warm)
+        assert data["cache_age_seconds"] is not None
+        assert 550.0 <= data["cache_age_seconds"] <= 700.0

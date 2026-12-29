@@ -26,6 +26,8 @@ from arodonata.adapters.checkpoint.connection_pool import (
 )
 from arodonata.adapters.checkpoint.peer_policy import (
     PeerAddressPolicy,
+    is_normalized_ip_literal,
+    normalize_peer_ip,
     resolve_peer_address_policy,
 )
 from arodonata.adapters.checkpoint.tls import (
@@ -230,22 +232,33 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
         identity_host = call_ctx.tls_identity_host if call_ctx is not None else None
         sni_host = call_ctx.tls_sni_host if call_ctx is not None else ""
         try:
+            peername = transp.get_extra_info("peername")
+            peer_ip = (
+                peername[0]
+                if isinstance(peername, tuple) and peername and isinstance(peername[0], str) and peername[0]
+                else ""
+            )
             if self._peer_address_policy is not None:
                 logical_host = identity_host or host
-                peername = transp.get_extra_info("peername")
-                if not (isinstance(peername, tuple) and peername and isinstance(peername[0], str) and peername[0]):
+                if not peer_ip:
                     raise PeerAddressBlockedError(
                         f"Connected transport for {logical_host}:{port} did not report a peer address. No request was sent.",
                         host=logical_host,
                         port=port,
                     )
-                self._peer_address_policy.validate_peer_ip(peername[0], host=logical_host, port=port)
+                self._peer_address_policy.validate_peer_ip(peer_ip, host=logical_host, port=port)
+            canon_peer_ip = normalize_peer_ip(peer_ip) if peer_ip else None
+            verify_host = host
+            verify_identity_host = identity_host
+            if canon_peer_ip and not is_normalized_ip_literal(host):
+                verify_host = canon_peer_ip
+                verify_identity_host = identity_host or host
             fp = await verify_transport_peer_certificate_async(
                 transp,
-                host=host,
+                host=verify_host,
                 port=port,
                 trust_policy=self._trust_policy,
-                identity_host=identity_host,
+                identity_host=verify_identity_host,
             )
         except BaseException:
             transp.close()
@@ -282,15 +295,15 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
             tls_sni_host=sni_host,
         )
         if pooled is not None and isinstance(pooled.protocol, ResponseHandler):
+            pooled_transp = getattr(pooled.protocol, "transport", None)
+            peername = pooled_transp.get_extra_info("peername") if pooled_transp is not None else None
+            peer_ip = (
+                peername[0]
+                if isinstance(peername, tuple) and peername and isinstance(peername[0], str) and peername[0]
+                else ""
+            )
             if self._peer_address_policy is not None:
                 logical_host = identity_host or host
-                pooled_transp = getattr(pooled.protocol, "transport", None)
-                peername = pooled_transp.get_extra_info("peername") if pooled_transp is not None else None
-                peer_ip = (
-                    peername[0]
-                    if isinstance(peername, tuple) and peername and isinstance(peername[0], str) and peername[0]
-                    else ""
-                )
                 try:
                     if not peer_ip:
                         raise PeerAddressBlockedError(
@@ -302,13 +315,19 @@ class FingerprintTCPConnector(aiohttp.TCPConnector):
                 except BaseException:
                     pooled.close()
                     raise
-            if identity_host is not None:
+            canon_peer_ip = normalize_peer_ip(peer_ip) if peer_ip else None
+            reuse_verify_host = host
+            reuse_identity_host = identity_host
+            if canon_peer_ip and not is_normalized_ip_literal(host):
+                reuse_verify_host = canon_peer_ip
+                reuse_identity_host = identity_host or host
+            if reuse_identity_host is not None:
                 try:
                     await self._trust_policy.verify_fingerprint_async(
-                        host,
+                        reuse_verify_host,
                         port,
                         pooled.fingerprint,
-                        identity_host=identity_host,
+                        identity_host=reuse_identity_host,
                     )
                 except ServerIdentityError:
                     pooled.close()

@@ -24,6 +24,7 @@ from arodonata.mcp.errors import (
 )
 from arodonata.mcp.quota import MCPToolQuotaManager
 from arodonata.mcp.tools._common import (
+    _charge_force_fanout_quota,
     _enforce_live_quota_if_sync_required,
     _is_live_cache_mode,
     _is_live_rulebase_call,
@@ -303,10 +304,19 @@ def register_rulebase_tools(
         if eff_domain is not None:
             target_domain = eff_domain
         elif eff_package or eff_layer:
-            await _enforce_live_quota_if_sync_required(client, eff_mgmt, None, "rulebase", mode)
             target_kind: Literal["package", "layer"] = "package" if (rulebase_type == "nat" or eff_package) else "layer"
             target_ref = eff_package if (rulebase_type == "nat" or eff_package) else eff_layer
             assert target_ref is not None
+            if mode == "force":
+                await _charge_force_fanout_quota(
+                    client,
+                    mgmt_name=eff_mgmt,
+                    domain=None,
+                    include_global=True,
+                    scope_count=2 if target_kind == "layer" else 1,
+                )
+            else:
+                await _enforce_live_quota_if_sync_required(client, eff_mgmt, None, "rulebase", mode)
             target_domain = await client.rulebase_source.resolve_domain_for_target(
                 eff_mgmt,
                 None,
@@ -465,7 +475,19 @@ def register_rulebase_tools(
         eff_mgmt = resolve_mgmt_name(client, mgmt_name)
         mode, _ = _normalize_cache_mode(cache_mode, default="smart")
         eff_domain = await validate_domain_or_fail(client, eff_mgmt, domain, allow_refresh=(mode != "cache"))
-        await _enforce_live_quota_if_sync_required(client, eff_mgmt, eff_domain, "rulebase", mode)
+        if eff_domain is None and mode == "force":
+            # DA-006/DA-025 (SCN-MCP-022-1): a domain-omitted force run fans out across all cached
+            # domains for the domain and rulebase sweeps, so charge proportional fan-out quota
+            # consistently with `show_rulebase` instead of a single flat live slot.
+            await _charge_force_fanout_quota(
+                client,
+                mgmt_name=eff_mgmt,
+                domain=None,
+                include_global=True,
+                scope_count=2,
+            )
+        else:
+            await _enforce_live_quota_if_sync_required(client, eff_mgmt, eff_domain, "rulebase", mode)
         locations = await client.locate_rules(
             eff_mgmt,
             eff_domain,

@@ -20,6 +20,7 @@ from arodonata.mcp.errors import (
     json_tool_result,
     mcp_tool_guard,
     resolve_mgmt_name,
+    rollback_active_quota_if_needed,
     validate_domain_or_fail,
 )
 from arodonata.mcp.quota import MCPToolQuotaManager
@@ -63,15 +64,24 @@ async def _resolve_lookup_mode_and_enforce_live_quota(
     target_scopes: Sequence[tuple[SyncScope, Sequence[str] | None]] = (
         scopes if scopes is not None else [(scope, item_types)]
     )
-    for target_scope, target_types in target_scopes:
-        await _enforce_live_quota_if_sync_required(
-            client,
-            eff_mgmt,
-            sync_domain or eff_domain,
-            target_scope,
-            eff_mode,
-            item_types=target_types,
-        )
+    # DA-025 (REQ-MCP-019 pattern, matching objects.py Pass 2a): charge every candidate scope upfront
+    # and roll back already-charged live slots when a later scope charge fails.
+    charged_live = 0
+    try:
+        for target_scope, target_types in target_scopes:
+            if await _enforce_live_quota_if_sync_required(
+                client,
+                eff_mgmt,
+                sync_domain or eff_domain,
+                target_scope,
+                eff_mode,
+                item_types=target_types,
+            ):
+                charged_live += 1
+    except Exception:
+        if charged_live:
+            rollback_active_quota_if_needed(live_only=True)
+        raise
     return sync_domain, eff_mode
 
 

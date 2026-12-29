@@ -428,3 +428,21 @@ def test_sanitize_mapping_redacts_keys_and_handles_collisions_deterministically(
     assert sanitized[REDACTED_PLACEHOLDER] == "v1"
     assert sanitized[f"{REDACTED_PLACEHOLDER}#2"] == "v2"
     assert sanitized[f"{REDACTED_PLACEHOLDER}#3"] == "literal-collision"
+
+
+@pytest.mark.spec("SCN-CLIENT-025-1")
+def test_redact_sid_redacts_authorization_basic_short_bearer_and_custom_schemes() -> None:
+    """DA-016: JSON/dict/kv Authorization Basic, short Bearer, and custom-scheme strings are redacted."""
+    samples = [
+        '{"Authorization": "Basic dXNlcjpwYXNz"}',
+        "{'authorization': 'Bearer tok1234'}",
+        "authorization=CustomScheme super_secret_token_99",
+        "Authorization: Bearer tok1234",
+        "Authorization: Basic dXNlcjpwYXNz",
+    ]
+    for raw in samples:
+        out = redact_sid(raw)
+        assert "dXNlcjpwYXNz" not in out, f"Leaked Basic credential in: {out}"
+        assert "tok1234" not in out, f"Leaked short Bearer token in: {out}"
+        assert "super_secret_token_99" not in out, f"Leaked custom scheme token in: {out}"
+        assert REDACTED_PLACEHOLDER in out, f"Missing redaction placeholder in: {out}"

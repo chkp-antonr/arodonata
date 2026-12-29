@@ -689,7 +689,7 @@ class ArodonataSettings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("ARODONATA_CPCRUD_SCHEMA_PATH"),
     )
-    cpcrud_naming_prefixes: NamingPrefixes = Field(
+    cpcrud_naming_prefixes: Annotated[NamingPrefixes, NoDecode] = Field(
         default_factory=NamingPrefixes,
         validation_alias=AliasChoices("ARODONATA_CPCRUD_NAMING_PREFIXES", "CPCRUD_NAMING_PREFIXES"),
     )
@@ -701,7 +701,7 @@ class ArodonataSettings(BaseSettings):
     )
 
     # Topology & route evidence delta confidence weights
-    topology_confidence_weights: TopologyConfidenceWeights = Field(
+    topology_confidence_weights: Annotated[TopologyConfidenceWeights, NoDecode] = Field(
         default_factory=TopologyConfidenceWeights,
         validation_alias=AliasChoices("ARODONATA_TOPOLOGY_CONFIDENCE_WEIGHTS"),
     )
@@ -719,7 +719,7 @@ class ArodonataSettings(BaseSettings):
         default=True,
         validation_alias=AliasChoices("ARODONATA_DEDUPLICATE_HA_MDS_DOMAINS"),
     )
-    vsnext_smo_map: dict[str, str] = Field(
+    vsnext_smo_map: Annotated[dict[str, str], NoDecode] = Field(
         default_factory=dict,
         validation_alias=AliasChoices("ARODONATA_VSNEXT_SMO_MAP"),
     )
@@ -839,6 +839,24 @@ class ArodonataSettings(BaseSettings):
             raise ValueError("cprid_repository_script_name must not be blank.")
         return cleaned
 
+    @field_validator("topology_confidence_weights", mode="before")
+    @classmethod
+    def _parse_topology_confidence_weights(cls, value: Any) -> Any:
+        if value is None:
+            return TopologyConfidenceWeights()
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return TopologyConfidenceWeights()
+            try:
+                decoded = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ConfigurationError(f"Invalid JSON for topology_confidence_weights: {exc}") from exc
+            if not isinstance(decoded, Mapping):
+                raise ConfigurationError("topology_confidence_weights JSON value must decode to an object.")
+            return decoded
+        return value
+
     @field_validator("vsnext_smo_map", mode="before")
     @classmethod
     def _parse_vsnext_smo_map(cls, value: Any) -> dict[str, str]:
@@ -898,8 +916,12 @@ class ArodonataSettings(BaseSettings):
         if isinstance(raw_val, NamingPrefixes):
             return copied
         if isinstance(raw_val, str):
+            raw_stripped = raw_val.strip()
+            if not raw_stripped:
+                copied[raw_key] = NamingPrefixes.from_mapping(env_overrides)
+                return copied
             try:
-                parsed = json.loads(raw_val)
+                parsed = json.loads(raw_stripped)
             except json.JSONDecodeError as exc:
                 raise ConfigurationError(f"Invalid JSON for {raw_key}: {exc}") from exc
             if not isinstance(parsed, Mapping):

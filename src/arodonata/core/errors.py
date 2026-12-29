@@ -13,14 +13,16 @@ REDACTED_PLACEHOLDER = "***REDACTED***"
 # Patterns matching Check Point SIDs or secret fields in JSON/text payloads and headers
 _KEY_EXPR = (
     r"(?:[A-Za-z0-9_.-]*[_.-])?(?:x-chkp-sid|x-api-key|sid|session[-_]id|api[-_]keys?"
-    r"|passwords?|passwd|passphrases?|shared[-_]secret|one[-_]time[-_]password|secret|tokens?)"
+    r"|passwords?|passwd|passphrases?|shared[-_]secret|one[-_]time[-_]password|secret|tokens?|authorization)"
 )
 _QUOTED_SECRET_VALUE_RE = r'(?:"(?:\\.|[^"\\])*(?:"|$)|\'(?:\\.|[^\'\\])*(?:\'|$))'
 _SID_HEADER_RE = re.compile(r"(?i)(x-chkp-sid\s*[:=]\s*['\"]?)([A-Za-z0-9_\-+/=]{8,})(['\"]?)")
 _X_API_KEY_HEADER_RE = re.compile(r"(?i)(x-api-key\s*[:=]\s*['\"]?)([^\s,'\";]+)(['\"]?)")
 _SID_JSON_RE = re.compile(rf"""(?i)(['"]?(?:{_KEY_EXPR})['"]?\s*:\s*)({_QUOTED_SECRET_VALUE_RE})""")
-_SID_COLON_UNQUOTED_RE = re.compile(rf"(?i)\b((?:{_KEY_EXPR})\s*:\s*)(?!['\"{{\[\s])([^\s,'\";&}}]+)")
-_BEARER_RE = re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)([^\s,'\";]+)")
+_SID_COLON_UNQUOTED_RE = re.compile(
+    rf"(?i)\b((?:{_KEY_EXPR})\s*:\s*)(?!['\"{{\[\s]|[A-Za-z][A-Za-z0-9._-]*\s+{re.escape(REDACTED_PLACEHOLDER)}\b)([^\s,'\";&}}]+)"
+)
+_BEARER_RE = re.compile(r"(?i)(authorization\s*[:=]\s*[A-Za-z][A-Za-z0-9._-]*\s+)([^\s,'\";]+)")
 _BARE_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._\-+/=]{8,})")
 _KV_EQUALS_QUOTED_RE = re.compile(rf"""(?i)\b({_KEY_EXPR}\s*=\s*)({_QUOTED_SECRET_VALUE_RE})""")
 _KV_EQUALS_UNQUOTED_RE = re.compile(rf"(?i)\b({_KEY_EXPR})\s*=\s*(?!['\"])([^\s,'\";&}}]+)")

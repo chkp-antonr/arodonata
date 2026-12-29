@@ -607,3 +607,21 @@ def test_gateway_ssh_password_and_passphrase_secret_str_masking() -> None:
     assert dumped["gateway_ssh_passphrase"] == REDACTED_PLACEHOLDER
     assert wrapper.model_dump()["cfg"]["gateway_ssh_password"] == REDACTED_PLACEHOLDER
     assert wrapper.model_dump()["cfg"]["gateway_ssh_passphrase"] == REDACTED_PLACEHOLDER
+
+
+@pytest.mark.spec("SCN-CONFIG-015-2")
+def test_nodecode_env_vars_accept_csv_and_blank_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DA-013: NoDecode env vars decode CSV maps and blank strings without JSON parse crashes."""
+    monkeypatch.setenv("ARODONATA_VSNEXT_SMO_MAP", "gw1=smo1,gw2=smo2")
+    monkeypatch.setenv("ARODONATA_CPCRUD_NAMING_PREFIXES", "")
+    monkeypatch.setenv("ARODONATA_TOPOLOGY_CONFIDENCE_WEIGHTS", "")
+    cfg = ArodonataSettings()
+    from arodonata.core.config import NamingPrefixes, TopologyConfidenceWeights
+
+    assert cfg.vsnext_smo_map == {"gw1": "smo1", "gw2": "smo2"}
+    assert cfg.cpcrud_naming_prefixes == NamingPrefixes()
+    assert cfg.topology_confidence_weights == TopologyConfidenceWeights()
+
+    monkeypatch.setenv("ARODONATA_VSNEXT_SMO_MAP", "")
+    cfg_blank = ArodonataSettings()
+    assert cfg_blank.vsnext_smo_map == {}

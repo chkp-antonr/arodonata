@@ -632,3 +632,55 @@ async def test_pr152_followups_pooled_missing_peername_duck_trust_and_custom_sen
     with pytest.raises(PeerAddressBlockedError, match="unpinned hostname"):
         await duck_transport.execute("unpinned.corp.local", "show-hosts")
     assert sender_calls == 1  # sender was never invoked!
+
+
+@pytest.mark.spec("SCN-TRANS-016-1")
+@pytest.mark.asyncio
+async def test_direct_hostname_ip_pin_rejects_mitm_and_tofu_persists_dual_key() -> None:
+    """DA-011: IP-keyed ARODONATA_TLS_FINGERPRINTS rejects MITM on direct hostname calls; TOFU persists dual keys."""
+    from arodonata.adapters.checkpoint.tls import TrustPolicy, TrustStore, compute_der_fingerprint
+    from arodonata.core.errors import CertificateMismatchError
+
+    good_der = b"good-server-der-cert-da011"
+    mitm_der = b"mitm-attacker-der-cert-da011"
+    good_fp = compute_der_fingerprint(good_der)
+    assert good_fp != compute_der_fingerprint(mitm_der)
+
+    # 1. IP-keyed pin rejects MITM cert even when verified via direct hostname with normalized peer IP
+    pinned_policy = TrustPolicy(
+        mode="pinned",
+        pinned_fingerprints={"10.20.30.40:443": good_fp},
+        trust_store=TrustStore(),
+    )
+    with pytest.raises(CertificateMismatchError):
+        await pinned_policy.verify_der_async(
+            "10.20.30.40",
+            443,
+            mitm_der,
+            identity_host="gw.corp.local",
+        )
+    # Matching cert succeeds under the IP pin
+    assert (
+        await pinned_policy.verify_der_async(
+            "10.20.30.40",
+            443,
+            good_der,
+            identity_host="gw.corp.local",
+        )
+        == good_fp
+    )
+
+    # 2. TOFU persists dual-key: both (ip, port) and (hostname, port)
+    store = TrustStore()
+    tofu_policy = TrustPolicy(mode="tofu", trust_store=store)
+    fp = await tofu_policy.verify_der_async(
+        "10.20.30.40",
+        443,
+        good_der,
+        identity_host="gw.corp.local",
+    )
+    assert fp == good_fp
+    ip_entry = store.get("10.20.30.40", 443)
+    host_entry = store.get("gw.corp.local", 443)
+    assert ip_entry is not None and ip_entry.fingerprint == good_fp
+    assert host_entry is not None and host_entry.fingerprint == good_fp

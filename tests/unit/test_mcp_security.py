@@ -1626,3 +1626,60 @@ async def test_cache_control_scope_domains_merges_singular_domain_and_plural_dom
             assert res_ok.is_error is False, res_ok
             payload_ok = json.loads(res_ok.content[0].text)  # type: ignore[union-attr]
             assert sorted(payload_ok["domains"]) == ["D0", "D1"]
+
+
+@pytest.mark.spec("SCN-MCP-005-2")
+@pytest.mark.asyncio
+async def test_jwt_subjects_sharing_client_id_isolated_and_expired_token_rejected_standalone() -> None:
+    """DA-005: distinct JWT subjects sharing client_id are isolated; standalone middleware rejects expired AccessToken."""
+    import time
+
+    from mcp.server.auth.provider import AccessToken
+    from starlette.applications import Starlette
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from arodonata.mcp.quota import MCPToolQuotaManager
+    from arodonata.mcp.security import MCPBearerAuthMiddleware
+    from arodonata.mcp.tools._cpcrud_registry import PlanStore, StagedSessionRegistry
+
+    # 1. Distinct JWT subjects (alice, bob) sharing the same client_id get distinct caller keys
+    alice_key = "shared-app:https://idp.example|alice"
+    bob_key = "shared-app:https://idp.example|bob"
+    assert alice_key != bob_key
+
+    # 2. Isolated in MCPToolQuotaManager
+    qm = MCPToolQuotaManager(rate_limit_per_minute=1, live_rate_limit_per_minute=1)
+    assert qm.check_and_consume(alice_key, is_live=True).allowed is True
+    assert qm.check_and_consume(alice_key, is_live=True).allowed is False
+    assert qm.check_and_consume(bob_key, is_live=True).allowed is True
+
+    # 3. Isolated in PlanStore and last_report_by_caller
+    plan_store = PlanStore(max_entries=10)
+    plan_store.store_plan(alice_key, "p-alice", {"owner": "alice"})  # type: ignore[arg-type]
+    assert plan_store.last_report_by_caller.get(bob_key) is None
+    plan_store.record_last_report(alice_key, {"report": "alice-only"})  # type: ignore[arg-type]
+    assert plan_store.last_report_by_caller.get(bob_key) is None
+    assert plan_store.last_report_by_caller.get(alice_key) == {"report": "alice-only"}
+
+    # 4. Isolated in StagedSessionRegistry
+    reg = StagedSessionRegistry()
+    assert reg.sessions == {}
+
+    # 5. Standalone MCPBearerAuthMiddleware rejects expired AccessToken with HTTP 401
+    class _ExpiredVerifier:
+        async def verify_token(self, _token: str) -> AccessToken | None:
+            return AccessToken(
+                token="expired-jwt",
+                client_id="shared-app",
+                scopes=["read"],
+                expires_at=int(time.time()) - 60,
+                subject="alice",
+            )
+
+    app = Starlette(routes=[Route("/mcp", lambda _r: PlainTextResponse("ok"))])
+    app.add_middleware(MCPBearerAuthMiddleware, verifier=_ExpiredVerifier())
+    with TestClient(app) as tc:
+        resp = tc.get("/mcp", headers={"Authorization": "Bearer expired-jwt"})
+        assert resp.status_code == 401

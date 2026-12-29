@@ -371,14 +371,21 @@ class ApiTransport:
 
         # Step 1: If no pooled connection was reused, perform pre-request TLS verification
         # BEFORE any request headers or bytes can be sent.
+        verify_host = host
+        verify_identity_host = tls_identity_host
+        if self._peer_address_policy is not None and not is_normalized_ip_literal(host):
+            pinned_ips = self._peer_address_policy.pinned_ips.get(host.strip().lower().rstrip("."))
+            if pinned_ips and len(pinned_ips) == 1:
+                verify_host = pinned_ips[0]
+                verify_identity_host = tls_identity_host or host
         verified_fp = pooled_entry.fingerprint if pooled_entry is not None else ""
-        if pooled_entry is not None and tls_identity_host is not None:
+        if pooled_entry is not None and verify_identity_host is not None:
             try:
                 await self._trust_policy.verify_fingerprint_async(
-                    host,
+                    verify_host,
                     port,
                     pooled_entry.fingerprint,
-                    identity_host=tls_identity_host,
+                    identity_host=verify_identity_host,
                 )
             except ServerIdentityError:
                 pooled_entry.close()
@@ -413,10 +420,10 @@ class ApiTransport:
                 ) from exc
             try:
                 verified_fp = await self._trust_policy.verify_der_async(
-                    host,
+                    verify_host,
                     port,
                     der_cert,
-                    identity_host=tls_identity_host,
+                    identity_host=verify_identity_host,
                 )
             except ServerIdentityError:
                 self._pool.close_host(host, port)
