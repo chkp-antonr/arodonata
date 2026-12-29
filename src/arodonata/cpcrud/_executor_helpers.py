@@ -17,9 +17,9 @@ from arodonata.core.context import (
     UserContext,
     _PepperUnsetType,
     classify_publish_outcome,
-    shielded_best_effort,
+    run_cancel_resilient_cleanup,
 )
-from arodonata.core.errors import ValidationError, redact_sid
+from arodonata.core.errors import ServerIdentityError, ValidationError, redact_sid
 from arodonata.core.events import CPCRUDActionEvent, CPCRUDCompletedEvent, CPCRUDEvent
 from arodonata.core.models.common import ApiCallResult, to_naive_utc
 from arodonata.core.ports import ApiPort
@@ -286,45 +286,66 @@ logger = arlogi.get_logger(__name__)
 
 
 async def _discard_and_logout_staged_info(api: ApiPort, info: StagedSessionInfo) -> None:
-    """Shielded discard, logout, and SID redaction cleanup for an evicted staged session."""
-    if not info.sid:
+    """Cancel-resilient discard, logout, and SID redaction cleanup for an evicted staged session (`DA-009`)."""
+    eff_sid = info.sid
+    if not eff_sid:
         return
-    discard_res = await shielded_best_effort(
-        api.api_call(
-            info.mgmt_name,
-            "discard",
-            {},
-            domain=info.domain_name or None,
-            sid=info.sid,
-            server_ip=info.server_ip or None,
-        ),
-        known_sids=[info.sid],
-        label=f"Staged discard {info.mgmt_name}:{info.domain_name}",
-    )
-    if discard_res is None or not discard_res.success:
-        err_msg = (
-            redact_sid(
-                discard_res.error_message or f"HTTP {discard_res.status_code}",
-                known_sids=[info.sid],
+
+    async def _discard_step() -> bool:
+        try:
+            res = await api.api_call(
+                info.mgmt_name,
+                "discard",
+                {},
+                domain=info.domain_name or None,
+                sid=eff_sid,
+                server_ip=info.server_ip or None,
             )
-            if discard_res is not None
-            else "discard call returned None"
+        except ServerIdentityError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                f"Staged session discard error on '{info.mgmt_name}:{info.domain_name}': "
+                f"{redact_sid(str(exc), known_sids=[eff_sid])}",
+                mgmt_name=info.mgmt_name,
+                domain=info.domain_name,
+            )
+            return True
+        if res is None or not res.success:
+            err_msg = (
+                redact_sid(res.error_message or f"HTTP {res.status_code}", known_sids=[eff_sid])
+                if res is not None
+                else "discard call returned None"
+            )
+            logger.warning(
+                f"Staged session discard failed on '{info.mgmt_name}:{info.domain_name}': {err_msg}",
+                mgmt_name=info.mgmt_name,
+                domain=info.domain_name,
+            )
+        return True
+
+    async def _logout_step() -> bool:
+        try:
+            await api.logout_sid(info.mgmt_name, eff_sid, server_ip=info.server_ip or None)
+        except ServerIdentityError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                f"Staged session logout error on '{info.mgmt_name}:{info.domain_name}': "
+                f"{redact_sid(str(exc), known_sids=[eff_sid])}",
+                mgmt_name=info.mgmt_name,
+                domain=info.domain_name,
+            )
+        return True
+
+    try:
+        await run_cancel_resilient_cleanup(
+            (f"cpcrud_staged.discard {info.mgmt_name}:{info.domain_name}", _discard_step),
+            (f"cpcrud_staged.logout_sid {info.mgmt_name}:{info.domain_name}", _logout_step),
+            known_sids=[eff_sid],
         )
-        logger.warning(
-            f"Staged session discard failed on '{info.mgmt_name}:{info.domain_name}': {err_msg}",
-            mgmt_name=info.mgmt_name,
-            domain=info.domain_name,
-        )
-    await shielded_best_effort(
-        api.logout_sid(
-            info.mgmt_name,
-            info.sid,
-            server_ip=info.server_ip or None,
-        ),
-        known_sids=[info.sid],
-        label=f"Staged logout {info.mgmt_name}:{info.domain_name}",
-    )
-    info.clear_sid()
+    finally:
+        info.clear_sid()
 
 
 def _record_batch_uniform_outcome(

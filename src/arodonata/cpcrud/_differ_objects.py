@@ -18,6 +18,7 @@ from arodonata.cpcrud._validation import (
     DiffSafetyError as DiffSafetyError,
 )
 from arodonata.cpcrud._validation import (
+    check_no_contradictory_delta,
     extract_strict_bool,
 )
 from arodonata.cpcrud.models import FieldChange
@@ -280,16 +281,23 @@ def _compute_url_list_diff(
     exist_keys = set(exist_by_key.keys())
 
     if isinstance(raw_req_urls, list):
+        for raw_u in raw_req_urls:
+            if not str(raw_u).strip():
+                raise DiffSafetyError(f"application-site {obj_name!r} url-list contains a blank entry.")
         merged_raw = _dedup_urls_by_key([str(u) for u in raw_req_urls], is_regex=is_regex)
         merged_urls = [exist_by_key.get(normalize_app_site_url_key(u, is_regex=is_regex), u) for u in merged_raw]
     elif isinstance(raw_req_urls, Mapping):
-        raw_adds = _dedup_urls_by_key([str(u) for u in (raw_req_urls.get("add") or [])], is_regex=is_regex)
-        raw_rem_keys = {
-            normalize_app_site_url_key(str(u), is_regex=is_regex)
-            for u in (raw_req_urls.get("remove") or [])
-            if str(u).strip()
-        }
-        kept = [u for u in exist_urls if normalize_app_site_url_key(u, is_regex=is_regex) not in raw_rem_keys]
+        raw_add_list = [str(u) for u in (raw_req_urls.get("add") or [])]
+        raw_rem_list = [str(u) for u in (raw_req_urls.get("remove") or [])]
+        for raw_u in (*raw_add_list, *raw_rem_list):
+            if not raw_u.strip():
+                raise DiffSafetyError(f"application-site {obj_name!r} url-list 'add'/'remove' contains a blank entry.")
+        raw_adds = _dedup_urls_by_key(raw_add_list, is_regex=is_regex)
+        add_keys = [normalize_app_site_url_key(u, is_regex=is_regex) for u in raw_adds]
+        rem_keys = [normalize_app_site_url_key(u, is_regex=is_regex) for u in raw_rem_list if u.strip()]
+        check_no_contradictory_delta("url-list", add_keys, rem_keys)
+        rem_key_set = set(rem_keys)
+        kept = [u for u in exist_urls if normalize_app_site_url_key(u, is_regex=is_regex) not in rem_key_set]
         merged_urls = _dedup_urls_by_key([*kept, *raw_adds], is_regex=is_regex)
     else:
         return

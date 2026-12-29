@@ -1322,3 +1322,47 @@ def test_wave2d_gateway_exec_scripts_ssh_loc_reexports_and_traced_parity() -> No
         assert hasattr(fn, "__wrapped__"), f"{mod_name}.{qual_name} missing @traced wrapper"
         assert fn.__module__ == mod_name
         assert fn.__qualname__ == qual_name
+
+
+@pytest.mark.spec("SCN-CPCRUD-037-3")
+def test_entity_planning_shared_skeleton_and_json_schema_defs_consolidation() -> None:
+    """SCN-CPCRUD-037-3 (DA-026): Both entity planners delegate to one shared skeleton and schema cells deduplicate via `$defs`."""
+    import ast
+    import json
+
+    entity_path = Path("src/arodonata/cpcrud/_planner_entity_steps.py")
+    text = entity_path.read_text(encoding="utf-8")
+    assert len(text.splitlines()) < 700, "_planner_entity_steps.py lost its LOC headroom"
+
+    tree = ast.parse(text)
+    funcs = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)}
+    assert "_plan_non_group_entity_step" in funcs
+    for wrapper in ("plan_object_step", "plan_service_step"):
+        calls = {
+            node.func.id
+            for node in ast.walk(funcs[wrapper])
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        assert "_plan_non_group_entity_step" in calls, f"{wrapper} must delegate to the shared skeleton"
+        assert "_plan_create_entity" not in calls, f"{wrapper} must not assemble CREATE actions itself"
+
+    schema = json.loads(Path("src/arodonata/cpcrud/checkpoint_ops_schema.json").read_text(encoding="utf-8"))
+    defs = schema["definitions"]
+    for cell in ("NonBlankString", "MembersCell", "UrlListCell", "GroupRefList"):
+        assert cell in defs, f"missing consolidated definition {cell}"
+    assert defs["NonBlankString"]["pattern"] == "\\S"
+    expected_ref = {
+        "members": "#/definitions/MembersCell",
+        "url-list": "#/definitions/UrlListCell",
+        "url_list": "#/definitions/UrlListCell",
+        "groups": "#/definitions/GroupRefList",
+        "uid": "#/definitions/NonBlankString",
+    }
+    for op in ("ObjectOperation", "ServiceOperation", "GroupOperation", "RuleOperation"):
+        props = defs[op]["properties"]
+        for fld, ref in expected_ref.items():
+            if fld in props:
+                assert props[fld] == {"$ref": ref}, f"{op}.{fld} must reference the consolidated definition"
+    assert "NonBlankString" in json.dumps(defs["RuleListCell"])
+    assert "NonBlankString" in json.dumps(defs["IncrementalListDelta"])
+    assert json.dumps(defs["MembersCell"]).count('"$ref"') == 3

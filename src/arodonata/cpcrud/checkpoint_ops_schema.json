@@ -271,6 +271,11 @@
       "type": "string",
       "enum": ["present", "absent", "add", "set", "update", "delete"]
     },
+    "NonBlankString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
     "IncrementalListDelta": {
       "type": "object",
       "additionalProperties": false,
@@ -279,17 +284,63 @@
         "add": {
           "type": "array",
           "items": {
-            "type": "string",
-            "minLength": 1
+            "$ref": "#/definitions/NonBlankString"
           }
         },
         "remove": {
           "type": "array",
           "items": {
-            "type": "string",
-            "minLength": 1
+            "$ref": "#/definitions/NonBlankString"
           }
         }
+      }
+    },
+    "MembersCell": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/NonBlankString"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "add": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/NonBlankString"
+              }
+            },
+            "remove": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/NonBlankString"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "UrlListCell": {
+      "oneOf": [
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/NonBlankString"
+          }
+        },
+        {
+          "$ref": "#/definitions/IncrementalListDelta"
+        }
+      ]
+    },
+    "GroupRefList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/NonBlankString"
       }
     },
     "TargetSpec": {
@@ -388,8 +439,7 @@
           "enum": ["host", "network", "address-range", "dns-domain", "group", "application-site"]
         },
         "uid": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/definitions/NonBlankString"
         },
         "name": {
           "type": "string",
@@ -545,34 +595,10 @@
           "minLength": 1
         },
         "url_list": {
-          "oneOf": [
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/UrlListCell"
         },
         "url-list": {
-          "oneOf": [
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/UrlListCell"
         },
         "urls_defined_as_regular_expression": {
           "type": "boolean"
@@ -609,38 +635,7 @@
           "type": "boolean"
         },
         "members": {
-          "oneOf": [
-            {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "minLength": 1,
-                "pattern": "\\S"
-              }
-            },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "add": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "pattern": "\\S"
-                  }
-                },
-                "remove": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "pattern": "\\S"
-                  }
-                }
-              }
-            }
-          ]
+          "$ref": "#/definitions/MembersCell"
         },
         "comments": {
           "type": "string"
@@ -655,10 +650,7 @@
           }
         },
         "groups": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "$ref": "#/definitions/GroupRefList"
         },
         "nat_settings": {
           "type": "object"
@@ -796,8 +788,7 @@
           ]
         },
         "uid": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/definitions/NonBlankString"
         },
         "name": {
           "type": "string",
@@ -867,34 +858,10 @@
           "minLength": 1
         },
         "url_list": {
-          "oneOf": [
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/UrlListCell"
         },
         "url-list": {
-          "oneOf": [
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            {
-              "$ref": "#/definitions/IncrementalListDelta"
-            }
-          ]
+          "$ref": "#/definitions/UrlListCell"
         },
         "urls_defined_as_regular_expression": {
           "type": "boolean"
@@ -931,38 +898,7 @@
           "type": "boolean"
         },
         "members": {
-          "oneOf": [
-            {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "minLength": 1,
-                "pattern": "\\S"
-              }
-            },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "add": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "pattern": "\\S"
-                  }
-                },
-                "remove": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "pattern": "\\S"
-                  }
-                }
-              }
-            }
-          ]
+          "$ref": "#/definitions/MembersCell"
         },
         "comments": {
           "type": "string"
@@ -977,10 +913,7 @@
           }
         },
         "groups": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "$ref": "#/definitions/GroupRefList"
         },
         "ignore_warnings": {
           "type": "boolean"
@@ -1064,8 +997,7 @@
           "enum": ["group", "service-group"]
         },
         "uid": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/definitions/NonBlankString"
         },
         "name": {
           "type": "string",
@@ -1081,38 +1013,7 @@
           "minLength": 1
         },
         "members": {
-          "oneOf": [
-            {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "minLength": 1,
-                "pattern": "\\S"
-              }
-            },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "add": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "pattern": "\\S"
-                  }
-                },
-                "remove": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "pattern": "\\S"
-                  }
-                }
-              }
-            }
-          ]
+          "$ref": "#/definitions/MembersCell"
         },
         "comments": {
           "type": "string"
@@ -1127,10 +1028,7 @@
           }
         },
         "groups": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "$ref": "#/definitions/GroupRefList"
         },
         "on_name_conflict": {
           "$ref": "#/definitions/NameConflictPolicy"
@@ -1207,15 +1105,13 @@
     "RuleListCell": {
       "oneOf": [
         {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/definitions/NonBlankString"
         },
         {
           "type": "array",
           "minItems": 1,
           "items": {
-            "type": "string",
-            "minLength": 1
+            "$ref": "#/definitions/NonBlankString"
           }
         },
         {
@@ -1277,8 +1173,7 @@
           "minLength": 1
         },
         "uid": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/definitions/NonBlankString"
         },
         "name": {
           "type": "string"

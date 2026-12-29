@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from arodonata.core.domain_target import GlobalDomain, classify_domain_key
 from arodonata.core.models.objects import CPObject
@@ -26,6 +26,7 @@ from arodonata.cpcrud._planner_helpers import (
 )
 from arodonata.cpcrud._planner_object_matching import (
     _find_object_value_matches,
+    _ObjectValueMatchResult,
     _resolve_dual_or_single_value_conflict,
 )
 from arodonata.cpcrud._planner_where_used import (
@@ -35,7 +36,7 @@ from arodonata.cpcrud._planner_where_used import (
     _plan_delete_with_where_used as _plan_delete_with_where_used,
 )
 from arodonata.cpcrud._validation import extract_add_url_list as _extract_add_url_list
-from arodonata.cpcrud._validation import extract_strict_int
+from arodonata.cpcrud._validation import extract_strict_int, reject_bool_field
 from arodonata.cpcrud.models import ConflictPolicy, NamingPrefixes, Outcome, PlannedAction
 from arodonata.cpcrud.state_reader import HybridStateReader, StateLookupError
 
@@ -103,11 +104,6 @@ def _record_action_outcome(act: PlannedAction, state: _DomainPlanState) -> None:
                     state.entity_action_ids[(act.object_type, ref_key)] = act.action_id
         if act.target_uid:
             state.entity_action_ids[("uid", act.target_uid)] = act.action_id
-        if act.outcome == Outcome.CREATE and act.name:
-            if scope_prefix:
-                state.entity_action_ids[("uid", f"planned:{act.object_type}:{scope_prefix}{act.name}")] = act.action_id
-            else:
-                state.entity_action_ids[("uid", f"planned:{act.object_type}:{act.name}")] = act.action_id
 
 
 def _apply_global_auto_name_prefix(
@@ -205,6 +201,143 @@ async def _resolve_auto_name_collision(
     return act_auto
 
 
+async def _plan_non_group_entity_step(
+    *,
+    action_id: str,
+    mgmt_name: str,
+    domain_name: str,
+    spec: Mapping[str, Any],
+    policy: ConflictPolicy,
+    prefixes: NamingPrefixes,
+    reader: HybridStateReader,
+    res_map: dict[str, str],
+    collect_known_sids: Callable[[str], Awaitable[list[str]]],
+    entity_type: str,
+    is_service: bool,
+    lookup_existing: Callable[[str], Awaitable[CPObject | CPService | None]],
+    plan_existing_diff: Callable[[CPObject | CPService], PlannedAction],
+    find_value_matches: Callable[[], Awaitable[tuple[bool, str | None]]],
+    resolve_value_conflict: Callable[[str, str | None, str, str], tuple[PlannedAction | None, str, dict[str, Any]]],
+    build_add_payload: Callable[[str], dict[str, Any]],
+    pre_create_check: Callable[[str, str, str], PlannedAction | None] | None = None,
+) -> PlannedAction:
+    """Shared lookup, delete/diff routing, value-conflict, auto-name, and create skeleton for non-group entities.
+
+    `resolve_value_conflict` receives `(current_create_target, auto_name, verb, req_name)` and returns an
+    optional early-return action plus the (possibly overridden) create target and extra create flags.
+    """
+    verb = _normalize_verb(spec)
+    req_name = str(spec.get("name") or "").strip()
+    req_uid = str(spec.get("uid") or "").strip()
+    display_name = req_name or req_uid
+
+    try:
+        existing: CPObject | CPService | None = None
+        if req_uid or req_name:
+            existing = await lookup_existing(req_uid or req_name)
+
+        if verb == "delete":
+            return await _plan_delete_with_where_used(
+                action_id=action_id,
+                mgmt_name=mgmt_name,
+                domain_name=domain_name,
+                entity_type=entity_type,
+                display_name=display_name,
+                spec=spec,
+                existing=existing,
+                reader=reader,
+            )
+
+        if existing is not None:
+            return plan_existing_diff(existing)
+
+        if verb == "set":
+            return _plan_missing_set_action(
+                action_id=action_id,
+                mgmt_name=mgmt_name,
+                domain_name=domain_name,
+                entity_type=entity_type,
+                display_name=display_name,
+                spec=spec,
+            )
+
+        has_match, raw_auto_name = await find_value_matches()
+        auto_name = _apply_global_auto_name_prefix(raw_auto_name, domain_name, prefixes)
+        target_create_name = req_name or auto_name or ""
+        extra_create_flags: dict[str, Any] = {}
+        check_auto_collision = not req_name
+        if has_match:
+            conflict_act, target_create_name, conflict_flags = resolve_value_conflict(
+                target_create_name, auto_name, verb, req_name
+            )
+            if conflict_act is not None:
+                return conflict_act
+            if conflict_flags:
+                extra_create_flags.update(conflict_flags)
+                check_auto_collision = True
+
+        if not target_create_name:
+            return _make_missing_name_error_action(
+                action_id=action_id,
+                mgmt_name=mgmt_name,
+                domain_name=domain_name,
+                verb=verb,
+                entity_type=entity_type,
+                spec=spec,
+            )
+
+        if check_auto_collision and not req_uid and existing is None and auto_name:
+            act_auto = await _resolve_auto_name_collision(
+                action_id=action_id,
+                mgmt_name=mgmt_name,
+                domain_name=domain_name,
+                verb=verb,
+                entity_type=entity_type,
+                req_name=req_name,
+                auto_name=auto_name,
+                spec=spec,
+                policy=policy,
+                reader=reader,
+                res_map=res_map,
+                is_service=is_service,
+            )
+            if act_auto is not None:
+                return act_auto
+
+        if pre_create_check is not None:
+            pre_create_err = pre_create_check(target_create_name, verb, req_name)
+            if pre_create_err is not None:
+                return pre_create_err
+
+        add_payload = build_add_payload(target_create_name)
+        add_payload.update(extra_create_flags)
+        return _plan_create_entity(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            entity_type=entity_type,
+            target_create_name=target_create_name,
+            req_name=req_name,
+            add_payload=add_payload,
+            spec=spec,
+            reader=reader,
+            res_map=res_map,
+            is_service=is_service,
+        )
+    except StateLookupError as exc:
+        return await _lookup_error_action(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            verb=verb,
+            entity_type=entity_type,
+            display_name=display_name,
+            spec=spec,
+            exc=exc,
+            collect_known_sids=collect_known_sids,
+        )
+
+
 async def plan_object_step(
     *,
     action_id: str,
@@ -219,55 +352,31 @@ async def plan_object_step(
 ) -> PlannedAction:
     """Plan a `host`, `network`, `address-range`, `dns-domain`, or `application-site` operation."""
     obj_type = str(spec.get("type") or "host").strip().lower()
-    verb = _normalize_verb(spec)
-    req_name = str(spec.get("name") or "").strip()
-    req_uid = str(spec.get("uid") or "").strip()
-    display_name = req_name or req_uid
+    match_box: list[_ObjectValueMatchResult] = []
 
-    try:
-        existing: CPObject | None = None
-        if req_uid:
-            existing = await reader.get_object_by_uid(mgmt_name, domain_name, obj_type, req_uid)
-        elif req_name:
-            existing = await reader.get_object_by_name(mgmt_name, domain_name, obj_type, req_name)
+    async def _lookup_existing(identifier: str) -> CPObject | None:
+        if str(spec.get("uid") or "").strip():
+            return await reader.get_object_by_uid(mgmt_name, domain_name, obj_type, identifier)
+        return await reader.get_object_by_name(mgmt_name, domain_name, obj_type, identifier)
 
-        if verb == "delete":
-            return await _plan_delete_with_where_used(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                entity_type=obj_type,
-                display_name=display_name,
-                spec=spec,
-                existing=existing,
-                reader=reader,
-            )
+    def _existing_diff(existing: CPObject | CPService) -> PlannedAction:
+        req_name = str(spec.get("name") or "").strip()
+        req_uid = str(spec.get("uid") or "").strip()
+        return _plan_existing_object_diff(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            verb=_normalize_verb(spec),
+            obj_type=obj_type,
+            display_name=req_name or req_uid,
+            spec=spec,
+            existing=cast(CPObject, existing),
+            policy=policy,
+            reader=reader,
+            res_map=res_map,
+        )
 
-        if existing is not None:
-            return _plan_existing_object_diff(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                verb=verb,
-                obj_type=obj_type,
-                display_name=display_name,
-                spec=spec,
-                existing=existing,
-                policy=policy,
-                reader=reader,
-                res_map=res_map,
-            )
-
-        if verb == "set":
-            return _plan_missing_set_action(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                entity_type=obj_type,
-                display_name=display_name,
-                spec=spec,
-            )
-
+    async def _find_matches() -> tuple[bool, str | None]:
         val_res = await _find_object_value_matches(
             mgmt_name=mgmt_name,
             domain_name=domain_name,
@@ -276,107 +385,76 @@ async def plan_object_step(
             prefixes=prefixes,
             reader=reader,
         )
-        auto_name = _apply_global_auto_name_prefix(val_res.auto_name, domain_name, prefixes)
-        target_create_name = req_name or auto_name or ""
-        extra_create_flags: dict[str, Any] = {}
+        match_box.append(val_res)
         has_any_match = bool(val_res.v4_matches or val_res.v6_matches or val_res.other_matches)
-        check_auto_collision = not req_name
-        if has_any_match:
-            conflict_act = _resolve_dual_or_single_value_conflict(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                verb=verb,
-                obj_type=obj_type,
-                req_name=req_name,
-                val_res=val_res,
-                policy=policy,
-                spec=spec,
-                reader=reader,
-                res_map=res_map,
-            )
-            if conflict_act is not None:
-                return conflict_act
-            if policy.on_ip_conflict == "create_new" and (auto_name or obj_type == "application-site"):
-                target_create_name = auto_name or req_name
-                extra_create_flags["ignore-warnings"] = True
-                check_auto_collision = True
+        return has_any_match, val_res.auto_name
 
-        if not target_create_name:
-            return _make_missing_name_error_action(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                verb=verb,
-                entity_type=obj_type,
-                spec=spec,
-            )
-
-        if check_auto_collision and not req_uid and existing is None and auto_name:
-            act_auto = await _resolve_auto_name_collision(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                verb=verb,
-                entity_type=obj_type,
-                req_name=req_name,
-                auto_name=auto_name,
-                spec=spec,
-                policy=policy,
-                reader=reader,
-                res_map=res_map,
-                is_service=False,
-            )
-            if act_auto is not None:
-                return act_auto
-
-        if obj_type == "application-site":
-            has_urls = bool(_extract_add_url_list(spec))
-            raw_sig = spec.get("application-signature") or spec.get("application_signature")
-            if not has_urls and not str(raw_sig or "").strip():
-                return _make_error_action(
-                    action_id=action_id,
-                    mgmt_name=mgmt_name,
-                    domain_name=domain_name,
-                    operation=verb,
-                    object_type=obj_type,
-                    name=target_create_name,
-                    requested_name=req_name or target_create_name,
-                    resolved_name=target_create_name,
-                    desired_spec=spec,
-                    error=(
-                        f"Cannot create application-site {target_create_name!r}: "
-                        "'url-list' (or 'url_list') or 'application-signature' (or 'application_signature') is required."
-                    ),
-                )
-
-        add_payload = _build_add_object_payload(obj_type, target_create_name, spec, name_resolutions=res_map)
-        add_payload.update(extra_create_flags)
-        return _plan_create_entity(
-            action_id=action_id,
-            mgmt_name=mgmt_name,
-            domain_name=domain_name,
-            entity_type=obj_type,
-            target_create_name=target_create_name,
-            req_name=req_name,
-            add_payload=add_payload,
-            spec=spec,
-            reader=reader,
-            res_map=res_map,
-            is_service=False,
-        )
-    except StateLookupError as exc:
-        return await _lookup_error_action(
+    def _resolve_conflicts(
+        current_target: str, auto_name: str | None, verb: str, req_name: str
+    ) -> tuple[PlannedAction | None, str, dict[str, Any]]:
+        conflict_act = _resolve_dual_or_single_value_conflict(
             action_id=action_id,
             mgmt_name=mgmt_name,
             domain_name=domain_name,
             verb=verb,
-            entity_type=obj_type,
-            display_name=display_name,
+            obj_type=obj_type,
+            req_name=req_name,
+            val_res=match_box[-1],
+            policy=policy,
             spec=spec,
-            exc=exc,
-            collect_known_sids=collect_known_sids,
+            reader=reader,
+            res_map=res_map,
         )
+        if conflict_act is not None:
+            return conflict_act, current_target, {}
+        if policy.on_ip_conflict == "create_new" and (auto_name or obj_type == "application-site"):
+            return None, (auto_name or req_name), {"ignore-warnings": True}
+        return None, current_target, {}
+
+    def _app_site_pre_create(target_create_name: str, verb: str, req_name: str) -> PlannedAction | None:
+        if obj_type != "application-site":
+            return None
+        has_urls = bool(_extract_add_url_list(spec))
+        raw_sig = spec.get("application-signature") or spec.get("application_signature")
+        if has_urls or str(raw_sig or "").strip():
+            return None
+        return _make_error_action(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            operation=verb,
+            object_type=obj_type,
+            name=target_create_name,
+            requested_name=req_name or target_create_name,
+            resolved_name=target_create_name,
+            desired_spec=spec,
+            error=(
+                f"Cannot create application-site {target_create_name!r}: "
+                "'url-list' (or 'url_list') or 'application-signature' (or 'application_signature') is required."
+            ),
+        )
+
+    return await _plan_non_group_entity_step(
+        action_id=action_id,
+        mgmt_name=mgmt_name,
+        domain_name=domain_name,
+        spec=spec,
+        policy=policy,
+        prefixes=prefixes,
+        reader=reader,
+        res_map=res_map,
+        collect_known_sids=collect_known_sids,
+        entity_type=obj_type,
+        is_service=False,
+        lookup_existing=_lookup_existing,
+        plan_existing_diff=_existing_diff,
+        find_value_matches=_find_matches,
+        resolve_value_conflict=_resolve_conflicts,
+        build_add_payload=lambda target_name: _build_add_object_payload(
+            obj_type, target_name, spec, name_resolutions=res_map
+        ),
+        pre_create_check=_app_site_pre_create if obj_type == "application-site" else None,
+    )
 
 
 async def plan_service_step(
@@ -393,153 +471,95 @@ async def plan_service_step(
 ) -> PlannedAction:
     """Plan a `service-tcp`, `service-udp`, `service-icmp`, `service-icmp6`, or `service-other` operation."""
     svc_type = str(spec.get("type") or "service-tcp").strip().lower()
-    verb = _normalize_verb(spec)
-    req_name = str(spec.get("name") or "").strip()
-    req_uid = str(spec.get("uid") or "").strip()
-    display_name = req_name or req_uid
+    for _proto_key in ("port", "protocol", "ip_protocol", "ip-protocol"):
+        reject_bool_field(spec.get(_proto_key), field_name=_proto_key)
+    match_box: list[list[CPService]] = []
 
-    try:
-        existing: CPService | None = None
-        if req_uid:
-            existing = await reader.get_service_by_uid(mgmt_name, domain_name, svc_type, req_uid)
-        elif req_name:
-            existing = await reader.get_service_by_name(mgmt_name, domain_name, svc_type, req_name)
+    async def _lookup_existing(identifier: str) -> CPService | None:
+        if str(spec.get("uid") or "").strip():
+            return await reader.get_service_by_uid(mgmt_name, domain_name, svc_type, identifier)
+        return await reader.get_service_by_name(mgmt_name, domain_name, svc_type, identifier)
 
-        if verb == "delete":
-            return await _plan_delete_with_where_used(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                entity_type=svc_type,
-                display_name=display_name,
-                spec=spec,
-                existing=existing,
-                reader=reader,
-            )
+    def _existing_diff(existing: CPObject | CPService) -> PlannedAction:
+        req_name = str(spec.get("name") or "").strip()
+        req_uid = str(spec.get("uid") or "").strip()
+        return _plan_existing_service_diff(
+            action_id=action_id,
+            mgmt_name=mgmt_name,
+            domain_name=domain_name,
+            verb=_normalize_verb(spec),
+            svc_type=svc_type,
+            display_name=req_name or req_uid,
+            spec=spec,
+            existing=cast(CPService, existing),
+            policy=policy,
+            reader=reader,
+            res_map=res_map,
+        )
 
-        if existing is not None:
-            return _plan_existing_service_diff(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                verb=verb,
-                svc_type=svc_type,
-                display_name=display_name,
-                spec=spec,
-                existing=existing,
-                policy=policy,
-                reader=reader,
-                res_map=res_map,
-            )
-
-        if verb == "set":
-            return _plan_missing_set_action(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                entity_type=svc_type,
-                display_name=display_name,
-                spec=spec,
-            )
-
-        port_matches: list[CPService] = []
+    async def _find_matches() -> tuple[bool, str | None]:
+        matches: list[CPService] = []
         auto_name: str | None = None
         if svc_type in ("service-tcp", "service-udp") and spec.get("port") is not None:
             port_str = str(spec["port"]).strip()
             proto_str = str(spec["protocol"]).strip() if spec.get("protocol") is not None else None
-            port_matches = await reader.find_service_by_port(mgmt_name, domain_name, svc_type, port_str, proto_str)
+            matches = await reader.find_service_by_port(mgmt_name, domain_name, svc_type, port_str, proto_str)
             auto_name = prefixes.format_tcp(port_str) if svc_type == "service-tcp" else prefixes.format_udp(port_str)
         elif svc_type in ("service-icmp", "service-icmp6"):
             icmp_t = extract_strict_int(spec, "icmp-type", "icmp_type", min_value=0, max_value=255)
             icmp_c = extract_strict_int(spec, "icmp-code", "icmp_code", min_value=0, max_value=255)
             if icmp_t is not None:
-                port_matches = await reader.find_icmp_service(mgmt_name, domain_name, svc_type, icmp_t, icmp_c)
+                matches = await reader.find_icmp_service(mgmt_name, domain_name, svc_type, icmp_t, icmp_c)
                 auto_name = (
                     prefixes.format_icmp6(icmp_t, icmp_c)
                     if svc_type == "service-icmp6"
                     else prefixes.format_icmp(icmp_t, icmp_c)
                 )
+        match_box.append(matches)
+        return bool(matches), auto_name
 
-        auto_name = _apply_global_auto_name_prefix(auto_name, domain_name, prefixes)
-        target_create_name = req_name or auto_name or ""
-        extra_flags: dict[str, Any] = {}
-        check_auto_collision = not req_name
-        if port_matches:
-            conflict_act = _plan_value_conflict_action(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                verb=verb,
-                entity_type=svc_type,
-                req_name=req_name,
-                matched=port_matches[0],
-                conflict_label="Port/protocol",
-                policy=policy,
-                spec=spec,
-                res_map=res_map,
-            )
-            if conflict_act is not None:
-                return conflict_act
-            if policy.on_ip_conflict == "create_new" and auto_name:
-                target_create_name = auto_name
-                extra_flags["ignore-warnings"] = True
-                check_auto_collision = True
-
-        if not target_create_name:
-            return _make_missing_name_error_action(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                verb=verb,
-                entity_type=svc_type,
-                spec=spec,
-            )
-
-        if check_auto_collision and not req_uid and existing is None and auto_name:
-            act_auto = await _resolve_auto_name_collision(
-                action_id=action_id,
-                mgmt_name=mgmt_name,
-                domain_name=domain_name,
-                verb=verb,
-                entity_type=svc_type,
-                req_name=req_name,
-                auto_name=auto_name,
-                spec=spec,
-                policy=policy,
-                reader=reader,
-                res_map=res_map,
-                is_service=True,
-            )
-            if act_auto is not None:
-                return act_auto
-
-        add_payload = _build_add_service_payload(svc_type, target_create_name, spec, name_resolutions=res_map)
-        add_payload.update(extra_flags)
-        return _plan_create_entity(
-            action_id=action_id,
-            mgmt_name=mgmt_name,
-            domain_name=domain_name,
-            entity_type=svc_type,
-            target_create_name=target_create_name,
-            req_name=req_name,
-            add_payload=add_payload,
-            spec=spec,
-            reader=reader,
-            res_map=res_map,
-            is_service=True,
-        )
-    except StateLookupError as exc:
-        return await _lookup_error_action(
+    def _resolve_conflicts(
+        current_target: str, auto_name: str | None, verb: str, req_name: str
+    ) -> tuple[PlannedAction | None, str, dict[str, Any]]:
+        conflict_act = _plan_value_conflict_action(
             action_id=action_id,
             mgmt_name=mgmt_name,
             domain_name=domain_name,
             verb=verb,
             entity_type=svc_type,
-            display_name=display_name,
+            req_name=req_name,
+            matched=match_box[-1][0],
+            conflict_label="Port/protocol",
+            policy=policy,
             spec=spec,
-            exc=exc,
-            collect_known_sids=collect_known_sids,
+            res_map=res_map,
         )
+        if conflict_act is not None:
+            return conflict_act, current_target, {}
+        if policy.on_ip_conflict == "create_new" and auto_name:
+            return None, auto_name, {"ignore-warnings": True}
+        return None, current_target, {}
+
+    return await _plan_non_group_entity_step(
+        action_id=action_id,
+        mgmt_name=mgmt_name,
+        domain_name=domain_name,
+        spec=spec,
+        policy=policy,
+        prefixes=prefixes,
+        reader=reader,
+        res_map=res_map,
+        collect_known_sids=collect_known_sids,
+        entity_type=svc_type,
+        is_service=True,
+        lookup_existing=_lookup_existing,
+        plan_existing_diff=_existing_diff,
+        find_value_matches=_find_matches,
+        resolve_value_conflict=_resolve_conflicts,
+        build_add_payload=lambda target_name: _build_add_service_payload(
+            svc_type, target_name, spec, name_resolutions=res_map
+        ),
+    )
 
 
 async def plan_group_step(

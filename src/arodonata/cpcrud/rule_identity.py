@@ -387,17 +387,21 @@ def match_rule(
                 "translated-destination",
                 "translated_service",
                 "translated-service",
-                "method",
             )
         )
         if not has_nat_traffic_fields:
             return None
         des_nat = desired_nat_traffic_tuple(spec, name_resolutions=name_resolutions)
+        des_is_default_catch_all = des_nat[:6] == ("Any", "Any", "Any", "Original", "Original", "Original")
         for r in rules:
             if req_name and r.name.strip() and r.name != req_name:
                 continue
-            if isinstance(r, NatRuleEntry) and existing_nat_traffic_tuple(r, obj_dict=obj_dict) == des_nat:
-                return r
+            if isinstance(r, NatRuleEntry):
+                # Skip matching unnamed default/no-NAT catch-all rules unless explicit non-default traffic is declared (`DA-004`)
+                if des_is_default_catch_all and not r.name.strip():
+                    continue
+                if existing_nat_traffic_tuple(r, obj_dict=obj_dict) == des_nat:
+                    return r
         return None
 
     # Access / HTTPS / Threat rule traffic tuple matching requires at least one explicit traffic cell

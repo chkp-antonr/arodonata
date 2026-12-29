@@ -130,16 +130,37 @@ class StagedRegistryGuard:
                 evicted_entries.append(registry.pop(evict_key))
 
         if overflow_rejected:
-            await _discard_and_logout_staged_info(api, staged_info)
-            if cleaned_up_ref is not None:
-                cleaned_up_ref[0] = True
+            try:
+                await _discard_and_logout_staged_info(api, staged_info)
+            finally:
+                if cleaned_up_ref is not None:
+                    cleaned_up_ref[0] = True
             raise CacheError(
                 "Executor staged session registry is full (256 distinct single-session callers); "
                 "publish or discard an existing staged session before staging another."
             )
 
-        for ev_info in evicted_entries:
-            await _discard_and_logout_staged_info(api, ev_info)
+        try:
+            for ev_info in evicted_entries:
+                await _discard_and_logout_staged_info(api, ev_info)
+        except BaseException:
+            await self._rollback_registration(registry, staged_sessions, st_key, staged_info)
+            raise
+
+    async def _rollback_registration(
+        self,
+        registry: OrderedDict[tuple[str, str, str], StagedSessionInfo],
+        staged_sessions: list[StagedSessionInfo],
+        st_key: tuple[str, str, str],
+        staged_info: StagedSessionInfo,
+    ) -> None:
+        """Pop a just-registered entry under lock and clear its SID so aborted registration leaves zero ghost entries."""
+        async with self._lock():
+            if registry.get(st_key) is staged_info:
+                registry.pop(st_key, None)
+                if staged_sessions and staged_sessions[-1] is staged_info:
+                    staged_sessions.pop()
+        staged_info.clear_sid()
 
     async def close(self, registry: OrderedDict[tuple[str, str, str], StagedSessionInfo]) -> None:
         """Idempotently mark closed under lock and clear local SID handles without discarding remote sessions."""
@@ -166,36 +187,40 @@ async def cleanup_executor_write_session(
     shielded_discard_fn: Callable[..., Awaitable[bool]],
 ) -> None:
     """Cancel-resilient batch cleanup running optional discard + mandatory logout_sid and clearing SID."""
-    if not staged_cleanup_done and (not registration_ok or not (no_publish and keep_session)):
-        ws.overlay.clear()
-        steps: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
-        if ws.state == WriteSessionState.ACTIVE and not discard_attempted_ref[0]:
-            steps.append(
-                (
-                    f"cpcrud_pass.discard {mgmt_name}:{dom_name}",
-                    lambda: shielded_discard_fn(
-                        api,
-                        mgmt_name,
-                        dom_name,
-                        ws,
-                        events=events,
-                        warnings=warnings,
-                        discard_attempted_ref=discard_attempted_ref,
-                    ),
-                )
+    if staged_cleanup_done:
+        ws.clear_sid()
+        return
+    if registration_ok and no_publish and keep_session:
+        return
+    ws.overlay.clear()
+    steps: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
+    if ws.state == WriteSessionState.ACTIVE and not discard_attempted_ref[0]:
+        steps.append(
+            (
+                f"cpcrud_pass.discard {mgmt_name}:{dom_name}",
+                lambda: shielded_discard_fn(
+                    api,
+                    mgmt_name,
+                    dom_name,
+                    ws,
+                    events=events,
+                    warnings=warnings,
+                    discard_attempted_ref=discard_attempted_ref,
+                ),
             )
-        if ws.sid:
-            steps.append(
-                (
-                    f"cpcrud_pass.logout_sid {mgmt_name}:{dom_name}",
-                    lambda: api.logout_sid(mgmt_name, ws.sid, server_ip=ws.server_ip),
-                )
+        )
+    if ws.sid:
+        steps.append(
+            (
+                f"cpcrud_pass.logout_sid {mgmt_name}:{dom_name}",
+                lambda: api.logout_sid(mgmt_name, ws.sid, server_ip=ws.server_ip),
             )
-        try:
-            if steps:
-                await run_cancel_resilient_cleanup(*steps, known_sids=[ws.sid] if ws.sid else None)
-        finally:
-            ws.clear_sid()
+        )
+    try:
+        if steps:
+            await run_cancel_resilient_cleanup(*steps, known_sids=[ws.sid] if ws.sid else None)
+    finally:
+        ws.clear_sid()
 
 
 def record_indeterminate_publish(
