@@ -423,7 +423,18 @@ class CachedRulebaseSource:
 
         st = st_slice or st_full
         if st_slice is not None and st_full is not None:
-            if st_full.synced_at is not None and (st_slice.synced_at is None or st_full.synced_at > st_slice.synced_at):
+            # DA-019 (SCN-RULE-020-1): On live-refresh paths (force or cold cache), an explicit
+            # `failed` targeted slice outranks an older full-snapshot `ok` row so a concurrent
+            # worker's failed slice refresh cannot hide behind stale warm metadata. Smart-mode
+            # skips with a fresh `st_full` keep the older failed slice masked as before.
+            slice_failed_post_refresh = (
+                cache_mode != "cache" and (cache_mode == "force" or not was_warm) and st_slice.status == "failed"
+            )
+            if slice_failed_post_refresh:
+                st = st_slice
+            elif st_full.synced_at is not None and (
+                st_slice.synced_at is None or st_full.synced_at > st_slice.synced_at
+            ):
                 st = st_full
             else:
                 st = st_slice
@@ -487,17 +498,30 @@ class CachedRulebaseSource:
                     mode=cache_mode,
                     cache_ttl=cache_ttl,
                 )
+                if not target_domains:
+                    domains = await self._list_candidate_domains(mgmt_name)
+                    non_global = [d for d in domains if d != "Global"]
+                    target_domains = non_global or domains
+                # DA-019 (SCN-RULE-020-1): Domainless reads MUST inspect post-refresh
+                # `item_type="packages"` sync states for every resolved target domain, so a
+                # lock-holding worker's persisted `failed` state fails closed even when the
+                # concurrent caller's `RefreshOutcome` reports only `skipped_domains` (mirrors
+                # the explicit-domain guard below).
+                post_pkg_err: str | None = None
+                if cache_mode == "force" or not was_warm:
+                    for dom in target_domains:
+                        post_pkg = await self._cache.get_sync_state(mgmt_name, dom, "rulebase", "packages")
+                        if post_pkg is not None and post_pkg.status == "failed":
+                            post_pkg_err = post_pkg.last_error or "Policy package refresh failed."
+                            break
                 await self._handle_refresh_failure(
                     outcome,
                     mgmt_name=mgmt_name,
                     domains=target_domains or None,
                     mode=cache_mode,
                     was_warm=was_warm,
+                    post_failed_error=post_pkg_err,
                 )
-                if not target_domains:
-                    domains = await self._list_candidate_domains(mgmt_name)
-                    non_global = [d for d in domains if d != "Global"]
-                    target_domains = non_global or domains
             results: list[PolicyPackageInfo] = []
             for dom in target_domains:
                 snap = await self._load_package_only_snapshot(mgmt_name, dom)

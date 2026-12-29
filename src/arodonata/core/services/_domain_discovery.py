@@ -626,17 +626,22 @@ def extract_mds_cluster_ips(
 ) -> set[str]:
     """Collect canonicalized MDS member IPs from `show-mdss` output and cached `DomainInfo.servers`."""
     ips: set[str] = set()
+    mds_lookup: dict[str, str] = {}
     if mds_ip_by_name:
-        for raw_ip in mds_ip_by_name.values():
+        for raw_name, raw_ip in mds_ip_by_name.items():
             canon = canonicalize_host(raw_ip)
             if canon:
                 ips.add(canon)
+                mds_lookup[str(raw_name)] = canon
+                mds_lookup[str(raw_name).lower()] = canon
     for dom in domains:
         for srv in dom.servers:
             if not isinstance(srv, Mapping):
                 continue
-            mds_obj = srv.get("multi-domain-server")
-            raw_mds_ip = mds_obj.get("ipv4-address") if isinstance(mds_obj, Mapping) else None
+            # DA-023 (SCN-SESS-020-1): Reuse `_extract_server_mds_ip()` so all R80.40-R82 IP key
+            # variants (`ip-address`, `ipv6-address`, flat `multi-domain-server-ip`, name/UID refs)
+            # populate HA cluster IPs identically to domain parsing.
+            raw_mds_ip = _extract_server_mds_ip(dict(srv), mds_lookup)
             if isinstance(raw_mds_ip, str) and raw_mds_ip.strip():
                 canon = canonicalize_host(raw_mds_ip)
                 if canon:

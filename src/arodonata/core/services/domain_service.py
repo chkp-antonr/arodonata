@@ -538,37 +538,9 @@ class DomainService:
             )
             return existing_domains
 
-        is_synthesized_smc = False
-        if not discovered:
-            is_synthesized_smc = True
-            discovered.append(
-                DomainInfo(
-                    id=f"{mgmt_name}:{SMC_USER_DOMAIN}",
-                    mgmt_name=mgmt_name,
-                    uid=f"smc:{mgmt_name}",
-                    name=SMC_USER_DOMAIN,
-                    domain_type="domain",
-                    active_ip=default_host,
-                    active_mds_ip=default_host,
-                    standby_ips=[],
-                    servers=[],
-                    is_global=False,
-                    raw_data={"name": SMC_USER_DOMAIN, "type": "domain"},
-                    updated_at=now,
-                )
-            )
-
-        # Ensure an explicit Global domain row is present (`show-global-domain` or synthesized)
-        has_global = any(_is_global_row(d) for d in discovered)
-        if not has_global and not is_synthesized_smc:
-            global_dom = await self._fetch_or_synthesize_global_domain(
-                mgmt_name,
-                default_host=default_host,
-                mds_ip_by_name=mds_ip_by_name,
-                mds_ip_by_domain=mds_ip_by_domain,
-            )
-            discovered.append(global_dom)
-
+        # DA-002 (SCN-SESS-021-4): Partial or contradictory discovery must short-circuit BEFORE any
+        # standalone `SMC User` or fallback `Global` synthesis so synthetic rows are never persisted
+        # onto an MDS whose `show-domains` listing was incomplete or self-contradictory.
         if discovery.is_partial:
             refreshed_partial = await collect_known_sids(self._cache, mgmt_name, api=self._api)
             post_known = list(dict.fromkeys([*(refreshed_partial or ()), *(known_sids or ())])) or None
@@ -600,6 +572,37 @@ class DomainService:
                 )
             )
             return await self._cache.get_domains(mgmt_name, include_global=True)
+
+        is_synthesized_smc = False
+        if not discovered:
+            is_synthesized_smc = True
+            discovered.append(
+                DomainInfo(
+                    id=f"{mgmt_name}:{SMC_USER_DOMAIN}",
+                    mgmt_name=mgmt_name,
+                    uid=f"smc:{mgmt_name}",
+                    name=SMC_USER_DOMAIN,
+                    domain_type="domain",
+                    active_ip=default_host,
+                    active_mds_ip=default_host,
+                    standby_ips=[],
+                    servers=[],
+                    is_global=False,
+                    raw_data={"name": SMC_USER_DOMAIN, "type": "domain"},
+                    updated_at=now,
+                )
+            )
+
+        # Ensure an explicit Global domain row is present (`show-global-domain` or synthesized)
+        has_global = any(_is_global_row(d) for d in discovered)
+        if not has_global and not is_synthesized_smc:
+            global_dom = await self._fetch_or_synthesize_global_domain(
+                mgmt_name,
+                default_host=default_host,
+                mds_ip_by_name=mds_ip_by_name,
+                mds_ip_by_domain=mds_ip_by_domain,
+            )
+            discovered.append(global_dom)
 
         if discovery.saw_objects_list or discovery.is_single_domain:
             await self._cache.replace_domains(mgmt_name, discovered)

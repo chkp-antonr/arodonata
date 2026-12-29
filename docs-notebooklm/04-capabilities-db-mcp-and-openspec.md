@@ -2814,6 +2814,7 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 - **WHEN** `Asset` classification, `VSXRelationshipManager` generic-object merging, or cache read hydration runs
 - **THEN** the CPMI L2 Virtual Switch SHALL classify (and reclassify upon generic-object merge or cache read) as `asset_role="virtual_switch"`, `is_policy_target=False`, and `is_execution_target=False`
 - **AND** both the Bridge-mode L2 Firewall VS (including unrecognized `firewall` values) and the minimal L3 VS stub SHALL classify as `asset_role="virtual_system"` (`is_policy_target=True`)
+- **AND** `get_assets(roles=["virtual_switch"])` and `get_assets(is_policy_target=False)` SHALL admit pre-upgrade VS child rows persisted with `asset_role="virtual_system"` as SQL candidates so read hydration self-heals them, while healed rows SHALL be excluded from `roles=["virtual_system"]` and `is_policy_target=True` results by post-hydration filtering
 
 ### Requirement: Discovery Failure Visibility, SQL-Pushed Inventory Filters, SQLite Listener Cleanup, and Lossless CPObject Mapping
 
@@ -2828,6 +2829,8 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 - **GIVEN** an MDS server whose System Data `domains` sync state is `status="failed"` while previously cached or partial page-1 domains remain in `arodonata_domains`
 - **WHEN** a non-`"cache"` sync calls `collect_discovery_failures()` without an all-satisfied explicit domain subset
 - **THEN** `collect_discovery_failures()` SHALL include `f"{mgmt_name}:{SYSTEM_DOMAIN_KEY}"` in `failed_domains` and emit `DomainSyncFailedEvent` while still allowing sync over preserved domains
+- **AND** `resolve_target_domains()` SHALL synthesize lightweight placeholder `DomainInfo` rows only under `mode="cache"`, so live-sync modes (`smart`, `smart-fast`, `force`) resolve zero domains after a cold discovery failure
+- **AND** synthesized `domain:{mgmt_name}:{name}` placeholder rows SHALL never count as cleanly resolved explicit domains when evaluating the all-satisfied early return
 
 #### Scenario: SCN-CACHE-030-2 — Inventory getters push filters into SQL and defer limit until after WriteSession overlay merge
 
@@ -9509,6 +9512,13 @@ The rulebase service SHALL synchronize and return policy package metadata (`get_
 - **WHEN** `get_policy_packages(mgmt_name, domain_name, cache_mode="smart")` runs
 - **THEN** the system SHALL return the cached `PolicyPackageInfo` list without issuing `show-packages` again
 
+#### Scenario: SCN-RULE-002-3 — Full-fresh policy package fast paths remain event-bracketed and surface recorded System Data discovery failures
+
+- **GIVEN** servers whose System Data `domains` sync state is `status="failed"` (recorded by domain discovery) while every (or some) resolved target domains already carry a fresh full rulebase snapshot
+- **WHEN** `stream_refresh_policy_packages(..., mode="smart")` takes the all-fresh or the mixed fresh/remaining fast path
+- **THEN** the event stream SHALL be bracketed by exactly one outer `SyncStartedEvent` followed by the `DomainSyncSkippedEvent` items and a final `SyncCompletedEvent`
+- **AND** `collect_discovery_failures()` evaluated against the original `(mgmt_name, domains, target_domains, mode)` arguments SHALL emit the `DomainSyncFailedEvent` for `f"{mgmt_name}:{SYSTEM_DOMAIN_KEY}"` and merge it into `details["failed_domains"]` while the fresh domains stay reported as skipped or refreshed
+
 ### Requirement: Targeted Single-Package Rulebase Synchronization
 
 **ID**: REQ-RULE-003\
@@ -9715,6 +9725,14 @@ Rulebase collection MUST match package layer metadata by UID precedence, enrich 
 - **WHEN** `collect_domain_rulebase_snapshot()` collects the domain and `number_layer_rulebase()` expands the Global placeholder
 - **THEN** package-attached layers SHALL retain `is_global`, `shared`, and `implicit_cleanup_action` from `show-*-layers` without discarding `raw_meta` on duplicate keys
 - **AND** placeholder fallback resolution SHALL exclude `eff_uid`, never self-parent `parent_layer_uid = eff_uid`, and accurately expand the Local `"Network"` layer
+- **AND** inline-layer traversal SHALL skip self-referencing references (`inline_layer_uid == eff_uid`) and attribute an already-materialized shared inline layer exclusively through the guarded first-parent attribution of `_enqueue_layer()`, never re-stamping the parent on every referencing rule
+
+#### Scenario: SCN-RULE-012-4 — Single-package slice collection enriches compact EA-052 stubs via one show-layers fetch before Global classification
+
+- **GIVEN** a `PolicyPackageInfo` whose compact `show-packages` layer stubs omit `domain`, `is-global`, `shared`, and `implicit-cleanup-action` (`EA-052`), covering a name-heuristic Global layer (`Global_Internet`), a hidden Global layer whose stub name does not start with `Global`, and a domain-owned `"Network"` layer
+- **WHEN** `collect_package_rulebase_slice()` builds `pkg_domain_layers` and BFS-fetches the layers for one `(package, rulebase_type)`
+- **THEN** the slice path SHALL fetch `show-<rulebase_type>-layers` exactly once via the non-strict listing fallback, index the raw dicts by UID, and merge them into each layer's stub metadata before `_is_global_layer()` classification
+- **AND** the classified snapshot SHALL carry `is_global`, `shared`, and `implicit_cleanup_action` from the full layer metadata, and `pkg_domain_layers` SHALL list only domain-owned layers so the Global place-holder resolves to the domain `"Network"` layer
 
 ### Requirement: Indexed Rulebase Location, Total-Less Advancing Paging, and Missing-Package Handling
 
@@ -9894,10 +9912,11 @@ Rulebase kinds (`RulebaseKind`), output formats (`RuleFormatKind`), location con
 
 #### Scenario: SCN-RULE-020-1 — CachedRulebaseSource fails closed on force and cold-cache smart refresh errors while marking warm-cache fallback as failed
 
-- **GIVEN** `CachedRulebaseSource` invoking `RulebaseRefreshService` where `RefreshOutcome.failed_domains` is non-empty (e.g., dirty session, missing package, HTTP 500, or incomplete pagination) across `cache_mode="force"` or `cache_mode="smart"` / `"smart-fast"` on cold vs. warm caches
+- **GIVEN** `CachedRulebaseSource` invoking `RulebaseRefreshService` where `RefreshOutcome.failed_domains` is non-empty (e.g., dirty session, missing package, HTTP 500, or incomplete pagination) or a persisted `status="failed"` sync state exists for the read's own scope across `cache_mode="force"` or `cache_mode="smart"` / `"smart-fast"` on cold vs. warm caches
 - **WHEN** `get_policy_packages()`, `get_package_rulebase()`, `get_layer_rulebase()`, `locate_rules()`, `filter_rulebase()`, or `ensure_and_load_snapshot()` completes
 - **THEN** `cache_mode="force"` and cold-cache `"smart"` / `"smart-fast"` calls SHALL raise a SID-redacted `RuntimeError` rather than returning an empty or stale rulebase
 - **AND** warm-cache `"smart"` / `"smart-fast"` calls SHALL fall back to the previously synced local cache while surfacing `sync_status="failed"`
+- **AND** a domainless `get_policy_packages()` SHALL inspect post-refresh `item_type="packages"` sync states of every resolved target domain, and `_ensure_and_load_package_snapshot()` SHALL rank an explicit `failed` targeted `package:<type>:<uid>` slice above a newer warm `item_type="*"` row on `force` and cold-cache paths, so a concurrent lock-holder's persisted failure fails closed even when the caller's own `RefreshOutcome` reports only skipped domains
 
 #### Scenario: SCN-RULE-020-2 — CachedRulebaseSource and RulebaseRefreshService satisfy hexagonal class contracts, Wave-5 LOC limits, and Hypothesis oracle suites
 
@@ -10305,7 +10324,7 @@ HTTP-response domain failover during login MUST resolve switched targets through
 
 - **GIVEN** Check Point `show-domains` responses where `servers[]` carries `multi-domain-server` as a dict with `ipv4-address`/`ip-address`, a dict with only `name` or `uid`, a string MDS name or UID, a string IP literal, a `multi-domain-server-ip` field, dict-shaped `servers`, log-server alongside management-server entries, or omitted `multi-domain-server` paired with `show-mdss` (`full` or RBAC-fallback `standard`)
 - **WHEN** `DomainService` or `AMgmtClient` discovers and parses MDS domains
-- **THEN** discovery SHALL invoke `show-mdss` whenever a multi-domain response or a server declaring `multi-domain-server` lacks an inline MDS IP (skipping unnecessary `show-mdss` calls for single-object responses without `multi-domain-server`, and falling back to `details-level="standard"` if `full` is RBAC-rejected), match by name (exact/case-insensitive), UID, or `show-mdss` `domains` membership, and prefer management servers over log servers
+- **THEN** discovery SHALL invoke `show-mdss` whenever a multi-domain response or a server declaring `multi-domain-server` lacks an inline MDS IP (skipping unnecessary `show-mdss` calls for single-object responses without `multi-domain-server`, and falling back to `details_level="standard"` if `full` is RBAC-rejected), match by name (exact/case-insensitive), UID, or `show-mdss` `domains` membership, and prefer management servers over log servers
 - **AND** each `DomainInfo.active_mds_ip` SHALL resolve to the hosting MDS member IP rather than the domain's per-CMA `active_ip`
 
 #### Scenario: SCN-SESS-020-2 — Unresolved MDS IP falls back to configured endpoint host and preserves per-MDS concurrency cap
@@ -10320,6 +10339,13 @@ HTTP-response domain failover during login MUST resolve switched targets through
 - **GIVEN** an MDS cluster with two distinct MDS members (`10.10.0.1` and `10.10.0.2`) resolved from `show-domains` or `show-mdss` hosting customer domains across both members
 - **WHEN** `DomainSyncCoordinator.ensure()` and `AMgmtClient` synchronize domains across the cluster
 - **THEN** domains hosted on `10.10.0.1` and `10.10.0.2` SHALL remain partitioned into distinct per-MDS-member groups with independent `domain_sync_concurrency`, `RateLimiter`, and `LoginGate` buckets
+
+#### Scenario: SCN-SESS-020-4 — extract_mds_cluster_ips resolves every R80.40–R82 server MDS IP variant for HA cluster grouping
+
+- **GIVEN** cached `DomainInfo.servers` entries where `multi-domain-server` is a dict with `ip-address` or `ipv6-address`, a dict carrying only `name` or `uid` resolvable through the `show-mdss` name map (case-insensitive), a plain string MDS name, or a flat `multi-domain-server-ip` field
+- **WHEN** `extract_mds_cluster_ips()` builds the HA cluster member IP set used for per-MDS concurrency grouping and session cleanup targeting
+- **THEN** every server entry SHALL resolve its hosting MDS IP through the same `_extract_server_mds_ip()` precedence used by domain parsing (nested IP keys, then name/UID lookups against `mds_ip_by_name`, then flat MDS IP keys) instead of only `multi-domain-server.ipv4-address`
+- **AND** all collected IPs (including `mds_ip_by_name` values) SHALL be canonicalized before being returned
 
 ### Requirement: Post-Send Login Fail-Closed Behavior, Partial Discovery Safety, and Paginated Session Cleanup
 
@@ -10354,6 +10380,7 @@ Post-send login failures SHALL fail closed without CMA failover or credential re
 - **WHEN** `discover_mds_domains()` evaluates the first page
 - **THEN** discovery SHALL be marked `is_partial=True` with a descriptive `partial_error`
 - **AND** `DomainService._discover_server_domains()` SHALL persist discovered rows upsert-only, record a `failed` sync state, and never invoke `replace_domains` pruning so cached domains absent from the incomplete listing survive
+- **AND** the partial branch SHALL short-circuit BEFORE any standalone `SMC User` or fallback `Global` synthesis, so a contradictory empty first page never persists synthetic `smc:`/`global:` rows and never issues `show-global-domain`
 
 #### Scenario: SCN-SESS-021-5 — Duplicate-heavy show-domains pages reconcile unique coverage against the advertised total
 

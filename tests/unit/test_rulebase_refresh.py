@@ -665,8 +665,9 @@ async def test_refresh_policy_packages_and_targeted_package_rulebase_slices() ->
             mode="smart",
         )
         assert branch_out.refreshed_domains == ["mds1:Corp"]
-        # Package catalog was already fresh -> zero extra show-packages calls!
-        assert api.query_calls == []
+        # Package catalog was already fresh -> zero extra show-packages calls; DA-012 slice
+        # enrichment adds exactly one target-type `show-access-layers` metadata listing.
+        assert [cmd for cmd, _ in api.query_calls] == ["show-access-layers"]
         rb_calls = [(cmd, req) for cmd, req in api.calls if cmd.endswith("-rulebase") or cmd.endswith("-layers")]
         assert all(cmd == "show-access-rulebase" for cmd, _ in rb_calls)
         fetched_layers = {req.get("uid") or req.get("name") for _, req in rb_calls}
@@ -698,6 +699,109 @@ async def test_refresh_policy_packages_and_targeted_package_rulebase_slices() ->
         skip_out = await refresh_svc.refresh_policy_packages(mgmt_name="mds1", domains=["Corp"], mode="smart")
         assert skip_out.skipped_domains == ["mds1:Corp"]
         assert api.query_calls == []
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-RULE-002-3")
+@pytest.mark.asyncio
+async def test_stream_refresh_policy_packages_full_fresh_fast_paths_surface_discovery_failures() -> None:
+    """SCN-RULE-002-3 (DA-010): Both full-fresh fast paths bracket with `SyncStartedEvent` and surface recorded System Data discovery failures."""
+    from arodonata.core.context import SYSTEM_DOMAIN_KEY
+    from arodonata.core.events import (
+        DomainSyncFailedEvent,
+        DomainSyncSkippedEvent,
+        SyncCompletedEvent,
+        SyncStartedEvent,
+    )
+    from arodonata.core.models.common import utc_now
+    from arodonata.core.models.domains import DomainSyncState
+
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        lock_port = SqlLockAdapter(db)
+        api = RulebaseRefreshFakeApi()
+        settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret", cache_ttl=0)
+        domain_service = DomainService(settings=settings, api=api, cache=cache, lock_port=lock_port)
+        domain_service.tracker.mark_refreshed("mds1")
+        await cache.upsert_domains(
+            [
+                DomainInfo(mgmt_name="mds1", uid="dom1", name="Corp", active_ip="10.1.0.1", active_mds_ip="10.0.0.1"),
+                DomainInfo(
+                    mgmt_name="mds1", uid="dom2", name="StaleDom", active_ip="10.1.0.2", active_mds_ip="10.0.0.1"
+                ),
+            ]
+        )
+        coordinator = DomainSyncCoordinator(
+            settings=settings,
+            api=api,
+            cache=cache,
+            lock_port=lock_port,
+            domain_service=domain_service,
+        )
+        refresh_svc = RulebaseRefreshService(settings=settings, api=api, cache=cache, coordinator=coordinator)
+
+        # Corp gets a fresh full rulebase snapshot; StaleDom stays cold (mixed fast path split).
+        await refresh_svc.refresh_rulebases(mgmt_name="mds1", domains=["Corp"], mode="force")
+
+        async def _seed_domains_state(status: str) -> None:
+            await cache.upsert_sync_state(
+                DomainSyncState(
+                    mgmt_name="mds1",
+                    domain_name=SYSTEM_DOMAIN_KEY,
+                    scope="domains",
+                    item_type="*",
+                    synced_at=utc_now(),
+                    status=status,
+                    last_error="show-domains failed mds busy" if status == "failed" else None,
+                )
+            )
+
+        await _seed_domains_state("failed")
+
+        # Phase 1 (mixed branch): fresh Corp skipped + cold StaleDom refreshed; the System Data
+        # failure is bracketed by an outer SyncStartedEvent and merged into failed_domains.
+        events: list[Any] = []
+        async for ev in refresh_svc.stream_refresh_policy_packages(mgmt_name="mds1", mode="smart"):
+            events.append(ev)
+        assert isinstance(events[0], SyncStartedEvent)
+        assert sum(1 for e in events if isinstance(e, SyncStartedEvent)) == 1
+        skip_corp = next(
+            i for i, e in enumerate(events) if isinstance(e, DomainSyncSkippedEvent) and e.domain == "Corp"
+        )
+        fail_sys = next(i for i, e in enumerate(events) if isinstance(e, DomainSyncFailedEvent))
+        assert events[fail_sys].domain == SYSTEM_DOMAIN_KEY
+        assert skip_corp < fail_sys
+        completed = [e for e in events if isinstance(e, SyncCompletedEvent)][-1]
+        assert "mds1:System Data" in completed.details["failed_domains"]
+        assert completed.details["failed_domains"]["mds1:System Data"] == "show-domains failed mds busy"
+        assert "mds1:Corp" in completed.details["skipped_domains"]
+        assert "mds1:StaleDom" in completed.details["refreshed_domains"]
+
+        # Phase 2 (all-fresh branch): both domains fresh; failure still surfaces without any API query.
+        await refresh_svc.refresh_rulebases(mgmt_name="mds1", domains=["StaleDom"], mode="force")
+        await _seed_domains_state("failed")
+        api.query_calls.clear()
+        events2: list[Any] = []
+        async for ev in refresh_svc.stream_refresh_policy_packages(mgmt_name="mds1", mode="smart"):
+            events2.append(ev)
+        assert isinstance(events2[0], SyncStartedEvent)
+        assert [e.domain for e in events2 if isinstance(e, DomainSyncSkippedEvent)] == ["Corp", "StaleDom"]
+        assert [e.domain for e in events2 if isinstance(e, DomainSyncFailedEvent)] == [SYSTEM_DOMAIN_KEY]
+        completed2 = [e for e in events2 if isinstance(e, SyncCompletedEvent)][-1]
+        assert "mds1:System Data" in completed2.details["failed_domains"]
+        assert api.query_calls == []
+
+        # Phase 3: healthy System Data state keeps both fast paths free of spurious failures.
+        await _seed_domains_state("ok")
+        events3: list[Any] = []
+        async for ev in refresh_svc.stream_refresh_policy_packages(mgmt_name="mds1", mode="smart"):
+            events3.append(ev)
+        assert not any(isinstance(e, DomainSyncFailedEvent) for e in events3)
+        completed3 = [e for e in events3 if isinstance(e, SyncCompletedEvent)][-1]
+        assert completed3.details["failed_domains"] == {}
     finally:
         await db.close()
 
@@ -1249,3 +1353,292 @@ async def test_collect_domain_rulebase_snapshot_enriches_package_stubs_and_preve
         ("g-ph", "2"),
         ("l-r1", "2.1"),
     ]
+
+
+@pytest.mark.spec("SCN-RULE-012-4")
+@pytest.mark.asyncio
+async def test_collect_package_rulebase_slice_enriches_compact_stubs_before_classification() -> None:
+    """SCN-RULE-012-4 (DA-012): The slice path fetches `show-<type>-layers` once so `_is_global_layer()` and the placeholder fallback see explicit metadata."""
+    from arodonata.core.models.common import ApiCallResult, ApiQueryResult
+    from arodonata.core.models.rulebase import PolicyPackageInfo, RulebasePackageLayerEntry
+    from arodonata.rulebase.collector import collect_package_rulebase_slice
+    from arodonata.rulebase.numbering import number_layer_rulebase
+
+    def _link(layer_uid: str, layer_name: str, position: int) -> RulebasePackageLayerEntry:
+        return RulebasePackageLayerEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            package_uid="pkg-std",
+            package_name="Standard",
+            rulebase_type="access",
+            layer_uid=layer_uid,
+            layer_name=layer_name,
+            position=position,
+            raw_data={"uid": layer_uid, "name": layer_name, "type": "access-layer", "position": position},
+        )
+
+    pkg_info = PolicyPackageInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="pkg-std",
+        name="Standard",
+        access_layers=[
+            # EA-052 compact stubs: `Global_Internet` (Case 1) plus a hidden Global layer
+            # named "Shared Net" (Case 2), followed by the domain-owned Network layer.
+            _link("uid-gi", "Global_Internet", 1),
+            _link("uid-sn", "Shared Net", 2),
+            _link("uid-cn", "Network", 3),
+        ],
+    )
+
+    class _SliceEnrichApi:
+        def __init__(self) -> None:
+            self.query_calls: list[str] = []
+
+        async def api_query(self, mgmt_name: str, command: str, **kwargs: Any) -> ApiQueryResult:
+            _ = (mgmt_name, kwargs)
+            self.query_calls.append(command)
+            if command == "show-access-layers":
+                return ApiQueryResult(
+                    success=True,
+                    total=3,
+                    objects=[
+                        {
+                            "uid": "uid-gi",
+                            "name": "Global_Internet",
+                            "domain": {"name": "Global", "domain-type": "global domain"},
+                            "shared": True,
+                            "implicit-cleanup-action": "drop",
+                        },
+                        {
+                            "uid": "uid-sn",
+                            "name": "Shared Net",
+                            "domain": {"name": "Global", "domain-type": "global domain"},
+                            "shared": True,
+                        },
+                        {
+                            "uid": "uid-cn",
+                            "name": "Network",
+                            "domain": {"name": "Corp", "domain-type": "domain"},
+                            "shared": False,
+                            "implicit-cleanup-action": "accept",
+                        },
+                    ],
+                )
+            return ApiQueryResult(success=True, objects=[], total=0)
+
+        async def api_call(self, mgmt_name: str, command: str, payload: Any = None, **kwargs: Any) -> ApiCallResult:
+            _ = (mgmt_name, kwargs)
+            uid = (payload or {}).get("uid")
+            if command == "show-access-rulebase" and uid == "uid-gi":
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "uid": "uid-gi",
+                        "name": "Global_Internet",
+                        "from": 1,
+                        "to": 2,
+                        "total": 2,
+                        "rulebase": [
+                            {"uid": "gi-r1", "name": "CleanUp", "type": "access-rule", "rule-number": 1},
+                            {"uid": "gi-ph", "name": "Domain_Placeholder", "type": "place-holder", "rule-number": 2},
+                        ],
+                        "objects-dictionary": [],
+                    },
+                )
+            if command == "show-access-rulebase" and uid == "uid-sn":
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "uid": "uid-sn",
+                        "name": "Shared Net",
+                        "from": 1,
+                        "to": 1,
+                        "total": 1,
+                        "rulebase": [
+                            {"uid": "sn-r1", "name": "Shared_Allow", "type": "access-rule", "rule-number": 1},
+                        ],
+                        "objects-dictionary": [],
+                    },
+                )
+            if command == "show-access-rulebase" and uid == "uid-cn":
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "uid": "uid-cn",
+                        "name": "Network",
+                        "from": 1,
+                        "to": 1,
+                        "total": 1,
+                        "rulebase": [
+                            {"uid": "cn-r1", "name": "Local_Allow", "type": "access-rule", "rule-number": 1},
+                        ],
+                        "objects-dictionary": [],
+                    },
+                )
+            return ApiCallResult(success=True, status_code=200, data={"rulebase": [], "total": 0})
+
+    from arodonata.testing.contract import ContractCheckingApiPort
+
+    api = _SliceEnrichApi()
+    snap, visited, _ = await collect_package_rulebase_slice(
+        ContractCheckingApiPort(api),  # type: ignore[arg-type]
+        "mds1",
+        "Corp",
+        pkg_info,
+        rulebase_type="access",
+    )
+    assert api.query_calls == ["show-access-layers"]
+    assert visited == ["uid-cn", "uid-gi", "uid-sn"]
+
+    layers_by_uid = {l_entry.uid: l_entry for l_entry in snap.layers}
+    gi, sn, cn = layers_by_uid["uid-gi"], layers_by_uid["uid-sn"], layers_by_uid["uid-cn"]
+
+    # Case 1: `Global_Internet` stub enriched with explicit Global metadata.
+    assert gi.is_global is True
+    assert gi.shared is True
+    assert gi.implicit_cleanup_action == "drop"
+
+    # Case 2: "Shared Net" is a hidden Global layer (name heuristic alone says local).
+    assert sn.is_global is True
+    assert sn.shared is True
+
+    assert cn.is_global is False
+    assert cn.implicit_cleanup_action == "accept"
+
+    # Placeholder fallback sees only the domain-owned layer, never the misclassified Globals.
+    ph = next(r for r in snap.access_rules if r.uid == "gi-ph")
+    assert ph.placeholder_domain_layer_uid == "uid-cn"
+
+    numbered = number_layer_rulebase(snap, "uid-gi", expand_placeholders=True)
+    assert [(r.uid, r.rule_number) for r in numbered.flat_rules] == [
+        ("gi-r1", "1"),
+        ("gi-ph", "2"),
+        ("cn-r1", "2.1"),
+    ]
+
+
+@pytest.mark.spec("SCN-RULE-012-3")
+@pytest.mark.asyncio
+async def test_traverse_never_self_parents_or_reattributes_shared_inline_layers() -> None:
+    """SCN-RULE-012-3 (DA-030): Self-referencing inline cycles are skipped and shared inline layers keep their first parent attribution."""
+    from arodonata.core.models.common import ApiCallResult, ApiQueryResult
+    from arodonata.core.models.rulebase import PolicyPackageInfo, RulebasePackageLayerEntry
+    from arodonata.rulebase.collector import collect_package_rulebase_slice
+
+    def _link(layer_uid: str, position: int) -> RulebasePackageLayerEntry:
+        return RulebasePackageLayerEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            package_uid="pkg-std",
+            package_name="Standard",
+            rulebase_type="access",
+            layer_uid=layer_uid,
+            layer_name=layer_uid,
+            position=position,
+            raw_data={
+                "uid": layer_uid,
+                "name": layer_uid,
+                "type": "access-layer",
+                "position": position,
+                "domain": {"name": "Corp", "domain-type": "domain"},
+            },
+        )
+
+    pkg_info = PolicyPackageInfo(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        uid="pkg-std",
+        name="Standard",
+        access_layers=[_link("layer-a", 1)],
+    )
+
+    class _SelfParentApi:
+        async def api_query(self, mgmt_name: str, command: str, **kwargs: Any) -> ApiQueryResult:
+            _ = (mgmt_name, command, kwargs)
+            return ApiQueryResult(success=True, objects=[], total=0)
+
+        async def api_call(self, mgmt_name: str, command: str, payload: Any = None, **kwargs: Any) -> ApiCallResult:
+            _ = (mgmt_name, kwargs)
+            uid = (payload or {}).get("uid")
+            rules: dict[str, list[dict[str, Any]]] = {
+                "layer-a": [
+                    {
+                        "uid": "a-1",
+                        "name": "Use_Sub",
+                        "type": "access-rule",
+                        "rule-number": 1,
+                        "inline-layer": "layer-sub",
+                    },
+                    {
+                        "uid": "a-2",
+                        "name": "Self_Ref",
+                        "type": "access-rule",
+                        "rule-number": 2,
+                        "inline-layer": "layer-a",
+                    },
+                ],
+                "layer-sub": [
+                    {
+                        "uid": "s-1",
+                        "name": "Use_B",
+                        "type": "access-rule",
+                        "rule-number": 1,
+                        "inline-layer": "layer-b",
+                    },
+                ],
+                "layer-b": [
+                    {
+                        "uid": "b-1",
+                        "name": "Also_Use_Sub",
+                        "type": "access-rule",
+                        "rule-number": 1,
+                        "inline-layer": "layer-sub",
+                    },
+                ],
+            }
+            if command == "show-access-rulebase" and uid in rules:
+                return ApiCallResult(
+                    success=True,
+                    status_code=200,
+                    data={
+                        "uid": uid,
+                        "name": str(uid),
+                        "from": 1,
+                        "to": len(rules[str(uid)]),
+                        "total": len(rules[str(uid)]),
+                        "rulebase": rules[str(uid)],
+                        "objects-dictionary": [],
+                    },
+                )
+            return ApiCallResult(success=True, status_code=200, data={"rulebase": [], "total": 0})
+
+    from arodonata.testing.contract import ContractCheckingApiPort
+
+    snap, visited, _ = await collect_package_rulebase_slice(
+        ContractCheckingApiPort(_SelfParentApi()),  # type: ignore[arg-type]
+        "mds1",
+        "Corp",
+        pkg_info,
+        rulebase_type="access",
+    )
+    layers_by_uid = {l_entry.uid: l_entry for l_entry in snap.layers}
+
+    # Self-referencing inline (`layer-a` -> `layer-a`) never self-parents the layer.
+    layer_a = layers_by_uid["layer-a"]
+    assert layer_a.parent_layer_uid != "layer-a"
+    assert layer_a.parent_rule_uid != "a-2"
+
+    # Shared inline layer keeps the FIRST referencing parent (`layer-a/a-1`); `layer-b` (reached
+    # through `layer-sub`) no longer clobbers the attribution on the already-materialized entry.
+    layer_sub = layers_by_uid["layer-sub"]
+    assert layer_sub.parent_layer_uid == "layer-a"
+    assert layer_sub.parent_rule_uid == "a-1"
+
+    layer_b = layers_by_uid["layer-b"]
+    assert layer_b.parent_layer_uid == "layer-sub"
+    assert layer_b.parent_rule_uid == "s-1"
+    assert {"layer-a", "layer-sub", "layer-b"} <= set(visited)

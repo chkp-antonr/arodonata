@@ -2327,6 +2327,82 @@ async def test_collect_discovery_failures_reports_failed_system_state_even_with_
         await db.close()
 
 
+@pytest.mark.spec("SCN-CACHE-030-1")
+@pytest.mark.asyncio
+async def test_synthesized_placeholders_never_mask_cold_discovery_failure() -> None:
+    """SCN-CACHE-030-1 (DA-018): Live modes never fabricate placeholder domains and synthesized rows never silence a failed discovery."""
+    from arodonata.core.context import SYSTEM_DOMAIN_KEY
+
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    lock_port = SqlLockAdapter(db)
+    api = CoordinatorFakeApi()
+
+    async def _failing_domains(mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kw: Any) -> Any:
+        if command == "show-domains":
+            return ApiCallResult(success=False, status_code=503, error_message="mds busy")
+        return await CoordinatorFakeApi.api_call(api, mgmt_name, command, payload, **kw)
+
+    api.api_call = _failing_domains  # type: ignore[method-assign]
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="k")
+    ds = DomainService(settings=settings, api=api, cache=cache)
+    coord = DomainSyncCoordinator(settings=settings, api=api, cache=cache, lock_port=lock_port, domain_service=ds)
+    try:
+        # 1. Smart mode on a cold cache with failing discovery resolves NO domains (no placeholders).
+        targets = await coord.resolve_target_domains(mgmt_name="mds1", domains=["Corp"], mode="smart")
+        assert targets == []
+        st = await cache.get_sync_state("mds1", SYSTEM_DOMAIN_KEY, "domains", "*")
+        assert st is not None and st.status == "failed"
+
+        failed, events = await coord.collect_discovery_failures(
+            scope="objects",
+            mgmt_name="mds1",
+            domains=["Corp"],
+            target_domains=targets,
+            mode="smart",
+        )
+        assert f"mds1:{SYSTEM_DOMAIN_KEY}" in failed
+        assert len(events) == 1 and events[0].domain == SYSTEM_DOMAIN_KEY
+
+        # 2. Cache mode still synthesizes read-only placeholders and reports no failure.
+        targets_cache = await coord.resolve_target_domains(mgmt_name="mds1", domains=["Corp"], mode="cache")
+        assert [d.name for d in targets_cache] == ["Corp"]
+        assert targets_cache[0].uid == "domain:mds1:Corp"
+        failed_cache, events_cache = await coord.collect_discovery_failures(
+            scope="objects",
+            mgmt_name="mds1",
+            domains=["Corp"],
+            target_domains=targets_cache,
+            mode="cache",
+        )
+        assert failed_cache == {} and events_cache == []
+
+        # 3. A synthesized placeholder never counts as a resolved explicit domain in live modes
+        #    (pre-fix `matched_dom_names` swallowed the System Data failure here).
+        failed_synth, events_synth = await coord.collect_discovery_failures(
+            scope="objects",
+            mgmt_name="mds1",
+            domains=["Corp"],
+            target_domains=[DomainInfo(mgmt_name="mds1", uid="domain:mds1:Corp", name="Corp")],
+            mode="smart",
+        )
+        assert f"mds1:{SYSTEM_DOMAIN_KEY}" in failed_synth
+        assert len(events_synth) == 1
+
+        # 4. A genuinely resolved explicit domain still silences the failure check.
+        failed_ok, events_ok = await coord.collect_discovery_failures(
+            scope="objects",
+            mgmt_name="mds1",
+            domains=["Corp"],
+            target_domains=[DomainInfo(mgmt_name="mds1", uid="real-uid", name="Corp")],
+            mode="smart",
+        )
+        assert failed_ok == {} and events_ok == []
+    finally:
+        await db.close()
+
+
 @pytest.mark.spec("SCN-CACHE-024-4")
 @pytest.mark.asyncio
 async def test_delayed_failure_recording_never_regresses_newer_cross_worker_ok_state() -> None:

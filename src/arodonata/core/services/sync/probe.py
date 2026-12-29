@@ -158,7 +158,9 @@ async def resolve_target_domains(
 
     # In cache mode, if no domains were discovered yet but explicit domain names were passed,
     # synthesize lightweight DomainInfo placeholders so cached object queries still work.
-    if not all_domains and domain_names:
+    # DA-018 (SCN-CACHE-030-1): Placeholder synthesis is restricted to `mode == "cache"` so live-sync
+    # modes (`smart`, `smart-fast`, `force`) never fabricate domains after a cold discovery failure.
+    if mode == "cache" and not all_domains and domain_names:
         target_mgmts = domain_service.resolve_mgmt_names(mgmt_name)
         synthesized: list[DomainInfo] = []
         for m_name in target_mgmts:
@@ -484,7 +486,9 @@ async def collect_discovery_failures(
     explicit_dom_names: set[str] | None = (
         (set(normalize_str_sequence(domains)) or None) if domains is not None else None
     )
-    matched_dom_names = {d.name for d in target_domains}
+    # DA-018 (SCN-CACHE-030-1): Synthesized placeholder rows (`uid == f"domain:{mgmt_name}:{name}"`)
+    # never count as cleanly resolved explicit domains, so a failed System Data discovery surfaces.
+    matched_dom_names = {d.name for d in target_domains if d.uid != f"domain:{d.mgmt_name}:{d.name}"}
     all_explicit_resolved = explicit_dom_names is not None and explicit_dom_names.issubset(matched_dom_names)
     if all_explicit_resolved:
         return failed_domains, events

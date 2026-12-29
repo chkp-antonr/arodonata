@@ -1624,6 +1624,73 @@ async def test_cpmi_l2_virtual_switch_matrix_merge_and_cache_read_healing() -> N
         await db.close()
 
 
+@pytest.mark.spec("SCN-CACHE-029-4")
+@pytest.mark.asyncio
+async def test_get_assets_sql_role_and_policy_filters_admit_self_healing_preupgrade_rows() -> None:
+    """SCN-CACHE-029-4 (DA-015): SQL-pushed `roles`/`is_policy_target` filters admit VS child candidates so hydration self-heals, without leaking misclassified rows back out."""
+    db = DatabaseManager()
+    await db.initialize()
+    try:
+        cache = SqlCacheAdapter(db)
+        legacy_vsw_row = Asset(
+            id="mds1:Dom-Core:u-legacy-vsw",
+            asset_id="mds1:Dom-Core:vsw207",
+            uid="u-legacy-vsw",
+            name="vsw207",
+            type="CpmiVsClusterNetobj",
+            mgmt_name="mds1",
+            domain_name="Dom-Core",
+            asset_role="virtual_system",
+            is_policy_target=True,
+            is_execution_target=False,
+            raw_data={"isBridge": True, "firewall": "NOT_MINUS_INSTALLED", "ipaddr": ""},
+        )
+        minimal_vs_row = Asset(
+            id="mds1:Dom-Core:u-minimal-vs",
+            asset_id="mds1:Dom-Core:vs-minimal",
+            uid="u-minimal-vs",
+            name="vs-minimal",
+            type="CpmiVsClusterNetobj",
+            mgmt_name="mds1",
+            domain_name="Dom-Core",
+            asset_role="virtual_system",
+            is_policy_target=True,
+            is_execution_target=True,
+            raw_data={},
+        )
+        await cache.replace_domain_assets("mds1", "Dom-Core", [legacy_vsw_row, minimal_vs_row])
+
+        # `virtual_switch` queries admit the stale `asset_role='virtual_system'` legacy row and
+        # return it self-healed; the genuine L3 VS stub is hydrated but filtered out.
+        by_role_vsw = await cache.get_assets(mgmt_name="mds1", domain_name="Dom-Core", roles=["virtual_switch"])
+        assert {a.uid for a in by_role_vsw} == {"u-legacy-vsw"}
+        assert by_role_vsw[0].is_policy_target is False
+
+        # The healed legacy row never leaks into `virtual_system` results.
+        by_role_vs = await cache.get_assets(mgmt_name="mds1", domain_name="Dom-Core", roles=["virtual_system"])
+        assert {a.uid for a in by_role_vs} == {"u-minimal-vs"}
+
+        # `is_policy_target=False` admits the legacy row stored as `True` and returns it healed to `False`.
+        by_policy_false = await cache.get_assets(mgmt_name="mds1", domain_name="Dom-Core", is_policy_target=False)
+        assert {a.uid for a in by_policy_false} == {"u-legacy-vsw"}
+
+        # The healed legacy row never leaks into `is_policy_target=True` results.
+        by_policy_true = await cache.get_assets(mgmt_name="mds1", domain_name="Dom-Core", is_policy_target=True)
+        assert {a.uid for a in by_policy_true} == {"u-minimal-vs"}
+
+        # Combined filters agree with the single-filter matrix.
+        combined = await cache.get_assets(
+            mgmt_name="mds1", domain_name="Dom-Core", roles=["virtual_switch"], is_policy_target=False
+        )
+        assert {a.uid for a in combined} == {"u-legacy-vsw"}
+        empty = await cache.get_assets(
+            mgmt_name="mds1", domain_name="Dom-Core", roles=["virtual_switch"], is_policy_target=True
+        )
+        assert empty == []
+    finally:
+        await db.close()
+
+
 @pytest.mark.property
 @pytest.mark.spec("SCN-CACHE-029-4")
 def test_prop_unrecognized_firewall_value_fails_closed_to_virtual_system() -> None:

@@ -728,6 +728,7 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 - **WHEN** `Asset` classification, `VSXRelationshipManager` generic-object merging, or cache read hydration runs
 - **THEN** the CPMI L2 Virtual Switch SHALL classify (and reclassify upon generic-object merge or cache read) as `asset_role="virtual_switch"`, `is_policy_target=False`, and `is_execution_target=False`
 - **AND** both the Bridge-mode L2 Firewall VS (including unrecognized `firewall` values) and the minimal L3 VS stub SHALL classify as `asset_role="virtual_system"` (`is_policy_target=True`)
+- **AND** `get_assets(roles=["virtual_switch"])` and `get_assets(is_policy_target=False)` SHALL admit pre-upgrade VS child rows persisted with `asset_role="virtual_system"` as SQL candidates so read hydration self-heals them, while healed rows SHALL be excluded from `roles=["virtual_system"]` and `is_policy_target=True` results by post-hydration filtering
 
 ### Requirement: Discovery Failure Visibility, SQL-Pushed Inventory Filters, SQLite Listener Cleanup, and Lossless CPObject Mapping
 
@@ -742,6 +743,8 @@ VSX `show-generic-objects` enrichment SHALL ignore only explicit unsupported-cla
 - **GIVEN** an MDS server whose System Data `domains` sync state is `status="failed"` while previously cached or partial page-1 domains remain in `arodonata_domains`
 - **WHEN** a non-`"cache"` sync calls `collect_discovery_failures()` without an all-satisfied explicit domain subset
 - **THEN** `collect_discovery_failures()` SHALL include `f"{mgmt_name}:{SYSTEM_DOMAIN_KEY}"` in `failed_domains` and emit `DomainSyncFailedEvent` while still allowing sync over preserved domains
+- **AND** `resolve_target_domains()` SHALL synthesize lightweight placeholder `DomainInfo` rows only under `mode="cache"`, so live-sync modes (`smart`, `smart-fast`, `force`) resolve zero domains after a cold discovery failure
+- **AND** synthesized `domain:{mgmt_name}:{name}` placeholder rows SHALL never count as cleanly resolved explicit domains when evaluating the all-satisfied early return
 
 #### Scenario: SCN-CACHE-030-2 — Inventory getters push filters into SQL and defer limit until after WriteSession overlay merge
 

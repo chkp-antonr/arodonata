@@ -276,16 +276,31 @@ class RulebaseRefreshService:
                         item_type="*",
                         message=f"Domain {d.mgmt_name}:{d.name} full rulebase snapshot is fresh; skipping.",
                     )
+                # DA-010 (SCN-RULE-020-1): Full-fresh fast paths MUST still surface per-server
+                # domain-discovery failures recorded by resolve_target_domains() against the
+                # original (mgmt_name, domains, target_domains, mode) arguments.
+                full_failed, full_fail_events = await self._coordinator.collect_discovery_failures(
+                    scope="rulebase",
+                    mgmt_name=mgmt_name,
+                    domains=domains,
+                    target_domains=target_domains,
+                    mode=mode,
+                )
+                for fail_ev in full_fail_events:
+                    yield fail_ev
                 yield SyncCompletedEvent(
                     scope="rulebase",
                     mgmt_name=mgmt_name,
                     processed=0,
                     total=0,
-                    message=f"Completed rulebase sync: 0 refreshed, {len(skipped_labels)} skipped, 0 failed.",
+                    message=(
+                        f"Completed rulebase sync: 0 refreshed, "
+                        f"{len(skipped_labels)} skipped, {len(full_failed)} failed."
+                    ),
                     details={
                         "refreshed_domains": [],
                         "skipped_domains": skipped_labels,
-                        "failed_domains": {},
+                        "failed_domains": full_failed,
                         "total_items": 0,
                     },
                 )
@@ -300,6 +315,19 @@ class RulebaseRefreshService:
                 agg_skipped: list[str] = list(skipped_labels)
                 agg_failed: dict[str, str] = {}
                 agg_total = 0
+                # DA-010 (SCN-RULE-020-1): Emit one outer SyncStartedEvent so the mixed fast path is
+                # bracketed like stream_ensure(); inner SyncStartedEvents remain stripped below.
+                yield SyncStartedEvent(
+                    scope="rulebase",
+                    mgmt_name=mgmt_name,
+                    message=f"Starting rulebase sync (mode={mode}) across {len(target_domains)} domain(s).",
+                    total=len(target_domains),
+                    details={
+                        "mode": mode,
+                        "item_types": ["packages"],
+                        "domain_count": len(target_domains),
+                    },
+                )
                 for d in full_fresh:
                     yield DomainSyncSkippedEvent(
                         scope="rulebase",
@@ -308,6 +336,18 @@ class RulebaseRefreshService:
                         item_type="*",
                         message=f"Domain {d.mgmt_name}:{d.name} full rulebase snapshot is fresh; skipping.",
                     )
+                # DA-010 (SCN-RULE-020-1): Surface discovery failures for servers/domains absent
+                # from the already-resolved `remaining` subset against the original arguments.
+                mixed_failed, mixed_fail_events = await self._coordinator.collect_discovery_failures(
+                    scope="rulebase",
+                    mgmt_name=mgmt_name,
+                    domains=domains,
+                    target_domains=target_domains,
+                    mode=mode,
+                )
+                agg_failed.update(mixed_failed)
+                for fail_ev in mixed_fail_events:
+                    yield fail_ev
                 for m_name, d_names in by_mgmt.items():
                     async for ev in self._coordinator.stream_ensure(
                         scope="rulebase",

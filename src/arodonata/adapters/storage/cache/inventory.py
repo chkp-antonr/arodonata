@@ -6,11 +6,12 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, delete, func, or_, select, union, update
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select, union, update
 from sqlmodel import SQLModel, col
 
 from arodonata.adapters.storage.cache._base import SqlCacheBase
 from arodonata.adapters.storage.cache.mappers import (
+    _VS_CHILD_RECORD_TYPES,
     _asset_to_row,
     _cp_object_to_ref_row,
     _cp_object_to_row,
@@ -57,6 +58,17 @@ from arodonata.core.models.services import CPService
 from arodonata.core.telemetry import span_attrs, traced
 
 _GET_OBJECTS_STREAM_CHUNK_SIZE = 1000
+
+_VS_CHILD_RECORD_TYPES_LOWER: tuple[str, ...] = tuple(sorted({t.lower() for t in _VS_CHILD_RECORD_TYPES}))
+
+
+def _vs_child_candidate_pred() -> ColumnElement[bool]:
+    """SQL predicate admitting pre-upgrade L2 Virtual Switch candidate rows for read-time self-healing (`DA-015`)."""
+    return and_(
+        func.lower(col(AssetRecord.type)).in_(_VS_CHILD_RECORD_TYPES_LOWER),
+        func.lower(col(AssetRecord.asset_role)) == "virtual_system",
+    )
+
 
 _VSX_LINK_UPDATE_COLUMNS: frozenset[str] = frozenset(
     {
@@ -982,12 +994,16 @@ class InventoryCacheMixin(SqlCacheBase):
                 if not norm_roles:
                     return []
                 norm_roles_set = set(norm_roles)
-                stmt = stmt.where(
-                    or_(
-                        func.lower(col(AssetRecord.asset_role)).in_(norm_roles),
-                        col(AssetRecord.asset_role).is_(None),
-                    )
+                role_pred: ColumnElement[bool] = or_(
+                    func.lower(col(AssetRecord.asset_role)).in_(norm_roles),
+                    col(AssetRecord.asset_role).is_(None),
                 )
+                if "virtual_switch" in norm_roles_set:
+                    # DA-015 (SCN-CACHE-029-4): Pre-upgrade cache rows persisted before the L2 Virtual
+                    # Switch reclassification still carry `asset_role='virtual_system'`; admit VS child
+                    # candidates so `_record_to_asset()` self-heals and `_matches_hydrated()` filters.
+                    role_pred = or_(role_pred, _vs_child_candidate_pred())
+                stmt = stmt.where(role_pred)
             if platforms is not None:
                 plat_items = [platforms] if isinstance(platforms, str) else list(platforms)
                 norm_plats = [str(p).strip().lower().replace("-", "_") for p in plat_items if str(p or "").strip()]
@@ -1001,12 +1017,16 @@ class InventoryCacheMixin(SqlCacheBase):
                     )
                 )
             if is_policy_target is not None:
-                stmt = stmt.where(
-                    or_(
-                        col(AssetRecord.is_policy_target) == bool(is_policy_target),
-                        col(AssetRecord.is_policy_target).is_(None),
-                    )
+                policy_pred: ColumnElement[bool] = or_(
+                    col(AssetRecord.is_policy_target) == bool(is_policy_target),
+                    col(AssetRecord.is_policy_target).is_(None),
                 )
+                if is_policy_target is False:
+                    # DA-015 (SCN-CACHE-029-4): Pre-upgrade `is_policy_target=True` L2 Virtual Switch
+                    # rows are admitted on `is_policy_target=False` queries so read-time hydration can
+                    # reclassify them to `False`; `_matches_hydrated()` performs authoritative filtering.
+                    policy_pred = or_(policy_pred, _vs_child_candidate_pred())
+                stmt = stmt.where(policy_pred)
             if is_execution_target is not None:
                 stmt = stmt.where(
                     or_(

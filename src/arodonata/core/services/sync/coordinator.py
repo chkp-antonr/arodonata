@@ -136,6 +136,26 @@ class DomainSyncCoordinator(SyncInvalidationMixin):
             mode=mode,
         )
 
+    async def collect_discovery_failures(
+        self,
+        *,
+        scope: SyncScope,
+        mgmt_name: str | None,
+        domains: Sequence[str] | str | None,
+        target_domains: list[DomainInfo],
+        mode: CacheMode,
+    ) -> tuple[dict[str, str], list[DomainSyncFailedEvent]]:
+        """Collect per-server domain-discovery failures for an already-resolved target domain set."""
+        return await collect_discovery_failures(
+            cache=self._cache,
+            domain_service=self._domain_service,
+            scope=scope,
+            mgmt_name=mgmt_name,
+            domains=domains,
+            target_domains=target_domains,
+            mode=mode,
+        )
+
     @traced(module=_SYNC_MODULE)
     async def verify_session_clean(self, mgmt_name: str, domain_name: str) -> None:
         """Verify that the shared read session for `(mgmt_name, domain_name)` has no uncommitted changes."""
