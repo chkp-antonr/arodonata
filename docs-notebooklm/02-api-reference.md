@@ -9085,6 +9085,10 @@ Validate that `value` is an exact `int` (never `bool` or `float`) within optiona
 
 Validate that `value` is strictly a `bool` (never coercing `'false'` or integers).
 
+##### `def reject_bool_field(value: Any, *, field_name: str) -> None`
+
+Reject `bool` values for string/numeric service fields so `port=True` never coerces to `'True'` (`DA-022`).
+
 ##### `def extract_strict_bool(mapping: Mapping[str, Any], kebab_key: str, snake_key: str | None = None) -> bool | None`
 
 Read an optional boolean field by kebab/snake key and fail closed if non-`None` and non-`bool`.
@@ -9822,6 +9826,17 @@ Implements `HybridStateReader`:
 Isolated per-plan state reader combining `DomainStamp`-gated cache lookups with live API fallback.
 
 ##### Methods
+
+###### `def allocate_entity_uid(self, mgmt_name: str, domain_name: str, base_uid: str) -> str`
+
+Return a collision-free synthetic `planned:` UID for an intra-plan entity creation.
+
+Non-colliding `base_uid` values are returned byte-identical; on collision with a recorded
+virtual or deleted overlay UID, deterministic `#2`, `#3`, … suffixes are appended.
+
+###### `def allocate_rule_uid(self, mgmt_name: str, domain_name: str, rulebase_type: str, target_key: str, base_uid: str) -> str`
+
+Return a collision-free synthetic `planned:` rule UID, appending `#N` only on overlay collision.
 
 ###### `async def get_rulebase(self, mgmt_name: str, domain_name: str, *, rulebase_type: RulebaseType, layer: str | None = None, package: str | None = None) -> PagedRulebaseResult`
 

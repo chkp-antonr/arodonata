@@ -40,6 +40,12 @@ def require_strict_bool(value: Any, *, field_name: str) -> bool:
     return value
 
 
+def reject_bool_field(value: Any, *, field_name: str) -> None:
+    """Reject `bool` values for string/numeric service fields so `port=True` never coerces to `'True'` (`DA-022`)."""
+    if isinstance(value, bool):
+        raise ValidationError(f"{field_name} must not be a bool, got {value!r}.")
+
+
 def extract_strict_bool(
     mapping: Mapping[str, Any],
     kebab_key: str,

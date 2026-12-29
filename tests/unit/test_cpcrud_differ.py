@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from arodonata.core.models.objects import CPObject
@@ -714,3 +716,88 @@ def test_compute_object_diff_ipv6_rfc5952_and_generic_routing() -> None:
     )
     assert set(diffs_r6_chg.keys()) == {"ipv6-address-last"}
     assert payload_r6_chg == {"ipv6-address-last": "2001:db8::1ff"}
+
+
+@pytest.mark.spec("SCN-CPCRUD-034-4")
+def test_compute_object_diff_url_list_rejects_contradictory_and_blank_entries() -> None:
+    """SCN-CPCRUD-034-4 (DA-022): Contradictory or blank `url-list` deltas fail closed in the differ."""
+    site = CPObject.from_cp_dict(
+        "mds1",
+        "Corp",
+        {
+            "uid": "site-blank",
+            "name": "Site_Blank",
+            "type": "application-site",
+            "url-list": ["keep.example.com"],
+            "urls-defined-as-regular-expression": False,
+        },
+    )
+
+    with pytest.raises(DiffSafetyError, match="both 'add' and 'remove'"):
+        compute_object_diff(
+            {
+                "type": "application-site",
+                "name": "Site_Blank",
+                "url-list": {"add": ["dup.example"], "remove": ["dup.example"]},
+            },
+            site,
+        )
+
+    with pytest.raises(DiffSafetyError, match="blank entry"):
+        compute_object_diff(
+            {"type": "application-site", "name": "Site_Blank", "url-list": {"add": ["  "]}},
+            site,
+        )
+
+    with pytest.raises(DiffSafetyError, match="blank entry"):
+        compute_object_diff(
+            {"type": "application-site", "name": "Site_Blank", "url-list": {"remove": ["new.example", ""]}},
+            site,
+        )
+
+    with pytest.raises(DiffSafetyError, match="blank entry"):
+        compute_object_diff(
+            {"type": "application-site", "name": "Site_Blank", "url-list": ["keep.example.com", " "]},
+            site,
+        )
+
+
+@pytest.mark.spec("SCN-CPCRUD-034-4")
+def test_bool_port_and_protocol_rejected_across_differ_planner_and_payload_builder() -> None:
+    """SCN-CPCRUD-034-4 (DA-022): `port=True` / `ip-protocol=True` raise `ValidationError` even with schema validation off."""
+    from unittest.mock import AsyncMock
+
+    from arodonata.core.errors import ValidationError
+    from arodonata.core.models.services import CPService
+    from arodonata.cpcrud._planner_entity_steps import plan_service_step
+    from arodonata.cpcrud._planner_helpers import _build_add_service_payload
+    from arodonata.cpcrud.differ import compute_service_diff
+    from arodonata.cpcrud.models import ConflictPolicy, NamingPrefixes
+
+    existing = CPService.from_cp_dict(
+        "mds1", "Corp", {"uid": "s-80", "name": "TCP_80", "type": "service-tcp", "port": "80", "protocol": "6"}
+    )
+    with pytest.raises(ValidationError, match="must not be a bool"):
+        compute_service_diff({"type": "service-tcp", "name": "TCP_80", "port": True}, existing)
+    with pytest.raises(ValidationError, match="must not be a bool"):
+        compute_service_diff({"type": "service-tcp", "name": "TCP_80", "protocol": True}, existing)
+
+    with pytest.raises(ValidationError, match="must not be a bool"):
+        _build_add_service_payload("service-tcp", "TCP_True", {"port": True, "protocol": 6})
+    with pytest.raises(ValidationError, match="must not be a bool"):
+        _build_add_service_payload("service-other", "Other_X", {"ip-protocol": True})
+
+    with pytest.raises(ValidationError, match="must not be a bool"):
+        asyncio.run(
+            plan_service_step(
+                action_id="svc-bool",
+                mgmt_name="mds1",
+                domain_name="Corp",
+                spec={"type": "service-tcp", "name": "TCP_True", "port": True},
+                policy=ConflictPolicy(),
+                prefixes=NamingPrefixes(),
+                reader=None,  # type: ignore[arg-type]
+                res_map={},
+                collect_known_sids=AsyncMock(return_value=[]),
+            )
+        )

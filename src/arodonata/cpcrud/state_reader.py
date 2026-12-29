@@ -41,8 +41,52 @@ from arodonata.cpcrud.position_helper import is_cleanup_rule
 from arodonata.rulebase.pager import PagedRulebaseResult, fetch_paged_rulebase
 
 
+def _allocate_planned_uid(base_uid: str, taken: Sequence[Mapping[str, Any] | set[str]]) -> str:
+    """Return `base_uid` unless a `uid:<candidate>` key exists in any overlay store, then append `#N` suffixes."""
+    uid = base_uid
+    counter = 2
+    while any(f"uid:{uid}" in store for store in taken):
+        uid = f"{base_uid}#{counter}"
+        counter += 1
+    return uid
+
+
 class HybridStateReader(_ObjectLookupMixin, _ServiceLookupMixin):
     """Isolated per-plan state reader combining `DomainStamp`-gated cache lookups with live API fallback."""
+
+    # ------------------------------------------------------------------
+    # Synthetic Planned UID Allocation (`DA-029`)
+    # ------------------------------------------------------------------
+
+    def allocate_entity_uid(self, mgmt_name: str, domain_name: str, base_uid: str) -> str:
+        """Return a collision-free synthetic `planned:` UID for an intra-plan entity creation.
+
+        Non-colliding `base_uid` values are returned byte-identical; on collision with a recorded
+        virtual or deleted overlay UID, deterministic `#2`, `#3`, … suffixes are appended.
+        """
+        taken: list[Mapping[str, Any] | set[str]] = []
+        for dom_key in ((mgmt_name, domain_name), (mgmt_name, "Global")):
+            taken.append(self._virtual_objects.get(dom_key, {}))
+            taken.append(self._deleted_objects.get(dom_key, set()))
+            taken.append(self._virtual_services.get(dom_key, {}))
+            taken.append(self._deleted_services.get(dom_key, set()))
+        return _allocate_planned_uid(base_uid, taken)
+
+    def allocate_rule_uid(
+        self,
+        mgmt_name: str,
+        domain_name: str,
+        rulebase_type: str,
+        target_key: str,
+        base_uid: str,
+    ) -> str:
+        """Return a collision-free synthetic `planned:` rule UID, appending `#N` only on overlay collision."""
+        rb_key = (mgmt_name, domain_name, rulebase_type, target_key)
+        taken: list[Mapping[str, Any] | set[str]] = [
+            self._virtual_rules.get(rb_key, {}),
+            self._deleted_rules.get(rb_key, set()),
+        ]
+        return _allocate_planned_uid(base_uid, taken)
 
     # ------------------------------------------------------------------
     # Rulebase & Where-Used Lookups

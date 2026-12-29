@@ -48,6 +48,7 @@ from arodonata.cpcrud._validation import (
 from arodonata.cpcrud._validation import (
     extract_strict_bool,
     extract_strict_int,
+    reject_bool_field,
     require_strict_bool,
 )
 from arodonata.cpcrud.models import FieldChange
@@ -151,11 +152,14 @@ def compute_service_diff(
         update_payload["new-name"] = new_name.strip()
 
     if "port" in desired and desired["port"] is not None:
+        reject_bool_field(desired["port"], field_name="port")
         req_port = str(desired["port"]).strip()
         if req_port != (existing.port or ""):
             diffs["port"] = FieldChange(field="port", old_value=existing.port, new_value=req_port)
             update_payload["port"] = req_port
 
+    for proto_key in ("protocol", "ip_protocol", "ip-protocol"):
+        reject_bool_field(desired.get(proto_key), field_name=proto_key)
     req_proto = next(
         (desired[k] for k in ("protocol", "ip_protocol", "ip-protocol") if k in desired and desired[k] is not None),
         None,

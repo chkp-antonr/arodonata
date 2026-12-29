@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from arodonata.core.context import get_write_session
-from arodonata.core.errors import ValidationError
+from arodonata.core.errors import ServerIdentityError, ValidationError
 from arodonata.core.events import (
     CPCRUDActionEvent,
     CPCRUDCompletedEvent,
@@ -2182,3 +2182,231 @@ async def test_retry_remaining_folds_deduplicated_discard_failure_warnings(
     assert "Discard failed" in report.warnings[0]
     assert "sid-retry-pass-2" not in report.warnings[0]
     assert report.warnings == report.retry_reports[0].warnings
+
+
+@pytest.mark.spec("SCN-CPCRUD-015-3")
+@pytest.mark.parametrize("use_guard", [False, True])
+@pytest.mark.parametrize("abort_exc_cls", [asyncio.CancelledError, ServerIdentityError])
+async def test_staged_eviction_abort_always_logs_out_and_leaves_zero_ghost_entries(
+    abort_exc_cls: type[BaseException],
+    use_guard: bool,
+    contract_checked: Any,
+) -> None:
+    """SCN-CPCRUD-015-3 (DA-009): Aborted eviction still logs out + redacts evicted SID and rolls back the fresh registration."""
+    from collections import OrderedDict
+
+    from arodonata.core.context import WriteSession
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.cpcrud._executor_lifecycle import StagedRegistryGuard
+    from arodonata.cpcrud._executor_staged import _register_staged_session
+    from arodonata.cpcrud.models import DomainStamp, StagedSessionInfo
+
+    logged_out: list[str] = []
+
+    class _AbortApi:
+        async def api_call(self, _m: str, cmd: str, payload: dict[str, Any] | None = None, **kw: Any) -> ApiCallResult:
+            if cmd == "show-session":
+                return ApiCallResult(success=True, data={"uid": "suid-new"})
+            if cmd == "discard":
+                raise abort_exc_cls("staged eviction cleanup aborted")
+            return ApiCallResult(success=True, data={})
+
+        async def logout_sid(self, _m: str, sid: str, **_kw: Any) -> bool:
+            logged_out.append(sid)
+            return True
+
+    registry: OrderedDict[tuple[str, str, str], StagedSessionInfo] = OrderedDict()
+    for i in range(256):
+        registry[("mds1", "Corp", f"suid-g-{i}")] = StagedSessionInfo(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            sid="sid-victim" if i == 0 else f"sid-g-{i}",
+            server_ip="10.0.0.1",
+            session_uid=f"suid-g-{i}",
+            owner_key="greedy" if i == 0 else f"peer-{i}",
+        )
+    victim = registry[("mds1", "Corp", "suid-g-0")]
+    ws_new = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="sid-new", server_ip="10.0.0.1")
+    staged_out: list[StagedSessionInfo] = []
+    stamp = DomainStamp(mgmt_name="mds1", domain_name="Corp", readable=True, last_session_uid="head-1")
+
+    with pytest.raises(abort_exc_cls):
+        await _register_staged_session(
+            contract_checked(_AbortApi()),
+            "mds1",
+            "Corp",
+            "Corp",
+            ws_new,
+            "sess-new",
+            staged_out,
+            registry,
+            stamp=stamp,
+            owner_key="greedy",
+            staged_guard=StagedRegistryGuard() if use_guard else None,
+        )
+
+    # Evicted session: logout + SID redaction always run after the aborted discard
+    assert "sid-victim" in logged_out
+    assert victim.sid == ""
+    # Aborted registration: the fresh entry was rolled back, leaving zero ghost entries
+    assert ("mds1", "Corp", "suid-new") not in registry
+    assert all(info.session_uid != "suid-new" for info in registry.values())
+    assert len(registry) == 255
+    assert staged_out == []
+
+
+@pytest.mark.spec("SCN-CPCRUD-015-3")
+@pytest.mark.parametrize("use_guard", [False, True])
+async def test_staged_overflow_rejection_marks_cleanup_done_with_single_discard(
+    use_guard: bool,
+    contract_checked: Any,
+) -> None:
+    """SCN-CPCRUD-015-3 (DA-009): The 257th single-peer session is discarded exactly once and flagged cleaned up."""
+    from collections import OrderedDict
+
+    from arodonata.core.context import WriteSession
+    from arodonata.core.errors import CacheError
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.cpcrud._executor_lifecycle import StagedRegistryGuard
+    from arodonata.cpcrud._executor_staged import _register_staged_session
+    from arodonata.cpcrud.models import DomainStamp, StagedSessionInfo
+
+    discarded: list[str] = []
+    logged_out: list[str] = []
+
+    class _OverflowApi:
+        async def api_call(self, _m: str, cmd: str, payload: dict[str, Any] | None = None, **kw: Any) -> ApiCallResult:
+            if cmd == "show-session":
+                return ApiCallResult(success=True, data={"uid": "suid-257"})
+            if cmd == "discard" and kw.get("sid"):
+                discarded.append(str(kw["sid"]))
+            return ApiCallResult(success=True, data={})
+
+        async def logout_sid(self, _m: str, sid: str, **_kw: Any) -> None:
+            logged_out.append(sid)
+
+    registry: OrderedDict[tuple[str, str, str], StagedSessionInfo] = OrderedDict()
+    for i in range(256):
+        registry[("mds1", "Corp", f"suid-p-{i}")] = StagedSessionInfo(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            sid=f"sid-p-{i}",
+            server_ip="10.0.0.1",
+            session_uid=f"suid-p-{i}",
+            owner_key=f"peer-{i}",
+        )
+    ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="sid-257", server_ip="10.0.0.1")
+    cleaned_up_ref = [False]
+    stamp = DomainStamp(mgmt_name="mds1", domain_name="Corp", readable=True, last_session_uid="head-1")
+
+    with pytest.raises(CacheError, match="registry is full"):
+        await _register_staged_session(
+            contract_checked(_OverflowApi()),
+            "mds1",
+            "Corp",
+            "Corp",
+            ws,
+            "sess-257",
+            [],
+            registry,
+            stamp=stamp,
+            owner_key="caller-257",
+            cleaned_up_ref=cleaned_up_ref,
+            staged_guard=StagedRegistryGuard() if use_guard else None,
+        )
+
+    assert cleaned_up_ref[0] is True
+    assert discarded == ["sid-257"]
+    assert "sid-257" in logged_out
+    assert ("mds1", "Corp", "suid-257") not in registry
+
+
+@pytest.mark.spec("SCN-CPCRUD-015-3")
+async def test_staged_missing_session_uid_flags_cleanup_done_under_abort(
+    contract_checked: Any,
+) -> None:
+    """SCN-CPCRUD-015-3 (DA-009): Missing-`session_uid` staged cleanup sets the cleaned-up flag even when discard aborts."""
+    from collections import OrderedDict
+
+    from arodonata.core.context import WriteSession
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.cpcrud._executor_staged import _register_staged_session
+
+    logged_out: list[str] = []
+    discard_count = 0
+
+    class _NoUidAbortApi:
+        async def api_call(self, _m: str, cmd: str, payload: dict[str, Any] | None = None, **kw: Any) -> ApiCallResult:
+            nonlocal discard_count
+            if cmd == "show-session":
+                return ApiCallResult(success=True, data={})
+            if cmd == "discard":
+                discard_count += 1
+                raise asyncio.CancelledError("missing-uid cleanup aborted")
+            return ApiCallResult(success=True, data={})
+
+        async def logout_sid(self, _m: str, sid: str, **_kw: Any) -> None:
+            logged_out.append(sid)
+
+    ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="sid-miss", server_ip="10.0.0.1")
+    cleaned_up_ref = [False]
+
+    with pytest.raises(asyncio.CancelledError):
+        await _register_staged_session(
+            contract_checked(_NoUidAbortApi()),
+            "mds1",
+            "Corp",
+            "Corp",
+            ws,
+            "sess-miss",
+            [],
+            OrderedDict(),
+            owner_key="solo",
+            cleaned_up_ref=cleaned_up_ref,
+        )
+
+    assert cleaned_up_ref[0] is True
+    assert discard_count == 1
+    assert logged_out == ["sid-miss"]
+
+
+@pytest.mark.spec("SCN-CPCRUD-015-3")
+async def test_batch_cleanup_skips_second_discard_when_staged_cleanup_completed(
+    contract_checked: Any,
+) -> None:
+    """SCN-CPCRUD-015-3 (DA-009): `staged_cleanup_done=True` clears the write-session SID without a second discard."""
+    from arodonata.core.context import WriteSession
+    from arodonata.core.models.common import ApiCallResult
+    from arodonata.cpcrud._executor_lifecycle import cleanup_executor_write_session
+
+    calls: list[str] = []
+
+    class _QuietApi:
+        async def api_call(self, _m: str, cmd: str, *_a: Any, **_k: Any) -> ApiCallResult:
+            calls.append(cmd)
+            return ApiCallResult(success=True, data={})
+
+        async def logout_sid(self, _m: str, sid: str, **_kw: Any) -> bool:
+            calls.append("logout_sid")
+            return True
+
+    async def _never_discard(*_a: Any, **_k: Any) -> bool:
+        raise AssertionError("discard must not run after staged cleanup completed")
+
+    ws = WriteSession(mgmt_name="mds1", domain_name="Corp", sid="sid-ws", server_ip="10.0.0.1")
+    await cleanup_executor_write_session(
+        api=contract_checked(_QuietApi()),
+        mgmt_name="mds1",
+        dom_name="Corp",
+        ws=ws,
+        registration_ok=True,
+        no_publish=True,
+        keep_session=True,
+        staged_cleanup_done=True,
+        discard_attempted_ref=[False],
+        events=[],
+        warnings=None,
+        shielded_discard_fn=_never_discard,
+    )
+    assert calls == []
+    assert ws.sid == ""

@@ -4120,3 +4120,202 @@ async def test_unnamed_auto_name_collision_honors_conflict_policy_global_ro_and_
         )
         assert [a.outcome for a in empty_plan.actions] == [Outcome.ERROR, Outcome.ERROR, Outcome.ERROR]
         assert all("'name' is required" in (a.error or "") for a in empty_plan.actions)
+
+
+@pytest.mark.spec("SCN-CPCRUD-031-1")
+def test_nat_method_only_and_default_catchall_specs_never_hijack_unnamed_rules() -> None:
+    """SCN-CPCRUD-031-1 (DA-004): Method-only and Any/Any/Any+Original specs never match unnamed default NAT rules."""
+    from arodonata.core.models.rulebase import NatRuleEntry
+    from arodonata.cpcrud.rule_identity import match_rule
+
+    def _nat_rule(uid: str, name: str, **kw: Any) -> NatRuleEntry:
+        return NatRuleEntry(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            uid=uid,
+            name=name,
+            package_uid="pkg-1",
+            package_name="Standard",
+            position=1,
+            rule_number="1",
+            **kw,
+        )
+
+    default_rule = _nat_rule("nat-default", "", method="hide")
+    hide_rule = _nat_rule(
+        "nat-hide-1",
+        "",
+        method="hide",
+        translated_source="203.0.113.9",
+        translated_destination="Original",
+        translated_service="Original",
+    )
+    named_rule = _nat_rule("nat-named", "KeepMe", method="static")
+
+    # 1. Method-only delete (no explicit original-*/translated-* field) never matches the unnamed default rule
+    assert match_rule({"operation": "delete", "method": "hide"}, [default_rule], rulebase_type="nat") is None
+    assert (
+        match_rule(
+            {"operation": "set", "method": "hide", "comments": "hijack?"},
+            [default_rule],
+            rulebase_type="nat",
+        )
+        is None
+    )
+
+    # 2. Explicit Any/Any/Any + Original/Original/Original specs skip unnamed default/no-NAT rules (DA-004 catch-all guard)
+    catchall_spec = {
+        "operation": "delete",
+        "original-source": "Any",
+        "original-destination": "Any",
+        "original-service": "Any",
+        "translated-source": "Original",
+        "translated-destination": "Original",
+        "translated-service": "Original",
+        "method": "hide",
+    }
+    assert match_rule(catchall_spec, [default_rule], rulebase_type="nat") is None
+
+    # 3. Named NAT rules remain matchable with explicit traffic fields
+    named_hit = match_rule(
+        {"operation": "delete", "name": "KeepMe", "method": "static"}, [named_rule], rulebase_type="nat"
+    )
+    assert named_hit is not None and named_hit.uid == "nat-named"
+
+    # 4. Unnamed hide-NAT with explicit non-Original translated target still matches (SCN-CPCRUD-023-2 preserved)
+    hide_hit = match_rule(
+        {
+            "operation": "set",
+            "original-source": "Any",
+            "original-destination": "Any",
+            "original-service": "Any",
+            "translated-source": "203.0.113.9",
+            "translated-destination": "Original",
+            "translated-service": "Original",
+            "method": "hide",
+        },
+        [hide_rule],
+        rulebase_type="nat",
+    )
+    assert hide_hit is not None and hide_hit.uid == "nat-hide-1"
+
+
+@pytest.mark.spec("SCN-CPCRUD-003-7")
+@pytest.mark.asyncio
+async def test_rule_rename_recreate_chain_allocates_disambiguated_planned_uids() -> None:
+    """SCN-CPCRUD-003-7 (DA-029): CREATE -> rename -> CREATE same name -> UPDATE renamed rule keeps overlays and deps coherent."""
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+
+    orig_call = api.api_call
+
+    async def _empty_layer_b(
+        mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kw: Any
+    ) -> ApiCallResult:
+        if command == "show-access-rulebase":
+            return ApiCallResult(
+                success=True, data={"uid": "layer-b", "name": "LayerB", "rulebase": [], "to": 0, "total": 0}
+            )
+        return await orig_call(mgmt_name, command, payload, **kw)
+
+    api.api_call = _empty_layer_b  # type: ignore[method-assign]
+    await _seed_fresh_cache(cache, session_uid=api.published_uid)
+    planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")  # type: ignore[arg-type]
+
+    try:
+        plan = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain_name": "Corp",
+                "operations": [
+                    {
+                        "id": "add-r1",
+                        "operation": "add",
+                        "type": "access-rule",
+                        "layer": "LayerB",
+                        "name": "R1",
+                        "rule_action": "Accept",
+                    },
+                    {
+                        "id": "rename-r1",
+                        "operation": "set",
+                        "type": "access-rule",
+                        "layer": "LayerB",
+                        "name": "R1",
+                        "new-name": "R2",
+                    },
+                    {
+                        "id": "add-r1b",
+                        "operation": "add",
+                        "type": "access-rule",
+                        "layer": "LayerB",
+                        "name": "R1",
+                        "rule_action": "Drop",
+                    },
+                    {
+                        "id": "set-r2",
+                        "operation": "set",
+                        "type": "access-rule",
+                        "layer": "LayerB",
+                        "name": "R2",
+                        "comments": "post-rename",
+                    },
+                ],
+            }
+        )
+    finally:
+        await db.close()
+
+    add1, rename, add2, set2 = plan.actions
+    assert add1.outcome == Outcome.CREATE
+    assert add1.target_uid == "planned:access-rule:LayerB:R1"
+    assert rename.outcome == Outcome.UPDATE and rename.resolved_name == "R2"
+    assert rename.target_uid == "planned:access-rule:LayerB:R1"
+    # Recreated rule receives a deterministic #-suffixed UID instead of overwriting the renamed rule's overlay key
+    assert add2.outcome == Outcome.CREATE
+    assert add2.target_uid == "planned:access-rule:LayerB:R1#2"
+    # Update on R2 binds to the renamed virtual rule's UID and depends on the rename, not on the recreated CREATE
+    assert set2.outcome == Outcome.UPDATE
+    assert set2.target_uid == "planned:access-rule:LayerB:R1"
+    assert "add-r1b" not in set2.depends_on
+
+
+@pytest.mark.spec("SCN-CPCRUD-003-7")
+@pytest.mark.asyncio
+async def test_entity_rename_recreate_chain_allocates_disambiguated_planned_uids() -> None:
+    """SCN-CPCRUD-003-7 (DA-029): Host CREATE -> rename -> CREATE same name -> UPDATE renamed host resolves deps to the owning CREATE."""
+    db = DatabaseManager()
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    api = PlannerFakeApi()
+    await _seed_fresh_cache(cache, session_uid=api.published_uid)
+    planner = Planner(api=api, cache=cache, default_mgmt_name="mds1")  # type: ignore[arg-type]
+
+    try:
+        plan = await planner.decide(
+            {
+                "mgmt_name": "mds1",
+                "domain_name": "Corp",
+                "operations": [
+                    {"id": "add-h1", "operation": "add", "type": "host", "name": "H1", "ip-address": "10.90.1.77"},
+                    {"id": "rename-h1", "operation": "set", "type": "host", "name": "H1", "new-name": "H2"},
+                    {"id": "add-h1b", "operation": "add", "type": "host", "name": "H1", "ip-address": "10.90.1.78"},
+                    {"id": "set-h2", "operation": "set", "type": "host", "name": "H2", "comments": "renamed host"},
+                ],
+            }
+        )
+    finally:
+        await db.close()
+
+    add1, rename, add2, set2 = plan.actions
+    assert add1.outcome == Outcome.CREATE
+    assert add1.target_uid == "planned:host:H1"
+    assert rename.outcome == Outcome.UPDATE and rename.resolved_name == "H2"
+    assert rename.target_uid == "planned:host:H1"
+    assert add2.outcome == Outcome.CREATE
+    assert add2.target_uid == "planned:host:H1#2"
+    assert set2.outcome == Outcome.UPDATE
+    assert set2.target_uid == "planned:host:H1"
+    assert set2.depends_on == ["rename-h1"]

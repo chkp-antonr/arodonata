@@ -554,9 +554,11 @@ async def _register_staged_session(
             session_name=resolved_name,
             owner_key=owner_key,
         )
-        await _discard_and_logout_staged_info(api, untrackable)
-        if cleaned_up_ref is not None:
-            cleaned_up_ref[0] = True
+        try:
+            await _discard_and_logout_staged_info(api, untrackable)
+        finally:
+            if cleaned_up_ref is not None:
+                cleaned_up_ref[0] = True
         reason = redact_sid(last_err or "session_uid unavailable", known_sids=[ws.sid])
         raise SessionStateError(
             f"Failed to recover session_uid for staged CPCRUD session on {mgmt_name}:{dom_name}: {reason}"
@@ -589,18 +591,35 @@ async def _register_staged_session(
         staged_sessions.append(staged_info)
         staged_registry.pop(st_key, None)
         staged_registry[st_key] = staged_info
+        evicted_fallback: list[StagedSessionInfo] = []
+        overflow_rejected = False
         while len(staged_registry) > 256:
             evict_key = _select_staged_eviction_key(staged_registry, owner_key, exclude_key=st_key)
             if evict_key is None:
                 staged_registry.pop(st_key, None)
                 if staged_sessions and staged_sessions[-1] is staged_info:
                     staged_sessions.pop()
+                overflow_rejected = True
+                break
+            evicted_fallback.append(staged_registry.pop(evict_key))
+        if overflow_rejected:
+            try:
                 await _discard_and_logout_staged_info(api, staged_info)
+            finally:
                 if cleaned_up_ref is not None:
                     cleaned_up_ref[0] = True
-                raise CacheError(
-                    "Executor staged session registry is full (256 distinct single-session callers); "
-                    "publish or discard an existing staged session before staging another."
-                )
-            await _discard_and_logout_staged_info(api, staged_registry.pop(evict_key))
+            raise CacheError(
+                "Executor staged session registry is full (256 distinct single-session callers); "
+                "publish or discard an existing staged session before staging another."
+            )
+        try:
+            for ev_info in evicted_fallback:
+                await _discard_and_logout_staged_info(api, ev_info)
+        except BaseException:
+            if staged_registry.get(st_key) is staged_info:
+                staged_registry.pop(st_key, None)
+                if staged_sessions and staged_sessions[-1] is staged_info:
+                    staged_sessions.pop()
+            staged_info.clear_sid()
+            raise
     return session_uid, resolved_name

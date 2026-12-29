@@ -359,8 +359,9 @@ def test_validate_template_incremental_url_list_and_rule_cell_deltas_and_field_c
         ],
     }
     sem_errs = validate_template(add_only_remove_tpl)
-    assert len(sem_errs) == 1
-    assert "url-list" in sem_errs[0]
+    assert len(sem_errs) == 2
+    assert any("requires 'url-list'" in e for e in sem_errs)
+    assert any("cannot specify 'remove' in 'url-list'" in e for e in sem_errs)
 
     # Explicit action="add" on a rule with incremental {add, remove} cell deltas fails semantic validation
     add_rule_delta_tpl: dict[str, Any] = {
@@ -755,3 +756,57 @@ async def test_unnamed_auto_namable_schema_parity_and_fail_closed_validation() -
     for bucket, item in invalid_unnamed_cases:
         errs = validate_template({"version": 1, "mgmt_name": "mds1", "domain": "Corp", bucket: [item]})
         assert errs, f"Expected validation failure for unnamed {bucket}: {item}"
+
+
+@pytest.mark.spec("SCN-CPCRUD-034-4")
+def test_validate_template_rejects_url_list_remove_on_add_and_blank_groups() -> None:
+    """SCN-CPCRUD-034-4 (DA-022): `application-site` add-with-remove and whitespace-only `groups` fail schema/semantic validation."""
+    add_rm_tpl: dict[str, Any] = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Corp",
+        "objects": [
+            {
+                "action": "add",
+                "type": "application-site",
+                "name": "Site_Contradict",
+                "application-signature": "Apps_Web",
+                "url-list": {"add": ["dup.example"], "remove": ["dup.example"]},
+            }
+        ],
+    }
+    errs = validate_template(add_rm_tpl)
+    assert any("cannot specify 'remove' in 'url-list'" in e for e in errs)
+
+    blank_groups_tpl: dict[str, Any] = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Corp",
+        "objects": [
+            {"action": "add", "type": "host", "name": "H_Blank", "ip-address": "10.0.0.5", "groups": ["  "]},
+        ],
+    }
+    errs_grp = validate_template(blank_groups_tpl)
+    assert errs_grp and any("groups" in e for e in errs_grp)
+
+    blank_uid_rule_tpl: dict[str, Any] = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Corp",
+        "rules": [
+            {"operation": "set", "type": "access-rule", "layer": "Network", "uid": " ", "comments": "x"},
+        ],
+    }
+    errs_uid = validate_template(blank_uid_rule_tpl)
+    assert errs_uid and any("uid" in e for e in errs_uid)
+
+    blank_delta_tpl: dict[str, Any] = {
+        "version": 1,
+        "mgmt_name": "mds1",
+        "domain": "Corp",
+        "groups": [
+            {"operation": "set", "name": "G_Blank", "members": {"add": ["Host_1", "   "]}},
+        ],
+    }
+    errs_delta = validate_template(blank_delta_tpl)
+    assert errs_delta and any("members" in e for e in errs_delta)

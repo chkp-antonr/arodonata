@@ -4614,6 +4614,13 @@ Defines the declarative, idempotent Check Point Policy-as-Code CRUD service (`CP
 - **AND** same-template updates or deletions of an earlier `CREATE` SHALL emit valid wire `"name"` identifiers instead of synthetic `"planned:"` UIDs
 - **AND** a `set` targeting a virtually deleted entity SHALL fail closed with `Outcome.ERROR`, while a repeat identical update SHALL yield `Outcome.UNCHANGED`
 
+#### Scenario: SCN-CPCRUD-003-7 — Collision-Disambiguated Synthetic UIDs Keep Rename-Recreation Overlays Coherent
+
+- **GIVEN** a template that creates a rule `R1` in a layer, renames it to `R2`, creates a second rule named `R1` in the same plan, and then updates `R2` (or the entity equivalent `add H1` -> `rename H1->H2` -> `add H1` -> `set H2`)
+- **WHEN** `Planner.decide()` allocates synthetic `planned:` UIDs and merges the intra-plan virtual overlay
+- **THEN** the second creation SHALL receive a deterministic `#N`-suffixed synthetic UID that collides with no recorded virtual or deleted overlay UID, and non-colliding synthetic UIDs SHALL remain byte-identical
+- **AND** both the renamed `R2`/`H2` and the recreated `R1`/`H1` SHALL stay visible in overlays and `depends_on` SHALL reference the exact owning `CREATE` action registered from the actually created virtual UID instead of a reconstructed `planned:<type>:<name>` key
+
 ### Requirement: Targeted Cold-Cache Value Conflict Lookups via show-objects
 
 **ID**: REQ-CPCRUD-004\
@@ -4966,6 +4973,14 @@ When a domain's service cache slice is absent or stale during `CPCRUDService.pla
 - **WHEN** `CPCRUDService.inverse()` generates a compensating rollback template
 - **THEN** rollback `UPDATE` operations SHALL omit synthetic `planned:` UIDs rather than emitting placeholder identifiers
 - **AND** group and `service-group` rollbacks SHALL restore prior parent-group memberships and route `service-group` inversions to the group inverter
+
+#### Scenario: SCN-CPCRUD-015-3 — Evicted staged cleanup is cancel-resilient, failed registrations discard once, and aborted registrations leave no ghost entries
+
+- **GIVEN** capacity eviction, `overflow_rejected`, or missing-`session_uid` staged registration where `asyncio.CancelledError` or `ServerIdentityError` fires during the evicted-entry `discard`
+- **WHEN** `StagedRegistryGuard.register_and_evict()` or the unguarded `_register_staged_session()` fallback finalizes the registration
+- **THEN** `discard` (with SID-redacted failure warnings logged inside the step) and `logout_sid` SHALL run via `run_cancel_resilient_cleanup()` and `clear_sid()` SHALL always execute afterwards
+- **AND** the overflow and missing-`session_uid` paths SHALL mark staged cleanup completed in a `finally` block and clear the write-session SID so `cleanup_executor_write_session()` never issues a second `discard`
+- **AND** an aborted registration SHALL pop the fresh key from the registry and `staged_sessions` under the staged lock and clear the new entry's SID, leaving zero ghost entries holding dead SIDs
 
 ### Requirement: Unified CPCRUD State-Reader Lookups, Single-Pass Planning, and Split Differ/Executor/Inverse Helpers
 
@@ -5376,6 +5391,7 @@ CPCRUD SHALL enforce `strict_name`, require at least one explicit traffic cell (
 - **WHEN** CPCRUD plans `delete` by `name` for a missing rule, or plans a verb-only or action-only `delete`/`set`/`present` spec (carrying `action`/`rule_action` without explicit `source`/`destination`/`service`), or plans an `Any/Any/Any` traffic tuple against an unnamed rule
 - **THEN** `match_rule()` SHALL enforce `strict_name` on named `set`/`delete` operations, require at least one explicit traffic cell (`source`, `destination`, or `service`) before running access/HTTPS/threat traffic-tuple fallback, and skip unnamed `Any/Any/Any` cleanup rules using canonical `"Any"` comparison
 - **AND** unrelated unnamed cleanup or NAT rules SHALL NOT be matched, hijacked, or deleted while non-Any unnamed rule matching (`SCN-CPCRUD-023-2`) remains intact
+- **AND** the NAT traffic-tuple fallback SHALL treat `method` alone as no explicit traffic field and SHALL skip unnamed `NatRuleEntry` rules whose tuple equals the `Any/Any/Any` + `Original/Original/Original` default, while unnamed hide-NAT rules with an explicit non-`Original` translated target remain matchable
 
 #### Scenario: SCN-CPCRUD-031-2 — Explicit entity UID lookups and virtual overlay reads enforce UID authority and entity_type parity
 
@@ -5453,7 +5469,7 @@ For any sequence of CPCRUD add, set, delete, publish, and discard steps with API
 **Intent**: Reject `bool`-as-`int`, non-`bool` flags, invalid rule positions, invalid `Executor` args, blank `members`, and `{add, remove}` conflicts.\
 **Non-goals**: Altering valid schema-conforming CPCRUD templates or disjoint incremental deltas.
 
-CPCRUD SHALL fail closed with `ValidationError` or `DiffSafetyError` before executing API mutations on invalid integers (`bool`, out-of-range `icmp-type`/`icmp-code`/`session-timeout`/`retry_remaining`), non-finite/non-positive `timeout`, blank/NUL `mgmt_name`/`session_uid`, non-`bool` flags, invalid `resolve_rule_position()` inputs, blank `members`, or `{add, remove}` intersections.
+CPCRUD SHALL fail closed with `ValidationError` or `DiffSafetyError` before executing API mutations on invalid integers (`bool`, out-of-range `icmp-type`/`icmp-code`/`session-timeout`/`retry_remaining`), non-finite/non-positive `timeout`, blank/NUL `mgmt_name`/`session_uid`, non-`bool` flags, invalid `resolve_rule_position()` inputs, blank `members`/`groups` items, bool-as-`port`/`protocol` service fields, or `{add, remove}` intersections (including `application-site` `url-list`).
 
 #### Scenario: SCN-CPCRUD-034-1 — Bool-as-int, numeric bounds, non-bool flags, and position validation fail closed
 
@@ -5474,6 +5490,13 @@ CPCRUD SHALL fail closed with `ValidationError` or `DiffSafetyError` before exec
 - **WHEN** `validate_template()`, `compute_object_diff()`, or `compute_rule_diff()` evaluates the input
 - **THEN** `checkpoint_ops_schema.json` (`minLength: 1`, `pattern: "\\S"`) and `validate_template()` SHALL reject blank/whitespace `members`
 - **AND** diff computation SHALL raise `DiffSafetyError` when `{add, remove}` items overlap on the same normalized target
+
+#### Scenario: SCN-CPCRUD-034-4 — Contradictory or blank url-list deltas, blank CREATE groups, and bool-as-port/protocol fail closed across validator, differ, planner, and schema
+
+- **GIVEN** an `application-site` with `url-list={'add': [X], 'remove': [X]}` (case- or regex-equivalent) or a blank entry in a `url-list` list/`add`/`remove`, a host/service/group CREATE with whitespace-only `groups` items, or a service spec carrying `port=True` or `ip-protocol=True`
+- **WHEN** `validate_template()`, `compute_object_diff()`, `compute_service_diff()`, `Planner.decide()`, or `CPCRUDService.plan(..., validate_schema=False)` processes the input
+- **THEN** `DiffSafetyError` or `ValidationError` SHALL be raised before any API mutation, prohibiting silent add-over-remove `url-list` resolution and `'True'` port/protocol coercion
+- **AND** `checkpoint_ops_schema.json` SHALL reject blank `groups`, `uid`, `IncrementalListDelta`, and `RuleListCell` items via shared non-blank `$defs`
 
 ### Requirement: Executor Staged Concurrency, ADR-001 Indeterminate Publish Safety, and Close Lifecycle
 
@@ -5552,6 +5575,13 @@ CPCRUD SHALL fail closed with `ValidationError` or `DiffSafetyError` before exec
   `tests/property/test_cpcrud_validation_invariants.py` execute
 - **THEN** `INV-CPCRUD-001` through `INV-CPCRUD-004` SHALL hold across all generated sequences with
   zero leaked locks, zero `ADR-001` retries, and zero API mutations on invalid inputs
+
+#### Scenario: SCN-CPCRUD-037-3 — Shared non-group entity planning skeleton and consolidated JSON schema `$defs`
+
+- **GIVEN** the decomposed `_planner_entity_steps.py` and `checkpoint_ops_schema.json`
+- **WHEN** `test_wave5_domain_engines.py` inspects module LOC, planner delegation, and schema definitions
+- **THEN** `plan_object_step()` and `plan_service_step()` SHALL both delegate to one shared `_plan_non_group_entity_step()` coordinator and `_planner_entity_steps.py` SHALL stay below the 700-LOC cap
+- **AND** the schema SHALL define `NonBlankString`, `MembersCell`, `UrlListCell`, and `GroupRefList` under `definitions` and reference them via `$ref` from every `ObjectOperation`, `ServiceOperation`, `GroupOperation`, and `RuleOperation` copy of `members`, `url-list`, `groups`, `uid`, and `RuleListCell`
 
 ### Requirement: Global Domain Object Prefix Application
 

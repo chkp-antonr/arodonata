@@ -240,6 +240,10 @@ def _validate_incremental_add_guards(
         raw_members = item.get("members")
         if isinstance(raw_members, dict) and "remove" in raw_members:
             return [f"{path_prefix}[{idx}]: {item_type!r} with action 'add' cannot specify 'remove' in 'members'."]
+    if item_type == "application-site":
+        raw_urls = item.get("url-list") if "url-list" in item else item.get("url_list")
+        if isinstance(raw_urls, dict) and "remove" in raw_urls:
+            return [f"{path_prefix}[{idx}]: {item_type!r} with action 'add' cannot specify 'remove' in 'url-list'."]
     return []
 
 
@@ -351,10 +355,9 @@ def _validate_semantic_rules(parsed: dict[str, Any]) -> list[str]:
             errors.extend(_validate_unnamed_entity_identity(item, item_type, verb, path_prefix, idx))
             if item_type == "network":
                 errors.extend(_validate_network_prefix(item, path_prefix, idx))
-            elif item_type == "application-site":
+            if item_type == "application-site":
                 errors.extend(_validate_app_site_add(item, path_prefix, idx, verb))
-            else:
-                errors.extend(_validate_incremental_add_guards(item, item_type, verb, path_prefix, idx))
+            errors.extend(_validate_incremental_add_guards(item, item_type, verb, path_prefix, idx))
 
     for bucket in _ROOT_ITEM_BUCKETS:
         _check_bucket(parsed.get(bucket), bucket)

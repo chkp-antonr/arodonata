@@ -537,7 +537,13 @@ def _plan_rule_create(
         rules_list,
     )
 
-    virtual_uid = f"planned:{rule_type}:{target_key}:{req_name or action_id}"
+    virtual_uid = reader.allocate_rule_uid(
+        mgmt_name,
+        domain_name,
+        rb_type,
+        target_key,
+        f"planned:{rule_type}:{target_key}:{req_name or action_id}",
+    )
     if isinstance(resolved_pos, int) and not isinstance(resolved_pos, bool):
         virtual_pos = max(1, min(resolved_pos, len(rules_list) + 1))
     elif isinstance(resolved_pos, str) and resolved_pos == "top":
@@ -575,6 +581,7 @@ def _plan_rule_create(
         outcome=Outcome.CREATE,
         command=f"add-{rule_type}",
         payload=add_payload,
+        target_uid=virtual_uid,
         desired_spec=dict(spec),
         message=f"Create {rule_type} {req_name or display_name!r}.",
     )

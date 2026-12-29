@@ -26,6 +26,7 @@ from arodonata.cpcrud._validation import (
     apply_service_bounds_fields,
     check_no_contradictory_delta,
     extract_strict_bool,
+    reject_bool_field,
     require_strict_bool,
     validate_member_items,
 )
@@ -450,7 +451,9 @@ def _append_common_create_metadata(
     if "tags" in spec and isinstance(spec["tags"], list):
         payload["tags"] = [str(t) for t in spec["tags"]]
     if "groups" in spec and isinstance(spec["groups"], list):
-        payload["groups"] = [resolve_member_reference(str(g), name_resolutions) for g in spec["groups"]]
+        payload["groups"] = [
+            resolve_member_reference(g, name_resolutions) for g in validate_member_items("groups", spec["groups"])
+        ]
     ig_warn = extract_strict_bool(spec, "ignore-warnings", "ignore_warnings")
     if ig_warn is not None:
         payload["ignore-warnings"] = ig_warn
@@ -536,7 +539,11 @@ def _build_add_service_payload(
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"name": name}
     if spec.get("port") is not None:
+        reject_bool_field(spec["port"], field_name="port")
         payload["port"] = str(spec["port"]).strip()
+    for proto_key in ("protocol", "ip_protocol", "ip-protocol"):
+        if spec.get(proto_key) is not None:
+            reject_bool_field(spec[proto_key], field_name=proto_key)
     proto = next(
         (spec[k] for k in ("protocol", "ip_protocol", "ip-protocol") if k in spec and spec[k] is not None), None
     )

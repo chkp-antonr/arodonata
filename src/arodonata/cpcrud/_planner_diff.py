@@ -233,9 +233,10 @@ def _plan_create_entity(
     res_map: dict[str, str],
     is_service: bool,
 ) -> PlannedAction:
+    virtual_uid = reader.allocate_entity_uid(mgmt_name, domain_name, f"planned:{entity_type}:{target_create_name}")
     virt_data = {
         **add_payload,
-        "uid": f"planned:{entity_type}:{target_create_name}",
+        "uid": virtual_uid,
         "type": entity_type,
         "name": target_create_name,
     }
@@ -261,6 +262,7 @@ def _plan_create_entity(
         outcome=Outcome.CREATE,
         command=f"add-{entity_type}",
         payload=add_payload,
+        target_uid=virtual_uid,
         desired_spec=dict(spec),
         message=f"Create {entity_type} {target_create_name!r}.",
     )
