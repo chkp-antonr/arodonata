@@ -174,7 +174,7 @@ async def _upgrade_uninitialized_cache_mode(
     if mode != "cache":
         return mode
     v2_cache = _get_v2_cache(client)
-    target_domains = [d.strip() for d in domains if d and d.strip()] if (domain is None and domains) else None
+    target_domains = list(dict.fromkeys(d.strip() for d in domains if d and d.strip())) if domains else None
     if target_domains:
         for dom_name in target_domains:
             if await _is_domain_uninitialized(v2_cache, mgmt_name, dom_name, scope):
@@ -253,19 +253,22 @@ async def _enforce_live_quota_if_sync_required(
         consume_live_quota_if_needed()
         return True
 
+    target_doms: list[str] | None = (
+        list(dict.fromkeys(d.strip() for d in domains if d and d.strip()))
+        if domains
+        else ([domain.strip()] if domain and domain.strip() else None)
+    )
+    query_domain_filter = None if domains else (domain if domain else None)
     coord = getattr(client, "sync_coordinator", None)
     states = await client.cache.list_sync_states(
         mgmt_name=mgmt_name,
-        domain_name=domain if domain else None,
+        domain_name=query_domain_filter,
         scope=scope,
     )
     if not states:
         consume_live_quota_if_needed()
         return True
 
-    target_doms: Sequence[str] | None = (
-        [d.strip() for d in domains if d and d.strip()] if domains else ([domain] if domain else None)
-    )
     by_dom: dict[tuple[str, str], list[DomainSyncState]] = defaultdict(list)
     for st in states:
         if st.domain_name == "Global" and not include_global and not target_doms:
@@ -286,11 +289,25 @@ async def _enforce_live_quota_if_sync_required(
                     consume_live_quota_if_needed()
                     return True
             return False
+        cached_doms = await client.cache.get_domains(mgmt_name=None, include_global=True)
+        servers_with_cached_domains = {d.mgmt_name for d in cached_doms}
+        owners_by_dom: dict[str, list[str]] = defaultdict(list)
+        for d in cached_doms:
+            owners_by_dom[d.name].append(d.mgmt_name)
+        fallback_servers = [m for m in client.settings.mgmt_names if m not in servers_with_cached_domains]
         for dom_name in target_doms:
-            matched_keys = [k for k in by_dom if k[1] == dom_name]
-            if not matched_keys or any(
-                not _domain_states_fresh(by_dom[k], item_types=item_types, now=now, eff_ttl=eff_ttl, coord=coord)
-                for k in matched_keys
+            owner_mgmts = list(dict.fromkeys([*owners_by_dom.get(dom_name, ()), *fallback_servers]))
+            if not owner_mgmts:
+                owner_mgmts = [k[0] for k in by_dom if k[1] == dom_name]
+            if not owner_mgmts or any(
+                not _domain_states_fresh(
+                    by_dom.get((m, dom_name), ()),
+                    item_types=item_types,
+                    now=now,
+                    eff_ttl=eff_ttl,
+                    coord=coord,
+                )
+                for m in owner_mgmts
             ):
                 consume_live_quota_if_needed()
                 return True
@@ -330,15 +347,14 @@ async def _compute_cache_age(
 ) -> float | None:
     """Compute stalest `cache_age_seconds` (`min(synced_at)`) from `domain_sync_state` for touched scope/domains/types."""
     v2_cache = _get_v2_cache(client)
+    domain_filter = {d.strip() for d in domains if d and d.strip()} if domains else set()
     states = await v2_cache.list_sync_states(
         mgmt_name=mgmt_name,
-        domain_name=domain if domain else None,
+        domain_name=None if domain_filter else (domain if domain else None),
         scope=scope,
     )
-    if domains is not None:
-        domain_filter = {d.strip() for d in domains if d and d.strip()}
-        if domain_filter:
-            states = [s for s in states if s.domain_name in domain_filter]
+    if domain_filter:
+        states = [s for s in states if s.domain_name in domain_filter]
     elif domain is None and not include_global:
         states = [s for s in states if s.domain_name != "Global"]
 

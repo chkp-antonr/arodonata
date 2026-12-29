@@ -259,7 +259,7 @@ class StagedSessionRegistry:
             if first_identity_err is not None:
                 raise first_identity_err
 
-        await asyncio.shield(_run_all())
+        await shielded_best_effort(_run_all(), label="Staged session cleanup")
 
     async def store_batch(
         self,
@@ -335,7 +335,7 @@ class StagedSessionRegistry:
                     if info.session_uid and info.session_uid.strip()
                 ]
                 if discard_targets:
-                    await shielded_best_effort(self._discard_entries_shielded(client, discard_targets))
+                    await self._discard_entries_shielded(client, discard_targets)
             raise
 
         if cap_error_msg is not None:

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import time
 from collections.abc import Sequence
 
 import arlogi
@@ -230,7 +231,7 @@ class MCPBearerAuthMiddleware:
 
         raw_token = parts[1].strip()
         access_token = await self.verifier.verify_token(raw_token)
-        if access_token is None:
+        if access_token is None or (access_token.expires_at is not None and access_token.expires_at < int(time.time())):
             response = PlainTextResponse(
                 "Unauthorized",
                 status_code=401,
@@ -240,9 +241,18 @@ class MCPBearerAuthMiddleware:
             return
 
         existing_user = get_user_context()
-        eff_user_id = (
-            existing_user.user_id if existing_user is not None and existing_user.user_id else access_token.client_id
-        )
+        if existing_user is not None and existing_user.user_id:
+            eff_user_id = existing_user.user_id
+        else:
+            raw_subject = getattr(access_token, "subject", None)
+            subject = raw_subject.strip() if isinstance(raw_subject, str) else ""
+            if subject:
+                claims = getattr(access_token, "claims", None)
+                raw_iss = claims.get("iss") if isinstance(claims, dict) else None
+                iss = raw_iss.strip() if isinstance(raw_iss, str) else ""
+                eff_user_id = f"{iss}|{subject}" if iss else subject
+            else:
+                eff_user_id = access_token.client_id
         with user_context(
             user_id=eff_user_id,
             username=existing_user.username if existing_user else None,

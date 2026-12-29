@@ -280,22 +280,31 @@ class ClientLifecycleMixin(ClientBase):
         await self._ensure_initialized()
 
         if self._amgmt is not None:
-            async with self._amgmt.write_session(
-                mgmt_name,
-                domain,
-                auth=auth,
-                user=user,
-                session_name=session_name,
-                session_description=session_description,
-                publish_on_exit=publish_on_exit,
-                discard_on_exit=discard_on_exit,
-            ) as ws:
-                yield ws
-            if not self._amgmt_invalidation_wired and ws.state in (
-                WriteSessionState.PUBLISHED,
-                WriteSessionState.PUBLISH_INDETERMINATE,
-            ):
-                self.invalidate_domain(mgmt_name, domain)
+            ws_ref: WriteSession | None = None
+            try:
+                async with self._amgmt.write_session(
+                    mgmt_name,
+                    domain,
+                    auth=auth,
+                    user=user,
+                    session_name=session_name,
+                    session_description=session_description,
+                    publish_on_exit=publish_on_exit,
+                    discard_on_exit=discard_on_exit,
+                ) as ws:
+                    ws_ref = ws
+                    yield ws
+            finally:
+                if (
+                    not self._amgmt_invalidation_wired
+                    and ws_ref is not None
+                    and ws_ref.state
+                    in (
+                        WriteSessionState.PUBLISHED,
+                        WriteSessionState.PUBLISH_INDETERMINATE,
+                    )
+                ):
+                    self.invalidate_domain(mgmt_name, domain)
             return
 
         # Fallback for custom ApiPort implementations injected in tests

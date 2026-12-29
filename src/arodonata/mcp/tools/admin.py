@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Literal
@@ -12,6 +11,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult
 
 from arodonata.client import ArodonataClient
+from arodonata.core.context import shielded_best_effort
 from arodonata.core.errors import ValidationError, redact_sid, sanitize_mapping
 from arodonata.core.models.common import SyncScope, normalize_object_type, normalize_service_type
 from arodonata.core.primitives import is_readonly_command, validate_command_name
@@ -160,31 +160,47 @@ async def _cache_control_impl(
         else:
             raw_clean_types = [t.strip() for t in types if t and t.strip()]
 
+    # DA-025 (SCN-MCP-005-2): merge, strip, and deduplicate singular `domain` and plural `domains`
+    # upfront for non-domains scopes too (matching the `scope == "domains"` branch above) so a
+    # `domain` + 50 `domains` combination cannot bypass the `MAX_MCP_EXPLICIT_DOMAINS=50` cap or
+    # the proportional live quota charge before cap validation, quota charging, and scope validation run.
+    merged_raw_ns: list[str] = []
+    if domain and domain.strip():
+        merged_raw_ns.append(domain.strip())
+    if domains is not None:
+        merged_raw_ns.extend(d.strip() for d in domains if d and d.strip())
+    merged_domains_ns: list[str] | None = list(dict.fromkeys(merged_raw_ns)) if merged_raw_ns else None
+
     pre_domains, normalized_types = _validate_explicit_fanout_caps(
-        domains=domains,
+        domains=merged_domains_ns,
         types=raw_clean_types,
         tool_name="cache_control(action='refresh')",
         mgmt_name=eff_mgmt,
-        domain=domain,
+        domain=None,
     )
     if mode != "cache":
         await _charge_force_fanout_quota(
             client,
             mgmt_name=eff_mgmt,
-            domain=domain,
+            domain=None,
             domains=pre_domains,
             type_count=len(normalized_types) if normalized_types else 1,
             include_global=include_global,
         )
 
-    eff_mgmt, eff_domain, clean_domains = await resolve_and_validate_scope(
+    eff_mgmt, _, clean_domains = await resolve_and_validate_scope(
         client,
         mgmt_name,
-        domain=domain,
-        domains=domains,
+        domain=None,
+        domains=pre_domains,
         cache_mode=mode,
     )
-    target_domains = clean_domains if domains is not None else ([eff_domain] if eff_domain else None)
+    if merged_domains_ns is not None:
+        target_domains = clean_domains
+    elif domains is not None:
+        target_domains = []
+    else:
+        target_domains = None
     if target_scope == "objects":
         outcome = await client.refresh_objects(
             mgmt_name=eff_mgmt,
@@ -446,16 +462,11 @@ async def _api_call_impl(
                 logout_succeeded = bool(res.success)
         finally:
             if not (clean_cmd == "logout" and logout_succeeded):
-                try:
-                    await asyncio.shield(client.api.logout_sid(eff_mgmt, sid, server_ip=srv_ip))
-                except Exception as logout_exc:
-                    logout_sids = await collect_known_sids(client, eff_mgmt)
-                    logger.warning(
-                        "MCP dedicated session logout failed",
-                        mgmt_name=eff_mgmt,
-                        domain=eff_domain,
-                        error=redact_sid(str(logout_exc), known_sids=logout_sids),
-                    )
+                await shielded_best_effort(
+                    client.api.logout_sid(eff_mgmt, sid, server_ip=srv_ip),
+                    known_sids=[sid] if sid else None,
+                    label="MCP dedicated session logout",
+                )
 
     known_sids = await collect_known_sids(client, eff_mgmt)
     if dedicated_sid and dedicated_sid not in known_sids:
