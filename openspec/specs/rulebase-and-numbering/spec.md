@@ -58,6 +58,13 @@ The rulebase service SHALL synchronize and return policy package metadata (`get_
 - **WHEN** `get_policy_packages(mgmt_name, domain_name, cache_mode="smart")` runs
 - **THEN** the system SHALL return the cached `PolicyPackageInfo` list without issuing `show-packages` again
 
+#### Scenario: SCN-RULE-002-3 — Full-fresh policy package fast paths remain event-bracketed and surface recorded System Data discovery failures
+
+- **GIVEN** servers whose System Data `domains` sync state is `status="failed"` (recorded by domain discovery) while every (or some) resolved target domains already carry a fresh full rulebase snapshot
+- **WHEN** `stream_refresh_policy_packages(..., mode="smart")` takes the all-fresh or the mixed fresh/remaining fast path
+- **THEN** the event stream SHALL be bracketed by exactly one outer `SyncStartedEvent` followed by the `DomainSyncSkippedEvent` items and a final `SyncCompletedEvent`
+- **AND** `collect_discovery_failures()` evaluated against the original `(mgmt_name, domains, target_domains, mode)` arguments SHALL emit the `DomainSyncFailedEvent` for `f"{mgmt_name}:{SYSTEM_DOMAIN_KEY}"` and merge it into `details["failed_domains"]` while the fresh domains stay reported as skipped or refreshed
+
 ### Requirement: Targeted Single-Package Rulebase Synchronization
 
 **ID**: REQ-RULE-003\
@@ -264,6 +271,14 @@ Rulebase collection MUST match package layer metadata by UID precedence, enrich 
 - **WHEN** `collect_domain_rulebase_snapshot()` collects the domain and `number_layer_rulebase()` expands the Global placeholder
 - **THEN** package-attached layers SHALL retain `is_global`, `shared`, and `implicit_cleanup_action` from `show-*-layers` without discarding `raw_meta` on duplicate keys
 - **AND** placeholder fallback resolution SHALL exclude `eff_uid`, never self-parent `parent_layer_uid = eff_uid`, and accurately expand the Local `"Network"` layer
+- **AND** inline-layer traversal SHALL skip self-referencing references (`inline_layer_uid == eff_uid`) and attribute an already-materialized shared inline layer exclusively through the guarded first-parent attribution of `_enqueue_layer()`, never re-stamping the parent on every referencing rule
+
+#### Scenario: SCN-RULE-012-4 — Single-package slice collection enriches compact EA-052 stubs via one show-layers fetch before Global classification
+
+- **GIVEN** a `PolicyPackageInfo` whose compact `show-packages` layer stubs omit `domain`, `is-global`, `shared`, and `implicit-cleanup-action` (`EA-052`), covering a name-heuristic Global layer (`Global_Internet`), a hidden Global layer whose stub name does not start with `Global`, and a domain-owned `"Network"` layer
+- **WHEN** `collect_package_rulebase_slice()` builds `pkg_domain_layers` and BFS-fetches the layers for one `(package, rulebase_type)`
+- **THEN** the slice path SHALL fetch `show-<rulebase_type>-layers` exactly once via the non-strict listing fallback, index the raw dicts by UID, and merge them into each layer's stub metadata before `_is_global_layer()` classification
+- **AND** the classified snapshot SHALL carry `is_global`, `shared`, and `implicit_cleanup_action` from the full layer metadata, and `pkg_domain_layers` SHALL list only domain-owned layers so the Global place-holder resolves to the domain `"Network"` layer
 
 ### Requirement: Indexed Rulebase Location, Total-Less Advancing Paging, and Missing-Package Handling
 
@@ -443,10 +458,11 @@ Rulebase kinds (`RulebaseKind`), output formats (`RuleFormatKind`), location con
 
 #### Scenario: SCN-RULE-020-1 — CachedRulebaseSource fails closed on force and cold-cache smart refresh errors while marking warm-cache fallback as failed
 
-- **GIVEN** `CachedRulebaseSource` invoking `RulebaseRefreshService` where `RefreshOutcome.failed_domains` is non-empty (e.g., dirty session, missing package, HTTP 500, or incomplete pagination) across `cache_mode="force"` or `cache_mode="smart"` / `"smart-fast"` on cold vs. warm caches
+- **GIVEN** `CachedRulebaseSource` invoking `RulebaseRefreshService` where `RefreshOutcome.failed_domains` is non-empty (e.g., dirty session, missing package, HTTP 500, or incomplete pagination) or a persisted `status="failed"` sync state exists for the read's own scope across `cache_mode="force"` or `cache_mode="smart"` / `"smart-fast"` on cold vs. warm caches
 - **WHEN** `get_policy_packages()`, `get_package_rulebase()`, `get_layer_rulebase()`, `locate_rules()`, `filter_rulebase()`, or `ensure_and_load_snapshot()` completes
 - **THEN** `cache_mode="force"` and cold-cache `"smart"` / `"smart-fast"` calls SHALL raise a SID-redacted `RuntimeError` rather than returning an empty or stale rulebase
 - **AND** warm-cache `"smart"` / `"smart-fast"` calls SHALL fall back to the previously synced local cache while surfacing `sync_status="failed"`
+- **AND** a domainless `get_policy_packages()` SHALL inspect post-refresh `item_type="packages"` sync states of every resolved target domain, and `_ensure_and_load_package_snapshot()` SHALL rank an explicit `failed` targeted `package:<type>:<uid>` slice above a newer warm `item_type="*"` row on `force` and cold-cache paths, so a concurrent lock-holder's persisted failure fails closed even when the caller's own `RefreshOutcome` reports only skipped domains
 
 #### Scenario: SCN-RULE-020-2 — CachedRulebaseSource and RulebaseRefreshService satisfy hexagonal class contracts, Wave-5 LOC limits, and Hypothesis oracle suites
 

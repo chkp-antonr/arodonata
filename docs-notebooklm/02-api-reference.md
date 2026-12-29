@@ -4756,6 +4756,10 @@ Invalidate freshness memo for `(mgmt_name, domain_name)` (or all domains on `mgm
 
 Resolve the list of `DomainInfo` targets for a synchronization run.
 
+###### `async def collect_discovery_failures(self, *, scope: SyncScope, mgmt_name: str | None, domains: Sequence[str] | str | None, target_domains: list[DomainInfo], mode: CacheMode) -> tuple[dict[str, str], list[DomainSyncFailedEvent]]`
+
+Collect per-server domain-discovery failures for an already-resolved target domain set.
+
 ###### `async def verify_session_clean(self, mgmt_name: str, domain_name: str) -> None`
 
 ```python

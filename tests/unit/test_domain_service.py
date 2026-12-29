@@ -1616,6 +1616,77 @@ async def test_full_first_page_without_total_marks_discovery_partial() -> None:
     assert disc.partial_error is not None and "full page" in disc.partial_error
 
 
+@pytest.mark.spec("SCN-SESS-021-4")
+async def test_partial_empty_show_domains_never_synthesizes_smc_user_or_global(
+    tmp_path: Path, contract_checked: Any
+) -> None:
+    """SCN-SESS-021-4 (DA-002): Contradictory empty `show-domains` never persists fake `SMC User`/`Global` rows."""
+    from arodonata.core.context import SYSTEM_DOMAIN_KEY
+    from arodonata.core.domain_target import ServerKind, server_kind
+    from arodonata.core.models.domains import DomainInfo
+
+    db = DatabaseManager(f"sqlite+aiosqlite:///{tmp_path / 'partial_empty.db'}")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    settings = ArodonataSettings(mgmt_name="mds1", mgmt_ip="10.0.0.1", api_key="secret", domain_list_ttl=3600)
+    await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="real-uid-1", name="Corp", active_ip="10.10.1.11")])
+
+    seen_commands: list[str] = []
+
+    class _ContradictoryEmptyApi:
+        async def api_call(
+            self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **_kw: Any
+        ) -> ApiCallResult:
+            seen_commands.append(command)
+            if command == "show-domains":
+                return ApiCallResult(success=True, status_code=200, data={"total": 5, "objects": []})
+            if command == "show-global-domain":
+                return ApiCallResult(success=True, status_code=200, data={"uid": "g-uid", "name": "Global"})
+            return ApiCallResult(success=True, status_code=200, data={})
+
+    svc = DomainService(api=contract_checked(_ContradictoryEmptyApi()), cache=cache, settings=settings)  # type: ignore[arg-type]
+    doms = await svc.get_domains("mds1", include_global=True, cache_mode="smart")
+
+    names = [d.name for d in doms]
+    assert "SMC User" not in names
+    assert "Global" not in names
+    assert all(not (d.uid or "").startswith("smc:") for d in doms)
+    cached = await cache.get_domains("mds1", include_global=True)
+    assert [d.name for d in cached] == ["Corp"]
+    assert all(not (d.uid or "").startswith("smc:") for d in cached)
+    assert server_kind(cached) == ServerKind.MDS
+    assert "show-global-domain" not in seen_commands
+    st = await cache.get_sync_state("mds1", SYSTEM_DOMAIN_KEY, "domains", "*")
+    assert st is not None and st.status == "failed"
+    await db.close()
+
+
+@pytest.mark.spec("SCN-SESS-020-4")
+def test_extract_mds_cluster_ips_covers_all_r8040_r82_mds_ip_key_variants() -> None:
+    """SCN-SESS-020-4 (DA-023): Cluster IP extraction resolves `ip-address`, `ipv6-address`, flat, and name-ref variants."""
+    from arodonata.core.models.domains import DomainInfo
+    from arodonata.core.primitives import canonicalize_host
+    from arodonata.core.services._domain_discovery import extract_mds_cluster_ips
+
+    def _dom(servers: list[dict[str, Any]]) -> DomainInfo:
+        return DomainInfo(mgmt_name="mds1", uid="d1", name="Corp", servers=servers)
+
+    domains = [
+        _dom([{"name": "cma-a", "multi-domain-server": {"ip-address": "10.0.0.1"}}]),
+        _dom([{"name": "cma-b", "multi-domain-server": {"ipv6-address": "2001:DB8::01"}}]),
+        _dom([{"name": "cma-c", "multi-domain-server": "MDS-A"}]),
+        _dom([{"name": "cma-d", "multi-domain-server": {"name": "mds-a"}}]),
+        _dom([{"name": "cma-e", "multi-domain-server-ip": "10.0.0.9"}]),
+    ]
+    ips = extract_mds_cluster_ips(domains, {"MDS-A": "10.0.0.5"})
+    assert {
+        canonicalize_host("10.0.0.1"),
+        canonicalize_host("2001:DB8::01"),
+        canonicalize_host("10.0.0.9"),
+        canonicalize_host("10.0.0.5"),
+    } <= ips
+
+
 @pytest.mark.spec("SCN-SESS-021-5")
 async def test_domain_pagination_terminating_below_advertised_total_is_partial() -> None:
     """SCN-SESS-021-5 (DA-003): unique (uid, name) coverage below the advertised total ends pagination partial."""

@@ -392,7 +392,7 @@ HTTP-response domain failover during login MUST resolve switched targets through
 
 - **GIVEN** Check Point `show-domains` responses where `servers[]` carries `multi-domain-server` as a dict with `ipv4-address`/`ip-address`, a dict with only `name` or `uid`, a string MDS name or UID, a string IP literal, a `multi-domain-server-ip` field, dict-shaped `servers`, log-server alongside management-server entries, or omitted `multi-domain-server` paired with `show-mdss` (`full` or RBAC-fallback `standard`)
 - **WHEN** `DomainService` or `AMgmtClient` discovers and parses MDS domains
-- **THEN** discovery SHALL invoke `show-mdss` whenever a multi-domain response or a server declaring `multi-domain-server` lacks an inline MDS IP (skipping unnecessary `show-mdss` calls for single-object responses without `multi-domain-server`, and falling back to `details-level="standard"` if `full` is RBAC-rejected), match by name (exact/case-insensitive), UID, or `show-mdss` `domains` membership, and prefer management servers over log servers
+- **THEN** discovery SHALL invoke `show-mdss` whenever a multi-domain response or a server declaring `multi-domain-server` lacks an inline MDS IP (skipping unnecessary `show-mdss` calls for single-object responses without `multi-domain-server`, and falling back to `details_level="standard"` if `full` is RBAC-rejected), match by name (exact/case-insensitive), UID, or `show-mdss` `domains` membership, and prefer management servers over log servers
 - **AND** each `DomainInfo.active_mds_ip` SHALL resolve to the hosting MDS member IP rather than the domain's per-CMA `active_ip`
 
 #### Scenario: SCN-SESS-020-2 — Unresolved MDS IP falls back to configured endpoint host and preserves per-MDS concurrency cap
@@ -407,6 +407,13 @@ HTTP-response domain failover during login MUST resolve switched targets through
 - **GIVEN** an MDS cluster with two distinct MDS members (`10.10.0.1` and `10.10.0.2`) resolved from `show-domains` or `show-mdss` hosting customer domains across both members
 - **WHEN** `DomainSyncCoordinator.ensure()` and `AMgmtClient` synchronize domains across the cluster
 - **THEN** domains hosted on `10.10.0.1` and `10.10.0.2` SHALL remain partitioned into distinct per-MDS-member groups with independent `domain_sync_concurrency`, `RateLimiter`, and `LoginGate` buckets
+
+#### Scenario: SCN-SESS-020-4 — extract_mds_cluster_ips resolves every R80.40–R82 server MDS IP variant for HA cluster grouping
+
+- **GIVEN** cached `DomainInfo.servers` entries where `multi-domain-server` is a dict with `ip-address` or `ipv6-address`, a dict carrying only `name` or `uid` resolvable through the `show-mdss` name map (case-insensitive), a plain string MDS name, or a flat `multi-domain-server-ip` field
+- **WHEN** `extract_mds_cluster_ips()` builds the HA cluster member IP set used for per-MDS concurrency grouping and session cleanup targeting
+- **THEN** every server entry SHALL resolve its hosting MDS IP through the same `_extract_server_mds_ip()` precedence used by domain parsing (nested IP keys, then name/UID lookups against `mds_ip_by_name`, then flat MDS IP keys) instead of only `multi-domain-server.ipv4-address`
+- **AND** all collected IPs (including `mds_ip_by_name` values) SHALL be canonicalized before being returned
 
 ### Requirement: Post-Send Login Fail-Closed Behavior, Partial Discovery Safety, and Paginated Session Cleanup
 
@@ -441,6 +448,7 @@ Post-send login failures SHALL fail closed without CMA failover or credential re
 - **WHEN** `discover_mds_domains()` evaluates the first page
 - **THEN** discovery SHALL be marked `is_partial=True` with a descriptive `partial_error`
 - **AND** `DomainService._discover_server_domains()` SHALL persist discovered rows upsert-only, record a `failed` sync state, and never invoke `replace_domains` pruning so cached domains absent from the incomplete listing survive
+- **AND** the partial branch SHALL short-circuit BEFORE any standalone `SMC User` or fallback `Global` synthesis, so a contradictory empty first page never persists synthetic `smc:`/`global:` rows and never issues `show-global-domain`
 
 #### Scenario: SCN-SESS-021-5 — Duplicate-heavy show-domains pages reconcile unique coverage against the advertised total
 

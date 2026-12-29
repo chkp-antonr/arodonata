@@ -422,12 +422,9 @@ async def _traverse_rulebase_layers(
                             package_name=q.package_name,
                         )
                     )
-                    existing_dom_layer = layers_by_key.get(("access", dom_layer_uid))
-                    if existing_dom_layer is not None:
-                        existing_dom_layer.parent_layer_uid = eff_uid
-                        existing_dom_layer.parent_rule_uid = ar.uid
 
-            if ar.inline_layer_uid and ar.rule_type != "place-holder":
+            # DA-030 (SCN-RULE-012-3): `!= eff_uid` blocks self-cycles; `_enqueue_layer()` keeps the first parent.
+            if ar.inline_layer_uid and ar.inline_layer_uid != eff_uid and ar.rule_type != "place-holder":
                 inline_meta = paged.objects_dictionary.get(ar.inline_layer_uid, {})
                 inline_name = ar.inline_layer_name or str(inline_meta.get("name") or ar.inline_layer_uid)
                 _enqueue_layer(
@@ -442,10 +439,6 @@ async def _traverse_rulebase_layers(
                         package_name=q.package_name,
                     )
                 )
-                existing_inline = layers_by_key.get(("access", ar.inline_layer_uid))
-                if existing_inline is not None:
-                    existing_inline.parent_layer_uid = eff_uid
-                    existing_inline.parent_rule_uid = ar.uid
 
             access_rules_by_key[(ar.layer_uid, ar.uid)] = ar
 
@@ -543,11 +536,21 @@ async def collect_package_rulebase_slice(
     )
     pkg_domain_layers: dict[str, list[tuple[str, str]]] = {}
     pkg_key = pkg_name or pkg_uid
+    # DA-012 (SCN-RULE-012-4): Enrich compact EA-052 `show-packages` stubs with full layer metadata (by UID).
+    layer_meta_by_uid: dict[str, dict[str, Any]] = {
+        str(ld["uid"]): dict(ld)
+        for ld in await list_collection_with_fallback(
+            api, mgmt_name, domain_name, f"show-{rulebase_type}-layers", sid=sid, server_ip=server_ip, strict=False
+        )
+        if ld.get("uid")
+    }
     initial_layers: list[_QueuedLayer] = []
     for link in sorted(ordered_links, key=lambda e: e.position):
         l_meta = _find_layer_dict_in_package_raw(
             link.raw_data or package_info.raw_data, rulebase_type, link.layer_uid, link.layer_name
         )
+        if (full_layer_meta := layer_meta_by_uid.get(link.layer_uid)) is not None:
+            _merge_layer_meta(l_meta, full_layer_meta)
         if rulebase_type == "access" and not _is_global_layer(l_meta, domain_name):
             pkg_domain_layers.setdefault(pkg_key, []).append((link.layer_uid, link.layer_name))
         initial_layers.append(

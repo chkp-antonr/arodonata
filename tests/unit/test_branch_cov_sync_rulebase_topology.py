@@ -102,6 +102,7 @@ async def test_rulebase_refresh_and_client_facade_branches() -> None:
         )
     )
     coordinator.is_domain_invalidated = MagicMock(return_value=False)
+    coordinator.collect_discovery_failures = AsyncMock(return_value=({}, []))
 
     async def _fake_stream_ensure(**_kw: Any) -> Any:
         yield SyncStartedEvent(scope="rulebase", mgmt_name="mds1", message="start", total=1)

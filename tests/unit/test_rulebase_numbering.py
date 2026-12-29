@@ -554,7 +554,9 @@ async def test_cached_rulebase_source_cold_package_catalog_targeted_package_and_
             rulebase_type="access",
             cache_mode="smart",
         )
-        assert api.query_calls == []
+        # No extra `show-packages`; DA-012 slice enrichment adds exactly one
+        # target-type `show-access-layers` metadata listing.
+        assert [cmd for cmd, _ in api.query_calls] == ["show-access-layers"]
         rb_calls = [(cmd, req) for cmd, req in api.calls if cmd.endswith("-rulebase") or cmd.endswith("-layers")]
         assert all(cmd == "show-access-rulebase" for cmd, _ in rb_calls)
         fetched_layers = {req.get("uid") or req.get("name") for _, req in rb_calls}
@@ -2094,5 +2096,158 @@ async def test_cached_rulebase_source_variant_a_fail_closed_and_warm_fallback() 
             domains=["Corp"],
         ) == {"mds1:System Data": "show-domains failed"}
         assert datetime.now().year >= 2026
+    finally:
+        await db.close()
+
+
+@pytest.mark.spec("SCN-RULE-020-1")
+@pytest.mark.asyncio
+async def test_failed_package_refresh_never_hides_behind_skip_outcome_or_warm_full_state() -> None:
+    """SCN-RULE-020-1 (DA-019): Persisted `failed` package states fail closed even when the caller's `RefreshOutcome` reports only skips or a newer warm `*` row masks the slice."""
+    from datetime import timedelta
+
+    from arodonata.adapters.storage import DatabaseManager, SqlCacheAdapter
+    from arodonata.core.models.common import utc_now
+    from arodonata.core.models.domains import DomainInfo, DomainSyncState, RefreshOutcome, SIDCacheEntry
+    from arodonata.core.models.rulebase import (
+        AccessRuleEntry,
+        DomainRulebaseSnapshot,
+        RulebaseLayerEntry,
+        RulebasePackageLayerEntry,
+    )
+    from arodonata.rulebase.source import CachedRulebaseSource
+
+    class _SkippingRefreshStub:
+        """Duck-typed refresh service whose caller sees only `skipped_domains` while a lock-holding worker's persisted failure stands."""
+
+        def __init__(self, cache: SqlCacheAdapter, *, persist_domain_failure: bool = False) -> None:
+            self._cache = cache
+            self._persist_domain_failure = persist_domain_failure
+
+        async def refresh_policy_packages(self, **_kwargs: Any) -> RefreshOutcome:
+            if self._persist_domain_failure:
+                await self._cache.upsert_sync_state(
+                    DomainSyncState(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        scope="rulebase",
+                        item_type="packages",
+                        synced_at=utc_now(),
+                        status="failed",
+                        last_error="dirty session sid-secret-77",
+                    )
+                )
+            return RefreshOutcome(scope="rulebase", skipped_domains=["mds1:Corp"])
+
+        async def refresh_package_rulebase(self, *_args: Any, **_kwargs: Any) -> RefreshOutcome:
+            return RefreshOutcome(scope="rulebase", skipped_domains=["mds1:Corp"])
+
+    db = DatabaseManager(engine="sqlite+aiosqlite:///:memory:")
+    await db.initialize()
+    cache = SqlCacheAdapter(db)
+    try:
+        await cache.upsert_domains([DomainInfo(mgmt_name="mds1", uid="d-corp", name="Corp", active_ip="10.1.0.1")])
+        await cache.upsert_sid(
+            SIDCacheEntry(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                sid="sid-secret-77",
+                server_ip="10.1.0.1",
+                is_readonly=True,
+            )
+        )
+        await cache.replace_domain_rulebase(
+            DomainRulebaseSnapshot(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                package_layers=[
+                    RulebasePackageLayerEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        package_uid="pkg-1",
+                        package_name="Standard",
+                        rulebase_type="access",
+                        layer_uid="l-net",
+                        layer_name="Network",
+                        position=1,
+                    )
+                ],
+                layers=[
+                    RulebaseLayerEntry(
+                        mgmt_name="mds1", domain_name="Corp", uid="l-net", name="Network", rulebase_type="access"
+                    )
+                ],
+                access_rules=[
+                    AccessRuleEntry(
+                        mgmt_name="mds1",
+                        domain_name="Corp",
+                        layer_uid="l-net",
+                        layer_name="Network",
+                        uid="r-1",
+                        name="Allow",
+                        position=1,
+                    )
+                ],
+            )
+        )
+
+        # Phase 1 (Scenario A): domainless force read with a persisted per-domain `packages`
+        # failure raised by a lock-holding worker must fail closed despite a skip-only outcome.
+        src_failing = CachedRulebaseSource(  # type: ignore[arg-type]
+            cache=cache, refresh_service=_SkippingRefreshStub(cache, persist_domain_failure=True)
+        )
+        with pytest.raises(RuntimeError, match="dirty session") as exc_info:
+            await src_failing.get_policy_packages("mds1", cache_mode="force")
+        assert "sid-secret-77" not in str(exc_info.value)
+
+        # Healthy counterpart: once the persisted failure is cleared, a skip-only outcome
+        # returns the cached catalog instead of failing closed.
+        await cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                scope="rulebase",
+                item_type="packages",
+                synced_at=utc_now(),
+                status="ok",
+            )
+        )
+        src_healthy = CachedRulebaseSource(cache=cache, refresh_service=_SkippingRefreshStub(cache))  # type: ignore[arg-type]
+        pkgs = await src_healthy.get_policy_packages("mds1", cache_mode="force")
+        assert [p.name for p in pkgs] == ["Standard"]
+
+        # Phase 2 (Scenario B): a `failed` targeted slice behind a NEWER warm `*` row must
+        # outrank the full state on live paths instead of silently serving cached data.
+        now = utc_now()
+        await cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                scope="rulebase",
+                item_type="*",
+                synced_at=now,
+                status="ok",
+                last_session_uid="pub-1",
+            )
+        )
+        await cache.upsert_sync_state(
+            DomainSyncState(
+                mgmt_name="mds1",
+                domain_name="Corp",
+                scope="rulebase",
+                item_type="package:access:pkg-1",
+                synced_at=now - timedelta(minutes=5),
+                status="failed",
+                last_error="slice boom sid-secret-77",
+            )
+        )
+        with pytest.raises(RuntimeError, match="slice boom") as exc_info2:
+            await src_healthy.get_package_rulebase("mds1", "Corp", "Standard", cache_mode="force")
+        assert "sid-secret-77" not in str(exc_info2.value)
+
+        # Smart-mode skip with a fresh warm `*` keeps masking the older failed slice as before.
+        pkg_rb = await src_healthy.get_package_rulebase("mds1", "Corp", "Standard", cache_mode="smart")
+        assert pkg_rb.sync_status == "ok"
+        assert [r.uid for r in pkg_rb.flat_rules] == ["r-1"]
     finally:
         await db.close()
