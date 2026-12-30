@@ -5,8 +5,8 @@ Complete, auto-generated reference of every public class, SQLModel table, functi
 ## Package Map
 
 - **Top-Level Package & ArodonataClient Facade (`arodonata`, `arodonata.client`)** — 2 module(s)
-- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 83 module(s)
-- **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 36 module(s)
+- **core — Configuration, Contexts, Models, Hexagonal Ports, Sync & Search Services** — 88 module(s)
+- **adapters — Check Point Transport (`AMgmtClient`), SQL Storage & SSE** — 37 module(s)
 - **rulebase — Cached Rulebase Source, SmartConsole Numbering & Local Filtering** — 9 module(s)
 - **cpcrud — Declarative Policy-as-Code Engine (Validator, Planner, Executor, Inverse)** — 36 module(s)
 - **reports — Auditable Session Change Report Collector & Multi-Format Renderer** — 15 module(s)
@@ -58,6 +58,439 @@ Entry point for ``arodonata-skill`` and ``python -m arodonata.skill_cli``.
 Arodonata v2 pure domain core (`config`, `context`, `errors`, `events`, `models`, `ports`, `telemetry`).
 
 _No public classes or functions in this module._
+
+### `arodonata/core/_context/__init__.py`
+
+Internal implementation submodules behind the `arodonata.core.context` facade (DA-032).
+
+`arodonata.core.context` re-exports the full public and internal compatibility surface of
+these submodules (`auth`, `overlay`, `write_session`, `lifecycle`); production and test code
+MUST keep importing from `arodonata.core.context`, never from this package directly.
+
+The shared module `logger`, the domain constants, and `normalize_domain_key()` live here so
+every submodule (and any `monkeypatch.setattr(ctx_mod.logger, ...)` site) observes one and
+the same logger object through the facade.
+
+#### Module-Level Functions
+
+##### `def normalize_domain_key(domain: str | None) -> str`
+
+Normalize `domain=None` or whitespace-only domain strings to `'System Data'`.
+
+### `arodonata/core/_context/auth.py`
+
+Authentication and operator identity subsystem: `AuthContext` (PBKDF2 identity digests), `UserContext`, and their `contextvars` bindings.
+
+#### Module-Level Functions
+
+##### `def get_auth_context() -> AuthContext | None`
+
+Return the active `AuthContext` bound in the current execution context, if any.
+
+##### `def auth_context(auth: AuthContext | None = None, *, username: str | None = None, password: str | None = None, api_key: str | None = None, user_id: str | None = None) -> Iterator[AuthContext]`
+
+```python
+@contextmanager
+```
+Bind an `AuthContext` to the current `contextvars` scope.
+
+Warning:
+    Never hold `with auth_context(...)` across a `yield` in an async generator (such as SSE streams):
+    Python's `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request credential
+    bleed) when resumed or closed in a different context. Scope `auth_context(...)` tightly around
+    individual non-yielding `await` calls instead.
+
+##### `def get_user_context() -> UserContext | None`
+
+Return the active `UserContext` bound in the current execution context, if any.
+
+##### `def user_context(user: UserContext | None = None, *, user_id: str | None = None, username: str | None = None, session_name: str | None = None, session_description: str | None = None, client_id: str | None = None, extra: dict[str, Any] | None = None) -> Iterator[UserContext]`
+
+```python
+@contextmanager
+```
+Bind a `UserContext` to the current `contextvars` scope.
+
+Warning:
+    Never hold `with user_context(...)` across a `yield` in an async generator (such as SSE streams):
+    Python's `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request context
+    bleed) when resumed or closed in a different context. Scope `user_context(...)` tightly around
+    individual non-yielding `await` calls instead.
+
+#### class `AuthContext(BaseModel)`
+
+Runtime authentication credentials propagated via `contextvars`.
+
+##### Fields / Class Variables
+
+```python
+username: str | None = None
+password: str | None = Field(default=None, repr=False)
+api_key: str | None = Field(default=None, repr=False)
+user_id: str | None = None
+```
+##### Methods
+
+###### `def model_post_init(self, __context: Any) -> None`
+
+_No docstring._
+
+###### `def identity_key_for(self, pepper: SecretStr | str | None | _PepperUnsetType = _PEPPER_UNSET) -> str`
+
+Stable cryptographic identifier bound to resolved credentials and an explicit or env pepper (`C4`).
+
+###### `def identity_key(self) -> str`
+
+```python
+@property
+```
+Stable cryptographic identifier bound to the resolved credentials (`C4`).
+
+#### class `UserContext(BaseModel)`
+
+Operator and session attribution context propagated via `contextvars`.
+
+##### Fields / Class Variables
+
+```python
+user_id: str
+username: str | None = None
+session_name: str | None = None
+session_description: str | None = None
+client_id: str | None = None
+extra: dict[str, Any] = Field(default_factory=dict)
+```
+### `arodonata/core/_context/lifecycle.py`
+
+Cancel-resilient cleanup subsystem: shielded step helpers and the `run_write_session_lifecycle` / `open_api_write_session` lifecycles.
+
+#### Module-Level Functions
+
+##### `async def shielded_best_effort(awaitable: Awaitable[T], *, known_sids: Sequence[str] | None = None, label: str | None = None) -> T | None`
+
+Await a cleanup coroutine under `asyncio.shield`, logging non-identity failures visibly.
+
+##### `async def run_cancel_resilient_cleanup(*steps: tuple[str, Callable[[], Awaitable[Any]]], known_sids: Sequence[str] | None = None) -> None`
+
+Execute cleanup steps sequentially under shield so `CancelledError` never skips later steps or detaches tasks.
+
+##### `async def run_write_session_lifecycle(ws: WriteSession, *, api_call_fn: Callable[..., Awaitable[ApiCallResult]], logout_fn: Callable[..., Awaitable[Any]], domain: str | None = None, publish_on_exit: bool = True, discard_on_exit: bool = True, on_domain_invalidated: Callable[[str, str | None], None] | None = None) -> AsyncIterator[WriteSession]`
+
+```python
+@asynccontextmanager
+```
+Bind `ws` to `contextvars`, auto-discard/publish per exit mode, and always run cancel-resilient logout.
+
+##### `async def open_api_write_session(api: ApiPort, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, session_uid: str | None = None, publish_on_exit: bool = True, discard_on_exit: bool = True, on_domain_invalidated: Callable[[str, str | None], None] | None = None) -> AsyncIterator[WriteSession]`
+
+```python
+@asynccontextmanager
+```
+Open an isolated `WriteSession` directly against an `ApiPort` with discard/publish/logout lifecycle.
+
+When `session_uid` is omitted it is resolved best-effort via a no-`uid` `show-session` self-query
+(EA-050) **inside** the lifecycle-protected region, so cancellation during resolution still runs
+shielded logout + `clear_sid()`; any failure keeps `None` (previous behavior) and never raises.
+
+### `arodonata/core/_context/overlay.py`
+
+Read-your-own-writes overlay subsystem: `SessionOverlay`, command classification sets, and `update_overlay_from_command()`.
+
+#### Module-Level Functions
+
+##### `def update_overlay_from_command(overlay: SessionOverlay, command: str, payload: dict[str, Any] | None, result: ApiCallResult) -> None`
+
+Update `SessionOverlay` when `add-*`, `set-*`, or `delete-*` succeeds inside a `WriteSession`.
+
+#### class `SessionOverlay`
+
+In-memory read-your-own-writes overlay for an active `WriteSession`.
+
+Tracks uncommitted object and service creations, updates, and deletions so read
+methods within the same `WriteSession` context reflect uncommitted state without
+mutating the shared database cache prior to `publish`.
+
+##### Methods
+
+###### `def __init__(self, mgmt_name: str, domain_name: str) -> None`
+
+_No docstring._
+
+###### `def upserted_objects(self) -> dict[str, CPObject]`
+
+```python
+@property
+```
+Return a shallow copy of upserted `CPObject` instances keyed by UID.
+
+###### `def deleted_object_uids(self) -> set[str]`
+
+```python
+@property
+```
+Return a copy of deleted object UID tombstones.
+
+###### `def upserted_services(self) -> dict[str, CPService]`
+
+```python
+@property
+```
+Return a shallow copy of upserted `CPService` instances keyed by UID.
+
+###### `def deleted_service_uids(self) -> set[str]`
+
+```python
+@property
+```
+Return a copy of deleted service UID tombstones.
+
+###### `def record_object_upsert(self, obj: CPObject) -> None`
+
+Record an uncommitted object creation or update in this session.
+
+###### `def record_object_delete(self, *, uid: str | None = None, name: str | None = None, obj_type: str | None = None) -> None`
+
+Record an uncommitted object deletion in this session.
+
+###### `def record_service_upsert(self, svc: CPService) -> None`
+
+Record an uncommitted service creation or update in this session.
+
+###### `def record_service_delete(self, *, uid: str | None = None, name: str | None = None, svc_type: str | None = None) -> None`
+
+Record an uncommitted service deletion in this session.
+
+###### `def is_object_deleted(self, obj: CPObject) -> bool`
+
+Return `True` when `obj` is marked deleted by UID or `(type, name)` tombstone.
+
+###### `def apply_to_objects(self, cached_objects: Sequence[CPObject], *, types: Sequence[str] | None = None) -> list[CPObject]`
+
+Merge uncommitted object creations, updates, and deletions onto `cached_objects`.
+
+###### `def apply_to_services(self, cached_services: Sequence[CPService], *, types: Sequence[str] | None = None) -> list[CPService]`
+
+Merge uncommitted service creations, updates, and deletions onto `cached_services`.
+
+###### `def lookup_object_by_uid(self, uid: str) -> tuple[bool, CPObject | None]`
+
+Check whether `uid` is overridden or deleted in this overlay.
+
+Returns:
+    `(True, None)` if deleted in the overlay,
+    `(True, obj)` if created/updated in the overlay,
+    `(False, None)` if untouched by the overlay.
+
+###### `def lookup_service_by_uid(self, uid: str) -> tuple[bool, CPService | None]`
+
+Check whether service `uid` is overridden or deleted in this overlay.
+
+###### `def apply_to_single_object(self, obj: CPObject) -> CPObject | None`
+
+Apply uncommitted updates/deletions to a single `CPObject` without appending unrelated entities.
+
+###### `def apply_to_single_service(self, svc: CPService) -> CPService | None`
+
+Apply uncommitted updates/deletions to a single `CPService` without appending unrelated entities.
+
+###### `def clear(self) -> None`
+
+Discard all uncommitted overlay state (called on publish or discard).
+
+### `arodonata/core/_context/write_session.py`
+
+`WriteSession` FSM subsystem: states, outcome classification, mutation tracking, `contextvars` binding, and `WriteSessionCommandTracker`.
+
+#### Module-Level Functions
+
+##### `def is_write_session_mutating_command(command: str) -> bool`
+
+Return `True` if `command` creates uncommitted session writes inside a `WriteSession`.
+
+##### `def classify_publish_outcome(exc_or_result: BaseException | ApiCallResult) -> PublishOutcomeKind`
+
+Classify a `publish` exception or `ApiCallResult` per `ADR-001` and `EA-032`.
+
+##### `def is_presend_failure(exc: BaseException) -> bool`
+
+Return `True` when `exc` provably failed before the request hit the wire (rollback is safe).
+
+`RateLimitTimeoutError` subclasses `TransportError` and is always `phase="connect"` /
+`request_sent=False`, so it counts as pre-send; post-send `TransportError`/`ApiTimeoutError`
+(default `phase="read"`) count as confirmed-dirty; `ServerIdentityError` is not a
+`TransportError` and stays confirmed-dirty per ADR-011.
+
+##### `def is_self_discard_payload(ws: WriteSession, payload: Mapping[str, Any] | None) -> bool`
+
+Return `True` only when `discard` targets `ws` itself (never foreign or unverifiable `uid`).
+
+##### `def get_write_session(mgmt_name: str | None = None, domain_name: str | None = None) -> WriteSession | None`
+
+Return the active `WriteSession` if one is bound, open, active, and matches `(mgmt_name, domain_name)`.
+
+##### `def write_session_context(session: WriteSession) -> Iterator[WriteSession]`
+
+```python
+@contextmanager
+```
+Bind a `WriteSession` to the current `contextvars` scope.
+
+#### class `WriteSessionState(StrEnum)`
+
+Algebraic lifecycle state of a `WriteSession`.
+
+#### class `PublishOutcomeKind(StrEnum)`
+
+Algebraic classification of a `publish` attempt outcome (`ADR-001`, `EA-032`).
+
+#### class `WriteSession`
+
+Isolated write session handle bound to `contextvars` with an in-memory `SessionOverlay`.
+
+##### Methods
+
+###### `def __init__(self, *, mgmt_name: str, domain_name: str, sid: str, server_ip: str, session_uid: str | None = None, session_name: str | None = None, auth: AuthContext | None = None, user: UserContext | None = None, overlay: SessionOverlay | None = None) -> None`
+
+_No docstring._
+
+###### `def state(self) -> WriteSessionState`
+
+```python
+@property
+```
+Return the current algebraic `WriteSessionState`.
+
+###### `def is_closed(self) -> bool`
+
+```python
+@property
+```
+Return `True` once the session SID has been cleared/logged out.
+
+###### `def has_uncommitted_writes(self) -> bool`
+
+```python
+@property
+```
+Return `True` if mutating writes occurred since the last publish/discard checkpoint.
+
+###### `def last_checkpoint(self) -> Literal['published', 'discarded'] | None`
+
+```python
+@property
+```
+Return the most recent in-block manual checkpoint outcome, if any.
+
+###### `def published(self) -> bool`
+
+```python
+@property
+```
+Return `True` when this `WriteSession` ended in `WriteSessionState.PUBLISHED`.
+
+###### `def published(self, value: bool) -> None`
+
+```python
+@published.setter
+```
+_No docstring._
+
+###### `def discarded(self) -> bool`
+
+```python
+@property
+```
+Return `True` when this `WriteSession` ended in `WriteSessionState.DISCARDED`.
+
+###### `def discarded(self, value: bool) -> None`
+
+```python
+@discarded.setter
+```
+_No docstring._
+
+###### `def begin_mutation(self) -> None`
+
+Track the start of a concurrent-safe mutating API dispatch on this `WriteSession`.
+
+###### `def finish_mutation(self, *, presend_failed: bool = False) -> None`
+
+Finalize an in-flight mutation, rolling back dirty only if no mutation confirmed or remains in flight.
+
+###### `def mark_dirty(self) -> None`
+
+Record uncommitted mutations on an active, open `WriteSession`.
+
+###### `def record_checkpoint_publish(self) -> None`
+
+Record an in-block manual `publish` while keeping `WriteSession` active for subsequent work.
+
+###### `def record_checkpoint_discard(self) -> None`
+
+Record an in-block manual self-`discard` while keeping `WriteSession` active for subsequent work.
+
+###### `def mark_published(self) -> None`
+
+Transition `ACTIVE -> PUBLISHED` (idempotent when already `PUBLISHED`).
+
+###### `def mark_discarded(self) -> None`
+
+Transition `ACTIVE -> DISCARDED` (idempotent when already `DISCARDED`).
+
+###### `def mark_publish_indeterminate(self) -> None`
+
+Transition `ACTIVE -> PUBLISH_INDETERMINATE` (idempotent when already `PUBLISH_INDETERMINATE`).
+
+###### `def exit_auto_actions_suppressed(self) -> bool`
+
+```python
+@property
+```
+Return `True` if manual failure handling already took over exit discard/publish.
+
+###### `def suppress_exit_auto_actions(self) -> None`
+
+Prevent lifecycle exit from auto-publishing or re-discarding after manual failure cleanup.
+
+###### `def clear_sid(self) -> None`
+
+Clear raw SID and mark closed (`active -> closed` while preserving terminal commit outcomes).
+
+###### `def sid(self) -> str`
+
+```python
+@property
+```
+Return the raw session identifier for transport calls (never included in repr).
+
+###### `def matches_scope(self, mgmt_name: str | None = None, domain_name: str | None = None) -> bool`
+
+Return True if this write session targets the specified `(mgmt_name, domain_name)`.
+
+#### class `WriteSessionCommandTracker`
+
+Shared WriteSession mutation, overlay, checkpoint, indeterminate-publish, and invalidation tracker.
+
+Consolidates the command-tracking lifecycle across `AMgmtClient.api_call()` and
+`ClientLifecycleMixin.api_call()` so both paths enforce `ADR-001` / `INV-WS-002` identically.
+
+##### Methods
+
+###### `def __init__(self, *, target_ws: WriteSession | None, active_ws: WriteSession | None, clean_cmd: str, payload: dict[str, Any] | None, mgmt_name: str, domain: str | None, track_mutation: bool = True, update_overlay: bool = True, invalidate_domain_fn: Callable[[str, str | None], None] | None = None) -> None`
+
+_No docstring._
+
+###### `def begin(self) -> None`
+
+Mark the target `WriteSession` as having an in-flight mutation before dispatch.
+
+###### `def on_exception(self, exc: BaseException, *, allow_presend_rollback: bool = False) -> None`
+
+Finish mutation tracking and handle indeterminate publish outcomes on exception.
+
+###### `def on_result(self, res: ApiCallResult) -> None`
+
+Finish mutation tracking, update overlay/checkpoints, and handle publish outcomes on result.
 
 ### `arodonata/core/config.py`
 
@@ -300,402 +733,14 @@ Compute socket read timeout for an API call (`budget + 5` or `max(api, login) + 
 
 Contextvars propagation for authentication, operator metadata, and WriteSession overlays.
 
-#### Module-Level Functions
-
-##### `def normalize_domain_key(domain: str | None) -> str`
-
-Normalize `domain=None` or whitespace-only domain strings to `'System Data'`.
-
-##### `def is_write_session_mutating_command(command: str) -> bool`
-
-Return `True` if `command` creates uncommitted session writes inside a `WriteSession`.
-
-##### `def classify_publish_outcome(exc_or_result: BaseException | ApiCallResult) -> PublishOutcomeKind`
-
-Classify a `publish` exception or `ApiCallResult` per `ADR-001` and `EA-032`.
-
-##### `def is_presend_failure(exc: BaseException) -> bool`
-
-Return `True` when `exc` provably failed before the request hit the wire (rollback is safe).
-
-`RateLimitTimeoutError` subclasses `TransportError` and is always `phase="connect"` /
-`request_sent=False`, so it counts as pre-send; post-send `TransportError`/`ApiTimeoutError`
-(default `phase="read"`) count as confirmed-dirty; `ServerIdentityError` is not a
-`TransportError` and stays confirmed-dirty per ADR-011.
-
-##### `def is_self_discard_payload(ws: WriteSession, payload: Mapping[str, Any] | None) -> bool`
-
-Return `True` only when `discard` targets `ws` itself (never foreign or unverifiable `uid`).
-
-##### `def get_auth_context() -> AuthContext | None`
-
-Return the active `AuthContext` bound in the current execution context, if any.
-
-##### `def auth_context(auth: AuthContext | None = None, *, username: str | None = None, password: str | None = None, api_key: str | None = None, user_id: str | None = None) -> Iterator[AuthContext]`
-
-```python
-@contextmanager
-```
-Bind an `AuthContext` to the current `contextvars` scope.
-
-Warning:
-    Never hold `with auth_context(...)` across a `yield` in an async generator (such as SSE streams):
-    Python's `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request credential
-    bleed) when resumed or closed in a different context. Scope `auth_context(...)` tightly around
-    individual non-yielding `await` calls instead.
-
-##### `def get_user_context() -> UserContext | None`
-
-Return the active `UserContext` bound in the current execution context, if any.
-
-##### `def user_context(user: UserContext | None = None, *, user_id: str | None = None, username: str | None = None, session_name: str | None = None, session_description: str | None = None, client_id: str | None = None, extra: dict[str, Any] | None = None) -> Iterator[UserContext]`
-
-```python
-@contextmanager
-```
-Bind a `UserContext` to the current `contextvars` scope.
-
-Warning:
-    Never hold `with user_context(...)` across a `yield` in an async generator (such as SSE streams):
-    Python's `ContextVar.reset(token)` fails closed with `ValueError` (or risks cross-request context
-    bleed) when resumed or closed in a different context. Scope `user_context(...)` tightly around
-    individual non-yielding `await` calls instead.
-
-##### `def get_write_session(mgmt_name: str | None = None, domain_name: str | None = None) -> WriteSession | None`
-
-Return the active `WriteSession` if one is bound, open, active, and matches `(mgmt_name, domain_name)`.
-
-##### `def write_session_context(session: WriteSession) -> Iterator[WriteSession]`
-
-```python
-@contextmanager
-```
-Bind a `WriteSession` to the current `contextvars` scope.
-
-##### `async def shielded_best_effort(awaitable: Awaitable[T], *, known_sids: Sequence[str] | None = None, label: str | None = None) -> T | None`
-
-Await a cleanup coroutine under `asyncio.shield`, logging non-identity failures visibly.
-
-##### `async def run_cancel_resilient_cleanup(*steps: tuple[str, Callable[[], Awaitable[Any]]], known_sids: Sequence[str] | None = None) -> None`
-
-Execute cleanup steps sequentially under shield so `CancelledError` never skips later steps or detaches tasks.
-
-##### `async def run_write_session_lifecycle(ws: WriteSession, *, api_call_fn: Callable[..., Awaitable[ApiCallResult]], logout_fn: Callable[..., Awaitable[Any]], domain: str | None = None, publish_on_exit: bool = True, discard_on_exit: bool = True, on_domain_invalidated: Callable[[str, str | None], None] | None = None) -> AsyncIterator[WriteSession]`
-
-```python
-@asynccontextmanager
-```
-Bind `ws` to `contextvars`, auto-discard/publish per exit mode, and always run cancel-resilient logout.
-
-##### `async def open_api_write_session(api: ApiPort, mgmt_name: str, domain: str | None = None, *, auth: AuthContext | None = None, user: UserContext | None = None, session_name: str | None = None, session_description: str | None = None, session_uid: str | None = None, publish_on_exit: bool = True, discard_on_exit: bool = True, on_domain_invalidated: Callable[[str, str | None], None] | None = None) -> AsyncIterator[WriteSession]`
-
-```python
-@asynccontextmanager
-```
-Open an isolated `WriteSession` directly against an `ApiPort` with discard/publish/logout lifecycle.
-
-When `session_uid` is omitted it is resolved best-effort via a no-`uid` `show-session` self-query
-(EA-050) **inside** the lifecycle-protected region, so cancellation during resolution still runs
-shielded logout + `clear_sid()`; any failure keeps `None` (previous behavior) and never raises.
-
-##### `def update_overlay_from_command(overlay: SessionOverlay, command: str, payload: dict[str, Any] | None, result: ApiCallResult) -> None`
-
-Update `SessionOverlay` when `add-*`, `set-*`, or `delete-*` succeeds inside a `WriteSession`.
-
-#### class `AuthContext(BaseModel)`
-
-Runtime authentication credentials propagated via `contextvars`.
-
-##### Fields / Class Variables
-
-```python
-username: str | None = None
-password: str | None = Field(default=None, repr=False)
-api_key: str | None = Field(default=None, repr=False)
-user_id: str | None = None
-```
-##### Methods
-
-###### `def model_post_init(self, __context: Any) -> None`
-
-_No docstring._
-
-###### `def identity_key_for(self, pepper: SecretStr | str | None | _PepperUnsetType = _PEPPER_UNSET) -> str`
-
-Stable cryptographic identifier bound to resolved credentials and an explicit or env pepper (`C4`).
-
-###### `def identity_key(self) -> str`
-
-```python
-@property
-```
-Stable cryptographic identifier bound to the resolved credentials (`C4`).
-
-#### class `UserContext(BaseModel)`
-
-Operator and session attribution context propagated via `contextvars`.
-
-##### Fields / Class Variables
-
-```python
-user_id: str
-username: str | None = None
-session_name: str | None = None
-session_description: str | None = None
-client_id: str | None = None
-extra: dict[str, Any] = Field(default_factory=dict)
-```
-#### class `SessionOverlay`
-
-In-memory read-your-own-writes overlay for an active `WriteSession`.
-
-Tracks uncommitted object and service creations, updates, and deletions so read
-methods within the same `WriteSession` context reflect uncommitted state without
-mutating the shared database cache prior to `publish`.
-
-##### Methods
-
-###### `def __init__(self, mgmt_name: str, domain_name: str) -> None`
-
-_No docstring._
-
-###### `def upserted_objects(self) -> dict[str, CPObject]`
-
-```python
-@property
-```
-Return a shallow copy of upserted `CPObject` instances keyed by UID.
-
-###### `def deleted_object_uids(self) -> set[str]`
-
-```python
-@property
-```
-Return a copy of deleted object UID tombstones.
-
-###### `def upserted_services(self) -> dict[str, CPService]`
-
-```python
-@property
-```
-Return a shallow copy of upserted `CPService` instances keyed by UID.
-
-###### `def deleted_service_uids(self) -> set[str]`
-
-```python
-@property
-```
-Return a copy of deleted service UID tombstones.
-
-###### `def record_object_upsert(self, obj: CPObject) -> None`
-
-Record an uncommitted object creation or update in this session.
-
-###### `def record_object_delete(self, *, uid: str | None = None, name: str | None = None, obj_type: str | None = None) -> None`
-
-Record an uncommitted object deletion in this session.
-
-###### `def record_service_upsert(self, svc: CPService) -> None`
-
-Record an uncommitted service creation or update in this session.
-
-###### `def record_service_delete(self, *, uid: str | None = None, name: str | None = None, svc_type: str | None = None) -> None`
-
-Record an uncommitted service deletion in this session.
-
-###### `def is_object_deleted(self, obj: CPObject) -> bool`
-
-Return `True` when `obj` is marked deleted by UID or `(type, name)` tombstone.
-
-###### `def apply_to_objects(self, cached_objects: Sequence[CPObject], *, types: Sequence[str] | None = None) -> list[CPObject]`
-
-Merge uncommitted object creations, updates, and deletions onto `cached_objects`.
-
-###### `def apply_to_services(self, cached_services: Sequence[CPService], *, types: Sequence[str] | None = None) -> list[CPService]`
-
-Merge uncommitted service creations, updates, and deletions onto `cached_services`.
-
-###### `def lookup_object_by_uid(self, uid: str) -> tuple[bool, CPObject | None]`
-
-Check whether `uid` is overridden or deleted in this overlay.
-
-Returns:
-    `(True, None)` if deleted in the overlay,
-    `(True, obj)` if created/updated in the overlay,
-    `(False, None)` if untouched by the overlay.
-
-###### `def lookup_service_by_uid(self, uid: str) -> tuple[bool, CPService | None]`
-
-Check whether service `uid` is overridden or deleted in this overlay.
-
-###### `def apply_to_single_object(self, obj: CPObject) -> CPObject | None`
-
-Apply uncommitted updates/deletions to a single `CPObject` without appending unrelated entities.
-
-###### `def apply_to_single_service(self, svc: CPService) -> CPService | None`
-
-Apply uncommitted updates/deletions to a single `CPService` without appending unrelated entities.
-
-###### `def clear(self) -> None`
-
-Discard all uncommitted overlay state (called on publish or discard).
-
-#### class `WriteSessionState(StrEnum)`
-
-Algebraic lifecycle state of a `WriteSession`.
-
-#### class `PublishOutcomeKind(StrEnum)`
-
-Algebraic classification of a `publish` attempt outcome (`ADR-001`, `EA-032`).
-
-#### class `WriteSession`
-
-Isolated write session handle bound to `contextvars` with an in-memory `SessionOverlay`.
-
-##### Methods
-
-###### `def __init__(self, *, mgmt_name: str, domain_name: str, sid: str, server_ip: str, session_uid: str | None = None, session_name: str | None = None, auth: AuthContext | None = None, user: UserContext | None = None, overlay: SessionOverlay | None = None) -> None`
-
-_No docstring._
-
-###### `def state(self) -> WriteSessionState`
-
-```python
-@property
-```
-Return the current algebraic `WriteSessionState`.
-
-###### `def is_closed(self) -> bool`
-
-```python
-@property
-```
-Return `True` once the session SID has been cleared/logged out.
-
-###### `def has_uncommitted_writes(self) -> bool`
-
-```python
-@property
-```
-Return `True` if mutating writes occurred since the last publish/discard checkpoint.
-
-###### `def last_checkpoint(self) -> Literal['published', 'discarded'] | None`
-
-```python
-@property
-```
-Return the most recent in-block manual checkpoint outcome, if any.
-
-###### `def published(self) -> bool`
-
-```python
-@property
-```
-Return `True` when this `WriteSession` ended in `WriteSessionState.PUBLISHED`.
-
-###### `def published(self, value: bool) -> None`
-
-```python
-@published.setter
-```
-_No docstring._
-
-###### `def discarded(self) -> bool`
-
-```python
-@property
-```
-Return `True` when this `WriteSession` ended in `WriteSessionState.DISCARDED`.
-
-###### `def discarded(self, value: bool) -> None`
-
-```python
-@discarded.setter
-```
-_No docstring._
-
-###### `def begin_mutation(self) -> None`
-
-Track the start of a concurrent-safe mutating API dispatch on this `WriteSession`.
-
-###### `def finish_mutation(self, *, presend_failed: bool = False) -> None`
-
-Finalize an in-flight mutation, rolling back dirty only if no mutation confirmed or remains in flight.
-
-###### `def mark_dirty(self) -> None`
-
-Record uncommitted mutations on an active, open `WriteSession`.
-
-###### `def record_checkpoint_publish(self) -> None`
-
-Record an in-block manual `publish` while keeping `WriteSession` active for subsequent work.
-
-###### `def record_checkpoint_discard(self) -> None`
-
-Record an in-block manual self-`discard` while keeping `WriteSession` active for subsequent work.
-
-###### `def mark_published(self) -> None`
-
-Transition `ACTIVE -> PUBLISHED` (idempotent when already `PUBLISHED`).
-
-###### `def mark_discarded(self) -> None`
-
-Transition `ACTIVE -> DISCARDED` (idempotent when already `DISCARDED`).
-
-###### `def mark_publish_indeterminate(self) -> None`
-
-Transition `ACTIVE -> PUBLISH_INDETERMINATE` (idempotent when already `PUBLISH_INDETERMINATE`).
-
-###### `def exit_auto_actions_suppressed(self) -> bool`
-
-```python
-@property
-```
-Return `True` if manual failure handling already took over exit discard/publish.
-
-###### `def suppress_exit_auto_actions(self) -> None`
-
-Prevent lifecycle exit from auto-publishing or re-discarding after manual failure cleanup.
-
-###### `def clear_sid(self) -> None`
-
-Clear raw SID and mark closed (`active -> closed` while preserving terminal commit outcomes).
-
-###### `def sid(self) -> str`
-
-```python
-@property
-```
-Return the raw session identifier for transport calls (never included in repr).
-
-###### `def matches_scope(self, mgmt_name: str | None = None, domain_name: str | None = None) -> bool`
-
-Return True if this write session targets the specified `(mgmt_name, domain_name)`.
-
-#### class `WriteSessionCommandTracker`
-
-Shared WriteSession mutation, overlay, checkpoint, indeterminate-publish, and invalidation tracker.
-
-Consolidates the command-tracking lifecycle across `AMgmtClient.api_call()` and
-`ClientLifecycleMixin.api_call()` so both paths enforce `ADR-001` / `INV-WS-002` identically.
-
-##### Methods
-
-###### `def __init__(self, *, target_ws: WriteSession | None, active_ws: WriteSession | None, clean_cmd: str, payload: dict[str, Any] | None, mgmt_name: str, domain: str | None, track_mutation: bool = True, update_overlay: bool = True, invalidate_domain_fn: Callable[[str, str | None], None] | None = None) -> None`
-
-_No docstring._
-
-###### `def begin(self) -> None`
-
-Mark the target `WriteSession` as having an in-flight mutation before dispatch.
-
-###### `def on_exception(self, exc: BaseException, *, allow_presend_rollback: bool = False) -> None`
-
-Finish mutation tracking and handle indeterminate publish outcomes on exception.
-
-###### `def on_result(self, res: ApiCallResult) -> None`
-
-Finish mutation tracking, update overlay/checkpoints, and handle publish outcomes on result.
+Public facade: the cohesive implementation submodules live under `arodonata.core._context`
+(`auth`, `overlay`, `write_session`, `lifecycle`, audit finding `DA-032`). Every public and
+internal symbol imported from `arodonata.core.context` (including patch/monkeypatch targets
+such as `logger`, `_AUTH_IDENTITY_HMAC_KEY`, and `_await_shielded_step`) is re-exported here;
+callers and tests MUST keep importing from `arodonata.core.context`, never from the private
+package directly.
+
+_No public classes or functions in this module._
 
 ### `arodonata/core/domain_target.py`
 
@@ -3449,6 +3494,30 @@ Parse a CIDR (`10.0.0.0/24`), single IP (`10.0.0.1`), or range (`10.0.0.1-10.0.0
 
 IPv6 is rejected unless `allow_ipv6=True` so IPv4-only topology callers never mix 32-bit and 128-bit spaces.
 
+##### `def parse_bool_flag(val: Any, *, default: bool) -> bool`
+
+```python
+@overload
+```
+_No docstring._
+
+##### `def parse_bool_flag(val: Any, *, default: bool | None = None) -> bool | None`
+
+```python
+@overload
+```
+_No docstring._
+
+##### `def parse_bool_flag(val: Any, *, default: bool | None = None) -> bool | None`
+
+Parse a Check Point boolean flag strictly without truthy-string traps (`REQ-RULE-019` / `REQ-REPORT-016`).
+
+Accepts `bool` (pass-through), numeric `0`/`1`-style values (`bool(val)`), and canonical
+boolean strings (`"true"`/`"false"`/`"yes"`/`"no"`/`"on"`/`"off"`/`"enabled"`/`"disabled"`/
+`"1"`/`"0"`/`"none"`/`""`, case-insensitive with surrounding whitespace stripped). Every
+unrecognized value (`None`, objects, unknown strings) returns `default`, which is `None`
+unless supplied, preserving the tri-state fallback callers such as `_is_global_layer()` rely on.
+
 ##### `def escape_markdown_cell(val: Any) -> str`
 
 Escape HTML tags, newlines, backslashes, pipes, and Markdown link/code delimiters in table cells.
@@ -3599,10 +3668,12 @@ partial_error: str | None = None
 Shared WriteSession overlay + filter + sort + pagination orchestration for typed cache queries.
 
 Extracted from the near-verbatim query paths of `ObjectService.get_objects()` and
-`ServiceCacheService.get_services()` (audit finding DA-019): this helper owns the overlay
-probe, the unlimited cache query, the overlay merge, the matcher filter, the deterministic
-order sort, and the offset/limit slice. Callers supply only the three divergent pieces:
-the cached-fetch callable, the overlay applier, and the query matcher.
+`ServiceCacheService.get_services()` (audit finding DA-019) and consolidated further under
+`DA-027`: these helpers own the flat/filter conflict validation, the typed-query refresh
+dispatch, the overlay probe, the unlimited cache query, the overlay merge, the matcher
+filter, the deterministic order sort, and the offset/limit slice. Callers supply only the
+divergent pieces: the cached-fetch callable, the overlay applier, the query matcher, the
+type normalizer, and the refresh dispatcher.
 
 #### Module-Level Functions
 
@@ -3615,6 +3686,27 @@ unchanged (the query's own `limit`/`offset` were already applied by the cache la
 overlay matches, the cache is queried without pagination, the overlay is applied, the matcher
 filter runs, results are sorted by `query.order_by`, and the `limit`/`offset` slice is applied
 here (`limit=None` means "to the end").
+
+##### `def validate_flat_filter_conflict(fn_name: str, *, mgmt_name: str | None, domain: str | None, types: Sequence[str] | None, names: Sequence[str] | None, uids: Sequence[str] | None, include_global: bool, limit: int | None, raw_filters: object | None) -> None`
+
+Raise `ValidationError` when `query=` is combined with any flat filter argument on `{fn_name}()`.
+
+##### `async def typed_query_flow(query: QueryT, *, fetch_cached: Callable[..., Awaitable[list[EntityT]]], apply_overlay: Callable[..., list[EntityT]], matches_query: Callable[[EntityT, QueryT], bool], normalize_types: Callable[[Sequence[str]], list[str]], default_types: Sequence[str], refresh: RefreshTypedScopeFn) -> list[EntityT]`
+
+Run the shared typed-`query` path: type normalization, refresh dispatch, overlay merge, and pagination.
+
+##### `async def flat_query_with_overlay_pagination(*, fetch_cached: Callable[..., Awaitable[list[EntityT]]], apply_overlay: Callable[..., list[EntityT]], mgmt_name: str | None, domain_name: str | None, include_global: bool, types: Sequence[str] | None = None, names: Sequence[str] | None = None, uids: Sequence[str] | None = None, limit: int | None = None) -> list[EntityT]`
+
+Fetch flat-filtered cache rows enforcing limit-after-overlay parity (`SCN-CACHE-030-2`).
+
+When a matching `WriteSession` overlay exists, `limit` is deferred to the cache layer
+(`defer_limit`), the overlay is merged over the full result set, and the truncation is
+applied after the merge; otherwise the cache applies `limit` directly. Global-domain
+rows are dropped before the merge whenever `include_global=False` and `domain_name=None`.
+
+##### `async def typed_flat_flow(*, fetch_cached: Callable[..., Awaitable[list[EntityT]]], apply_overlay: Callable[..., list[EntityT]], normalize_types: Callable[[Sequence[str] | None], list[str]], default_types: Sequence[str], refresh: RefreshTypedScopeFn, mgmt_name: str | None, domain: str | None, types: Sequence[str] | None, names: Sequence[str] | None, uids: Sequence[str] | None, include_global: bool, limit: int | None) -> list[EntityT]`
+
+Run the shared flat-kwarg path: type normalization, refresh dispatch, and limit-after-overlay fetch.
 
 ### `arodonata/core/services/_typed_cache_sync.py`
 
@@ -6994,7 +7086,7 @@ Returns `(migrated_in_batch, next_last_id)` where `next_last_id` is `None` once 
 
 SQL cache adapter package (`SqlCacheAdapter`) implementing `CachePort` over SQLite and PostgreSQL.
 
-#### class `SqlCacheAdapter(ControlCacheMixin, InventoryCacheMixin, TopologyCacheMixin, RulebaseCacheMixin)`
+#### class `SqlCacheAdapter(ControlCacheMixin, InventoryCacheMixin, AssetCacheMixin, TopologyCacheMixin, RulebaseCacheMixin)`
 
 SQLAlchemy/SQLModel cache adapter implementing `CachePort`.
 
@@ -7028,6 +7120,52 @@ _No docstring._
 @property
 ```
 Return the underlying `DatabaseManager`.
+
+### `arodonata/adapters/storage/cache/assets.py`
+
+Gateway/cluster/VSX/server asset CRUD operations for `SqlCacheAdapter` (`AssetCachePort`, `DA-033`).
+
+#### class `AssetCacheMixin(SqlCacheBase)`
+
+Implements `AssetCachePort` over SQL storage with streamed, identity-map-bounded hydration.
+
+##### Methods
+
+###### `async def get_assets(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, exclude_global: bool = False, limit: int | None = None) -> list[Asset]`
+
+```python
+@traced
+```
+Query cached gateway/cluster/VSX/server assets from `arodonata_assets`.
+
+Streams results in 1,000-row partitions expunging every hydrated `AssetRecord` inline
+(mirroring `_stream_cache_query()` under `DA-033`) so classification self-healing over
+large domains never retains ORM rows in `session.identity_map` across chunks.
+
+###### `async def replace_domain_assets(self, mgmt_name: str, domain_name: str, assets: Sequence[Asset], *, sync_states: Sequence[DomainSyncState] | None = None) -> int`
+
+```python
+@traced
+```
+Atomically replace all cached assets for `(mgmt_name, domain_name)`.
+
+###### `async def upsert_assets(self, assets: Sequence[Asset]) -> int`
+
+```python
+@traced
+```
+Insert or update `Asset` rows in `arodonata_assets`.
+
+###### `async def update_assets_vsx_links(self, patches: Sequence[tuple[str, datetime, Mapping[str, Any]]]) -> int`
+
+```python
+@traced
+```
+Conditionally update VSX-linking columns on existing `arodonata_assets` rows.
+
+Each patch is `(row_id, expected_updated_at, column_values)`. Only existing rows whose
+`updated_at` matches `expected_updated_at` are updated, preventing concurrent per-domain
+asset refreshes from being clobbered or deleted assets from being resurrected.
 
 ### `arodonata/adapters/storage/cache/control.py`
 
@@ -7129,11 +7267,11 @@ Conditionally advance `synced_at` only if the row still matches the pre-probe sn
 
 ### `arodonata/adapters/storage/cache/inventory.py`
 
-Objects, services, and gateway/VSX asset CRUD operations for `SqlCacheAdapter`.
+Objects and services CRUD operations for `SqlCacheAdapter` (`ObjectCachePort` / `ServiceCachePort`).
 
 #### class `InventoryCacheMixin(SqlCacheBase)`
 
-Implements `ObjectCachePort`, `ServiceCachePort`, and `AssetCachePort` over SQL storage.
+Implements `ObjectCachePort` and `ServiceCachePort` over SQL storage.
 
 ##### Methods
 
@@ -7234,38 +7372,6 @@ Delete `CPService` rows matching `uids` in `(mgmt_name, domain_name)` and GC orp
 @traced
 ```
 Atomically delete `deleted_uids`, upsert `services`, and update `sync_states` in one transaction.
-
-###### `async def get_assets(self, mgmt_name: str | None = None, domain_name: str | None = None, *, domains: Sequence[str] | None = None, types: Sequence[str] | None = None, roles: Sequence[str] | None = None, platforms: Sequence[str] | None = None, is_policy_target: bool | None = None, is_execution_target: bool | None = None, exclude_global: bool = False, limit: int | None = None) -> list[Asset]`
-
-```python
-@traced
-```
-Query cached gateway/cluster/VSX/server assets from `arodonata_assets`.
-
-###### `async def replace_domain_assets(self, mgmt_name: str, domain_name: str, assets: Sequence[Asset], *, sync_states: Sequence[DomainSyncState] | None = None) -> int`
-
-```python
-@traced
-```
-Atomically replace all cached assets for `(mgmt_name, domain_name)`.
-
-###### `async def upsert_assets(self, assets: Sequence[Asset]) -> int`
-
-```python
-@traced
-```
-Insert or update `Asset` rows in `arodonata_assets`.
-
-###### `async def update_assets_vsx_links(self, patches: Sequence[tuple[str, datetime, Mapping[str, Any]]]) -> int`
-
-```python
-@traced
-```
-Conditionally update VSX-linking columns on existing `arodonata_assets` rows.
-
-Each patch is `(row_id, expected_updated_at, column_values)`. Only existing rows whose
-`updated_at` matches `expected_updated_at` are updated, preventing concurrent per-domain
-asset refreshes from being clobbered or deleted assets from being resurrected.
 
 ### `arodonata/adapters/storage/cache/mappers.py`
 

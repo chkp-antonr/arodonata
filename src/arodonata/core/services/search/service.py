@@ -21,6 +21,7 @@ from arodonata.core.ports import (
     SyncStatePort,
 )
 from arodonata.core.primitives import normalize_str_sequence
+from arodonata.core.services._overlay_pagination import flat_query_with_overlay_pagination
 from arodonata.core.services.asset_service import AssetRefreshService
 from arodonata.core.services.object_service import ObjectService
 from arodonata.core.services.search.finder import find_object_impl, match_assets
@@ -192,25 +193,16 @@ class SearchService:
                 cache_ttl=cache_ttl,
                 limit=limit,
             )
-        cached = await self._cache.get_services(
-            mgmt_name=mgmt_name,
-            domain_name=domain,
-            types=types,
-            names=names,
-            uids=uids,
-            exclude_global=(not include_global and domain is None),
-            limit=limit,
-        )
-        if not include_global and domain is None:
-            cached = [s for s in cached if s.domain_name != "Global"]
-        return ServiceCacheService.apply_context_overlay(
-            cached,
+        return await flat_query_with_overlay_pagination(
+            fetch_cached=self._cache.get_services,
+            apply_overlay=ServiceCacheService.apply_context_overlay,
             mgmt_name=mgmt_name,
             domain_name=domain,
             include_global=include_global,
             types=types,
             names=names,
             uids=uids,
+            limit=limit,
         )
 
     async def _get_service_by_uid_for_find(

@@ -2908,3 +2908,75 @@ async def test_exclude_global_sql_pushdown_prevents_false_scan_cap_errors() -> N
         assert [a.name for a in found_assets] == ["CorpGw1"]
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-CACHE-030-2")
+@pytest.mark.spec("SCN-CACHE-031-3")
+async def test_search_service_no_service_cache_limit_after_overlay_parity() -> None:
+    """DA-027: `SearchService(service_cache=None)` applies `limit` after active `WriteSession` overlay."""
+    db, cache, search = await _wave4_cap_env(cap=100)
+    try:
+        await cache.replace_domain_services(
+            "mds1",
+            "Corp",
+            [
+                CPService(
+                    id="mds1:Corp:svc-1",
+                    service_id="mds1:Corp:SvcDeleted",
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="svc-1",
+                    name="SvcDeleted",
+                    type="service-tcp",
+                    port="81",
+                    protocol="tcp",
+                    raw_data={"uid": "svc-1", "name": "SvcDeleted", "type": "service-tcp", "port": "81"},
+                ),
+                CPService(
+                    id="mds1:Corp:svc-2",
+                    service_id="mds1:Corp:SvcKept",
+                    mgmt_name="mds1",
+                    domain_name="Corp",
+                    uid="svc-2",
+                    name="SvcKept",
+                    type="service-tcp",
+                    port="82",
+                    protocol="tcp",
+                    raw_data={"uid": "svc-2", "name": "SvcKept", "type": "service-tcp", "port": "82"},
+                ),
+            ],
+            types=["service-tcp"],
+        )
+
+        search_no_sub = SearchService(
+            settings=search._settings,
+            cache=cache,
+            object_service=search._object_service,
+            service_cache=None,
+            asset_service=None,
+        )
+
+        overlay = SessionOverlay(mgmt_name="mds1", domain_name="Corp")
+        overlay.record_service_delete(uid="svc-1", name="SvcDeleted")
+        ws = WriteSession(
+            mgmt_name="mds1",
+            domain_name="Corp",
+            sid="s-da027",
+            server_ip="10.1.0.1",
+            overlay=overlay,
+        )
+
+        with write_session_context(ws):
+            found = await search_no_sub._get_services_for_find(
+                mgmt_name="mds1",
+                domain="Corp",
+                types=["service-tcp"],
+                include_global=False,
+                limit=1,
+            )
+
+        # If `limit=1` were pushed to SQL before applying the overlay tombstone on `svc-1`,
+        # the result would be empty instead of returning the surviving `svc-2`.
+        assert [s.name for s in found] == ["SvcKept"]
+    finally:
+        await db.close()

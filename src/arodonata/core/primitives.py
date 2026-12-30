@@ -7,7 +7,7 @@ import ipaddress
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal, Self
+from typing import TYPE_CHECKING, Any, Final, Literal, Self, overload
 
 from arodonata.core.errors import ValidationError
 
@@ -549,6 +549,40 @@ def parse_cidr_or_range_bounds(
     return interval.lo, interval.hi, interval.prefix_len
 
 
+_TRUTHY_FLAG_STRINGS: Final[frozenset[str]] = frozenset({"true", "1", "yes", "on", "enabled"})
+_FALSY_FLAG_STRINGS: Final[frozenset[str]] = frozenset({"", "false", "0", "no", "off", "disabled", "none"})
+
+
+@overload
+def parse_bool_flag(val: Any, *, default: bool) -> bool: ...
+
+
+@overload
+def parse_bool_flag(val: Any, *, default: bool | None = None) -> bool | None: ...
+
+
+def parse_bool_flag(val: Any, *, default: bool | None = None) -> bool | None:
+    """Parse a Check Point boolean flag strictly without truthy-string traps (`REQ-RULE-019` / `REQ-REPORT-016`).
+
+    Accepts `bool` (pass-through), numeric `0`/`1`-style values (`bool(val)`), and canonical
+    boolean strings (`"true"`/`"false"`/`"yes"`/`"no"`/`"on"`/`"off"`/`"enabled"`/`"disabled"`/
+    `"1"`/`"0"`/`"none"`/`""`, case-insensitive with surrounding whitespace stripped). Every
+    unrecognized value (`None`, objects, unknown strings) returns `default`, which is `None`
+    unless supplied, preserving the tri-state fallback callers such as `_is_global_layer()` rely on.
+    """
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in _TRUTHY_FLAG_STRINGS:
+            return True
+        if norm in _FALSY_FLAG_STRINGS:
+            return False
+    return default
+
+
 def escape_markdown_cell(val: Any) -> str:
     """Escape HTML tags, newlines, backslashes, pipes, and Markdown link/code delimiters in table cells."""
     if val is None:
@@ -600,6 +634,7 @@ __all__ = [
     "normalize_str_sequence",
     "object_ip_bounds",
     "object_ipv4_bounds",
+    "parse_bool_flag",
     "parse_cidr_or_range_bounds",
     "parse_composite_id",
     "parse_ip_interval",

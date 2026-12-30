@@ -1,25 +1,21 @@
-"""Objects, services, and gateway/VSX asset CRUD operations for `SqlCacheAdapter`."""
+"""Objects and services CRUD operations for `SqlCacheAdapter` (`ObjectCachePort` / `ServiceCachePort`)."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from collections.abc import Callable, Sequence
 from typing import Any
 
-from sqlalchemy import ColumnElement, and_, delete, func, or_, select, union, update
-from sqlmodel import SQLModel, col
+from sqlalchemy import and_, delete, select, union
+from sqlmodel import SQLModel
 
 from arodonata.adapters.storage.cache._base import SqlCacheBase
 from arodonata.adapters.storage.cache.mappers import (
-    _VS_CHILD_RECORD_TYPES,
-    _asset_to_row,
     _cp_object_to_ref_row,
     _cp_object_to_row,
     _cp_object_to_shared_row,
     _cp_service_to_ref_row,
     _cp_service_to_row,
     _cp_service_to_shared_row,
-    _record_to_asset,
     _record_to_cp_object,
     _record_to_cp_service,
     _shared_and_ref_to_cp_object,
@@ -34,7 +30,6 @@ from arodonata.adapters.storage.cache.query_compiler import (
 )
 from arodonata.adapters.storage.database import chunked_sequence
 from arodonata.adapters.storage.tables import (
-    AssetRecord,
     CPObjectRecord,
     CPServiceRecord,
     ObjectRefRecord,
@@ -44,8 +39,6 @@ from arodonata.adapters.storage.tables import (
 )
 from arodonata.core.context import shielded_best_effort
 from arodonata.core.errors import ValidationError
-from arodonata.core.models.assets import Asset
-from arodonata.core.models.common import expand_asset_types
 from arodonata.core.models.domains import DomainSyncState
 from arodonata.core.models.objects import CPObject
 from arodonata.core.models.query import (
@@ -59,38 +52,16 @@ from arodonata.core.telemetry import span_attrs, traced
 
 _GET_OBJECTS_STREAM_CHUNK_SIZE = 1000
 
-_VS_CHILD_RECORD_TYPES_LOWER: tuple[str, ...] = tuple(sorted({t.lower() for t in _VS_CHILD_RECORD_TYPES}))
-
-
-def _vs_child_candidate_pred() -> ColumnElement[bool]:
-    """SQL predicate admitting pre-upgrade L2 Virtual Switch candidate rows for read-time self-healing (`DA-015`)."""
-    return and_(
-        func.lower(col(AssetRecord.type)).in_(_VS_CHILD_RECORD_TYPES_LOWER),
-        func.lower(col(AssetRecord.asset_role)) == "virtual_system",
-    )
-
-
-_VSX_LINK_UPDATE_COLUMNS: frozenset[str] = frozenset(
-    {
-        "parent_uid",
-        "parent_name",
-        "parent_id",
-        "parent_asset_id",
-        "virtual_system_uids",
-        "virtual_system_asset_ids",
-        "interfaces",
-        "raw_data",
-    }
-)
-
 
 class InventoryCacheMixin(SqlCacheBase):
-    """Implements `ObjectCachePort`, `ServiceCachePort`, and `AssetCachePort` over SQL storage."""
+    """Implements `ObjectCachePort` and `ServiceCachePort` over SQL storage."""
 
     @staticmethod
-    def _resolve_object_query(
+    def _resolve_typed_query[Q: (ObjectQuery, ServiceQuery)](
+        query_cls: type[Q],
+        fn_name: str,
         *,
-        query: ObjectQuery | None,
+        query: Q | None,
         mgmt_name: str | None,
         domain_name: str | None,
         domains: Sequence[str] | None,
@@ -99,7 +70,8 @@ class InventoryCacheMixin(SqlCacheBase):
         uids: Sequence[str] | None,
         exclude_global: bool,
         limit: int | None,
-    ) -> ObjectQuery:
+    ) -> Q:
+        """Resolve flat filter kwargs into `query_cls`, rejecting any mix with an explicit `query=`."""
         if query is not None:
             if (
                 mgmt_name is not None
@@ -111,48 +83,10 @@ class InventoryCacheMixin(SqlCacheBase):
                 or exclude_global
                 or limit is not None
             ):
-                raise ValidationError("Cannot pass 'query' together with flat filter arguments on get_objects()")
+                raise ValidationError(f"Cannot pass 'query' together with flat filter arguments on {fn_name}()")
             return query
         eff_limit = max(0, int(limit)) if limit is not None else None
-        return ObjectQuery(
-            mgmt_name=mgmt_name,
-            domain_name=domain_name,
-            domains=domains,
-            types=types,
-            names=names,
-            uids=uids,
-            exclude_global=exclude_global,
-            limit=eff_limit,
-        )
-
-    @staticmethod
-    def _resolve_service_query(
-        *,
-        query: ServiceQuery | None,
-        mgmt_name: str | None,
-        domain_name: str | None,
-        domains: Sequence[str] | None,
-        types: Sequence[str] | None,
-        names: Sequence[str] | None,
-        uids: Sequence[str] | None,
-        exclude_global: bool,
-        limit: int | None,
-    ) -> ServiceQuery:
-        if query is not None:
-            if (
-                mgmt_name is not None
-                or domain_name is not None
-                or domains is not None
-                or types is not None
-                or names is not None
-                or uids is not None
-                or exclude_global
-                or limit is not None
-            ):
-                raise ValidationError("Cannot pass 'query' together with flat filter arguments on get_services()")
-            return query
-        eff_limit = max(0, int(limit)) if limit is not None else None
-        return ServiceQuery(
+        return query_cls(
             mgmt_name=mgmt_name,
             domain_name=domain_name,
             domains=domains,
@@ -269,7 +203,9 @@ class InventoryCacheMixin(SqlCacheBase):
         query: ObjectQuery | None = None,
     ) -> list[CPObject]:
         """Query cached network objects across local and deduplicated shared tables."""
-        resolved = self._resolve_object_query(
+        resolved = self._resolve_typed_query(
+            ObjectQuery,
+            "get_objects",
             query=query,
             mgmt_name=mgmt_name,
             domain_name=domain_name,
@@ -804,7 +740,9 @@ class InventoryCacheMixin(SqlCacheBase):
         query: ServiceQuery | None = None,
     ) -> list[CPService]:
         """Query cached service objects across local and deduplicated shared tables in 1,000-row chunks."""
-        resolved = self._resolve_service_query(
+        resolved = self._resolve_typed_query(
+            ServiceQuery,
+            "get_services",
             query=query,
             mgmt_name=mgmt_name,
             domain_name=domain_name,
@@ -950,211 +888,3 @@ class InventoryCacheMixin(SqlCacheBase):
             to_shared_row=_cp_service_to_shared_row,
             to_ref_row=_cp_service_to_ref_row,
         )
-
-    @traced
-    async def get_assets(
-        self,
-        mgmt_name: str | None = None,
-        domain_name: str | None = None,
-        *,
-        domains: Sequence[str] | None = None,
-        types: Sequence[str] | None = None,
-        roles: Sequence[str] | None = None,
-        platforms: Sequence[str] | None = None,
-        is_policy_target: bool | None = None,
-        is_execution_target: bool | None = None,
-        exclude_global: bool = False,
-        limit: int | None = None,
-    ) -> list[Asset]:
-        """Query cached gateway/cluster/VSX/server assets from `arodonata_assets`."""
-        span_attrs(mgmt_name=mgmt_name, domain=domain_name, types=list(types) if types else None)
-        async with self._db.session() as session:
-            stmt = select(AssetRecord)
-            if mgmt_name is not None:
-                stmt = stmt.where(AssetRecord.mgmt_name == mgmt_name)  # type: ignore[arg-type]
-            if domain_name is not None:
-                stmt = stmt.where(AssetRecord.domain_name == domain_name)  # type: ignore[arg-type]
-            elif exclude_global:
-                stmt = stmt.where(AssetRecord.domain_name != "Global")  # type: ignore[arg-type]
-            if domains is not None:
-                if not domains:
-                    return []
-                stmt = stmt.where(AssetRecord.domain_name.in_(list(domains)))  # type: ignore[attr-defined]
-            if types is not None:
-                expanded_types = expand_asset_types(types)
-                if not expanded_types:
-                    return []
-                lowered_types = [t.lower() for t in expanded_types]
-                stmt = stmt.where(func.lower(col(AssetRecord.type)).in_(lowered_types))
-            norm_roles_set: set[str] | None = None
-            norm_plats_set: set[str] | None = None
-            if roles is not None:
-                role_items = [roles] if isinstance(roles, str) else list(roles)
-                norm_roles = [str(r).strip().lower().replace("-", "_") for r in role_items if str(r or "").strip()]
-                if not norm_roles:
-                    return []
-                norm_roles_set = set(norm_roles)
-                role_pred: ColumnElement[bool] = or_(
-                    func.lower(col(AssetRecord.asset_role)).in_(norm_roles),
-                    col(AssetRecord.asset_role).is_(None),
-                )
-                if "virtual_switch" in norm_roles_set:
-                    # DA-015 (SCN-CACHE-029-4): Pre-upgrade cache rows persisted before the L2 Virtual
-                    # Switch reclassification still carry `asset_role='virtual_system'`; admit VS child
-                    # candidates so `_record_to_asset()` self-heals and `_matches_hydrated()` filters.
-                    role_pred = or_(role_pred, _vs_child_candidate_pred())
-                stmt = stmt.where(role_pred)
-            if platforms is not None:
-                plat_items = [platforms] if isinstance(platforms, str) else list(platforms)
-                norm_plats = [str(p).strip().lower().replace("-", "_") for p in plat_items if str(p or "").strip()]
-                if not norm_plats:
-                    return []
-                norm_plats_set = set(norm_plats)
-                stmt = stmt.where(
-                    or_(
-                        func.lower(col(AssetRecord.platform_family)).in_(norm_plats),
-                        col(AssetRecord.platform_family).is_(None),
-                    )
-                )
-            if is_policy_target is not None:
-                policy_pred: ColumnElement[bool] = or_(
-                    col(AssetRecord.is_policy_target) == bool(is_policy_target),
-                    col(AssetRecord.is_policy_target).is_(None),
-                )
-                if is_policy_target is False:
-                    # DA-015 (SCN-CACHE-029-4): Pre-upgrade `is_policy_target=True` L2 Virtual Switch
-                    # rows are admitted on `is_policy_target=False` queries so read-time hydration can
-                    # reclassify them to `False`; `_matches_hydrated()` performs authoritative filtering.
-                    policy_pred = or_(policy_pred, _vs_child_candidate_pred())
-                stmt = stmt.where(policy_pred)
-            if is_execution_target is not None:
-                stmt = stmt.where(
-                    or_(
-                        col(AssetRecord.is_execution_target) == bool(is_execution_target),
-                        col(AssetRecord.is_execution_target).is_(None),
-                    )
-                )
-            stmt = stmt.order_by(AssetRecord.name, AssetRecord.uid)
-            has_classification_filter = (
-                norm_roles_set is not None
-                or norm_plats_set is not None
-                or is_policy_target is not None
-                or is_execution_target is not None
-            )
-            if not has_classification_filter:
-                if limit is not None:
-                    stmt = stmt.limit(max(0, int(limit)))
-                rows = (await session.execute(stmt)).scalars().all()
-                return [_record_to_asset(r) for r in rows]
-
-            def _matches_hydrated(asset: Asset) -> bool:
-                if norm_roles_set is not None and asset.asset_role.lower() not in norm_roles_set:
-                    return False
-                if norm_plats_set is not None and asset.platform_family.lower() not in norm_plats_set:
-                    return False
-                if is_policy_target is not None and asset.is_policy_target is not bool(is_policy_target):
-                    return False
-                return not (
-                    is_execution_target is not None and asset.is_execution_target is not bool(is_execution_target)
-                )
-
-            if limit is None:
-                rows = (await session.execute(stmt)).scalars().all()
-                return [a for a in (_record_to_asset(r) for r in rows) if _matches_hydrated(a)]
-
-            target_limit = max(0, int(limit))
-            if target_limit == 0:
-                return []
-            chunk_size = max(target_limit, 500)
-            offset = 0
-            matched: list[Asset] = []
-            while len(matched) < target_limit:
-                chunk_rows = (await session.execute(stmt.limit(chunk_size).offset(offset))).scalars().all()
-                if not chunk_rows:
-                    break
-                for r in chunk_rows:
-                    hydrated = _record_to_asset(r)
-                    if _matches_hydrated(hydrated):
-                        matched.append(hydrated)
-                        if len(matched) >= target_limit:
-                            break
-                if len(chunk_rows) < chunk_size:
-                    break
-                offset += len(chunk_rows)
-            return matched
-
-    @traced
-    async def replace_domain_assets(
-        self,
-        mgmt_name: str,
-        domain_name: str,
-        assets: Sequence[Asset],
-        *,
-        sync_states: Sequence[DomainSyncState] | None = None,
-    ) -> int:
-        """Atomically replace all cached assets for `(mgmt_name, domain_name)`."""
-        span_attrs(mgmt_name=mgmt_name, domain=domain_name, count=len(assets))
-        deduped_assets: dict[str, Asset] = {(a.id or f"{a.mgmt_name}:{a.domain_name}:{a.uid}"): a for a in assets}
-        unique_assets = list(deduped_assets.values())
-        del deduped_assets
-
-        async with self._db.session() as session:
-            await session.execute(
-                delete(AssetRecord).where(
-                    AssetRecord.mgmt_name == mgmt_name,  # type: ignore[arg-type]
-                    AssetRecord.domain_name == domain_name,  # type: ignore[arg-type]
-                )
-            )
-            await self._insert_rows_batched(session, AssetRecord, unique_assets, _asset_to_row)
-            if sync_states:
-                await self._upsert_sync_states_in_session(session, sync_states)
-            await session.commit()
-        return len(unique_assets)
-
-    @traced
-    async def upsert_assets(
-        self,
-        assets: Sequence[Asset],
-    ) -> int:
-        """Insert or update `Asset` rows in `arodonata_assets`."""
-        if not assets:
-            return 0
-        span_attrs(count=len(assets))
-        rows = [_asset_to_row(asset) for asset in assets]
-        async with self._db.session() as session:
-            await self._dialect_upsert(session, AssetRecord, rows)
-            await session.commit()
-        return len(assets)
-
-    @traced
-    async def update_assets_vsx_links(
-        self,
-        patches: Sequence[tuple[str, datetime, Mapping[str, Any]]],
-    ) -> int:
-        """Conditionally update VSX-linking columns on existing `arodonata_assets` rows.
-
-        Each patch is `(row_id, expected_updated_at, column_values)`. Only existing rows whose
-        `updated_at` matches `expected_updated_at` are updated, preventing concurrent per-domain
-        asset refreshes from being clobbered or deleted assets from being resurrected.
-        """
-        if not patches:
-            return 0
-        span_attrs(count=len(patches))
-        updated_rows = 0
-        async with self._db.session() as session:
-            for row_id, expected_updated_at, col_values in patches:
-                safe_values = {k: v for k, v in col_values.items() if k in _VSX_LINK_UPDATE_COLUMNS}
-                if not safe_values:
-                    continue
-                stmt = (
-                    update(AssetRecord)
-                    .where(
-                        AssetRecord.id == row_id,  # type: ignore[arg-type]
-                        AssetRecord.updated_at == expected_updated_at,  # type: ignore[arg-type]
-                    )
-                    .values(**safe_values)
-                )
-                res = await session.execute(stmt)
-                updated_rows += int(getattr(res, "rowcount", 0) or 0)
-            await session.commit()
-        return updated_rows

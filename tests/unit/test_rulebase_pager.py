@@ -878,3 +878,102 @@ async def test_pager_hardening_bool_non_dict_trailing_empty_split_and_obj_dict_m
     assert len(res_distinct.sections) == 2
     assert res_distinct.sections[0].rule_uids == ["r-u1"]
     assert res_distinct.sections[1].rule_uids == ["r-u2"]
+
+
+@pytest.mark.spec("SCN-RULE-001-3")
+@pytest.mark.parametrize("falsy_str", ["false", "0", "none"])
+async def test_rulebase_bool_flags_parse_falsy_strings(falsy_str: str) -> None:
+    """DA-034: string `"false"` / `"0"` / `"none"` parse as `False` in `pager.py` and `collector.py`."""
+    from arodonata.rulebase.collector import collect_domain_rulebase_snapshot
+    from arodonata.rulebase.pager import (
+        parse_access_rule_entry,
+        parse_https_rule_entry,
+        parse_nat_rule_entry,
+        parse_threat_rule_entry,
+    )
+
+    access = parse_access_rule_entry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layer_uid="l-1",
+        layer_name="Net",
+        raw_rule={
+            "uid": "r-a1",
+            "name": "A1",
+            "enabled": falsy_str,
+            "source-negate": falsy_str,
+            "destination-negate": falsy_str,
+            "service-negate": falsy_str,
+        },
+        position=1,
+    )
+    assert access.enabled is False
+    assert access.source_negate is False
+    assert access.destination_negate is False
+    assert access.service_negate is False
+
+    nat = parse_nat_rule_entry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        package_uid="pkg-1",
+        package_name="Pkg1",
+        raw_rule={"uid": "r-n1", "name": "N1", "enabled": falsy_str, "auto-generated": falsy_str},
+        position=1,
+    )
+    assert nat.enabled is False
+    assert nat.auto_generated is False
+
+    https = parse_https_rule_entry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layer_uid="l-1",
+        layer_name="Net",
+        raw_rule={"uid": "r-h1", "name": "H1", "enabled": falsy_str},
+        position=1,
+    )
+    assert https.enabled is False
+
+    threat = parse_threat_rule_entry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        layer_uid="l-1",
+        layer_name="Net",
+        raw_rule={"uid": "r-t1", "name": "T1", "enabled": falsy_str},
+        position=1,
+    )
+    assert threat.enabled is False
+
+    api = PagerFakeApi(
+        {
+            0: {
+                "uid": "l-1",
+                "name": "Net",
+                "shared": falsy_str,
+                "to": 0,
+                "total": 0,
+                "rulebase": [],
+                "objects-dictionary": [],
+            }
+        }
+    )
+
+    async def _show_packages_query(*args: Any, **kwargs: Any) -> ApiQueryResult:
+        cmd = args[1] if len(args) > 1 else kwargs.get("command")
+        if cmd == "show-packages":
+            return ApiQueryResult(
+                success=True,
+                total=1,
+                objects=[
+                    {
+                        "uid": "pkg-1",
+                        "name": "Pkg1",
+                        "access-layers": [{"uid": "l-1", "name": "Net", "shared": falsy_str}],
+                    }
+                ],
+            )
+        return ApiQueryResult(success=True, total=0, objects=[])
+
+    api.api_query = _show_packages_query  # type: ignore[method-assign]
+    snap = await collect_domain_rulebase_snapshot(api, "mds1", "Corp")
+    assert len(snap.layers) == 1
+    assert snap.layers[0].shared is False

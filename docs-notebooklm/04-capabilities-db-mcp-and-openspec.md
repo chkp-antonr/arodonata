@@ -12697,7 +12697,7 @@ assumptions: [EA-016, EA-024, EA-P1, EA-026, EA-027, EA-021, EA-029, EA-034, EA-
 
 ```yaml
 component: WriteSession
-symbol: arodonata.core.context.WriteSession
+symbol: arodonata.core._context.write_session.WriteSession
 intent: Explicit transactional state machine, overlay coherence guard, and cancel-safe lifecycle owner for Check Point write sessions.
 adr: [ADR-001, ADR-003, ADR-011]
 boundaries:

@@ -23,6 +23,7 @@ from arodonata.core.models.rulebase import (
     ThreatRuleEntry,
 )
 from arodonata.core.ports import ApiPort
+from arodonata.core.primitives import parse_bool_flag
 from arodonata.core.telemetry import span_attrs, traced
 
 MAX_RULEBASE_PAGE_LIMIT = 100
@@ -285,7 +286,7 @@ def parse_access_rule_entry(
     rule_type = str(raw_rule.get("type") or "access-rule")
     rule_num_raw = raw_rule.get("rule-number")
     rule_number = str(rule_num_raw) if rule_num_raw is not None else None
-    enabled = bool(raw_rule.get("enabled", True))
+    enabled = parse_bool_flag(raw_rule.get("enabled", True), default=True)
     action = _resolve_ref_name(raw_rule.get("action"), od)
 
     inline_raw = raw_rule.get("inline-layer")
@@ -322,9 +323,9 @@ def parse_access_rule_entry(
         source=_resolve_ref_list(raw_rule.get("source"), od),
         destination=_resolve_ref_list(raw_rule.get("destination"), od),
         service=_resolve_ref_list(raw_rule.get("service"), od),
-        source_negate=bool(raw_rule.get("source-negate", False)),
-        destination_negate=bool(raw_rule.get("destination-negate", False)),
-        service_negate=bool(raw_rule.get("service-negate", False)),
+        source_negate=parse_bool_flag(raw_rule.get("source-negate", False), default=False),
+        destination_negate=parse_bool_flag(raw_rule.get("destination-negate", False), default=False),
+        service_negate=parse_bool_flag(raw_rule.get("service-negate", False), default=False),
         track=_extract_track_name(raw_rule.get("track"), od),
         install_on=_resolve_ref_list(raw_rule.get("install-on"), od),
         comments=str(raw_rule.get("comments") or ""),
@@ -352,9 +353,9 @@ def parse_nat_rule_entry(
     rule_type = str(raw_rule.get("type") or "nat-rule")
     rule_num_raw = raw_rule.get("rule-number")
     rule_number = str(rule_num_raw) if rule_num_raw is not None else None
-    enabled = bool(raw_rule.get("enabled", True))
+    enabled = parse_bool_flag(raw_rule.get("enabled", True), default=True)
     method = str(raw_rule["method"]) if raw_rule.get("method") is not None else None
-    auto_generated = bool(raw_rule.get("auto-generated", False))
+    auto_generated = parse_bool_flag(raw_rule.get("auto-generated", False), default=False)
 
     return NatRuleEntry(
         mgmt_name=mgmt_name,
@@ -403,7 +404,7 @@ def parse_https_rule_entry(
     rule_type = str(raw_rule.get("type") or "https-rule")
     rule_num_raw = raw_rule.get("rule-number")
     rule_number = str(rule_num_raw) if rule_num_raw is not None else None
-    enabled = bool(raw_rule.get("enabled", True))
+    enabled = parse_bool_flag(raw_rule.get("enabled", True), default=True)
     action = _resolve_ref_name(raw_rule.get("action"), od)
     inline_uid = _resolve_ref_uid(raw_rule.get("inline-layer"), od)
 
@@ -454,7 +455,7 @@ def parse_threat_rule_entry(
     rule_type = str(raw_rule.get("type") or "threat-rule")
     rule_num_raw = raw_rule.get("rule-number")
     rule_number = str(rule_num_raw) if rule_num_raw is not None else None
-    enabled = bool(raw_rule.get("enabled", True))
+    enabled = parse_bool_flag(raw_rule.get("enabled", True), default=True)
     action = _resolve_ref_name(raw_rule.get("action"), od)
 
     return ThreatRuleEntry(

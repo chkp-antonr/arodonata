@@ -21,6 +21,7 @@ from arodonata.core.models.rulebase import (
     ThreatRuleEntry,
 )
 from arodonata.core.ports import ApiPort
+from arodonata.core.primitives import parse_bool_flag
 from arodonata.rulebase._helpers import (
     _extract_ordered_layers_from_package,
     _find_layer_dict_in_package_raw,
@@ -288,7 +289,7 @@ async def _traverse_rulebase_layers(
                         if has_explicit_global_meta
                         else (existing_entry.is_global or _is_global_layer(existing_entry.raw_data, domain_name))
                     )
-                    existing_entry.shared = bool(existing_entry.raw_data.get("shared", False))
+                    existing_entry.shared = parse_bool_flag(existing_entry.raw_data.get("shared", False), default=False)
                     if existing_entry.raw_data.get("implicit-cleanup-action"):
                         existing_entry.implicit_cleanup_action = str(existing_entry.raw_data["implicit-cleanup-action"])
                     if not existing_entry.parent_layer_uid and existing_entry.raw_data.get("parent-layer"):
@@ -382,7 +383,7 @@ async def _traverse_rulebase_layers(
             parent_layer_uid=eff_parent_layer,
             parent_rule_uid=q.parent_rule_uid if eff_parent_layer is not None else None,
             is_global=is_global,
-            shared=bool(q.raw_meta.get("shared", False)),
+            shared=parse_bool_flag(q.raw_meta.get("shared", False), default=False),
             implicit_cleanup_action=(
                 str(q.raw_meta["implicit-cleanup-action"]) if q.raw_meta.get("implicit-cleanup-action") else None
             ),
