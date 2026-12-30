@@ -9,7 +9,7 @@ This bundle combines the Downstream Integration Guide (`docs/CAPABILITIES.md`), 
 
 # Arodonata v2: Capabilities & Downstream Integration Guide
 
-**Version:** 2.12.2 · **Status:** Canonical Architecture Specification · **Date:** December 2026
+**Version:** 2.12.3 · **Status:** Canonical Architecture Specification · **Date:** December 2026
 
 ## 1. Executive Summary & Architectural Role
 
