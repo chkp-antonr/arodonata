@@ -1468,3 +1468,150 @@ async def test_collect_gateway_routes_taskgroup_preserves_unwrapped_server_ident
             )
     finally:
         await db.close()
+
+
+@pytest.mark.spec("SCN-TOPO-022-4")
+@pytest.mark.asyncio
+async def test_ssh_to_inline_cprid_fallback_accepts_vsx_bundle_framed_output(contract_checked: Any) -> None:
+    """SCN-TOPO-022-4 (DA-008/DA-024): inline CPRID must accept VSX-bundle-framed output instead of failing it via single-VS markers."""
+    import base64
+
+    from arodonata.core.services.topology.route_executor import execute_gateway_cli
+    from arodonata.core.services.topology.route_parsers import extract_vs_slice_from_bundle
+    from arodonata.core.services.topology.route_scripts import build_route_collection_repository_script
+
+    healthy_v4 = "===ARODONATA_IP_ROUTE_START===\n10.88.0.0/24 via 10.88.0.254 dev eth1 proto static\n===ARODONATA_IP_ROUTE_END===\n"
+    broken_sibling = "===ARODONATA_VS_ERROR vsid=2 name=VS_2 error=vsenv 2 failed===\n"
+    bundle_body = (
+        f"{VSX_BUNDLE_START_MARKER}\n"
+        "===ARODONATA_VS_START vsid=0 name=vgw-1===\n"
+        f"{healthy_v4}"
+        "===ARODONATA_VS_END===\n"
+        "===ARODONATA_VS_START vsid=1 name=VS_1===\n"
+        f"{healthy_v4}"
+        "===ARODONATA_VS_END===\n"
+        "===ARODONATA_VS_START vsid=2 name=VS_2===\n"
+        f"{broken_sibling}"
+        "===ARODONATA_VS_END===\n"
+        "===ARODONATA_VSX_BUNDLE_END===\n"
+    )
+
+    class _BundleInlineApi:
+        def __init__(self) -> None:
+            self.run_calls = 0
+
+        async def api_call(
+            self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kw: Any
+        ) -> ApiCallResult:
+            _ = (mgmt_name, kw)
+            if command != "run-script":
+                return ApiCallResult(success=True, data={})
+            self.run_calls += 1
+            body = base64.b64encode(bundle_body.encode("utf-8")).decode("ascii")
+            return ApiCallResult(
+                success=True,
+                data={"tasks": [{"status": "succeeded", "task-details": [{"responseMessage": body}]}]},
+            )
+
+    async def _ssh_refused(_t: GatewayCliTarget, _s: str) -> GatewayCliResult:
+        return GatewayCliResult(success=False, stderr="connection refused", exit_code=255, executor="ssh")
+
+    async def _sess_getter(_m: str, _d: str) -> tuple[str, str]:
+        return "sid-inline-bundle", "10.0.0.1"
+
+    api = contract_checked(_BundleInlineApi())
+    bundle_script = build_route_collection_repository_script()
+
+    # Case 1: VSNext VGW leader with vsid=None / vs_name only — the bundle never carries
+    # `===ARODONATA_VSID_RESOLVED=`, and the pre-fix single-VS ladder flipped it to failure.
+    vgw_target = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="Dom-App",
+        node_domain_name="Dom-App",
+        gateway_uid="u-vgw1",
+        gateway_name="vgw-1",
+        gateway_type="CpmiObjectWithBridge",
+        node_uid="u-smo78",
+        node_name="smo-78",
+        vsid=None,
+        vs_name="vgw-1",
+    )
+    res_vgw = await execute_gateway_cli(
+        vgw_target,
+        bundle_script,
+        api=api,
+        gateway_cli=_ssh_refused,
+        fallback_to_cprid=True,
+        cprid_session_getter=_sess_getter,
+        cprid_script_mode="inline",
+    )
+    assert res_vgw.success is True, res_vgw.error_message
+    assert res_vgw.bundle_stdout and VSX_BUNDLE_START_MARKER in res_vgw.bundle_stdout
+    assert api.run_calls == 1
+    slice_vgw = extract_vs_slice_from_bundle(res_vgw.stdout, vsid=None, vs_name="vgw-1", base_result=res_vgw)
+    assert slice_vgw.success is True and "10.88.0.0/24" in slice_vgw.stdout
+
+    # Case 2: multi-VS bundle with one broken sibling VS — the healthy VS_1 slice must extract
+    # while the broken sibling keeps its own error (leader isolation, not bundle-wide failure).
+    vs_target = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="Dom-App",
+        node_domain_name="Dom-App",
+        gateway_uid="u-vs1",
+        gateway_name="VS_1",
+        gateway_type="CpmiVsClusterNetobj",
+        node_uid="u-smo78",
+        node_name="smo-78",
+        vsid=1,
+        vs_name="VS_1",
+    )
+    res_vs = await execute_gateway_cli(
+        vs_target,
+        bundle_script,
+        api=api,
+        gateway_cli=_ssh_refused,
+        fallback_to_cprid=True,
+        cprid_session_getter=_sess_getter,
+        cprid_script_mode="inline",
+    )
+    assert res_vs.success is True, res_vs.error_message
+    assert res_vs.bundle_stdout and "===ARODONATA_VS_ERROR" in res_vs.bundle_stdout
+    slice_healthy = extract_vs_slice_from_bundle(res_vs.stdout, vsid=1, vs_name="VS_1", base_result=res_vs)
+    assert slice_healthy.success is True and "10.88.0.0/24" in slice_healthy.stdout
+    slice_broken = extract_vs_slice_from_bundle(res_vs.stdout, vsid=2, vs_name="VS_2", base_result=res_vs)
+    assert slice_broken.success is False and "vsenv 2 failed" in (slice_broken.error_message or "")
+
+    # DA-024 shared ladder: marker-less inline CPRID output for a non-VS target still fails
+    # closed with `route_output_malformed` instead of silently succeeding.
+    class _MarkerlessApi:
+        async def api_call(
+            self, mgmt_name: str, command: str, payload: dict[str, Any] | None = None, **kw: Any
+        ) -> ApiCallResult:
+            _ = (mgmt_name, payload, kw)
+            if command != "run-script":
+                return ApiCallResult(success=True, data={})
+            body = base64.b64encode(b"no route markers at all\n").decode("ascii")
+            return ApiCallResult(
+                success=True,
+                data={"tasks": [{"status": "succeeded", "task-details": [{"responseMessage": body}]}]},
+            )
+
+    gw_target = GatewayCliTarget(
+        mgmt_name="mds1",
+        domain_name="Dom-App",
+        gateway_uid="u-gw1",
+        gateway_name="gw-1",
+        gateway_type="simple-gateway",
+        node_uid="u-gw1",
+        node_name="gw-1",
+    )
+    res_bad = await execute_gateway_cli(
+        gw_target,
+        "ip route show",
+        api=contract_checked(_MarkerlessApi()),
+        fallback_to_cprid=True,
+        cprid_session_getter=_sess_getter,
+        cprid_script_mode="inline",
+    )
+    assert res_bad.success is False
+    assert res_bad.error_code == "route_output_malformed"

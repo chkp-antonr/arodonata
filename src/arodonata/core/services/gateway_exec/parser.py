@@ -420,10 +420,19 @@ def slice_sgms_for_vs(
                 if err_parts
                 else matched
             )
+            # DA-007 / SCN-GWEXEC-010-5: decouple SGM-level health from unrelated sibling VS
+            # failures. `sgm.success` conjoins ALL `vs_results`, so one broken sibling VS (e.g. an
+            # untargeted VS enumerated by `vs_scope="auto"`) must not poison a healthy matched VS.
+            # SGM-level errors, failed top-level commands, and missing VSs still fail closed.
+            sgm_own_ok = (
+                (sgm.error is None)
+                and all(c.success for c in sgm.commands.values())
+                and (sgm.success or any(v is not matched and not v.success for v in sgm.vs_results.values()))
+            )
             sliced[sgm_id] = sgm.model_copy(
                 update={
                     "vs_results": {str(matched.vsid): eff_vs},
-                    "success": eff_vs.success and sgm.success,
+                    "success": eff_vs.success and sgm_own_ok,
                     "error": joined_err,
                 }
             )

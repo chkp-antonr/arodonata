@@ -370,7 +370,19 @@ def _append_conflict_and_drift_deltas(
 ) -> None:
     """Append negative static/live conflict penalties and cluster member drift deltas."""
     has_live_on_this_if = bool(src_types & LIVE_ROUTE_SOURCES)
-    if has_live_routes and not is_standby and (matched_ann is None or matched_ann.disposition != "confirmed"):
+    # DA-003 / SCN-TOPO-032-4: live-route evidence is scoped strictly per address family, so a
+    # gateway that only collected IPv4 live routes never penalizes IPv6 static topology (or vice versa).
+    af_live_routes_present = any(
+        e.source_type in LIVE_ROUTE_SOURCES and e.ip_version == best_entry.ip_version for e in all_gw_entries
+    ) or bool(
+        internal_live_entries is not None and any(e.ip_version == best_entry.ip_version for e in internal_live_entries)
+    )
+    if (
+        has_live_routes
+        and af_live_routes_present
+        and not is_standby
+        and (matched_ann is None or matched_ann.disposition != "confirmed")
+    ):
         q_lo = best_entry.ip_first_int
         q_hi = best_entry.ip_last_int
         q_ver = best_entry.ip_version
@@ -674,6 +686,9 @@ def _locate_intervals_on_gateway(
     eff_if_trust_map = if_trust_static or {}
 
     af_entries = [entry for entry in gw_entries if entry.ip_version == q_ver]
+    # DA-003 / SCN-TOPO-032-4: scope live-route presence strictly to the queried address family so
+    # one family's live routes never trigger `conflict_missing_in_live_routes` on the other family.
+    af_has_live_routes = has_live_routes and any(e.source_type in LIVE_ROUTE_SOURCES for e in af_entries)
     af_internal_live = (
         [e for e in internal_live_entries if e.ip_version == q_ver] if internal_live_entries is not None else None
     )
@@ -703,7 +718,7 @@ def _locate_intervals_on_gateway(
                 if_name=if_name,
                 matching_entries=if_entries,
                 all_gw_entries=af_entries,
-                has_live_routes=has_live_routes,
+                has_live_routes=af_has_live_routes,
                 ann_by_if_cidr=eff_anns,
                 ann_by_if_wildcard=eff_ann_wild,
                 weights=eff_weights,
@@ -762,7 +777,7 @@ def _locate_intervals_on_gateway(
                 if_name=if_name,
                 matching_entries=by_if[if_name],
                 all_gw_entries=af_entries,
-                has_live_routes=has_live_routes,
+                has_live_routes=af_has_live_routes,
                 ann_by_if_cidr=eff_anns,
                 ann_by_if_wildcard=eff_ann_wild,
                 weights=eff_weights,
@@ -943,7 +958,7 @@ async def export_topology_prefixes(
         gw_anns = anns_by_gw.get(gw_key, [])
         (
             eff_entries,
-            has_live,
+            _has_live,
             ann_by_if_cidr,
             ann_by_if_wild,
             gw_trust_static,
@@ -961,6 +976,8 @@ async def export_topology_prefixes(
             if e.source_type in ("interface_connected", "interface_specific", "vpn_domain")
             and e.topology_zone == "internal"
         ]
+        # DA-003 / SCN-TOPO-032-4: live-route evidence must stay address-family isolated per exported prefix.
+        live_afs = {e.ip_version for e in eff_entries if e.source_type in LIVE_ROUTE_SOURCES}
         if include_ignored:
             manual_entries = [e for e in eff_entries if e.source_type == "manual"]
             source_pool = [*raw_gw_entries, *manual_entries]
@@ -977,7 +994,7 @@ async def export_topology_prefixes(
                 if_name=if_name,
                 matching_entries=group,
                 all_gw_entries=eff_entries,
-                has_live_routes=has_live,
+                has_live_routes=(group[0].ip_version in live_afs),
                 ann_by_if_cidr=ann_by_if_cidr,
                 ann_by_if_wildcard=ann_by_if_wild,
                 weights=weights,

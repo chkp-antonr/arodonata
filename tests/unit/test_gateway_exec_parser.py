@@ -261,3 +261,57 @@ def test_parser_hardening_sentinels_duplicate_vs_strict_gexec_and_slice_fail_clo
     scrubbed_anon = scrub_cli_result(cli_res, None)
     assert "1234567890abcdef" not in scrubbed_anon.stderr
     assert REDACTED_PLACEHOLDER in scrubbed_anon.stderr
+
+
+@pytest.mark.spec("SCN-GWEXEC-010-5")
+def test_slice_sgms_for_vs_isolates_healthy_vs_from_broken_sibling_vs() -> None:
+    """SCN-GWEXEC-010-5 (DA-007): one broken sibling VS must not poison a healthy matched VS slice, while SGM-level failures stay fail-closed."""
+    healthy = VsExecutionResult(
+        vsid=2, vs_name="VS_2", success=True, commands={"c1": CommandExecutionResult(command_key="c1", exit_code=0)}
+    )
+    broken = VsExecutionResult(vsid=99, vs_name="VS_99", success=False, error="vsenv 99 failed")
+    sibling_conflict = SgmExecutionResult(
+        sgm_id="1_01",
+        success=False,  # `_parse_single_sgm_stream` conjoins ALL vs_results
+        vs_results={"2": healthy, "99": broken},
+    )
+    sliced, ok, err_code, err_msg = slice_sgms_for_vs({"1_01": sibling_conflict}, vsid=2, vs_name="VS_2")
+    assert ok is True
+    assert err_code is None and err_msg is None
+    assert sliced["1_01"].success is True
+    assert sliced["1_01"].vs_results == {"2": healthy}
+
+    # Fail-closed: SGM-level errors, failed top-level SGM commands, and missing VSs still fail.
+    sgm_error = SgmExecutionResult(
+        sgm_id="1_01",
+        success=False,
+        error="sgm 1_01 timed out",
+        vs_results={"2": healthy, "99": broken},
+    )
+    sliced_err, ok_err, code_err, msg_err = slice_sgms_for_vs({"1_01": sgm_error}, vsid=2, vs_name="VS_2")
+    assert ok_err is False and code_err == "vs_context_error"
+    assert sliced_err["1_01"].success is False and "timed out" in (msg_err or "")
+
+    cmd_failed = SgmExecutionResult(
+        sgm_id="1_01",
+        success=True,
+        vs_results={"2": healthy},
+        commands={"top": CommandExecutionResult(command_key="top", exit_code=1, success=False)},
+    )
+    sliced_cmd, ok_cmd, _, _ = slice_sgms_for_vs({"1_01": cmd_failed}, vsid=2, vs_name="VS_2")
+    assert ok_cmd is False
+    assert sliced_cmd["1_01"].success is False
+
+    manual_failed = SgmExecutionResult(sgm_id="1_01", success=False, vs_results={"2": healthy})
+    sliced_manual, ok_manual, _, _ = slice_sgms_for_vs({"1_01": manual_failed}, vsid=2, vs_name="VS_2")
+    assert ok_manual is False
+    assert sliced_manual["1_01"].success is False
+
+    # Multi-SGM bundle: healthy slice on one SGM survives while a failed SGM fails closed overall.
+    multi = {
+        "1_01": sibling_conflict,
+        "1_02": SgmExecutionResult(sgm_id="1_02", success=True, vs_results={"2": healthy}),
+    }
+    sliced_multi, ok_multi, _, _ = slice_sgms_for_vs(multi, vsid=2, vs_name="VS_2")
+    assert ok_multi is True
+    assert sliced_multi["1_01"].success is True and sliced_multi["1_02"].success is True

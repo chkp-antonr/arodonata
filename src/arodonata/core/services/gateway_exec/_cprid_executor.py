@@ -92,10 +92,13 @@ def decode_cprid_task_output(data: dict[str, Any]) -> tuple[bool, str, str]:
                     else:
                         stdout_parts.append(status_desc.strip())
 
-    # Direct `responseMessage` at top level (some mocks/versions)
-    top_msg = data.get("responseMessage") or data.get("response-message") or data.get("output")
-    if isinstance(top_msg, str) and top_msg.strip() and not stdout_parts:
-        stdout_parts.append(decode_base64_task_message(top_msg))
+    # Direct `responseMessage` at top level (some mocks/versions). SCN-GWEXEC-012-3 / INV-SCRIPT-003:
+    # legacy top-level synthesis runs ONLY when the `tasks` key is entirely absent (DA-020), so a
+    # present-but-decodable-to-empty `tasks` list never yields spoofed top-level stdout.
+    if "tasks" not in data:
+        top_msg = data.get("responseMessage") or data.get("response-message") or data.get("output")
+        if isinstance(top_msg, str) and top_msg.strip() and not stdout_parts:
+            stdout_parts.append(decode_base64_task_message(top_msg))
 
     stdout_str = "\n".join(stdout_parts).strip()
     stderr_str = "\n".join(stderr_parts).strip()

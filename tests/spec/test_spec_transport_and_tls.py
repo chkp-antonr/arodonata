@@ -132,12 +132,18 @@ async def test_keepalive_and_sweep_propagate_server_identity_error_immediately(t
 
 @pytest.mark.spec("SCN-TRANS-006-3")
 async def test_task_based_query_commands_through_api_query_and_fail_on_page_error(tmp_path: Path) -> None:
-    """SCN-TRANS-006-3 (FC-08): `TASK_QUERY_COMMANDS` + `AMgmtClient.api_query('show-logs', ...)` through TaskWaiter."""
+    """SCN-TRANS-006-3 (FC-08): `TASK_QUERY_COMMANDS` + `AMgmtClient.api_query('show-changes', ...)` through TaskWaiter.
+
+    `show-logs` is a synchronous cursor-paginated query (`EA-044`/`EA-045`) and must NOT be a task query.
+    """
     assert "show-gateways-and-servers-task" in TASK_QUERY_COMMANDS
-    assert "show-logs" in TASK_QUERY_COMMANDS
+    assert "show-changes" in TASK_QUERY_COMMANDS
+    assert "show-unused-objects" in TASK_QUERY_COMMANDS
+    assert "where-used" in TASK_QUERY_COMMANDS
+    assert "show-logs" not in TASK_QUERY_COMMANDS
     assert "show-Gateways-and-servers-task" not in TASK_QUERY_COMMANDS
 
-    der, fp = _make_der("pager-logs")
+    der, fp = _make_der("pager-changes")
     calls: list[dict[str, Any]] = []
     mode = "ok"
 
@@ -146,8 +152,8 @@ async def test_task_based_query_commands_through_api_query_and_fail_on_page_erro
         payload = json.loads(kwargs["body"].decode("utf-8")) if kwargs["body"] else {}
         calls.append({"cmd": cmd, "payload": payload})
         if cmd == "login":
-            return RawHttpResponse(status=200, body=b'{"sid":"sid_log_1","uid":"u1"}'), kwargs.get("reused_entry")
-        if cmd == "show-logs":
+            return RawHttpResponse(status=200, body=b'{"sid":"sid_chg_1","uid":"u1"}'), kwargs.get("reused_entry")
+        if cmd == "show-changes":
             offset = int(payload.get("offset", 0))
             return (
                 RawHttpResponse(status=200, body=json.dumps({"task-id": f"task-p-{offset}"}).encode("utf-8")),
@@ -157,7 +163,7 @@ async def test_task_based_query_commands_through_api_query_and_fail_on_page_erro
             raw_tid = payload["task-id"]
             tid = raw_tid[0] if isinstance(raw_tid, list) else str(raw_tid)
             if tid == "task-p-0":
-                detail = {"objects": [{"uid": "l1"}, {"uid": "l2"}], "from": 1, "to": 2, "total": 3}
+                detail = {"changes": [{"uid": "c1"}, {"uid": "c2"}], "from": 1, "to": 2, "total": 3}
             elif mode == "fail":
                 return (
                     RawHttpResponse(
@@ -178,9 +184,9 @@ async def test_task_based_query_commands_through_api_query_and_fail_on_page_erro
                     kwargs.get("reused_entry"),
                 )
             elif mode == "stall":
-                detail = {"objects": [], "from": 2, "to": 1, "total": 3}
+                detail = {"changes": [], "from": 2, "to": 1, "total": 3}
             else:
-                detail = {"objects": [{"uid": "l3"}], "from": 3, "to": 3, "total": 3}
+                detail = {"changes": [{"uid": "c3"}], "from": 3, "to": 3, "total": 3}
             return (
                 RawHttpResponse(
                     status=200,
@@ -216,18 +222,18 @@ async def test_task_based_query_commands_through_api_query_and_fail_on_page_erro
     )
     client = AMgmtClient(settings=cfg, engine=None, transport=transport, trust_policy=policy)
     try:
-        q_ok = await client.api_query("mds1", "show-logs", limit=2)
+        q_ok = await client.api_query("mds1", "show-changes", limit=2)
         assert q_ok.success is True
-        assert [obj["uid"] for obj in q_ok.objects] == ["l1", "l2", "l3"]
+        assert [obj["uid"] for obj in q_ok.objects] == ["c1", "c2", "c3"]
         assert [c["cmd"] for c in calls].count("show-task") == 2
 
         # Whole query must fail if page 2 fails or stalls without advancing
         mode = "fail"
-        q_fail = await client.api_query("mds1", "show-logs", limit=2)
+        q_fail = await client.api_query("mds1", "show-changes", limit=2)
         assert q_fail.success is False
 
         mode = "stall"
-        q_stall = await client.api_query("mds1", "show-logs", limit=2)
+        q_stall = await client.api_query("mds1", "show-changes", limit=2)
         assert q_stall.success is False
     finally:
         await client.close(logout=False)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from pydantic import ValidationError as PydanticValidationError
@@ -884,3 +884,211 @@ async def test_legacy_ipv6_row_upgrade_and_corrupted_exclusion_fails_closed() ->
 
         with pytest.raises((ValueError, PydanticValidationError)):
             await client.cache.get_topology_network_exclusions()
+
+
+def _af_gwe(
+    *,
+    if_name: str,
+    cidr: str,
+    source_type: str,
+    ip_version: Literal[4, 6],
+    gateway_uid: str = "gw-dual",
+    zone: str = "internal",
+) -> GatewayTopologyEntry:
+    """Build a minimal internal/external `GatewayTopologyEntry` for cross-AF scoring tests."""
+    net = ipaddress.ip_network(cidr)
+    return GatewayTopologyEntry(
+        mgmt_name="mds1",
+        domain_name="Corp",
+        gateway_uid=gateway_uid,
+        gateway_name=gateway_uid,
+        gateway_type="simple-gateway",
+        interface_name=if_name,
+        ip_version=ip_version,
+        topology_zone=zone,  # type: ignore[arg-type]
+        source_type=source_type,  # type: ignore[arg-type]
+        cidr_or_range=cidr,
+        ip_first_int=int(net.network_address),
+        ip_last_int=int(net.broadcast_address),
+        prefix_len=net.prefixlen,
+    )
+
+
+@pytest.mark.spec("SCN-TOPO-032-4")
+def test_cross_af_live_routes_never_penalize_opposite_family_static_scoring() -> None:
+    """SCN-TOPO-032-4 (DA-003): IPv4-only live routes never penalize IPv6 static scoring and vice versa."""
+    v4_static = _af_gwe(if_name="eth1", cidr="10.10.0.0/24", source_type="interface_connected", ip_version=4)
+    v4_live_other = _af_gwe(if_name="eth9", cidr="10.10.0.0/24", source_type="connected_route", ip_version=4)
+    v6_static = _af_gwe(if_name="eth1", cidr="2001:db8:1::/48", source_type="interface_connected", ip_version=6)
+    v6_live_other = _af_gwe(if_name="eth9", cidr="2001:db8:1::/48", source_type="connected_route", ip_version=6)
+
+    ep_v4 = _ResolvedEndpointInterval(
+        query_raw="10.10.0.10",
+        cidr_or_range="10.10.0.10/32",
+        ip_first_int=int(ipaddress.IPv4Address("10.10.0.10")),
+        ip_last_int=int(ipaddress.IPv4Address("10.10.0.10")),
+        ip_version=4,
+    )
+    ep_v6 = _ResolvedEndpointInterval(
+        query_raw="2001:db8:1::10",
+        cidr_or_range="2001:db8:1::10/128",
+        ip_first_int=int(ipaddress.IPv6Address("2001:db8:1::10")),
+        ip_last_int=int(ipaddress.IPv6Address("2001:db8:1::10")),
+        ip_version=6,
+    )
+
+    # IPv6 query against a gateway whose only live routes are IPv4: identical scoring with or
+    # without the cross-AF `has_live_routes=True` flag, and never `conflict_*` penalized.
+    base_v6 = _locate_intervals_on_gateway(ep_v6, [v4_static, v4_live_other, v6_static], set(), has_live_routes=False)
+    polluted_v6 = _locate_intervals_on_gateway(
+        ep_v6, [v4_static, v4_live_other, v6_static], set(), has_live_routes=True
+    )
+    assert base_v6 and polluted_v6
+    assert [(m.interface_name, m.confidence, [d.code for d in m.confidence_factors]) for m in polluted_v6] == [
+        (m.interface_name, m.confidence, [d.code for d in m.confidence_factors]) for m in base_v6
+    ]
+    assert all(not any(d.code.startswith("conflict_") for d in m.confidence_factors) for m in polluted_v6), (
+        "IPv4-only live routes must not emit conflict deltas on IPv6 static matches"
+    )
+
+    # Mirror: IPv4 query against a gateway whose only live routes are IPv6.
+    base_v4 = _locate_intervals_on_gateway(ep_v4, [v6_static, v6_live_other, v4_static], set(), has_live_routes=False)
+    polluted_v4 = _locate_intervals_on_gateway(
+        ep_v4, [v6_static, v6_live_other, v4_static], set(), has_live_routes=True
+    )
+    assert base_v4 and polluted_v4
+    assert [(m.interface_name, m.confidence) for m in polluted_v4] == [
+        (m.interface_name, m.confidence) for m in base_v4
+    ]
+    assert all(not any(d.code.startswith("conflict_") for d in m.confidence_factors) for m in polluted_v4)
+
+    # Same-AF live routes on a foreign interface still fail closed with the conflict delta.
+    confirmed_v6 = _locate_intervals_on_gateway(ep_v6, [v6_static, v6_live_other], set(), has_live_routes=True)
+    assert confirmed_v6
+    assert any(d.code.startswith("conflict_") for m in confirmed_v6 for d in m.confidence_factors), (
+        "same-AF live-route conflicts must still be penalized"
+    )
+
+
+@pytest.mark.property
+@pytest.mark.spec("SCN-TOPO-032-4")
+def test_prop_ipv4_only_live_routes_never_change_ipv6_query_confidence() -> None:
+    """SCN-TOPO-032-4 (DA-003, property): any IPv4-only live-route mix never perturbs IPv6 query confidence."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    live_sources = st.sampled_from(["connected_route", "gaia_static_route", "clish_route", "bgp_route", "ospf_route"])
+    v6_static = _af_gwe(if_name="eth1", cidr="2001:db8:1::/48", source_type="interface_connected", ip_version=6)
+    ep_v6 = _ResolvedEndpointInterval(
+        query_raw="2001:db8:1::20",
+        cidr_or_range="2001:db8:1::20/128",
+        ip_first_int=int(ipaddress.IPv6Address("2001:db8:1::20")),
+        ip_last_int=int(ipaddress.IPv6Address("2001:db8:1::20")),
+        ip_version=6,
+    )
+    baseline = _locate_intervals_on_gateway(ep_v6, [v6_static], set(), has_live_routes=False)
+    assert baseline
+
+    @settings(max_examples=30)
+    @given(
+        n_live=st.integers(min_value=1, max_value=3),
+        live_ifs=st.lists(
+            st.sampled_from(["eth1", "eth2", "eth9"]),
+            min_size=3,
+            max_size=3,
+        ),
+        live_source=live_sources,
+        flag=st.booleans(),
+    )
+    def _check(n_live: int, live_ifs: list[str], live_source: str, flag: bool) -> None:
+        v4_live = [
+            _af_gwe(if_name=live_ifs[i % len(live_ifs)], cidr=f"10.{i}.0.0/24", source_type=live_source, ip_version=4)
+            for i in range(n_live)
+        ]
+        matches = _locate_intervals_on_gateway(ep_v6, [v6_static, *v4_live], set(), has_live_routes=flag)
+        assert [(m.interface_name, m.confidence, [d.code for d in m.confidence_factors]) for m in matches] == [
+            (m.interface_name, m.confidence, [d.code for d in m.confidence_factors]) for m in baseline
+        ]
+
+
+@pytest.mark.spec("SCN-TOPO-032-4")
+@pytest.mark.asyncio
+async def test_export_topology_prefixes_keeps_conflict_penalties_address_family_isolated() -> None:
+    """SCN-TOPO-032-4 (DA-003): `export_topology_prefixes()` penalizes only the family that has live routes."""
+    from unittest.mock import AsyncMock
+
+    from arodonata.core.services.topology.scoring import export_topology_prefixes
+
+    entries = [
+        _af_gwe(if_name="eth1", cidr="10.10.0.0/24", source_type="interface_connected", ip_version=4),
+        _af_gwe(if_name="eth9", cidr="10.10.0.0/24", source_type="connected_route", ip_version=4),
+        _af_gwe(if_name="eth1", cidr="2001:db8:1::/48", source_type="interface_connected", ip_version=6),
+        _af_gwe(
+            if_name="eth1",
+            cidr="2001:db8:9::/48",
+            source_type="interface_connected",
+            ip_version=6,
+            gateway_uid="gw-v6live",
+        ),
+        _af_gwe(
+            if_name="eth9",
+            cidr="2001:db8:9::/48",
+            source_type="connected_route",
+            ip_version=6,
+            gateway_uid="gw-v6live",
+        ),
+    ]
+
+    class _AfCache:
+        async def get_gateway_topology(self, **_kwargs: Any) -> list[GatewayTopologyEntry]:
+            return list(entries)
+
+        async def get_topology_annotations(self, **_kwargs: Any) -> list[Any]:
+            return []
+
+    exported = await export_topology_prefixes(
+        cache=_AfCache(),  # type: ignore[arg-type]
+        weights=TopologyConfidenceWeights(),
+        refresh_topology_fn=AsyncMock(),
+        mgmt_name="mds1",
+        domain="Corp",
+        cache_mode="cache",
+    )
+    by_key = {(p.gateway_uid, p.ip_version): p for p in exported}
+
+    v6_prefix = by_key[("gw-dual", 6)]
+    assert not any(d.code.startswith("conflict_") for d in v6_prefix.confidence_factors), (
+        "IPv4-only live routes must not penalize the exported IPv6 prefix"
+    )
+    v4_prefix = by_key[("gw-dual", 4)]
+    assert any(d.code.startswith("conflict_") for d in v4_prefix.confidence_factors), (
+        "same-AF live-route divergence must still penalize the exported IPv4 prefix"
+    )
+    v6live_prefix = by_key[("gw-v6live", 6)]
+    assert any(d.code.startswith("conflict_") for d in v6live_prefix.confidence_factors), (
+        "IPv6-only live routes must penalize the diverging IPv6 prefix on the second gateway"
+    )
+
+
+@pytest.mark.spec("SCN-TOPO-032-5")
+def test_expand_cp_object_preserves_integer_zero_ipv6_prefix_lengths() -> None:
+    """SCN-TOPO-032-5 (DA-028 / EA-026): `::/0` encoded with integer 0 prefix lengths is never dropped."""
+    from arodonata.core.services.topology.objects import _expand_cp_object, _index_objects
+
+    for key in ("prefix-length6", "prefix_length6", "ipv6-prefix-length", "ipv6_prefix_length", "mask-length6"):
+        raw = {"uid": f"n6-{key}", "name": f"Net_v6_any_{key}", "type": "network", "subnet6": "::", key: 0}
+        unpacked, incomplete = _unpack_topology_raw_object("mds1", "Corp", raw)
+        assert incomplete == []
+        obj_by_uid, obj_by_name = _index_objects(unpacked, domain_name="Corp")
+        expanded = _expand_cp_object(unpacked[0], obj_by_uid=obj_by_uid, obj_by_name=obj_by_name)
+        assert [row[0] for row in expanded] == ["::/0"], f"{key}=0 must expand to ::/0"
+
+    # Sibling non-zero values keep working and None/blank still drops the interval.
+    raw_ok = {"uid": "n6-64", "name": "Net_v6_64", "type": "network", "subnet6": "2001:db8::", "prefix-length6": 64}
+    unpacked_ok, _ = _unpack_topology_raw_object("mds1", "Corp", raw_ok)
+    expanded_ok = _expand_cp_object(unpacked_ok[0], obj_by_uid={unpacked_ok[0].uid: unpacked_ok[0]}, obj_by_name={})
+    assert [row[0] for row in expanded_ok] == ["2001:db8::/64"]
+
+    raw_drop = {"uid": "n6-none", "name": "Net_v6_none", "type": "network", "subnet6": "2001:db8::"}
+    unpacked_drop, _ = _unpack_topology_raw_object("mds1", "Corp", raw_drop)
+    assert _expand_cp_object(unpacked_drop[0], obj_by_uid={}, obj_by_name={}) == []

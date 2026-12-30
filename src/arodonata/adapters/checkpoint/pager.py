@@ -21,13 +21,14 @@ BOUNDARY_WINDOW_RADIUS: int = 10
 DEFAULT_MAX_QUERY_PAGES: int = 5000
 DEFAULT_MAX_QUERY_OBJECTS: int = 1_000_000
 
-# Commands whose paginated responses are returned inside polled `show-task` payloads (`tasks[].task-details[]`)
+# Commands whose paginated responses are returned inside polled `show-task` payloads (`tasks[].task-details[]`).
+# `show-logs` is deliberately NOT a task query: per `EA-044`/`EA-045` it executes synchronously returning a
+# `ShowLogsReply` with `new-query`/`query-id` cursor pagination (`api_call()`, never `api_query()` offset paging).
 TASK_QUERY_COMMANDS: frozenset[str] = frozenset(
     {
         "show-unused-objects",
         "where-used",
         "show-changes",
-        "show-logs",
         "show-gateways-and-servers-task",
     }
 )

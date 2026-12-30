@@ -167,8 +167,9 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 
 #### Scenario: SCN-TRANS-006-3 — Task-based query commands paged through show-task polling
 
-- **WHEN** `api_query` executes a task-based query command (such as `show-changes` or `show-logs`)
+- **WHEN** `api_query` executes a task-based query command (one of `show-changes`, `show-gateways-and-servers-task`, `show-unused-objects`, or `where-used`)
 - **THEN** each page SHALL run via `api_call` (`show-task` polling unpacking `tasks[].task-details[]`) until `to >= total`, failing the entire query if any page fails or stops advancing
+- **AND** `show-logs` SHALL NOT be treated as a task query: per `EA-044`/`EA-045` it executes synchronously via `api_call()` returning a `ShowLogsReply` paginated with `new-query`/`query-id` cursors and rejects `offset`/`limit`/`details-level`
 
 #### Scenario: SCN-TRANS-006-4 — Optional early-stop predicate halts descending pagination safely
 

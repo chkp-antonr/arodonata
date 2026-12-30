@@ -294,6 +294,13 @@ Gateway VS compilation SHALL quote all `vs_name`/`vs_scope` values, fail closed 
 - **WHEN** `GatewayCommand` / `compile_gateway_command_bundle()` validates and compiles the bundle
 - **THEN** valid mixed bundles SHALL emit sections strictly in `global` then `local` then `all_sgms` order, statically detected global wrappers inside `all_sgms`/`gexec` SHALL raise `ValidationError`, and non-command mentions (`echo`, `grep`, `command -v`, file paths) SHALL remain accepted
 
+#### Scenario: SCN-GWEXEC-010-5 — Healthy Virtual System slicing survives broken sibling VS on a coalesced chassis
+
+- **GIVEN** a coalesced VSX/VSNext bundle where the matched Virtual System succeeded but an unrelated sibling VS in `vs_results` failed (`sgm.success=False` from the all-VS conjunction) while `sgm.error` is `None` and every top-level SGM command succeeded
+- **WHEN** `slice_sgms_for_vs()` slices the coalesced result down to the healthy Virtual System
+- **THEN** the SGM slice SHALL stay `success=True` with `overall_ok=True` because SGM-level health is decoupled from unrelated sibling VS failures
+- **AND** SGM-level `error`, failed top-level SGM commands, missing Virtual Systems, and manually constructed failed `SgmExecutionResult` objects without sibling VS failures SHALL still fail closed
+
 ### Requirement: SSH Adapter SSRF Pinning, Signal/Timeout Semantics, Bounded Output, and Trust-Store Hygiene
 
 **ID**: REQ-GWEXEC-011\
