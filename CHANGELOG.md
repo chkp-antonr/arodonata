@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v2.12.3 (2026-12-30)
+
+### Fixed
+
+- **Security & MCP (`#203`):** JWT `AccessToken.subject` + issuer binding and standalone `expires_at` 401 enforcement (`DA-005`), proportional force-mode fan-out quota for `show_rulebase`/`locate_rules` (`DA-006`), multi-MDS shared-domain (`Global`) and combined `domain`+`domains` quota/cache fixes (`DA-017`, `DA-025`), cancel-resilient `StagedSessionRegistry` cleanup & `ServerIdentityError` propagation in `api_call` logout (`DA-014`), `ClientLifecycleMixin.write_session()` `PUBLISH_INDETERMINATE` invalidation (`DA-001`), direct-hostname IP-pin & dual-key TOFU TLS verification (`DA-011`), `authorization` credential redaction (`DA-016`), and `NoDecode` env-var parsing for `vsnext_smo_map` & nested JSON settings (`DA-013`).
+- **Discovery, Rulebase & Cache (`#204`):** Fail-closed MDS partial `show-domains` handling preventing fake `SMC User` poisoning (`DA-002`), unified `_extract_server_mds_ip()` cluster IP extraction (`DA-023`), cache-only placeholder `DomainInfo` guard (`DA-018`), `RulebaseRefreshService` full-fresh fast-path discovery failure & `SyncStartedEvent` preservation (`DA-010`), `CachedRulebaseSource` Variant A post-refresh checks (`DA-019`), `EA-052` layer metadata enrichment in `collect_package_rulebase_slice()` & inline-layer cycle/parent guards (`DA-012`, `DA-030`), and pre-upgrade L2 Virtual Switch SQL filter admission (`DA-015`).
+- **CPCRUD Safety (`#205`):** Cancel-resilient `_discard_and_logout_staged_info()` & zero-ghost staged-session rollback (`DA-009`), NAT `match_rule()` catch-all hardening (`DA-004`), `REQ-CPCRUD-034` url-list/groups/bool-port validation guards (`DA-022`), entity planner & JSON Schema `$defs` deduplication (`DA-026`), and collision-free `planned:` UID allocation (`DA-029`).
+- **Topology, Gateway Execution & Spec Alignment (`#206`):** Per-AF `has_live_routes` isolation in dual-stack scoring (`DA-003`) & IPv6 `/0` prefix preservation (`DA-028`), healthy-VS isolation in `slice_sgms_for_vs()` (`DA-007`), unified `_validate_route_cli_output()` with `VSX_BUNDLE_START_MARKER` handling on SSH-to-inline-CPRID fallback (`DA-008`, `DA-024`), `decode_cprid_task_output()` `"tasks"` guard (`DA-020`), `show-logs` synchronous cursor alignment across `pager.py`/`EA-011`/`SCN-TRANS-006-3` (`DA-021`), and `EA-035`/`EA-051` contract links (`DA-031`).
+
+### Refactored
+
+- **Refactoring (`#207`):** Split `core/context.py` into `core/_context/` with unified guarded discard (`DA-032`), extracted `AssetCacheMixin` into `adapters/storage/cache/assets.py` with streaming expunge (`DA-033`), unified typed-cache overlay/pagination & `SearchService` fallback limit-after-overlay parity (`DA-027`), and consolidated `parse_bool_flag()` across reports & rulebase (`DA-034`).
+
 ## v2.12.2 (2026-12-25)
 
 ### Fixed

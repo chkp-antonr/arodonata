@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
-__version__ = "2.12.2"
+__version__ = "2.12.3"
 
 from arodonata.adapters.checkpoint import (
     AMgmtClient,
