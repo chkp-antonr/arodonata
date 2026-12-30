@@ -12,6 +12,7 @@ from xml.sax.saxutils import escape as _xml_escape
 
 from arodonata.core.errors import redact_sid, sanitize_mapping
 from arodonata.core.primitives import escape_markdown_cell, escape_markdown_code
+from arodonata.core.primitives import parse_bool_flag as _parse_bool_diff_val
 from arodonata.reports._object_summary import (
     render_object_details_with_diffs,
 )
@@ -341,20 +342,6 @@ def _make_pdf_formatter(
 
 
 _PDF_FMT = _make_pdf_formatter(is_unicode=True, unicode_symbols=True)
-
-
-def _parse_bool_diff_val(val: Any, *, default: bool) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        norm = val.strip().lower()
-        if norm in ("true", "1", "yes", "on", "enabled"):
-            return True
-        if norm in ("false", "0", "no", "off", "disabled", ""):
-            return False
-    return default
 
 
 def _extract_added_removed(diff: FieldDiff) -> tuple[list[str], list[str]] | None:

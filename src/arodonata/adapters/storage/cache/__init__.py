@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from arodonata.adapters.storage.cache.assets import AssetCacheMixin
 from arodonata.adapters.storage.cache.control import ControlCacheMixin
 from arodonata.adapters.storage.cache.inventory import InventoryCacheMixin
 from arodonata.adapters.storage.cache.rulebase import RulebaseCacheMixin
@@ -13,6 +14,7 @@ from arodonata.core.models.rulebase import RulebaseType
 class SqlCacheAdapter(
     ControlCacheMixin,
     InventoryCacheMixin,
+    AssetCacheMixin,
     TopologyCacheMixin,
     RulebaseCacheMixin,
 ):

@@ -10,6 +10,7 @@ from typing import Any, assert_never
 
 from arodonata.core.models.common import parse_cp_publish_timestamp, to_naive_utc
 from arodonata.core.ports import ApiPort
+from arodonata.core.primitives import parse_bool_flag as _parse_bool_flag
 from arodonata.reports.models import (
     OwnedSession,
     RangeScope,
@@ -66,21 +67,6 @@ def _classify_range_bounds(scope: RangeScope) -> RangeBounds:
     if has_sessions:
         return SessionRange(from_session=scope.from_session, to_session=scope.to_session)
     return DateRange(from_date=scope.from_date, to_date=scope.to_date)
-
-
-def _parse_bool_flag(val: Any, *, default: bool) -> bool:
-    """Safely parse Check Point boolean values (handling `'false'`, `'0'`, `'no'`, etc.)."""
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        norm = val.strip().lower()
-        if norm in ("true", "1", "yes", "on", "enabled"):
-            return True
-        if norm in ("false", "0", "no", "off", "disabled", ""):
-            return False
-    return default
 
 
 def _parse_strict_int(val: Any, *, default: int) -> int:

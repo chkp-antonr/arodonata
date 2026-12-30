@@ -20,7 +20,6 @@ from typing import Any, Protocol
 
 from arodonata.core.config import ArodonataSettings
 from arodonata.core.context import get_write_session
-from arodonata.core.errors import ValidationError
 from arodonata.core.events import SyncProgressEvent
 from arodonata.core.models.common import (
     DEFAULT_OBJECT_TYPES,
@@ -38,13 +37,16 @@ from arodonata.core.models.query import (
     matches_object_query,
 )
 from arodonata.core.ports import ApiPort, ObjectCachePort, SyncStatePort
-from arodonata.core.services._overlay_pagination import query_with_overlay_pagination
+from arodonata.core.services._overlay_pagination import (
+    typed_flat_flow,
+    typed_query_flow,
+    validate_flat_filter_conflict,
+)
 from arodonata.core.services._typed_cache_sync import (
     apply_typed_context_overlay,
     can_try_incremental,
     extract_changes_from_show_changes,
     full_reload_types,
-    has_matching_write_overlay,
     try_incremental_sync,
 )
 from arodonata.core.services.sync_coordinator import DomainProbeResult, DomainSyncCoordinator
@@ -255,47 +257,42 @@ class ObjectService:
     ) -> list[CPObject]:
         """Ensure requested object types are fresh (unless `cache_mode="cache"`), then return objects with active `WriteSession` overlay applied."""
         if query is not None:
-            if (
-                mgmt_name is not None
-                or domain is not None
-                or types is not None
-                or names is not None
-                or uids is not None
-                or include_global
-                or limit is not None
-                or raw_filters is not None
-            ):
-                raise ValidationError("Cannot pass 'query' together with flat filter arguments on get_objects()")
-            norm_types = self._normalize_types(query.types) if query.types is not None else None
-            if norm_types is not None and not norm_types:
-                return []
-            eff_query = query.model_copy(update={"types": tuple(norm_types)}) if norm_types is not None else query
-            eff_mgmt = eff_query.mgmt_name
-            eff_domain = eff_query.domain_name
-            eff_domains = (
-                list(eff_query.domains) if eff_query.domains is not None else ([eff_domain] if eff_domain else None)
+            validate_flat_filter_conflict(
+                "get_objects",
+                mgmt_name=mgmt_name,
+                domain=domain,
+                types=types,
+                names=names,
+                uids=uids,
+                include_global=include_global,
+                limit=limit,
+                raw_filters=raw_filters,
             )
-            eff_include_global = (
-                (not eff_query.exclude_global)
-                or (eff_domain == "Global")
-                or (eff_query.domains is not None and "Global" in eff_query.domains)
-            )
-            target_types = list(norm_types) if norm_types is not None else list(self.default_object_types)
-            if cache_mode != "cache":
-                await self.refresh_objects(
-                    mgmt_name=eff_mgmt,
-                    domains=eff_domains,
-                    types=target_types,
-                    include_global=eff_include_global,
-                    mode=cache_mode,
-                    cache_ttl=cache_ttl,
-                )
 
-            return await query_with_overlay_pagination(
-                eff_query,
+            async def _refresh_query(
+                mgmt: str | None,
+                domains: list[str] | None,
+                target_types: list[str],
+                eff_include_global: bool,
+            ) -> None:
+                if cache_mode != "cache":
+                    await self.refresh_objects(
+                        mgmt_name=mgmt,
+                        domains=domains,
+                        types=target_types,
+                        include_global=eff_include_global,
+                        mode=cache_mode,
+                        cache_ttl=cache_ttl,
+                    )
+
+            return await typed_query_flow(
+                query,
                 fetch_cached=self._cache.get_objects,
                 apply_overlay=self.apply_context_overlay,
                 matches_query=matches_object_query,
+                normalize_types=self._normalize_types,
+                default_types=self.default_object_types,
+                refresh=_refresh_query,
             )
 
         if raw_filters is not None:
@@ -315,49 +312,36 @@ class ObjectService:
                 query=built_query,
             )
 
-        norm_types = self._normalize_types(types) if types is not None else None
-        if norm_types is not None and not norm_types:
-            return []
-        target_types = list(norm_types) if norm_types is not None else list(self.default_object_types)
-        if cache_mode != "cache":
-            await self.refresh_objects(
-                mgmt_name=mgmt_name,
-                domains=[domain] if domain else None,
-                types=target_types,
-                include_global=include_global or (domain == "Global"),
-                mode=cache_mode,
-                cache_ttl=cache_ttl,
-            )
+        async def _refresh_flat(
+            mgmt: str | None,
+            domains: list[str] | None,
+            target_types: list[str],
+            eff_include_global: bool,
+        ) -> None:
+            if cache_mode != "cache":
+                await self.refresh_objects(
+                    mgmt_name=mgmt,
+                    domains=domains,
+                    types=target_types,
+                    include_global=eff_include_global,
+                    mode=cache_mode,
+                    cache_ttl=cache_ttl,
+                )
 
-        defer_limit = limit is not None and has_matching_write_overlay(
+        return await typed_flat_flow(
+            fetch_cached=self._cache.get_objects,
+            apply_overlay=self.apply_context_overlay,
+            normalize_types=self._normalize_types,
+            default_types=self.default_object_types,
+            refresh=_refresh_flat,
             mgmt_name=mgmt_name,
-            domain_name=domain,
-            include_global=include_global,
-        )
-        cached = await self._cache.get_objects(
-            mgmt_name=mgmt_name,
-            domain_name=domain,
-            types=norm_types,
+            domain=domain,
+            types=types,
             names=names,
             uids=uids,
-            exclude_global=(not include_global and domain is None),
-            limit=None if defer_limit else limit,
-        )
-        if not include_global and domain is None:
-            cached = [o for o in cached if o.domain_name != "Global"]
-
-        result = self.apply_context_overlay(
-            cached,
-            mgmt_name=mgmt_name,
-            domain_name=domain,
             include_global=include_global,
-            types=norm_types,
-            names=names,
-            uids=uids,
+            limit=limit,
         )
-        if limit is not None:
-            return result[: max(0, int(limit))]
-        return result
 
     @traced
     async def get_object_by_uid(

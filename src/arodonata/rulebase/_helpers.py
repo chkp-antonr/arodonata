@@ -6,22 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from arodonata.core.models.rulebase import RulebaseType
-
-_TRUTHY_FLAG_STRINGS: frozenset[str] = frozenset({"true", "1", "yes", "on", "enabled"})
-_FALSY_FLAG_STRINGS: frozenset[str] = frozenset({"", "false", "0", "no", "off", "disabled", "none"})
-
-
-def _parse_bool_flag(val: Any) -> bool | None:
-    """Parse strict boolean or boolean-like string (`"true"`/`"false"`); return `None` when unrecognized."""
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        low = val.strip().lower()
-        if low in _TRUTHY_FLAG_STRINGS:
-            return True
-        if low in _FALSY_FLAG_STRINGS:
-            return False
-    return None
+from arodonata.core.primitives import parse_bool_flag as _parse_bool_flag
 
 
 def _extract_ordered_layers_from_package(pkg: Mapping[str, Any], key: str) -> list[dict[str, Any]]:
