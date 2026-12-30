@@ -68,6 +68,86 @@ def _format_cli_error(
     return format_cli_error(ssh_error, cprid_detail, cprid_prefix=cprid_prefix, known_sids=known_sids)
 
 
+def _validate_route_cli_output(
+    target: GatewayCliTarget,
+    result: GatewayCliResult,
+    *,
+    expect_bundle_for_vs: bool = False,
+    ssh_error: str | None = None,
+    known_sids: Sequence[str] | None = None,
+    failure_detail: str | None = None,
+) -> GatewayCliResult:
+    """Single shared fail-closed validation ladder for route-collection CLI output (`DA-024`).
+
+    All transport sites (SSH `str`, SSH `GatewayCliResult`, inline CPRID, repository CPRID) route
+    successful execution output through this ladder:
+
+    1. Unsuccessful transport/task results pass through unchanged; the caller composes the
+       transport-specific failure message before invocation.
+    2. Successful bundle-framed output (`VSX_BUNDLE_START_MARKER`) is accepted with
+       `bundle_stdout` populated; per-VS slicing and broken-sibling error isolation are delegated
+       to `extract_vs_slice_from_bundle()` and the coalescing leader (`SCN-TOPO-022-4`).
+    3. Successful marker-less output for a VS target that must run a bundle script fails closed
+       with `vsx_bundle_missing`.
+    4. Single-VS output fails closed on `===ARODONATA_VS_ERROR` markers, unresolved VSIDs for
+       `vs_name`-only targets, or missing `===ARODONATA_IP_ROUTE_START===` markers, preserving all
+       other fields and scrubbing the composed message via `failure_detail` / `ssh_error` /
+       `known_sids`.
+    """
+    if not result.success:
+        return result
+    if VSX_BUNDLE_START_MARKER in result.stdout:
+        return result.model_copy(update={"bundle_stdout": result.bundle_stdout or result.stdout})
+
+    is_vs = (target.vsid is not None and int(target.vsid) > 0) or bool(target.vs_name and target.vs_name.strip())
+    if expect_bundle_for_vs and is_vs:
+        return GatewayCliResult(
+            success=False,
+            stdout="",
+            stderr=result.stderr,
+            exit_code=1,
+            executor=result.executor,
+            error_code="vsx_bundle_missing",
+            error_message=_format_cli_error(
+                ssh_error,
+                f"Virtual System {target.vs_name or target.vsid} expected VSX bundle output, but no "
+                "bundle markers were found in repository script output. The repository script may be outdated.",
+                known_sids=known_sids,
+            ),
+        )
+
+    has_vs_err = "_vs_error=" in result.stdout or "===ARODONATA_VS_ERROR " in result.stdout
+    missing_vsid_res = bool(
+        target.vs_name and target.vsid is None and not has_vs_err and "===ARODONATA_VSID_RESOLVED=" not in result.stdout
+    )
+    missing_route_marker = bool(
+        not has_vs_err
+        and not missing_vsid_res
+        and (not result.stdout.strip() or "===ARODONATA_IP_ROUTE_START===" not in result.stdout)
+    )
+    if not has_vs_err and not missing_vsid_res and not missing_route_marker:
+        return result
+
+    raw_err = (
+        (result.stdout.strip() if has_vs_err else None)
+        or failure_detail
+        or (
+            f"Unable to resolve VSID for Virtual System {target.vs_name!r}"
+            if missing_vsid_res
+            else "route_output_malformed: missing ===ARODONATA_IP_ROUTE_START=== marker"
+        )
+    )
+    return result.model_copy(
+        update={
+            "success": False,
+            "exit_code": 1,
+            "error_code": "route_output_malformed" if missing_route_marker else result.error_code,
+            "error_message": _format_cli_error(ssh_error, raw_err, known_sids=known_sids),
+            "stderr": result.stderr or raw_err,
+        }
+    )
+
+
 async def _execute_ssh_gateway_cli(
     target: GatewayCliTarget,
     script: str,
@@ -81,135 +161,35 @@ async def _execute_ssh_gateway_cli(
         raw_res = await invoke_gateway_cli(gateway_cli, target, script, timeout=timeout)
 
         if isinstance(raw_res, str):
-            if VSX_BUNDLE_START_MARKER in raw_res:
-                return (
-                    GatewayCliResult(
-                        success=True,
-                        stdout=raw_res,
-                        stderr="",
-                        exit_code=0,
-                        executor="ssh",
-                        bundle_stdout=raw_res,
-                    ),
-                    None,
-                )
-            has_vs_err = "_vs_error=" in raw_res or "===ARODONATA_VS_ERROR " in raw_res
-            missing_vsid_res = bool(
-                target.vs_name
-                and target.vsid is None
-                and not has_vs_err
-                and "===ARODONATA_VSID_RESOLVED=" not in raw_res
-            )
-            missing_route_marker = bool(
-                not has_vs_err
-                and not missing_vsid_res
-                and (not raw_res.strip() or "===ARODONATA_IP_ROUTE_START===" not in raw_res)
-            )
-            ok = not has_vs_err and not missing_vsid_res and not missing_route_marker
-            err_msg = (
-                raw_res.strip()
-                if has_vs_err
-                else (
-                    f"Unable to resolve VSID for Virtual System {target.vs_name!r}"
-                    if missing_vsid_res
-                    else (
-                        "route_output_malformed: missing ===ARODONATA_IP_ROUTE_START=== marker"
-                        if missing_route_marker
-                        else None
-                    )
-                )
-            )
+            # DA-024: normalize `str` SSH returns into `GatewayCliResult` first, then validate
+            # through the single shared ladder.
             return (
-                GatewayCliResult(
-                    success=ok,
-                    stdout=raw_res,
-                    stderr=err_msg or "",
-                    exit_code=0 if ok else 1,
-                    executor="ssh",
-                    error_code="route_output_malformed" if missing_route_marker else None,
-                    error_message=err_msg,
+                _validate_route_cli_output(
+                    target,
+                    GatewayCliResult(success=True, stdout=raw_res, stderr="", exit_code=0, executor="ssh"),
                 ),
                 None,
             )
 
         if isinstance(raw_res, GatewayCliResult):
-            if raw_res.success and VSX_BUNDLE_START_MARKER in raw_res.stdout:
-                return (
-                    GatewayCliResult(
-                        success=True,
-                        stdout=raw_res.stdout,
-                        stderr=raw_res.stderr,
-                        exit_code=raw_res.exit_code,
-                        executor=raw_res.executor or "ssh",
-                        error_code=raw_res.error_code,
-                        error_message=raw_res.error_message,
-                        bundle_stdout=raw_res.bundle_stdout or raw_res.stdout,
-                    ),
-                    None,
-                )
-            if ("_vs_error=" in raw_res.stdout or "===ARODONATA_VS_ERROR " in raw_res.stdout) and raw_res.success:
-                return (
-                    GatewayCliResult(
-                        success=False,
-                        stdout=raw_res.stdout,
-                        stderr=raw_res.stderr,
-                        exit_code=1,
-                        executor=raw_res.executor,
-                        error_code=raw_res.error_code,
-                        error_message=raw_res.stdout.strip(),
-                    ),
-                    None,
-                )
-            if (
-                target.vs_name
-                and target.vsid is None
-                and raw_res.success
-                and "===ARODONATA_VSID_RESOLVED=" not in raw_res.stdout
-            ):
-                return (
-                    GatewayCliResult(
-                        success=False,
-                        stdout=raw_res.stdout,
-                        stderr=raw_res.stderr,
-                        exit_code=1,
-                        executor=raw_res.executor,
-                        error_code=raw_res.error_code,
-                        error_message=f"Unable to resolve VSID for Virtual System {target.vs_name!r}",
-                    ),
-                    None,
-                )
-            if raw_res.success and (
-                not raw_res.stdout.strip() or "===ARODONATA_IP_ROUTE_START===" not in raw_res.stdout
-            ):
-                return (
-                    GatewayCliResult(
-                        success=False,
-                        stdout=raw_res.stdout,
-                        stderr=raw_res.stderr,
-                        exit_code=1,
-                        executor=raw_res.executor or "ssh",
-                        error_code="route_output_malformed",
-                        error_message="route_output_malformed: missing ===ARODONATA_IP_ROUTE_START=== marker",
-                    ),
-                    None,
-                )
             if raw_res.success or not fallback_to_cprid:
-                if raw_res.stdout or raw_res.stderr or raw_res.error_message or raw_res.bundle_stdout:
+                validated = _validate_route_cli_output(target, raw_res)
+                if validated.stdout or validated.stderr or validated.error_message or validated.bundle_stdout:
                     # Ensure boundary redaction even if raw_res was created via model_construct or mutated
                     return (
                         GatewayCliResult(
-                            success=raw_res.success,
-                            stdout=raw_res.stdout,
-                            stderr=raw_res.stderr,
-                            exit_code=raw_res.exit_code,
-                            executor=raw_res.executor,
-                            error_code=raw_res.error_code,
-                            error_message=raw_res.error_message,
-                            bundle_stdout=raw_res.bundle_stdout,
+                            success=validated.success,
+                            stdout=validated.stdout,
+                            stderr=validated.stderr,
+                            exit_code=validated.exit_code,
+                            executor=validated.executor,
+                            error_code=validated.error_code,
+                            error_message=validated.error_message,
+                            bundle_stdout=validated.bundle_stdout,
                         ),
                         None,
                     )
-                return raw_res, None
+                return validated, None
             ssh_err = raw_res.error_message or raw_res.stderr or f"SSH exited with {raw_res.exit_code}"
             return None, ssh_err
     except ServerIdentityError:
@@ -307,36 +287,10 @@ async def _run_inline_cprid(
         return res
 
     known = used_sids or None
-    has_vs_err = "_vs_error=" in res.stdout or "===ARODONATA_VS_ERROR " in res.stdout
-    missing_vsid_res = bool(
-        target.vs_name and target.vsid is None and not has_vs_err and "===ARODONATA_VSID_RESOLVED=" not in res.stdout
-    )
-    missing_route_marker = bool(
-        not has_vs_err
-        and not missing_vsid_res
-        and (not res.stdout.strip() or "===ARODONATA_IP_ROUTE_START===" not in res.stdout)
-    )
-    if not has_vs_err and not missing_vsid_res and not missing_route_marker:
-        return res
-
-    err_code = "route_output_malformed" if missing_route_marker else res.error_code
-    raw_err_out = (
-        res.stdout.strip()
-        if has_vs_err
-        else (
-            f"Unable to resolve VSID for Virtual System {target.vs_name!r}"
-            if missing_vsid_res
-            else "route_output_malformed: missing ===ARODONATA_IP_ROUTE_START=== marker"
-        )
-    )
-    return res.model_copy(
-        update={
-            "success": False,
-            "exit_code": 1,
-            "error_code": err_code,
-            "error_message": _format_cli_error(ssh_error, raw_err_out, known_sids=known),
-        }
-    )
+    # DA-008 / SCN-TOPO-022-4: the shared ladder accepts successful VSX-bundle-framed output with
+    # `bundle_stdout` populated (per-VS slicing stays with `_ssh_leader()` / `extract_vs_slice_from_bundle()`)
+    # before applying the single-VS `has_vs_err` / `missing_vsid_res` / `missing_route_marker` checks.
+    return _validate_route_cli_output(target, res, ssh_error=ssh_error, known_sids=known)
 
 
 async def _run_repository_cprid(
@@ -380,15 +334,15 @@ async def _run_repository_cprid(
     stderr_str = _scrub_known_sids(outcome.stderr, known)
     is_vs = (target.vsid is not None and int(target.vsid) > 0) or bool(target.vs_name and target.vs_name.strip())
     is_bundle = VSX_BUNDLE_START_MARKER in stdout_str
+    failure_detail = stderr_str or _scrub_known_sids(outcome.error_message or "", known) or None
 
     if is_bundle:
         overall_ok = outcome.success
         err_out: str | None = None
         if not overall_ok:
-            raw_err_out = (
-                stderr_str or _scrub_known_sids(outcome.error_message or "", known) or "run-script task did not succeed"
+            err_out = _format_cli_error(
+                ssh_error, failure_detail or "run-script task did not succeed", known_sids=known
             )
-            err_out = _format_cli_error(ssh_error, raw_err_out, known_sids=known)
 
         base_res = GatewayCliResult(
             success=overall_ok,
@@ -411,64 +365,33 @@ async def _run_repository_cprid(
             return slice_res.model_copy(update={"bundle_stdout": stdout_str})
         return base_res
 
-    # Non-bundle output:
-    if outcome.success and args_val is None and is_vs:
-        err_msg = _format_cli_error(
-            ssh_error,
-            f"Virtual System {target.vs_name or target.vsid} expected VSX bundle output, but no "
-            "bundle markers were found in repository script output. The repository script may be outdated.",
-            known_sids=known,
-        )
-        return GatewayCliResult(
-            success=False,
-            stdout="",
-            stderr=stderr_str,
-            exit_code=1,
-            executor="cprid",
-            error_code="vsx_bundle_missing",
-            error_message=err_msg,
-        )
-
-    has_vs_err = "_vs_error=" in stdout_str or "===ARODONATA_VS_ERROR " in stdout_str
-    missing_vsid_res = bool(
-        target.vs_name and target.vsid is None and not has_vs_err and "===ARODONATA_VSID_RESOLVED=" not in stdout_str
-    )
-    missing_route_marker = bool(
-        outcome.success
-        and not has_vs_err
-        and not missing_vsid_res
-        and (not stdout_str.strip() or "===ARODONATA_IP_ROUTE_START===" not in stdout_str)
-    )
-    overall_ok = outcome.success and not has_vs_err and not missing_vsid_res and not missing_route_marker
+    # Non-bundle output: build the base result and route all marker validation through the
+    # shared ladder (DA-024); failed task outcomes keep their composed transport-level message.
     err_out = None
-    err_code_out = None if overall_ok else outcome.error_code
-    if not overall_ok:
-        if missing_route_marker:
-            err_code_out = "route_output_malformed"
+    if not outcome.success:
         raw_err_out = (
-            (stdout_str.strip() if has_vs_err else None)
-            or stderr_str
-            or _scrub_known_sids(outcome.error_message or "", known)
-            or (
-                f"Unable to resolve VSID for Virtual System {target.vs_name!r}"
-                if missing_vsid_res
-                else (
-                    "route_output_malformed: missing ===ARODONATA_IP_ROUTE_START=== marker"
-                    if missing_route_marker
-                    else "run-script task did not succeed"
-                )
-            )
+            (stdout_str.strip() if "_vs_error=" in stdout_str or "===ARODONATA_VS_ERROR " in stdout_str else None)
+            or failure_detail
+            or "run-script task did not succeed"
         )
         err_out = _format_cli_error(ssh_error, raw_err_out, known_sids=known)
 
-    return GatewayCliResult(
-        success=overall_ok,
+    base_res = GatewayCliResult(
+        success=outcome.success,
         stdout=stdout_str,
         stderr=stderr_str,
-        exit_code=0 if overall_ok else 1,
+        exit_code=0 if outcome.success else 1,
         executor="cprid",
-        error_code=err_code_out,
+        error_code=None if outcome.success else outcome.error_code,
         error_message=err_out,
+    )
+    return _validate_route_cli_output(
+        target,
+        base_res,
+        expect_bundle_for_vs=args_val is None,
+        ssh_error=ssh_error,
+        known_sids=known,
+        failure_detail=failure_detail,
     )
 
 

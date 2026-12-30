@@ -25,7 +25,7 @@ from arodonata.core.services.topology._object_loader import (
     _load_targeted_objects_from_cache,
 )
 from arodonata.core.services.topology._shared import TOPOLOGY_OBJECT_LOOKUP_CONCURRENCY, logger
-from arodonata.core.services.topology.normalizer import _extract_raw_routes
+from arodonata.core.services.topology.normalizer import _extract_raw_routes, _first_present
 
 
 async def _load_domain_scoped_objects(
@@ -941,14 +941,15 @@ def _expand_cp_object(
             except ValueError:
                 pass
         elif curr.subnet6:
+            # DA-028 / EA-026: `_first_present` keeps integer `0` prefix lengths (e.g. `::/0` encoded as
+            # `prefix-length6: 0`) instead of a falsy `or` chain silently dropping the interval.
             plen6 = mask_to_prefix_len(
-                curr.mask_length6
-                if curr.mask_length6 is not None
-                else (
-                    curr.raw_data.get("prefix-length6")
-                    or curr.raw_data.get("prefix_length6")
-                    or curr.raw_data.get("ipv6-prefix-length")
-                    or curr.raw_data.get("ipv6_prefix_length")
+                _first_present(
+                    curr.mask_length6,
+                    curr.raw_data.get("prefix-length6"),
+                    curr.raw_data.get("prefix_length6"),
+                    curr.raw_data.get("ipv6-prefix-length"),
+                    curr.raw_data.get("ipv6_prefix_length"),
                 ),
                 max_prefix_len=128,
             )

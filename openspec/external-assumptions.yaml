@@ -97,7 +97,7 @@
   refs: [REQ-REPORT-002]
 
 - id: EA-011
-  statement: Task-based query commands such as show-changes, show-logs, and show-gateways-and-servers-task return a task-id that must be polled via show-task across offsets.
+  statement: Task-based query commands such as show-changes, show-gateways-and-servers-task, show-unused-objects, and where-used return a task-id that must be polled via show-task across offsets; show-logs is NOT a task query and executes synchronously with query-id cursor pagination (see EA-044 and EA-045).
   status: schema-verified
   evidence:
     schema:

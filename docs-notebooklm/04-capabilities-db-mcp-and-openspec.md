@@ -5956,6 +5956,13 @@ Gateway VS compilation SHALL quote all `vs_name`/`vs_scope` values, fail closed 
 - **WHEN** `GatewayCommand` / `compile_gateway_command_bundle()` validates and compiles the bundle
 - **THEN** valid mixed bundles SHALL emit sections strictly in `global` then `local` then `all_sgms` order, statically detected global wrappers inside `all_sgms`/`gexec` SHALL raise `ValidationError`, and non-command mentions (`echo`, `grep`, `command -v`, file paths) SHALL remain accepted
 
+#### Scenario: SCN-GWEXEC-010-5 — Healthy Virtual System slicing survives broken sibling VS on a coalesced chassis
+
+- **GIVEN** a coalesced VSX/VSNext bundle where the matched Virtual System succeeded but an unrelated sibling VS in `vs_results` failed (`sgm.success=False` from the all-VS conjunction) while `sgm.error` is `None` and every top-level SGM command succeeded
+- **WHEN** `slice_sgms_for_vs()` slices the coalesced result down to the healthy Virtual System
+- **THEN** the SGM slice SHALL stay `success=True` with `overall_ok=True` because SGM-level health is decoupled from unrelated sibling VS failures
+- **AND** SGM-level `error`, failed top-level SGM commands, missing Virtual Systems, and manually constructed failed `SgmExecutionResult` objects without sibling VS failures SHALL still fail closed
+
 ### Requirement: SSH Adapter SSRF Pinning, Signal/Timeout Semantics, Bounded Output, and Trust-Store Hygiene
 
 **ID**: REQ-GWEXEC-011\
@@ -6580,6 +6587,13 @@ Topology and script services SHALL isolate per-VS bundle slice errors during VSX
 - **WHEN** a `SessionError`, `AuthenticationError`, or generic `Exception` embeds a bare session SID
 - **THEN** `ScriptRepositoryService` SHALL map permission errors to `RepositoryScriptPermissionError` consistently and all error/log/event outputs SHALL scrub bare cached and active SIDs via `known_sids`
 
+#### Scenario: SCN-TOPO-022-4 — SSH-to-inline-CPRID fallback accepts VSX-bundle-framed output through one shared validation ladder
+
+- **GIVEN** a coalesced VSX/SMO route-collection leader whose SSH transport fails and falls back to inline CPRID (`cprid_script_mode="inline"`, or `"auto"` without a provisioned repository script) returning `VSX_BUNDLE_START_MARKER`-framed multi-VS output, including a `vs_name`-only VSNext VGW target (`vsid=None`) whose bundle never emits `===ARODONATA_VSID_RESOLVED=` or one sibling Virtual System emitting `===ARODONATA_VS_ERROR`
+- **WHEN** `_run_inline_cprid()` validates successful `run-script` output
+- **THEN** the bundle SHALL be accepted with `bundle_stdout` populated instead of being flipped to `success=False` by the single-VS `has_vs_err`/`missing_vsid_res` checks, delegating per-VS slicing and broken-sibling error isolation to `extract_vs_slice_from_bundle()`
+- **AND** all four route-collection transport sites (SSH `str`, SSH `GatewayCliResult`, inline CPRID, repository CPRID) SHALL funnel successful output through one shared fail-closed ladder so `vsx_bundle_missing` and `route_output_malformed` semantics stay identical across transports
+
 ### Requirement: WriteSession Cache Isolation, Server-Scoped CLI Targets, Canonical Annotations, and Zero-Prefix Routes
 
 **ID**: REQ-TOPO-023\
@@ -6837,6 +6851,20 @@ Live route parsing SHALL map Gaia Linux `proto 7` without misclassifying logical
 - **WHEN** `TopologyService.find_affected_gateways()` evaluates IPv6 source and destination flows
 - **THEN** the service SHALL return matching gateway candidates with accurate `src_interface`, `dst_interface`, and LPM confidence metadata
 - **AND** IPv4 topology intervals SHALL NOT satisfy or conflict with IPv6 queries
+
+#### Scenario: SCN-TOPO-032-4 — Live-Route Conflict Scoring Stays Address-Family Isolated
+
+- **GIVEN** a dual-stack gateway holding static IPv6 (`interface_connected`/`interface_specific`) prefixes plus collected live routes for only one address family (e.g. IPv4 only, zero IPv6 live routes)
+- **WHEN** `find_affected_gateways()`, `_locate_intervals_on_gateway()`, or `export_topology_prefixes()` score static prefixes of the opposite family
+- **THEN** live-route evidence SHALL be scoped strictly to the queried/exported prefix `ip_version`, so IPv4-only live routes never append `conflict_missing_in_live_routes` or `conflict_routed_to_other_interface_static` penalties to IPv6 static matches (and vice versa)
+- **AND** live routes sharing the queried prefix's `ip_version` SHALL still trigger the full static/live conflict penalties
+
+#### Scenario: SCN-TOPO-032-5 — Static IPv6 Expansion Preserves Integer-Zero Prefix-Length Keys
+
+- **GIVEN** an IPv6 network object with `subnet6="::"` whose prefix length is encoded as integer `0` under `prefix-length6`, `prefix_length6`, `ipv6-prefix-length`, `ipv6_prefix_length`, or `mask-length6`
+- **WHEN** `_expand_cp_object()` resolves the EA-026 IPv6 prefix-length key chain via `_first_present()`
+- **THEN** the `::/0` interval SHALL be expanded and persisted instead of being silently dropped by a falsy `or` chain
+- **AND** non-zero prefix lengths SHALL expand unchanged while missing or blank prefix keys SHALL still drop the interval
 
 ### Requirement: Cross-Domain VSX Target Resolution, VSNext VGW Resilience, and Virtual Switch Exclusion
 
@@ -10838,8 +10866,9 @@ The HTTPS transport SHALL pool fingerprint-verified keep-alive connections keyed
 
 #### Scenario: SCN-TRANS-006-3 — Task-based query commands paged through show-task polling
 
-- **WHEN** `api_query` executes a task-based query command (such as `show-changes` or `show-logs`)
+- **WHEN** `api_query` executes a task-based query command (one of `show-changes`, `show-gateways-and-servers-task`, `show-unused-objects`, or `where-used`)
 - **THEN** each page SHALL run via `api_call` (`show-task` polling unpacking `tasks[].task-details[]`) until `to >= total`, failing the entire query if any page fails or stops advancing
+- **AND** `show-logs` SHALL NOT be treated as a task query: per `EA-044`/`EA-045` it executes synchronously via `api_call()` returning a `ShowLogsReply` paginated with `new-query`/`query-id` cursors and rejects `offset`/`limit`/`details-level`
 
 #### Scenario: SCN-TRANS-006-4 — Optional early-stop predicate halts descending pagination safely
 
@@ -12304,7 +12333,7 @@ public_contracts:
     guarantees: [validated parent-domain hydration, non-SIC and unresolved-VS exclusion, sorted unique execution domains]
     enforces: [INV-GWEXEC-005]
     fail_mode: raise
-assumptions: [EA-016, EA-024, EA-P1, EA-028, EA-029, EA-030, EA-031, EA-035, EA-036]
+assumptions: [EA-016, EA-024, EA-P1, EA-028, EA-029, EA-030, EA-031, EA-035, EA-036, EA-051]
 ```
 
 ---
@@ -12511,11 +12540,18 @@ public_contracts:
     enforces: [INV-SCRIPT-002]
     fail_mode: raise
   - method: run_repository_script
-    forbids: [coercing bool timeout/script_timeout, passing empty args in run-script payload, marking failed outer task_status or empty tasks as succeeded, leaking SIDs in outcome.args]
-    guarantees: [fail-closed task decoding, strict bounds validation, unconditional SID redaction across outcome fields]
+    forbids:
+      - coercing bool timeout/script_timeout
+      - passing empty args in run-script payload
+      - marking failed outer task_status or empty tasks as succeeded
+      - leaking SIDs in outcome.args
+      - silently resolving the MDSM all-or-nothing multi-target HTTP 404 for `*_dls` or foreign-domain targets into `RepositoryScriptNotFoundError` (target-not-found maps to `RepositoryScriptError`)
+    guarantees:
+      - fail-closed task decoding, strict bounds validation, unconditional SID redaction across outcome fields
+      - "caller-side precondition: this stateless ApiPort-only service performs no asset filtering (no CachePort), so callers must pre-filter non-SIC and foreign-domain targets before multi-target calls because run-script fails all-or-nothing with HTTP 404 when any target is a `*_dls`, stale, or foreign-domain node (`EA-035`, `EA-051`)"
     enforces: [INV-SCRIPT-001, INV-SCRIPT-002, INV-SCRIPT-003]
     fail_mode: raise
-assumptions: [EA-016, EA-030]
+assumptions: [EA-016, EA-030, EA-035, EA-051]
 ```
 
 ---
@@ -12847,7 +12883,7 @@ assumptions: [EA-001, EA-002, EA-003, EA-021, EA-032, EA-033]
   refs: [REQ-REPORT-002]
 
 - id: EA-011
-  statement: Task-based query commands such as show-changes, show-logs, and show-gateways-and-servers-task return a task-id that must be polled via show-task across offsets.
+  statement: Task-based query commands such as show-changes, show-gateways-and-servers-task, show-unused-objects, and where-used return a task-id that must be polled via show-task across offsets; show-logs is NOT a task query and executes synchronously with query-id cursor pagination (see EA-044 and EA-045).
   status: schema-verified
   evidence:
     schema:

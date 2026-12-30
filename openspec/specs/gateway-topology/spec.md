@@ -470,6 +470,13 @@ Topology and script services SHALL isolate per-VS bundle slice errors during VSX
 - **WHEN** a `SessionError`, `AuthenticationError`, or generic `Exception` embeds a bare session SID
 - **THEN** `ScriptRepositoryService` SHALL map permission errors to `RepositoryScriptPermissionError` consistently and all error/log/event outputs SHALL scrub bare cached and active SIDs via `known_sids`
 
+#### Scenario: SCN-TOPO-022-4 — SSH-to-inline-CPRID fallback accepts VSX-bundle-framed output through one shared validation ladder
+
+- **GIVEN** a coalesced VSX/SMO route-collection leader whose SSH transport fails and falls back to inline CPRID (`cprid_script_mode="inline"`, or `"auto"` without a provisioned repository script) returning `VSX_BUNDLE_START_MARKER`-framed multi-VS output, including a `vs_name`-only VSNext VGW target (`vsid=None`) whose bundle never emits `===ARODONATA_VSID_RESOLVED=` or one sibling Virtual System emitting `===ARODONATA_VS_ERROR`
+- **WHEN** `_run_inline_cprid()` validates successful `run-script` output
+- **THEN** the bundle SHALL be accepted with `bundle_stdout` populated instead of being flipped to `success=False` by the single-VS `has_vs_err`/`missing_vsid_res` checks, delegating per-VS slicing and broken-sibling error isolation to `extract_vs_slice_from_bundle()`
+- **AND** all four route-collection transport sites (SSH `str`, SSH `GatewayCliResult`, inline CPRID, repository CPRID) SHALL funnel successful output through one shared fail-closed ladder so `vsx_bundle_missing` and `route_output_malformed` semantics stay identical across transports
+
 ### Requirement: WriteSession Cache Isolation, Server-Scoped CLI Targets, Canonical Annotations, and Zero-Prefix Routes
 
 **ID**: REQ-TOPO-023\
@@ -727,6 +734,20 @@ Live route parsing SHALL map Gaia Linux `proto 7` without misclassifying logical
 - **WHEN** `TopologyService.find_affected_gateways()` evaluates IPv6 source and destination flows
 - **THEN** the service SHALL return matching gateway candidates with accurate `src_interface`, `dst_interface`, and LPM confidence metadata
 - **AND** IPv4 topology intervals SHALL NOT satisfy or conflict with IPv6 queries
+
+#### Scenario: SCN-TOPO-032-4 — Live-Route Conflict Scoring Stays Address-Family Isolated
+
+- **GIVEN** a dual-stack gateway holding static IPv6 (`interface_connected`/`interface_specific`) prefixes plus collected live routes for only one address family (e.g. IPv4 only, zero IPv6 live routes)
+- **WHEN** `find_affected_gateways()`, `_locate_intervals_on_gateway()`, or `export_topology_prefixes()` score static prefixes of the opposite family
+- **THEN** live-route evidence SHALL be scoped strictly to the queried/exported prefix `ip_version`, so IPv4-only live routes never append `conflict_missing_in_live_routes` or `conflict_routed_to_other_interface_static` penalties to IPv6 static matches (and vice versa)
+- **AND** live routes sharing the queried prefix's `ip_version` SHALL still trigger the full static/live conflict penalties
+
+#### Scenario: SCN-TOPO-032-5 — Static IPv6 Expansion Preserves Integer-Zero Prefix-Length Keys
+
+- **GIVEN** an IPv6 network object with `subnet6="::"` whose prefix length is encoded as integer `0` under `prefix-length6`, `prefix_length6`, `ipv6-prefix-length`, `ipv6_prefix_length`, or `mask-length6`
+- **WHEN** `_expand_cp_object()` resolves the EA-026 IPv6 prefix-length key chain via `_first_present()`
+- **THEN** the `::/0` interval SHALL be expanded and persisted instead of being silently dropped by a falsy `or` chain
+- **AND** non-zero prefix lengths SHALL expand unchanged while missing or blank prefix keys SHALL still drop the interval
 
 ### Requirement: Cross-Domain VSX Target Resolution, VSNext VGW Resilience, and Virtual Switch Exclusion
 

@@ -52,8 +52,15 @@ public_contracts:
     enforces: [INV-SCRIPT-002]
     fail_mode: raise
   - method: run_repository_script
-    forbids: [coercing bool timeout/script_timeout, passing empty args in run-script payload, marking failed outer task_status or empty tasks as succeeded, leaking SIDs in outcome.args]
-    guarantees: [fail-closed task decoding, strict bounds validation, unconditional SID redaction across outcome fields]
+    forbids:
+      - coercing bool timeout/script_timeout
+      - passing empty args in run-script payload
+      - marking failed outer task_status or empty tasks as succeeded
+      - leaking SIDs in outcome.args
+      - silently resolving the MDSM all-or-nothing multi-target HTTP 404 for `*_dls` or foreign-domain targets into `RepositoryScriptNotFoundError` (target-not-found maps to `RepositoryScriptError`)
+    guarantees:
+      - fail-closed task decoding, strict bounds validation, unconditional SID redaction across outcome fields
+      - "caller-side precondition: this stateless ApiPort-only service performs no asset filtering (no CachePort), so callers must pre-filter non-SIC and foreign-domain targets before multi-target calls because run-script fails all-or-nothing with HTTP 404 when any target is a `*_dls`, stale, or foreign-domain node (`EA-035`, `EA-051`)"
     enforces: [INV-SCRIPT-001, INV-SCRIPT-002, INV-SCRIPT-003]
     fail_mode: raise
-assumptions: [EA-016, EA-030]
+assumptions: [EA-016, EA-030, EA-035, EA-051]

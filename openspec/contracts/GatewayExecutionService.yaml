@@ -65,4 +65,4 @@ public_contracts:
     guarantees: [validated parent-domain hydration, non-SIC and unresolved-VS exclusion, sorted unique execution domains]
     enforces: [INV-GWEXEC-005]
     fail_mode: raise
-assumptions: [EA-016, EA-024, EA-P1, EA-028, EA-029, EA-030, EA-031, EA-035, EA-036]
+assumptions: [EA-016, EA-024, EA-P1, EA-028, EA-029, EA-030, EA-031, EA-035, EA-036, EA-051]

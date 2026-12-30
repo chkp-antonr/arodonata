@@ -1850,8 +1850,9 @@ async def test_run_gateway_script_wrapped_adhoc_markerless_output_fails_closed()
 
 
 @pytest.mark.spec("SCN-GWEXEC-012-3")
+@pytest.mark.spec("SCN-GWEXEC-012-3")
 def test_decode_cprid_task_output_fails_closed_on_present_invalid_tasks() -> None:
-    """SCN-GWEXEC-012-3 (DA-009): a present `tasks` value that carries no valid task dicts never rescues via top-level output."""
+    """SCN-GWEXEC-012-3 (DA-009/DA-020): a present `tasks` value never rescues via top-level responseMessage/output synthesis."""
     from arodonata.core.services.gateway_exec._cprid_executor import decode_cprid_task_output
 
     for payload in (
@@ -1865,6 +1866,17 @@ def test_decode_cprid_task_output_fails_closed_on_present_invalid_tasks() -> Non
         assert ok_bad is False, payload
         assert out_bad == "", payload
         assert "cprid_empty_payload" in err_bad, payload
+
+    # DA-020: a present, decodable `tasks` list that yields empty stdout must NEVER fall through to
+    # top-level `responseMessage`/`output` synthesis (SCN-GWEXEC-012-3 / INV-SCRIPT-003).
+    for payload, expected_ok in (
+        ({"tasks": [{"status": "failed", "task-details": [None]}], "output": "ok"}, False),
+        ({"tasks": [{"status": "failed", "task-details": [None]}], "responseMessage": "b2s="}, False),
+        ({"tasks": [{"status": "succeeded", "task-details": []}], "output": "ok"}, True),
+    ):
+        ok_af, out_af, _err_af = decode_cprid_task_output(payload)
+        assert ok_af is expected_ok, payload
+        assert out_af == "", payload
 
     ok_legacy, out_legacy, _ = decode_cprid_task_output(
         {"task-details": [{"statusCode": "succeeded", "responseMessage": "aGk="}], "status": "succeeded"}
